@@ -56,11 +56,11 @@ Scaffold a starter package with `smenos init-package <dir>` (passing
 ## Objectives and Baton Directories
 
 Every objective maintains a host baton directory in `<run>/`. Unless
-`config.json` sets `"isolated": true` (or `relay` is active on a
-`single-direction` run), the baton directory is bind-mounted read-only into
-`"bwrap"` worker sandboxes so agents inspect verified artifacts directly. Baton
-index files (`record.json`, `frontier.json`, `catalog.json`) omit judge `notes`,
-`agent`, and timestamps so judge commentary does not bias sibling agents.
+`config.json` sets `"isolated": true`, the baton directory is bind-mounted
+read-only into `"bwrap"` worker sandboxes so agents inspect verified artifacts
+directly. Baton index files (`record.json`, `frontier.json`, `catalog.json`)
+omit judge `notes`, `agent`, and timestamps so judge commentary does not bias
+sibling agents.
 
 ### 1. `single-direction` (`<run>/record/`)
 
@@ -133,11 +133,11 @@ index files (`record.json`, `frontier.json`, `catalog.json`) omit judge `notes`,
    a fresh writable copy of the submitted files, with optional `judge_proxy`
    sockets and `/results`.
 3. **`recheck` (optional)**: Serial commit-lane stage executed in arrival order
-   only when `command` returns a `"valid": true` or `"scientific"` `"valid":
-   false` verdict *and* at least one other commit or withdrawal landed while
-   `command` was running. `recheck` runs in its own writable copy of the
-   submitted files with read-only `$SMENOS_JUDGMENT` and `$SMENOS_COMMIT_DELTA`,
-   emitting the final judgment JSON line on stdout.
+   only when `command` returns a `"valid": true` verdict *and* at least one
+   other commit or withdrawal landed while `command` was running. `recheck` runs
+   in its own writable copy of the submitted files with read-only
+   `$SMENOS_JUDGMENT` and `$SMENOS_COMMIT_DELTA`, emitting the final judgment
+   JSON line on stdout.
 
 | Environment variable | Stages where set | Value |
 |---|---|---|
@@ -162,7 +162,7 @@ must be a single JSON object (unknown fields settle as `"judge_error"`):
 | Exit `0`, `{"valid": true, "measure": 17.4, "notes"?: "..."}` | `valid` on `single-direction` (`measure` must be finite). |
 | Exit `0`, `{"valid": true, "metrics": {"a": 1.2, "b": 3.4}, "notes"?: "..."}` | `valid` on `pareto-frontier` (exact keys of `objective.metrics`, all finite). |
 | Exit `0`, `{"valid": true, "dedup_key": "k", "tags"?: {"s": "v"}, "notes"?: "..."}` | `valid` on `catalog` (or `invalid` / `"duplicate_key"` if `dedup_key` is active). |
-| Exit `0`, `{"valid": false, "failure_reason"?: "...", "notes": "..."}` | `invalid` with `"scientific"` (default), `"invalid_submission"`, or `"judge_refusal"`. |
+| Exit `0`, `{"valid": false, "failure_reason"?: "...", "notes": "..."}` | `invalid` with `"rejected"` (default), `"invalid_submission"`, or `"judge_refusal"`. |
 | Exit `3` (from `command` or `recheck`) | Provider usage limit: submission remains pending and the run stops with `judge_usage_limit`. |
 | Any other non-zero exit, OOM kill, empty stdout, or malformed JSON | `invalid` with `"failure_reason": "judge_error"`. |
 | Stage exceeds `time_limit_seconds` | Process group and systemd scope killed; `invalid` with `"failure_reason": "judge_timeout"`. |
@@ -176,38 +176,33 @@ number >= 0>`. `$SMENOS_JUDGMENT` omits `spend_dollars` so pass-through
 reports total `judge_spend` separately from worker `budget_dollars` in
 `smenos status`.
 
-### Superseding and Refuting Results (`withdraws`)
+### Superseding Results (`withdraws`)
 
-A `"valid": true` verdict or a `"scientific"` `"valid": false` verdict may
-include `"withdraws": [<id>, ...]`:
+A `"valid": true` verdict may include `"withdraws": [<id>, ...]`:
 
 - Each entry must name a distinct earlier result ID (`0` included for
   `<package>/record/`) that is currently `valid`. Naming a non-existent,
   already-withdrawn, invalid, or duplicate ID settles the incoming submission as
-  `invalid` (`"invalid_withdrawal"`). Setting non-empty `withdraws` on
-  `"invalid_submission"` or `"judge_refusal"` settles as `"judge_error"`.
+  `invalid` (`"invalid_withdrawal"`). Setting non-empty `withdraws` on any
+  `"valid": false` verdict settles as `"judge_error"`.
 - Withdrawn entries are marked `withdrawn` (`withdrawn_by: <new_id>`) and
   removed from `record/`, `frontier/`, or `catalog/`. On `catalog` packages,
   `withdraws` apply before checking `dedup_key`, allowing a submission to
   supersede an active finding under the same `dedup_key`.
 
-## Worker Queue Commands (`submit`, `retract`, `results`)
+## Worker Queue Commands (`submit`, `results`)
 
-`smenos` places three helper commands on `PATH` (via `<run>/bin/`) inside every
+`smenos` places two helper commands on `PATH` (via `<run>/bin/`) inside every
 worker's `work/` directory, scoped strictly to the current `(agent, leg)`:
 
 - `submit <file>...`: Stages one or more regular, single-link files (single file
   names without `/`, `..`, or control characters) into `<run>/submit/<agent>/`,
   from which the host moves requests into `<run>/submit-work/` for verification.
-  If the leg already holds `max_pending_per_agent` unstarted queued submissions,
-  the oldest unstarted submission is automatically retracted (`replaced_by`).
-- `submit --replaces <n> <file>...`: Stages files and atomically retracts
-  unstarted queued submission `<n>` from the same `(agent, leg)` once accepted,
-  while enforcing `max_pending_per_agent` on any remaining unstarted queue.
-- `retract <n>`: Retracts unstarted queued submission `<n>` from the current
-  `(agent, leg)` before `command` starts (`retracted`).
-- `results`: Prints settled judgments and active queue entries belonging to the
-  current `(agent, leg)`, including judge `notes` and `failure_reason`.
+  Each `(agent, leg)` holds at most `1` unstarted queued submission; submitting
+  while one is already queued automatically retracts the earlier unstarted
+  submission (`replaced_by`).
+- `results`: Prints settled judgments belonging to the current `(agent, leg)`,
+  including judge `notes` and `failure_reason`.
 
 Workers also receive `$SMENOS_RUN`, `$SMENOS_AGENT`, `PACKAGE`, and
 `$SMENOS_SESSION` (pointing to `agents/<n>/`); files dropped into

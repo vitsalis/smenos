@@ -95,14 +95,7 @@ pub struct Judgment {
 
 impl Judgment {
     pub fn allows_recheck(&self) -> bool {
-        matches!(
-            self.verdict,
-            Verdict::Valid { .. }
-                | Verdict::Invalid {
-                    failure_reason: FailureReason::Scientific,
-                    ..
-                }
-        )
+        matches!(self.verdict, Verdict::Valid { .. })
     }
 
     pub fn to_recheck_json(&self) -> Value {
@@ -132,15 +125,6 @@ impl Judgment {
                     "withdraws": self.withdraws,
                 }),
             },
-            Verdict::Invalid {
-                failure_reason: FailureReason::Scientific,
-                notes,
-            } => json!({
-                "valid": false,
-                "failure_reason": FailureReason::Scientific.as_str(),
-                "notes": notes,
-                "withdraws": self.withdraws,
-            }),
             Verdict::Invalid { .. } | Verdict::Withdrawn { .. } | Verdict::Retracted { .. } => {
                 unreachable!("validated recheckable judgment")
             }
@@ -419,14 +403,14 @@ fn stdout_judgment(stdout: &str, objective: &Objective) -> Judgment {
         None
     } else {
         let reason = match &verdict.failure_reason {
-            None => FailureReason::Scientific,
+            None => FailureReason::Rejected,
             Some(Value::String(raw)) => match FailureReason::from_judge_output(raw) {
                 Some(reason) => reason,
                 None => {
                     return invalid_with_spend(
                         FailureReason::JudgeError,
                         format!(
-                            "the judge's failure_reason {raw:?} is not accepted; omit it or use \"scientific\", \"invalid_submission\" or \"judge_refusal\": {line}"
+                            "the judge's failure_reason {raw:?} is not accepted; omit it or use \"rejected\", \"invalid_submission\" or \"judge_refusal\": {line}"
                         ),
                         spend_dollars,
                     );
@@ -436,7 +420,7 @@ fn stdout_judgment(stdout: &str, objective: &Objective) -> Judgment {
                 return invalid_with_spend(
                     FailureReason::JudgeError,
                     format!(
-                        "the judge's failure_reason {other} is not accepted; omit it or use \"scientific\", \"invalid_submission\" or \"judge_refusal\": {line}"
+                        "the judge's failure_reason {other} is not accepted; omit it or use \"rejected\", \"invalid_submission\" or \"judge_refusal\": {line}"
                     ),
                     spend_dollars,
                 );
@@ -444,17 +428,13 @@ fn stdout_judgment(stdout: &str, objective: &Objective) -> Judgment {
         };
         Some(reason)
     };
-    if let Some(reason @ (FailureReason::JudgeRefusal | FailureReason::InvalidSubmission)) =
-        failure_reason
-    {
+    if !verdict.valid {
         let empty = matches!(&verdict.withdraws, Value::Array(items) if items.is_empty());
         if !empty {
             return invalid_with_spend(
                 FailureReason::JudgeError,
                 format!(
-                    "the judge set withdraws on a {} verdict; omit withdraws or pass [] when failure_reason is {}: {line}",
-                    reason.as_str(),
-                    reason.as_str()
+                    "the judge set withdraws on an invalid verdict; omit withdraws or pass [] when valid is false: {line}"
                 ),
                 spend_dollars,
             );

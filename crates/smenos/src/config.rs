@@ -23,9 +23,7 @@ pub const RECORD_FILE_NAME: &str = "record.json";
 pub const FRONTIER_FILE_NAME: &str = "frontier.json";
 pub const CATALOG_FILE_NAME: &str = "catalog.json";
 pub const JUDGE_DIRECTORY_NAME: &str = "judge";
-pub const PARTS_DIRECTORY_NAME: &str = "parts";
 pub const SUBMIT_COMMAND: &str = "submit";
-pub const RETRACT_COMMAND: &str = "retract";
 pub const RESULTS_COMMAND: &str = "results";
 pub const RUN_VARIABLE: &str = "SMENOS_RUN";
 pub const AGENT_VARIABLE: &str = "SMENOS_AGENT";
@@ -50,7 +48,6 @@ const DEFAULT_RESTARTS_MAX: u32 = 3;
 const DEFAULT_RESTART_WINDOW_MINUTES: f64 = 60.0;
 const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
 const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
-const DEFAULT_MAX_PENDING_PER_AGENT: usize = 1;
 const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
 const DEFAULT_PLATEAU_THRESHOLD: u8 = 80;
 const DEFAULT_MIN_TOOL_CALLS: u64 = 8;
@@ -248,8 +245,6 @@ fn default_referee_reasoning_effort() -> String {
 #[serde(deny_unknown_fields)]
 struct RawRelay {
     leg_budget_dollars: f64,
-    #[serde(default)]
-    leg_cap_warning_percent: Option<u8>,
     #[serde(default = "default_plateau_threshold")]
     plateau_threshold: u8,
     #[serde(default = "default_min_tool_calls")]
@@ -258,42 +253,26 @@ struct RawRelay {
     referee_interval_seconds: u64,
     #[serde(default = "default_referee_reasoning_effort")]
     referee_reasoning_effort: String,
-    #[serde(default)]
-    stretch_targets: bool,
-    #[serde(default)]
-    hint_first_leg: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(from = "RawRelay")]
 pub struct Relay {
     pub leg_budget_dollars: f64,
-    pub leg_cap_warning_percent: Option<u8>,
     pub plateau_threshold: u8,
     pub min_tool_calls: u64,
     pub referee_interval_seconds: u64,
     pub referee_reasoning_effort: String,
-    pub stretch_targets: bool,
-    pub hint_first_leg: bool,
-}
-
-impl Relay {
-    pub fn warning_percent(&self) -> Option<u8> {
-        self.leg_cap_warning_percent.filter(|&pct| pct > 0)
-    }
 }
 
 impl From<RawRelay> for Relay {
     fn from(raw: RawRelay) -> Self {
         Self {
             leg_budget_dollars: raw.leg_budget_dollars,
-            leg_cap_warning_percent: raw.leg_cap_warning_percent,
             plateau_threshold: raw.plateau_threshold,
             min_tool_calls: raw.min_tool_calls,
             referee_interval_seconds: raw.referee_interval_seconds,
             referee_reasoning_effort: raw.referee_reasoning_effort.trim_matches(' ').to_owned(),
-            stretch_targets: raw.stretch_targets,
-            hint_first_leg: raw.hint_first_leg,
         }
     }
 }
@@ -345,8 +324,6 @@ struct RawConfig {
     continue_message: Option<String>,
     #[serde(default, deserialize_with = "end_warning_minutes")]
     end_warning_minutes: f64,
-    #[serde(default = "default_max_pending_per_agent")]
-    max_pending_per_agent: usize,
     #[serde(default)]
     judge_concurrency: Option<u32>,
     prices: Prices,
@@ -387,7 +364,6 @@ pub struct Config {
     pub continue_wait_seconds: u64,
     pub continue_message: Option<String>,
     pub end_warning_minutes: f64,
-    pub max_pending_per_agent: usize,
     pub judge_concurrency: u32,
     pub prices: Prices,
     pub operating_principle: Option<PathBuf>,
@@ -500,7 +476,6 @@ impl Judge {
 pub struct Package {
     pub directory: PathBuf,
     pub problem: String,
-    pub judge_json: Vec<u8>,
     pub judge: Judge,
     pub record: Option<Vec<String>>,
 }
@@ -828,10 +803,6 @@ fn default_continue_wait_seconds() -> u64 {
     DEFAULT_CONTINUE_WAIT_SECONDS
 }
 
-fn default_max_pending_per_agent() -> usize {
-    DEFAULT_MAX_PENDING_PER_AGENT
-}
-
 fn end_warning_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     minutes_non_negative(deserializer, "end_warning_minutes")
 }
@@ -1101,7 +1072,6 @@ impl Config {
             continue_wait_seconds: raw.continue_wait_seconds,
             continue_message: raw.continue_message,
             end_warning_minutes: raw.end_warning_minutes,
-            max_pending_per_agent: raw.max_pending_per_agent,
             judge_concurrency,
             prices: raw.prices,
             operating_principle,
@@ -1120,9 +1090,6 @@ impl Config {
         }
         if self.judge_concurrency == 0 {
             return Err("judge_concurrency is 0; give at least one".to_owned());
-        }
-        if self.max_pending_per_agent == 0 {
-            return Err("max_pending_per_agent is 0; give an integer of at least 1".to_owned());
         }
         if self.agent_memory_bytes == Some(0) {
             return Err("agent_memory_bytes is 0; give bytes above zero".to_owned());
@@ -1412,13 +1379,6 @@ impl Config {
         prices_check(&self.prices, None)?;
         if let Some(relay) = &self.relay {
             amount(relay.leg_budget_dollars, "relay.leg_budget_dollars")?;
-            if let Some(percent) = relay.leg_cap_warning_percent
-                && percent >= 100
-            {
-                return Err(format!(
-                    "relay.leg_cap_warning_percent is {percent}; give an integer from 1 to 99, or 0 to disable"
-                ));
-            }
             if !(1..=100).contains(&relay.plateau_threshold) {
                 return Err(format!(
                     "relay.plateau_threshold is {}; give an integer from 1 to 100",
@@ -1451,27 +1411,12 @@ impl Config {
                     relay.referee_reasoning_effort
                 ));
             }
-            if relay.hint_first_leg && !relay.stretch_targets {
-                return Err("relay.hint_first_leg requires relay.stretch_targets: true".to_owned());
-            }
             if let Some(window) = self.agent.get("context_window_tokens")
                 && window.as_u64().filter(|&tokens| tokens > 0).is_none()
             {
                 return Err(format!(
                     "context_window_tokens is {window}; give an integer above zero"
                 ));
-            }
-            if let Some(seconds) = self.agent.get("bash_timeout_seconds") {
-                let Some(parsed) = seconds.as_u64().filter(|&value| value > 0) else {
-                    return Err(format!(
-                        "bash_timeout_seconds is {seconds}; give an integer above zero"
-                    ));
-                };
-                if !duration_fits_instant(Duration::from_secs(parsed)) {
-                    return Err(format!(
-                        "bash_timeout_seconds is {parsed}, which is too large to time; give fewer"
-                    ));
-                }
             }
         }
         Ok(())
@@ -1482,13 +1427,6 @@ impl Config {
             .get("context_window_tokens")
             .and_then(Value::as_u64)
             .filter(|&tokens| tokens > 0)
-    }
-
-    pub fn bash_timeout_seconds(&self) -> Option<u64> {
-        self.agent
-            .get("bash_timeout_seconds")
-            .and_then(Value::as_u64)
-            .filter(|&seconds| seconds > 0)
     }
 
     pub fn operating_principle_read(&self) -> Result<Option<String>, String> {
@@ -1685,10 +1623,6 @@ impl Config {
 
     pub fn model_for_agent(&self, agent: u32) -> &str {
         self.runner_for_agent(agent).model
-    }
-
-    pub fn role_name_for_agent(&self, agent: u32) -> Option<&str> {
-        self.role_for_agent(agent).map(|role| role.name.as_str())
     }
 
     pub fn agent_config(&self, native: &NativeRunner<'_>) -> Value {
@@ -1934,7 +1868,6 @@ impl Package {
         Ok(Self {
             directory,
             problem,
-            judge_json,
             judge,
             record,
         })

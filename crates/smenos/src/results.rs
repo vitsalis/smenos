@@ -28,7 +28,7 @@ pub enum Score {
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
     #[default]
-    Scientific,
+    Rejected,
     JudgeError,
     JudgeTimeout,
     JudgeRefusal,
@@ -41,7 +41,7 @@ pub enum FailureReason {
 impl FailureReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            FailureReason::Scientific => "scientific",
+            FailureReason::Rejected => "rejected",
             FailureReason::JudgeError => "judge_error",
             FailureReason::JudgeTimeout => "judge_timeout",
             FailureReason::JudgeRefusal => "judge_refusal",
@@ -54,7 +54,7 @@ impl FailureReason {
 
     pub fn from_judge_output(raw: &str) -> Option<Self> {
         match raw {
-            "scientific" => Some(FailureReason::Scientific),
+            "rejected" => Some(FailureReason::Rejected),
             "invalid_submission" => Some(FailureReason::InvalidSubmission),
             "judge_refusal" => Some(FailureReason::JudgeRefusal),
             _ => None,
@@ -199,10 +199,6 @@ impl Judged {
 
     pub fn is_valid(&self) -> bool {
         matches!(self.verdict, Verdict::Valid { .. })
-    }
-
-    pub fn is_retracted(&self) -> bool {
-        matches!(self.verdict, Verdict::Retracted { .. })
     }
 
     pub fn failure_reason(&self) -> Option<FailureReason> {
@@ -451,13 +447,13 @@ pub fn format_tag_counts<'a>(findings: impl IntoIterator<Item = &'a Judged>) -> 
     Some(parts.join("; "))
 }
 
-pub fn format_non_scientific_failures<'a>(
+pub fn format_non_rejected_failures<'a>(
     results: impl IntoIterator<Item = &'a Judged>,
 ) -> Option<String> {
     let mut counts: BTreeMap<FailureReason, usize> = BTreeMap::new();
     for result in results {
         if let Some(reason) = result.failure_reason()
-            && reason != FailureReason::Scientific
+            && reason != FailureReason::Rejected
         {
             *counts.entry(reason).or_insert(0) += 1;
         }

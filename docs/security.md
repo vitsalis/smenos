@@ -16,8 +16,8 @@ curated `PATH` containing only directories visible inside those system mounts.
 | Boundary | Worker Agent (`"sandbox": "bwrap"`) | Judge `preflight` (`"bwrap"`) | Judge `command` & `recheck` (`"bwrap"`) |
 |---|---|---|---|
 | **Writable mounts (`rw`)** | `agents/<n>/`, `submit/<n>/`, private `/tmp` | Private `/tmp`, private `HOME` (submission workdir is `ro`) | Fresh submission copy (`work/`), private `/tmp`, private `HOME` |
-| **Read-only mounts (`ro`)** | System dirs, `bin/`, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true` or on `single-direction` with `relay`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SMENOS_JUDGMENT` & `$SMENOS_COMMIT_DELTA` (`0400`) |
-| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/submit-work/`, `<run>/results/`, `<run>/parts/`, sibling `agents/` & `submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
+| **Read-only mounts (`ro`)** | System dirs, `bin/`, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SMENOS_JUDGMENT` & `$SMENOS_COMMIT_DELTA` (`0400`) |
+| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/submit-work/`, `<run>/results/`, sibling `agents/` & `submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
 | **Network namespace** | `--unshare-net` by default (loopback only); host network only if `allow_host_network: true` | Always `--unshare-net` | Always `--unshare-net` |
 | **Memory enforcement** | Optional `agent_memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | Required `preflight.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) | Required `memory_bytes` / `recheck.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) |
 | **Model proxy sockets** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account/auth_file)` | None (`judge_proxy` never mounted in `preflight`) | Optional `/run/smenos-proxy/<name>.sock` (`ro`) for configured `judge_proxy` endpoints |
@@ -97,9 +97,7 @@ before starting:
   must not overlap `<run>` or `<package>` in either direction.
 - If `auth_file` is a symlink under `"bwrap"`, it must resolve to an existing
   target inside the same parent directory.
-- Role `brief` files may not reside inside any credential directory, and
-  `<run>/parts/<part>/` snapshots strip `auth_file` and `auth_base` before
-  writing to disk.
+- Role `brief` files may not reside inside any credential directory.
 
 ## Configuration Tradeoffs (`allow_host_network`, `sandbox: "none"`)
 
