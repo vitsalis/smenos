@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 400" width="880" height="400" role="img" aria-label="Multi-model swarm, verifiability gate, and compounding cross-pollination">
+  <defs>
+    <pattern id="mm-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#F4F4F5" stroke-width="1"/>
+    </pattern>
+    <marker id="mm-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#111111"/>
+    </marker>
+    <marker id="mm-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="398" fill="#FFFFFF"/>
+  <rect x="1" y="45" width="878" height="354" fill="url(#mm-grid)"/>
+  <rect x="1" y="1" width="878" height="398" fill="none" stroke="#111111" stroke-width="1.5"/>
+  <line x1="1" y1="44" x2="879" y2="44" stroke="#111111" stroke-width="1.2"/>
+
+  <rect x="16" y="11" width="64" height="22" rx="3" fill="#111111"/>
+  <text x="48" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.4" fill="#FFFFFF">smenos</text>
+  <line x1="92" y1="12" x2="92" y2="32" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="104" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.4" fill="#111111">MULTI-MODEL SWARM, VERIFIABILITY &amp; CROSS-POLLINATION</text>
+
+  <line x1="502" y1="22" x2="526" y2="22" stroke="#111111" stroke-width="1.3" marker-end="url(#mm-arrow)"/>
+  <text x="534" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600" fill="#52525B">SUBMIT</text>
+
+  <circle cx="598" cy="22" r="5.5" fill="#FFFFFF" stroke="#71717A" stroke-width="1.2"/>
+  <path d="M 595.5 19.5 L 600.5 24.5 M 600.5 19.5 L 595.5 24.5" stroke="#52525B" stroke-width="1.2" stroke-linecap="round"/>
+  <text x="610" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="600" fill="#52525B">BLOCKED</text>
+
+  <polygon points="678,22 684,16 690,22 684,28" fill="#2563EB"/>
+  <line x1="694" y1="22" x2="718" y2="22" stroke="#2563EB" stroke-width="1.5" marker-end="url(#mm-arrow-blue)"/>
+  <text x="726" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#2563EB">CROSS-POLLINATE</text>
+
+  <path d="M 114 88 L 114 60 L 570 60 L 570 86" fill="none" stroke="#111111" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#mm-arrow)"/>
+  <rect x="234" y="50" width="216" height="19" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="342" y="63" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="600" fill="#52525B">optional model calls for judge</text>
+
+  <rect x="20" y="88" width="188" height="244" rx="4" fill="#FAFAFA" stroke="#A1A1AA" stroke-width="1.2"/>
+  <text x="34" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#52525B">MODEL PROVIDERS</text>
+
+  <rect x="32" y="120" width="164" height="58" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="42" y="135" width="28" height="28" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <g transform="translate(46.4,140.2) scale(0.8)" fill="#111111">
+    <path d="M17.3 3.5h-3.5l6.5 17h3.5l-6.5-17zM6.7 3.5L.2 20.5h3.6l1.3-3.6h7l1.3 3.6H17L10.5 3.5H6.7zm-.2 10.4l2.1-5.8 2.1 5.8H6.5z"/>
+  </g>
+  <text x="78" y="146" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">Anthropic</text>
+  <text x="78" y="162" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Messages API</text>
+
+  <rect x="32" y="188" width="164" height="58" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="42" y="203" width="28" height="28" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <g transform="translate(56,217)" fill="none" stroke="#111111" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(0)"/>
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(60)"/>
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(120)"/>
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(180)"/>
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(240)"/>
+    <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(300)"/>
+  </g>
+  <text x="78" y="214" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenAI</text>
+  <text x="78" y="230" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">ChatGPT or API key</text>
+
+  <rect x="32" y="256" width="164" height="58" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="42" y="271" width="28" height="28" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
+  <path d="M 47 285 H 54 L 60 279 H 65 M 54 285 L 60 291 H 65 M 62.5 276.8 L 65.2 279 L 62.5 281.2 M 62.5 288.8 L 65.2 291 L 62.5 293.2" fill="none" stroke="#111111" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="78" y="282" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenRouter</text>
+  <text x="78" y="298" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Chat Completions</text>
+
+  <path d="M 196 149 L 218 149 L 218 138 L 244 138" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
+  <path d="M 218 149 L 218 178 L 244 178" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
+  <line x1="196" y1="218" x2="244" y2="218" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
+  <path d="M 196 285 L 218 285 L 218 258 L 244 258" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
+  <path d="M 218 285 L 218 298 L 244 298" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
+
+  <rect x="232" y="88" width="232" height="244" rx="4" fill="#FFFFFF" stroke="#111111" stroke-width="1.3"/>
+  <text x="246" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700" fill="#111111">SANDBOXED SWARM</text>
+
+  <rect x="246" y="122" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="252" y="128" width="24" height="20" rx="3" fill="#111111"/>
+  <text x="264" y="142" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A1</text>
+  <text x="284" y="142" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus 5.5</text>
+
+  <rect x="246" y="162" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="252" y="168" width="24" height="20" rx="3" fill="#111111"/>
+  <text x="264" y="182" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A2</text>
+  <text x="284" y="182" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus 5.5</text>
+  <rect x="346" y="168" width="98" height="20" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="395" y="181" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#52525B">+ focus brief A</text>
+
+  <rect x="246" y="202" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="252" y="208" width="24" height="20" rx="3" fill="#111111"/>
+  <text x="264" y="222" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A3</text>
+  <text x="284" y="222" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Astra 6.3</text>
+  <rect x="346" y="208" width="98" height="20" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="395" y="221" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#52525B">+ focus brief B</text>
+
+  <rect x="246" y="242" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="252" y="248" width="24" height="20" rx="3" fill="#111111"/>
+  <text x="264" y="262" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A4</text>
+  <text x="284" y="262" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">GLM</text>
+
+  <rect x="246" y="282" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="252" y="288" width="24" height="20" rx="3" fill="#111111"/>
+  <text x="264" y="302" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A5</text>
+  <text x="284" y="302" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">DeepSeek</text>
+
+  <line x1="464" y1="210" x2="490" y2="210" stroke="#111111" stroke-width="1.4" marker-end="url(#mm-arrow)"/>
+
+  <rect x="492" y="88" width="156" height="244" rx="4" fill="#FFFFFF" stroke="#111111" stroke-width="1.4"/>
+  <rect x="504" y="102" width="50" height="18" rx="3" fill="#111111"/>
+  <text x="529" y="115" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">JUDGE</text>
+  <text x="562" y="115" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Gate</text>
+  <text x="506" y="139" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">Runs the verifier,</text>
+  <text x="506" y="155" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">simulator, or</text>
+  <text x="506" y="171" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">model panel</text>
+
+  <line x1="504" y1="186" x2="636" y2="186" stroke="#E4E4E7" stroke-width="1"/>
+
+  <rect x="504" y="198" width="132" height="54" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.2"/>
+  <polygon points="514,215 519,210 524,215 519,220" fill="#2563EB"/>
+  <text x="530" y="219" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#1D4ED8">Verified</text>
+  <text x="514" y="238" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#111111">Advances baton</text>
+
+  <rect x="504" y="264" width="132" height="54" rx="3" fill="#F4F4F5" stroke="#A1A1AA" stroke-width="1.1"/>
+  <circle cx="519" cy="281" r="5.5" fill="#FFFFFF" stroke="#52525B" stroke-width="1.2"/>
+  <path d="M 516.5 278.5 L 521.5 283.5 M 521.5 278.5 L 516.5 283.5" stroke="#52525B" stroke-width="1.2" stroke-linecap="round"/>
+  <text x="530" y="285" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="700" fill="#111111">Rejected</text>
+  <text x="514" y="304" font-family="system-ui, -apple-system, sans-serif" font-size="9.8" fill="#52525B">Fails verification</text>
+
+  <line x1="648" y1="225" x2="670" y2="225" stroke="#2563EB" stroke-width="1.6" marker-end="url(#mm-arrow-blue)"/>
+
+  <rect x="672" y="88" width="188" height="244" rx="4" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+  <polygon points="686,107 692,101 698,107 692,113" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+  <text x="705" y="111" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#1D4ED8">Objective Baton</text>
+  <text x="686" y="129" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="600" fill="#111111">record | frontier | catalog</text>
+
+  <rect x="684" y="140" width="164" height="178" rx="3" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.1"/>
+  <text x="694" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.6" font-weight="700" fill="#2563EB">COMPOUNDING PROGRESS</text>
+
+  <path d="M 702 282 L 734 282 L 734 252 L 766 252 L 766 220 L 800 220 L 800 186 L 834 186 L 834 296 L 702 296 Z" fill="#EFF6FF"/>
+  <line x1="696" y1="296" x2="838" y2="296" stroke="#A1A1AA" stroke-width="1.1"/>
+  <line x1="696" y1="168" x2="696" y2="296" stroke="#A1A1AA" stroke-width="1.1"/>
+  <path d="M 702 282 L 734 282 L 734 252 L 766 252 L 766 220 L 800 220 L 800 186 L 834 186" fill="none" stroke="#2563EB" stroke-width="1.9"/>
+
+  <circle cx="720" cy="289" r="2.5" fill="#A1A1AA"/>
+  <circle cx="752" cy="268" r="2.5" fill="#A1A1AA"/>
+  <circle cx="784" cy="238" r="2.5" fill="#A1A1AA"/>
+  <circle cx="818" cy="206" r="2.5" fill="#A1A1AA"/>
+
+  <polygon points="700,282 705,277 710,282 705,287" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <text x="699" y="271" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.0" font-weight="600" fill="#52525B">DeepSeek</text>
+
+  <polygon points="729,252 734,247 739,252 734,257" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <text x="735" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.4" font-weight="600" fill="#52525B">GLM</text>
+
+  <polygon points="761,220 766,215 771,220 766,225" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <text x="765" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.4" font-weight="600" fill="#52525B">Astra</text>
+
+  <polygon points="794,186 800,180 806,186 800,192" fill="#2563EB" stroke="#111111" stroke-width="1.1"/>
+  <text x="790" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1D4ED8">Opus 5.5</text>
+
+  <text x="836" y="310" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.4" fill="#52525B">turns / legs</text>
+
+  <path d="M 766 332 L 766 368 L 348 368 L 348 334" fill="none" stroke="#2563EB" stroke-width="1.6" marker-end="url(#mm-arrow-blue)"/>
+  <rect x="416" y="357" width="282" height="21" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.1"/>
+  <text x="557" y="371" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="700" fill="#1D4ED8">verified artifacts cross-pollinate all agents</text>
+</svg>

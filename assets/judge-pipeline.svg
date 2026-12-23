@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 376" width="880" height="376" role="img" aria-label="The Judge verification pipeline supporting single or multiple evaluators and three behavioral levers">
+  <defs>
+    <pattern id="jp-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#F4F4F5" stroke-width="1"/>
+    </pattern>
+    <marker id="jp-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#111111"/>
+    </marker>
+    <marker id="jp-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 8 5 L 1 8 z" fill="#2563EB"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="374" fill="#FFFFFF"/>
+  <rect x="1" y="45" width="878" height="330" fill="url(#jp-grid)"/>
+  <rect x="1" y="1" width="878" height="374" fill="none" stroke="#111111" stroke-width="1.5"/>
+  <line x1="1" y1="44" x2="879" y2="44" stroke="#111111" stroke-width="1.2"/>
+
+  <rect x="16" y="11" width="64" height="22" rx="3" fill="#111111"/>
+  <text x="48" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.4" fill="#FFFFFF">smenos</text>
+  <line x1="92" y1="12" x2="92" y2="32" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="104" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.5" fill="#111111">THE JUDGE: VERIFIABILITY &amp; MULTI-JUDGE PIPELINE</text>
+
+  <rect x="594" y="14" width="16" height="14" rx="2" fill="#FFFFFF" stroke="#71717A" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="617" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#52525B">OPTIONAL STAGE</text>
+
+  <rect x="748" y="14" width="16" height="14" rx="2" fill="#FFFFFF" stroke="#111111" stroke-width="1.3"/>
+  <text x="771" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#111111">REQUIRED</text>
+
+  <rect x="24" y="104" width="102" height="88" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <text x="75" y="142" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">Candidate</text>
+  <text x="75" y="161" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">Submitted files</text>
+
+  <line x1="126" y1="148" x2="148" y2="148" stroke="#111111" stroke-width="1.3" marker-end="url(#jp-arrow)"/>
+
+  <rect x="150" y="92" width="148" height="112" rx="4" fill="#FFFFFF" stroke="#71717A" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="224" y="118" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">Pre-check</text>
+  <text x="224" y="140" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">Fast sanity gate:</text>
+  <text x="224" y="157" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">schema, bounds,</text>
+  <text x="224" y="174" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">compile or tests</text>
+
+  <line x1="298" y1="148" x2="320" y2="148" stroke="#111111" stroke-width="1.3" marker-end="url(#jp-arrow)"/>
+
+  <rect x="322" y="60" width="226" height="176" rx="4" fill="#FFFFFF" stroke="#111111" stroke-width="1.4"/>
+  <rect x="336" y="74" width="50" height="18" rx="3" fill="#111111"/>
+  <text x="361" y="87" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">JUDGE</text>
+  <text x="395" y="87" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Single or Multi-Judge</text>
+
+  <rect x="336" y="102" width="198" height="30" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
+  <rect x="342" y="108" width="24" height="18" rx="2.5" fill="#111111"/>
+  <text x="354" y="121" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#FFFFFF">J1</text>
+  <text x="374" y="121" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" font-weight="600" fill="#111111">Code, solver, or test suite</text>
+
+  <rect x="336" y="138" width="198" height="30" rx="3" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.1"/>
+  <rect x="342" y="144" width="24" height="18" rx="2.5" fill="#2563EB"/>
+  <text x="354" y="157" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#FFFFFF">J2</text>
+  <text x="374" y="157" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" font-weight="600" fill="#111111">Model judge A (optional)</text>
+
+  <rect x="336" y="174" width="198" height="30" rx="3" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.1"/>
+  <rect x="342" y="180" width="24" height="18" rx="2.5" fill="#2563EB"/>
+  <text x="354" y="193" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="700" fill="#FFFFFF">J3</text>
+  <text x="374" y="193" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" font-weight="600" fill="#111111">Model judge B (panel)</text>
+
+  <text x="435" y="222" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" fill="#52525B">1..N evaluators · parallel sandboxes</text>
+
+  <line x1="548" y1="148" x2="570" y2="148" stroke="#111111" stroke-width="1.3" marker-end="url(#jp-arrow)"/>
+
+  <rect x="572" y="92" width="132" height="112" rx="4" fill="#FFFFFF" stroke="#71717A" stroke-width="1.2" stroke-dasharray="5 3"/>
+  <text x="638" y="118" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Commit Check</text>
+  <text x="638" y="140" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">Serial check when</text>
+  <text x="638" y="157" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">concurrent results</text>
+  <text x="638" y="174" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">land in parallel</text>
+
+  <line x1="704" y1="110" x2="726" y2="110" stroke="#2563EB" stroke-width="1.5" marker-end="url(#jp-arrow-blue)"/>
+  <line x1="704" y1="188" x2="726" y2="188" stroke="#111111" stroke-width="1.3" marker-end="url(#jp-arrow)"/>
+
+  <rect x="728" y="74" width="128" height="72" rx="4" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.4"/>
+  <polygon points="744,97 750,91 756,97 750,103" fill="#2563EB"/>
+  <text x="796" y="101" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#2563EB">Baton</text>
+  <text x="792" y="120" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#111111">Advances shared</text>
+  <text x="792" y="134" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">verified state</text>
+
+  <rect x="728" y="158" width="128" height="60" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <text x="792" y="183" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="11.2" font-weight="700" fill="#111111">Verdict Log</text>
+  <text x="792" y="201" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="9.8" fill="#52525B">Private to submitter</text>
+
+  <line x1="24" y1="250" x2="856" y2="250" stroke="#E4E4E7" stroke-width="1"/>
+
+  <rect x="24" y="264" width="264" height="92" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="38" y="278" width="26" height="18" rx="3" fill="#111111"/>
+  <text x="51" y="291" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="700" fill="#FFFFFF">01</text>
+  <text x="72" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#111111">VERIFIABILITY &amp; ANTI-GAMING</text>
+  <text x="38" y="315" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">Judge logic is hidden from agents;</text>
+  <text x="38" y="332" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">independent checks reject shortcuts.</text>
+
+  <rect x="308" y="264" width="264" height="92" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="322" y="278" width="26" height="18" rx="3" fill="#111111"/>
+  <text x="335" y="291" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="700" fill="#FFFFFF">02</text>
+  <text x="356" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#111111">CROSS-POLLINATION SCOPE</text>
+  <text x="322" y="315" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">Accept lemmas for dense sharing,</text>
+  <text x="322" y="332" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">or strict end-to-end results only.</text>
+
+  <rect x="592" y="264" width="264" height="92" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="606" y="278" width="26" height="18" rx="3" fill="#111111"/>
+  <text x="619" y="291" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.2" font-weight="700" fill="#FFFFFF">03</text>
+  <text x="640" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.6" font-weight="700" fill="#111111">LATENCY &amp; AGENT CADENCE</text>
+  <text x="606" y="315" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">Fast checks drive rapid iteration;</text>
+  <text x="606" y="332" font-family="system-ui, -apple-system, sans-serif" font-size="10.5" fill="#52525B">heavy panels pair with a pre-check.</text>
+</svg>
