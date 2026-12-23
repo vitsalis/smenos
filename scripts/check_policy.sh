@@ -41,10 +41,10 @@ if [ "${#shell_files[@]}" -gt 0 ]; then
   fi
 fi
 
-mapfile -t documentation_files < <(printf '%s\n' "${files[@]}" | grep -E '(^|/)(README|CHANGELOG)[^/]*$|(^|/)docs/|\.md$' | grep -vE '^README\.md$|^SECURITY\.md$|^crates/agent/prompt\.md$|^\.agents/skills/[^/]+/SKILL\.md$|(^|/)(AGENTS|CLAUDE)\.md$' || true)
+mapfile -t documentation_files < <(printf '%s\n' "${files[@]}" | grep -E '(^|/)(README|CHANGELOG)[^/]*$|(^|/)docs/|\.md$' | grep -vE '^README\.md$|^SECURITY\.md$|^docs/[a-z0-9_-]+\.md$|^crates/agent/prompt\.md$|^\.agents/skills/[^/]+/SKILL\.md$|(^|/)(AGENTS|CLAUDE)\.md$' || true)
 if [ "${#documentation_files[@]}" -gt 0 ]; then
   printf '%s\n' "${documentation_files[@]}"
-  fail "documentation files are allowed only as README.md, SECURITY.md, crates/agent/prompt.md and .agents/skills/*/SKILL.md"
+  fail "documentation files are allowed only as README.md, SECURITY.md, docs/[a-z0-9_-]+.md, crates/agent/prompt.md, AGENTS.md, CLAUDE.md and .agents/skills/*/SKILL.md"
 fi
 
 if [ "$failures" -gt 0 ]; then

@@ -1,0 +1,116 @@
+# Sandboxing and Credential Isolation
+
+`smenos` defaults to `"sandbox": "bwrap"` in `config.json` (and in packages
+created by `smenos init-package`), isolating untrusted worker commands and
+sandboxed judge stages with Linux namespaces (`bubblewrap`), `systemd` user
+scopes, and a host-side Unix-socket authentication proxy.
+
+## Namespace and Filesystem Confinement
+
+Every `"bwrap"` container starts with `--unshare-pid`, `--die-with-parent`,
+`--clearenv`, `--remount-ro /`, `/proc`, read-only `/dev` with a private tmpfs
+on `/dev/shm`, read-only system mounts (`/usr`, `/etc`, `/nix/store`,
+`/run/systemd/resolve`, and `/bin`, `/sbin`, `/lib*` symlinks/dirs), and a
+curated `PATH` containing only directories visible inside those system mounts.
+
+| Boundary | Worker Agent (`"sandbox": "bwrap"`) | Judge `preflight` (`"bwrap"`) | Judge `command` & `recheck` (`"bwrap"`) |
+|---|---|---|---|
+| **Writable mounts (`rw`)** | `agents/<n>/`, `.submit/<n>/`, private `/tmp` | Private `/tmp`, private `HOME` (submission workdir is `ro`) | Fresh submission copy (`work/`), private `/tmp`, private `HOME` |
+| **Read-only mounts (`ro`)** | System dirs, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true` or on `single-direction` with `relay`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SWARM_JUDGMENT` & `$SWARM_COMMIT_DELTA` (`0400`) |
+| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/results/`, `<run>/parts/`, sibling `agents/` & `.submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
+| **Network namespace** | `--unshare-net` by default (loopback only); host network only if `allow_host_network: true` | Always `--unshare-net` | Always `--unshare-net` |
+| **Memory enforcement** | Optional `agent_memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | Required `preflight.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) | Required `memory_bytes` / `recheck.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) |
+| **Model proxy sockets** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account/auth_file)` | None (`judge_proxy` never mounted in `preflight`) | Optional `/run/smenos-proxy/<name>.sock` (`ro`) for configured `judge_proxy` endpoints |
+
+## Package Judge Masking and Link Verification
+
+Inside `"bwrap"` worker sandboxes, `/package` is mounted read-only,
+`/package/judge` is over-mounted with an empty read-only `tmpfs`, and
+`/package/judge.json` is over-mounted read-only with `/dev/null`. Before
+starting any worker under `"bwrap"`, `smenos` inspects the host package tree and
+refuses the run if any bypass condition exists:
+
+1. **Top-level symlinks**: Neither `<package>/judge` nor `<package>/judge.json`
+   may be a symbolic link.
+2. **Internal symlinks**: Every symlink inside `<package>/judge/` must resolve
+   (broken symlinks are refused) to a target inside the canonical
+   `<package>/judge/` directory.
+3. **Cross-tree hardlinks**: Every file inside `<package>/judge/` (and
+   `<package>/judge.json`) with link count `nlink > 1` has its `(dev, ino)`
+   recorded; `smenos` walks the rest of `<package>/` and refuses the run if any
+   agent-visible file shares an inode with a masked judge file.
+
+## Submission Spool and Untrusted Cleanup Hardening
+
+Each worker sees only its own `.submit/<agent>/` directory. On the host, the
+supervisor reads staged submissions and inbox files through directory file
+descriptors opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+(`/proc/self/fd/<fd>/<name>`), rejecting symlinks (`ELOOP`), non-regular files,
+files with `nlink != 1`, and names containing `/`, `..`, or control characters.
+When resetting legs or replacing slots, untrusted `agents/<n>/` trees are
+quarantined and removed with bounded live-loop budgets and permission
+normalization (`0700`) so deeply nested `chmod 000` trees cannot stall or escape
+cleanup.
+
+## Host Auth Reverse Proxy Protocol
+
+Under `"sandbox": "bwrap"`, credential files never cross into `bwrap`. Instead,
+the supervisor creates a private `0700` host socket directory
+(`/tmp/smenos-proxy-<pid>-<seq>`) containing `0600` Unix domain listeners and
+bind-mounts each listener read-only into its designated sandbox:
+
+- **Strict URL validation**: `api_base` and `auth_base` must begin with
+  `http://` or `https://`, contain no whitespace, control characters, userinfo
+  (`@`), query string (`?`), or fragment (`#`), and have a valid ASCII hostname
+  or bracketed IPv6 address and port (`1..=65535`).
+- **Endpoint path pinning**: Each listener accepts HTTP/1.1 requests only for
+  its configured provider's exact upstream path (`/responses` for
+  `"openai-responses"`, `/messages` for `"anthropic"`, `/chat/completions` for
+  `"openrouter"`), rejecting any other request path or host override.
+- **Header allowlist and size caps**: Client `Authorization` and `x-api-key`
+  headers are stripped; only `content-type`, `accept`, `session_id`,
+  `anthropic-version`, and `anthropic-beta` (plus validated `content-length` or
+  `transfer-encoding: chunked`) are forwarded. Request headers are capped at `16
+  KiB`, request bodies at `64 MiB`, and concurrent connections at `64` per
+  listener.
+- **Host credential injection and refresh**: For each request, the host reads
+  the account's `0600` `auth.json` (refreshing expiring ChatGPT OAuth tokens
+  under `<auth_file>.lock` and atomically rewriting `auth.json` with mode
+  `0600`) and injects `Authorization: Bearer <token>` or `x-api-key: <key>` over
+  outbound HTTPS.
+
+## Credential Path Restrictions
+
+`smenos auth login` places credentials in `~/.config/smenos/accounts/<account>/`
+(mode `0700`, file mode `0600`). Whether resolved via `account` or an explicit
+`auth_file`, `smenos` validates every worker and `judge_proxy` credential path
+before starting:
+
+- Must be a clean file path without `..` components, inside an existing
+  directory (never naming a directory itself).
+- Under `"bwrap"`, its canonical parent directory must not be `/`, must not lie
+  inside `/package`, `/tmp`, or any sandbox-mounted system directory (`/usr`,
+  `/etc`, `/nix/store`, `/run/systemd/resolve`, `/bin`, `/sbin`, `/lib*`), and
+  must not overlap `<run>` or `<package>` in either direction.
+- If `auth_file` is a symlink under `"bwrap"`, it must resolve to an existing
+  target inside the same parent directory.
+- Role `brief` files may not reside inside any credential directory, and
+  `<run>/parts/<part>/` snapshots strip `auth_file` and `auth_base` before
+  writing to disk.
+
+## Configuration Tradeoffs (`allow_host_network`, `sandbox: "none"`)
+
+- **`"allow_host_network": true`** (top-level or per-role, allowed only with
+  `"sandbox": "bwrap"`): Omits `--unshare-net` for affected workers so they can
+  reach external hosts or package registries while keeping filesystem masking
+  and host-proxied credentials intact; sandboxed judge stages always keep
+  `--unshare-net`. Do not enable `allow_host_network` on untrusted packages or
+  when workspace data must not leave the machine.
+- **`"sandbox": "none"`**: Runs workers (or judge stages when `judge.json` sets
+  `"sandbox": "none"`) directly as the host user without namespace isolation or
+  `/package/judge` masking (`allow_host_network` and `judge_proxy` are refused).
+  Use `"sandbox": "none"` only in environments where `bwrap` user namespaces are
+  unavailable and both the package and model commands are trusted.
+
+To report a security boundary bypass under `"sandbox": "bwrap"`, follow
+[SECURITY.md](../SECURITY.md).
