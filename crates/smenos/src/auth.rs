@@ -1,23 +1,25 @@
 use crate::config::{Provider, clean_absolute_path};
 use crate::fs_safe::remove_dir_all_safe;
 use crate::proxy::validate_base_url;
+use agent::auth::{
+    OPENAI_AUTH_BASE_DEFAULT, OPENAI_REFRESH_RESOURCE, is_valid_bearer_token,
+    parse_oauth_token_response,
+};
+use agent::{file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const ACCOUNT_NAME_MAX_LEN: usize = 64;
 pub const ACCOUNTS_DIR_NAME: &str = "accounts";
 pub const AUTH_FILE_NAME: &str = "auth.json";
-const OPENAI_AUTH_BASE_DEFAULT: &str = "https://auth.openai.com";
-const OPENAI_REFRESH_RESOURCE: &str = "https://api.openai.com/v1";
 const PRIVATE_DIR_MODE: u32 = 0o700;
-const PRIVATE_FILE_MODE: u32 = 0o600;
 const CALLBACK_OK_BODY: &str = "Sign-in complete; you may close this tab.";
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const OAUTH_TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -126,17 +128,6 @@ pub fn resolve_account_auth_file(account: &str) -> Result<PathBuf, String> {
         .join(AUTH_FILE_NAME))
 }
 
-fn unix_seconds() -> u64 {
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        unreachable!("the clock is after 1970");
-    };
-    since.as_secs()
-}
-
-fn is_valid_bearer_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-}
-
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
     DirBuilder::new()
         .recursive(true)
@@ -150,32 +141,6 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     }
     std::fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
         .map_err(|error| format!("cannot set permissions on {}: {error}", path.display()))
-}
-
-fn private_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".tmp-{}", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    match std::fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot remove {}: {error}", temporary.display())),
-    }
-    let written = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(PRIVATE_FILE_MODE)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(format!("cannot write {}: {error}", path.display()));
-    }
-    Ok(())
 }
 
 fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
@@ -575,25 +540,15 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
             "the OAuth token exchange at {token_url} was refused with status {status}"
         ));
     }
-    let wrong = || {
-        format!(
-            "the OAuth token exchange at {token_url} did not answer with access_token, refresh_token and expires_in"
-        )
-    };
-    let body = response.into_body().read_to_string().map_err(|_| wrong())?;
-    let answer: Value = serde_json::from_str(&body).map_err(|_| wrong())?;
-    let (Some(access_token), Some(refresh_token), Some(expires_in)) = (
-        answer["access_token"]
-            .as_str()
-            .filter(|value| is_valid_bearer_token(value)),
-        answer["refresh_token"]
-            .as_str()
-            .filter(|value| !value.is_empty()),
-        answer["expires_in"].as_u64().filter(|value| *value > 0),
-    ) else {
-        return Err(wrong());
-    };
-    let expires_at = unix_seconds().checked_add(expires_in).ok_or_else(wrong)?;
+    let wrong_message = format!(
+        "the OAuth token exchange at {token_url} did not answer with access_token, refresh_token and expires_in"
+    );
+    let body = response
+        .into_body()
+        .read_to_string()
+        .map_err(|_| wrong_message.clone())?;
+    let (access_token, refresh_token, expires_at) =
+        parse_oauth_token_response(&body, &wrong_message)?;
     Ok(json!({
         "provider": Provider::OpenAiResponses.as_str(),
         "access_token": access_token,
@@ -712,7 +667,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
         unreachable!("login payload serializes to JSON");
     };
     bytes.push(b'\n');
-    private_write_atomic(&auth_path, &bytes)?;
+    file_write_atomic(&auth_path, &bytes)?;
     println!(
         "smenos: saved login for account {account} ({})",
         provider.as_str()

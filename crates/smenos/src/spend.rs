@@ -4,17 +4,13 @@ use crate::supervise::{
     AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_MODIFIED, EVENT_AGENT_REPLACED, EVENT_LEG_RESET,
     EVENT_REFEREE_CHECK, EVENT_START, EVENT_STRETCH_TARGET,
 };
+use agent::{EndReason, JournalEvent, JournalRecord};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const MODEL_EVENT: &str = "model";
-const TOOL_EVENT: &str = "tool";
-const END_EVENT: &str = "end";
-const END_REASON_REJECTED: &str = "rejected";
 const TOKENS_PER_PRICE: f64 = 1_000_000.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +18,16 @@ pub struct TokenCounts {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
+}
+
+impl From<agent::model::Usage> for TokenCounts {
+    fn from(usage: agent::model::Usage) -> Self {
+        Self {
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            output_tokens: usage.output_tokens,
+        }
+    }
 }
 
 impl TokenCounts {
@@ -361,16 +367,6 @@ pub fn referee_spend_total(run: &Path, events: &[RunEvent]) -> Result<f64, Strin
     Ok(total)
 }
 
-#[derive(Deserialize)]
-struct Event {
-    event: String,
-    at: Option<u64>,
-    reason: Option<Value>,
-    input_tokens: Option<u64>,
-    cached_input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-}
-
 pub struct AgentJournal {
     path: PathBuf,
     offset: u64,
@@ -383,7 +379,7 @@ pub struct AgentJournal {
     pub last_at: Option<u64>,
     pub tool_calls: u64,
     pub last_event: Option<String>,
-    last_end_reason: Option<String>,
+    last_end_reason: Option<EndReason>,
 }
 
 impl AgentJournal {
@@ -438,7 +434,7 @@ impl AgentJournal {
     }
 
     pub fn ended_rejected(&self) -> bool {
-        self.last_end_reason.as_deref() == Some(END_REASON_REJECTED)
+        self.last_end_reason == Some(EndReason::Rejected)
     }
 
     pub fn read(&mut self) -> Result<Vec<String>, String> {
@@ -489,62 +485,57 @@ impl AgentJournal {
     }
 
     fn line(&mut self, line: &[u8], allow_end: bool) -> Result<(), String> {
-        let event: Event = serde_json::from_slice(line)
+        let record: JournalRecord = serde_json::from_slice(line)
             .map_err(|error| format!("a journal line is not a JSON event ({error})"))?;
-        if event.event == MODEL_EVENT {
-            let (Some(input), Some(cached), Some(output)) = (
-                event.input_tokens,
-                event.cached_input_tokens,
-                event.output_tokens,
-            ) else {
-                return Err(
-                    "a model event lacks input_tokens, cached_input_tokens or output_tokens"
-                        .to_owned(),
+        match &record.event {
+            JournalEvent::Model {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                ..
+            } => {
+                let (input, cached, output) = (*input_tokens, *cached_input_tokens, *output_tokens);
+                if cached > input {
+                    return Err(
+                        "a model event has more cached input tokens than input tokens".to_owned(),
+                    );
+                }
+                let (Some(next_input), Some(next_cached), Some(next_output)) = (
+                    self.input_tokens.checked_add(input),
+                    self.cached_input_tokens.checked_add(cached),
+                    self.output_tokens.checked_add(output),
+                ) else {
+                    return Err("a model event overflows token counts".to_owned());
+                };
+                assert!(
+                    next_cached <= next_input,
+                    "checked model token totals preserve cached_input_tokens <= input_tokens"
                 );
-            };
-            if cached > input {
-                return Err(
-                    "a model event has more cached input tokens than input tokens".to_owned(),
-                );
+                self.input_tokens = next_input;
+                self.cached_input_tokens = next_cached;
+                self.output_tokens = next_output;
+                let context_tokens = input.saturating_add(output);
+                self.last_context_tokens = context_tokens;
+                self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
+                self.last_end_reason = None;
             }
-            let (Some(next_input), Some(next_cached), Some(next_output)) = (
-                self.input_tokens.checked_add(input),
-                self.cached_input_tokens.checked_add(cached),
-                self.output_tokens.checked_add(output),
-            ) else {
-                return Err("a model event overflows token counts".to_owned());
-            };
-            assert!(
-                next_cached <= next_input,
-                "checked model token totals preserve cached_input_tokens <= input_tokens"
-            );
-            self.input_tokens = next_input;
-            self.cached_input_tokens = next_cached;
-            self.output_tokens = next_output;
-            let context_tokens = input.saturating_add(output);
-            self.last_context_tokens = context_tokens;
-            self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
-            self.last_end_reason = None;
-        } else if event.event == TOOL_EVENT {
-            self.tool_calls += 1;
-            self.last_end_reason = None;
-        } else if event.event == END_EVENT {
-            self.last_end_reason = if allow_end {
-                event
-                    .reason
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-        } else {
-            self.last_end_reason = None;
+            JournalEvent::Tool { .. } => {
+                self.tool_calls += 1;
+                self.last_end_reason = None;
+            }
+            JournalEvent::End { reason, .. } => {
+                self.last_end_reason = allow_end.then_some(*reason);
+            }
+            JournalEvent::Retry { .. }
+            | JournalEvent::Overflow { .. }
+            | JournalEvent::Rejected { .. } => {
+                self.last_end_reason = None;
+            }
         }
-        if let Some(at) = event.at {
+        if let Some(at) = record.at {
             self.last_at = Some(self.last_at.map_or(at, |previous| previous.max(at)));
         }
-        self.last_event = Some(event.event);
+        self.last_event = Some(record.event.as_str().to_owned());
         Ok(())
     }
 }

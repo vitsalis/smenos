@@ -37,6 +37,7 @@ struct Swarm {
     run: PathBuf,
     package: PathBuf,
     config: Value,
+    test_agent_program: Option<PathBuf>,
 }
 
 impl Drop for Swarm {
@@ -140,7 +141,6 @@ impl Swarm {
             "reasoning_effort": "high",
             "minutes": MINUTES,
             "budget_dollars": BUDGET_DOLLARS,
-            "agent_program": program,
             "agent_prompt": root.join("prompt.md"),
             "auth_file": root.join("auth/auth.json"),
             "sandbox": "none",
@@ -157,6 +157,7 @@ impl Swarm {
             run,
             package,
             config,
+            test_agent_program: Some(program),
         }
         .judge_time_limit(JUDGE_TIME_LIMIT_SECONDS)
     }
@@ -218,6 +219,11 @@ impl Swarm {
         self
     }
 
+    fn built_in_agent(mut self) -> Self {
+        self.test_agent_program = None;
+        self
+    }
+
     fn starting_record(self, answer: &str) -> Self {
         std::fs::create_dir_all(self.package.join("record")).expect("create the record");
         std::fs::write(self.package.join("record/answer"), answer).expect("write the record");
@@ -232,10 +238,16 @@ impl Swarm {
 
     fn command(&self, name: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_smenos"));
-        command
-            .env("SMENOS_CONFIG_DIR", self.root.join("smenos-config"))
-            .arg(name)
-            .arg(&self.run);
+        command.env("SMENOS_CONFIG_DIR", self.root.join("smenos-config"));
+        match &self.test_agent_program {
+            Some(program) => {
+                command.env("SMENOS_TEST_AGENT_PROGRAM", program);
+            }
+            None => {
+                command.env_remove("SMENOS_TEST_AGENT_PROGRAM");
+            }
+        }
+        command.arg(name).arg(&self.run);
         command
     }
 
@@ -2883,6 +2895,7 @@ exit 1"#]);
     swarm.config_write();
     let mut supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .env("SMENOS_TEST_AGENT_PROGRAM", swarm.root.join("agent.sh"))
         .args(["supervise", "run"])
         .arg(&swarm.run)
         .stdin(Stdio::piped())
@@ -9102,6 +9115,7 @@ idle"#])
     let _ = std::fs::remove_file(swarm.root.join("spend-1"));
     let _ = std::fs::remove_file(swarm.root.join("spend-2"));
     let long_child = swarm_command()
+        .env("SMENOS_TEST_AGENT_PROGRAM", swarm.root.join("agent.sh"))
         .arg("run")
         .arg(&long_dir)
         .stdin(Stdio::null())
@@ -10607,16 +10621,6 @@ fn real_agent_under_bwrap_allow_host_network_opens_no_tcp_listener_and_uses_unix
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    let agent_binary = Path::new(env!("CARGO_BIN_EXE_smenos"))
-        .parent()
-        .expect("smenos binary directory")
-        .join("agent");
-    assert!(
-        agent_binary.is_file(),
-        "real agent binary missing at {}",
-        agent_binary.display()
-    );
-
     let loopback = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let loopback_port = loopback.local_addr().expect("loopback addr").port();
     std::thread::spawn(move || {
@@ -10792,7 +10796,7 @@ PY"#,
     });
 
     let swarm = swarm
-        .with("agent_program", json!(agent_binary))
+        .built_in_agent()
         .with("sandbox", json!("bwrap"))
         .with("allow_host_network", json!(true))
         .with("continue_minutes_min", json!(999.0))
@@ -11134,19 +11138,6 @@ exit 1"#]);
     assert!(cont_zero.contains("number 0"), "{cont_zero}");
 }
 
-fn real_agent_binary() -> PathBuf {
-    let binary = Path::new(env!("CARGO_BIN_EXE_smenos"))
-        .parent()
-        .expect("smenos binary directory")
-        .join("agent");
-    assert!(
-        binary.is_file(),
-        "real agent binary missing at {}",
-        binary.display()
-    );
-    binary
-}
-
 fn openai_sse_message(text: &str) -> String {
     format!(
         "data: {}\n\ndata: {}\n\n",
@@ -11274,7 +11265,7 @@ fn write_valid_openai_auth(swarm: &Swarm) {
 
 fn configure_real_agent(swarm: Swarm, port: u16) -> Swarm {
     swarm
-        .with("agent_program", json!(real_agent_binary()))
+        .built_in_agent()
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
         .with("bash_timeout_seconds", json!(30))
         .with("bash_timeout_seconds_max", json!(60))
@@ -12691,6 +12682,7 @@ exec sleep 100000
     swarm.config_write();
     let mut supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .env("SMENOS_TEST_AGENT_PROGRAM", swarm.root.join("agent.sh"))
         .args(["supervise", "run"])
         .arg(&swarm.run)
         .stdin(Stdio::piped())
@@ -20714,9 +20706,8 @@ idle
         "{}",
         String::from_utf8_lossy(&drain_grown.stderr)
     );
-    let mut grown_child = swarm_command()
-        .args(["continue"])
-        .arg(&swarm.run)
+    let mut grown_child = swarm
+        .command("continue")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -21222,16 +21213,23 @@ fn config_rejects_unknown_runner_role_and_missing_required_native_top_level_keys
         );
     }
 
+    let rejected_agent_program = Swarm::new(&["exit 1"]).with("agent_program", json!("/bin/true"));
+    let agent_program_err = rejected_agent_program.refused();
+    assert!(
+        agent_program_err.contains("unknown field `agent_program`"),
+        "expected unknown field `agent_program`, got: {agent_program_err}"
+    );
+
     let (port, _seen) = spawn_mock_model_server(|_, _| {
         (200, "text/event-stream", openai_sse_message("Defaults ok."))
     });
     let mut defaulted_swarm = Swarm::new(&["exit 1"])
+        .built_in_agent()
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
         .with("continue_minutes_min", json!(999.0));
     write_valid_openai_auth(&defaulted_swarm);
     for optional_key in [
         "reasoning_effort",
-        "agent_program",
         "agent_prompt",
         "bash_timeout_seconds",
         "bash_timeout_seconds_max",
@@ -21978,16 +21976,27 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
             "{mount_flag_err}"
         );
     }
-    let results_extra = swarm_command()
-        .args(["results", "extra"])
+    let results_extra = Command::new(ok.run.join("bin/results"))
+        .arg("extra")
         .output()
-        .expect("run results with extra arg");
+        .expect("run bin/results with extra arg");
     assert_eq!(results_extra.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&results_extra.stderr).contains("unexpected argument \"extra\""),
         "{}",
         String::from_utf8_lossy(&results_extra.stderr)
     );
+    for removed_subcmd in ["submit", "retract", "results"] {
+        let top_out = swarm_command()
+            .arg(removed_subcmd)
+            .output()
+            .expect("run removed top-level subcmd");
+        assert_eq!(top_out.status.code(), Some(2));
+        let top_err = String::from_utf8_lossy(&top_out.stderr);
+        assert!(!top_err.contains("smenos submit"), "{top_err}");
+        assert!(!top_err.contains("smenos retract"), "{top_err}");
+        assert!(!top_err.contains("smenos results"), "{top_err}");
+    }
 }
 
 #[test]
@@ -25266,7 +25275,10 @@ exit 1"#])
     );
     assert!(!pkg_in_run.run.join("journal.jsonl").exists());
 
-    let run_in_outer_bwrap = |root: &Path, extra_mounts: &[(&str, &Path, &str)], run_arg: &Path| {
+    let run_in_outer_bwrap = |root: &Path,
+                              extra_mounts: &[(&str, &Path, &str)],
+                              extra_envs: &[(&str, &str)],
+                              run_arg: &Path| {
         let swarm_exe = Path::new(env!("CARGO_BIN_EXE_smenos"))
             .canonicalize()
             .expect("smenos exe");
@@ -25278,6 +25290,10 @@ exit 1"#])
         .expect("join canonical PATH");
         let mut cmd = Command::new("bwrap");
         cmd.env("PATH", resolved_path);
+        cmd.env_remove("SMENOS_TEST_AGENT_PROGRAM");
+        for &(k, v) in extra_envs {
+            cmd.env(k, v);
+        }
         for dir in ["/usr", "/etc", "/nix/store", "/run/systemd/resolve"] {
             if Path::new(dir).is_dir() {
                 cmd.args(["--ro-bind", dir, dir]);
@@ -25329,6 +25345,7 @@ exit 1"#])
     let sys_pkg_err = run_in_outer_bwrap(
         &sys_pkg.root,
         &[("--ro-bind", &sys_pkg.package, "/etc")],
+        &[],
         &sys_pkg.run,
     );
     assert!(
@@ -25338,19 +25355,18 @@ exit 1"#])
     );
     assert!(!sys_pkg.run.join("journal.jsonl").exists());
 
-    let pkg_prog = Swarm::new(&["exit 1"])
-        .with("sandbox", json!("bwrap"))
-        .with("agent_program", json!("/package/agent.sh"));
+    let pkg_prog = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
     pkg_prog.config_write();
     let agent_sh = pkg_prog.root.join("agent.sh");
     let pkg_prog_err = run_in_outer_bwrap(
         &pkg_prog.root,
         &[("--ro-bind", &agent_sh, "/package/agent.sh")],
+        &[("SMENOS_TEST_AGENT_PROGRAM", "/package/agent.sh")],
         &pkg_prog.run,
     );
     assert!(
         pkg_prog_err.contains(
-            "agent_program /package/agent.sh is inside /package, which bwrap mounts for the problem package"
+            "SMENOS_TEST_AGENT_PROGRAM /package/agent.sh is inside /package, which bwrap mounts for the problem package"
         ),
         "{pkg_prog_err}"
     );
@@ -25361,6 +25377,7 @@ exit 1"#])
     let pkg_run_err = run_in_outer_bwrap(
         &pkg_run.root,
         &[("--bind", &pkg_run.run, "/package/run")],
+        &[],
         Path::new("/package/run"),
     );
     assert!(
@@ -27412,6 +27429,10 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         .output()
         .expect("run smenos agent");
     assert_eq!(usage_out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&usage_out.stderr),
+        "usage: smenos agent run <session>\n"
+    );
 
     let missing_session_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &config_dir)
