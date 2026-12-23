@@ -49,7 +49,6 @@ the run before any agent starts.
 | `max_output_tokens` | `32768` on `"anthropic"`, unset otherwise | Positive output-token cap. Required above zero for `"anthropic"` (defaults to `32768` when omitted); optional on `"openai-responses"` and `"openrouter"`. Overridable per role. |
 | `agent_prompt` | built-in `prompt.md` | Optional path overriding the built-in ~200-word mechanics-only system prompt (`crates/agent/prompt.md`). |
 | `judge_concurrency` | `1` | Parallel `command` judgment limit (`>= 1`). Values above `1` require `recheck` in `judge.json` whenever `judge.json` sets `"mount_results": true`. |
-| `max_pending_per_agent` | `1` | Maximum unstarted queued submissions (`preflight_pending` or `pending`, `>= 1`) one `(agent, leg)` may hold at once; submitting at the cap retracts that leg's oldest unstarted submission with `replaced_by`. |
 | `isolated` | `false` | When `true`, omits the read-only objective baton directory (`record/`, `frontier/`, or `catalog/`) from `"bwrap"` agent sandboxes and `task.md` while maintaining the baton on the host. |
 | `restarts_max` | `3` | Maximum failed-process restarts for one agent within `restart_window_minutes` (`0` disables restarts). Fresh-transcript API rejections stop the agent immediately without consuming restarts. |
 | `restart_window_minutes` | `60` | Sliding window in minutes (`> 0`; fractions allowed) for `restarts_max`. |
@@ -158,46 +157,39 @@ legs supervised from the host:
 | Key of `relay` | Default | Meaning |
 |---|---|---|
 | `leg_budget_dollars` | required | Maximum worker spend per leg (`> 0`); reaching 100% triggers a `"leg_budget"` reset. |
-| `leg_cap_warning_percent` | `0` | Integer `0..=99`; reaching this percentage of `leg_budget_dollars` or `context_window_tokens` below 100% delivers one `leg_cap_warning` wrap-up inbox notice (`0` disables). |
 | `plateau_threshold` | `80` | Minimum `plateau_score` (`1..=100`) required for a Two-Gate `"RESET"` verdict to reset the leg. |
 | `min_tool_calls` | `8` | Minimum `bash` calls (`>= 1`) in the current leg before qualitative referee checks run. |
-| `referee_interval_seconds` | `720` | Wall-clock seconds (`>= 1`) after which new tool calls trigger a referee check even without `+5%` context growth. |
-| `referee_reasoning_effort` | `"medium"` | Non-empty reasoning effort used for stateless host referee and stretch-target calls. |
-| `stretch_targets` | `false` | `"single-direction"` only: injects a rotated `tight` / `medium` / `bold` numeric target into `task.md` on leg 2+ once a valid record exists. |
-| `hint_first_leg` | `false` | Requires `"stretch_targets": true`: also injects a stretch target on leg 1 when `<package>/record/` seeds a valid `result 0`. |
+| `referee_interval_seconds` | `720` | Wall-clock interval in seconds (`>= 1`) between periodic referee checks when new tool calls have occurred. |
+| `referee_reasoning_effort` | `"medium"` | Non-empty reasoning effort used for stateless host referee calls. |
 
 Relay execution enforces three mechanisms:
 
-1. **Hard caps and staging deferral**: Reaching 100% of `leg_budget_dollars`
-   (`"leg_budget"`) or `context_window_tokens` (`"context_window"`), or exiting
-   a resumed turn with `status 0`, `0` tool calls, and no unsettled submission
-   (`"idle_turn"`), latches a leg reset. If an active `submit` `.tmp` staging
-   directory is making strictly increasing byte progress within
-   `bash_timeout_seconds`, reset waits for that staging write to finish.
-2. **Stateless Two-Gate Referee**: Once a leg has at least `min_tool_calls`,
-   clears the stall headroom floor (`min(stalls, 4) * 10%` of
-   `context_window_tokens`, where `stalls` is `pool_consecutive_stalls / agents`
-   on shared runs or per-agent under `"isolated": true`), and holds no unsettled
-   submission in `preflight`, `command`, or `recheck`, the host runs two
-   stateless referee gates on `+5%` context growth, after
-   `referee_interval_seconds` with new tool calls, or on a held `status 0`
-   continuation. The referee sees only the current leg's trace slice and settled
-   verdicts (`$USD` amounts redacted), logs `referee_check`, and triggers a
-   `"referee"` reset when both gates return `"RESET"` with `plateau_score >=
-   plateau_threshold`.
-3. **Clean `work/` seeding**: On `"single-direction"` runs with `relay`,
-   `<run>/record/` stays on the host and is omitted from `"bwrap"` agent
-   sandboxes and `task.md` (`frontier/` and `catalog/` remain mounted read-only
-   unless `"isolated": true`). Every `leg_reset` freezes epoch-priced spend,
-   deletes `agents/<n>/`, increments `leg`, and seeds `work/` strictly from
-   verified baton files: winning `record/` files on `single-direction` (current
-   measure noted in `task.md`), a `pareto-frontier` entry selected by descending
+1. **Hard caps and in-flight settlement**: Reaching 100% of
+   `leg_budget_dollars` (`"leg_budget"`) or `context_window_tokens`
+   (`"context_window"`), or exiting a resumed turn with `status 0`, `0` tool
+   calls, and no unsettled submission (`"idle_turn"`), resets the leg. When a
+   hard cap triggers, the supervisor stops the worker, drains already-staged
+   spool entries from `submit/<n>/`, and waits for any unsettled submission
+   from that `(agent, leg)` to settle before resetting the leg.
+2. **Stateless Two-Gate Referee**: Once a leg has at least `min_tool_calls` and
+   holds no unsettled submission in `preflight`, `command`, or `recheck`, the
+   host runs two stateless referee gates periodically after
+   `referee_interval_seconds` (when new tool calls have occurred) or on a held
+   `status 0` continuation. The referee sees only the current leg's trace slice
+   (retaining `submit` and non-zero exit turns plus sampled earlier turns and
+   full recent turns, with `$USD` amounts redacted) and settled verdicts, logs
+   `referee_check`, and triggers a `"referee"` reset when both gates return
+   `"RESET"` with `plateau_score >= plateau_threshold`. Referee calls count
+   toward `budget_dollars` and report as `referee_spend`.
+3. **Clean `work/` seeding and consistent baton visibility**: All three
+   objectives mount their active baton directory (`record/`, `frontier/`, or
+   `catalog/`) read-only into `"bwrap"` agent sandboxes whenever `"isolated"`
+   is `false`. Every `leg_reset` freezes epoch-priced spend, deletes
+   `agents/<n>/`, increments `leg`, and seeds `work/` strictly from verified
+   baton files: winning `record/` files on `single-direction` (current measure
+   noted in `task.md`), a `pareto-frontier` entry selected by descending
    NSGA-II crowding distance, an empty `work/` on `catalog`, or
-   `<package>/record/` under `"isolated": true`. With `stretch_targets`, a
-   stateless host call computes a numeric target across rotated `tight` /
-   `medium` / `bold` tiers (falling back deterministically to `2%` / `5%` / `9%`
-   with all prose discarded). Referee and stretch calls count toward
-   `budget_dollars` and report as `referee_spend`.
+   `<package>/record/` under `"isolated": true`.
 
 ## Run Directory Layout
 
@@ -206,14 +198,13 @@ Relay execution enforces three mechanisms:
 | `config.json` | Active run configuration (hidden from `"bwrap"` sandboxes). |
 | `control.sock` | Host Unix socket for live `status`, `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes). |
 | `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `submission`, `result`, `record`, `frontier`, `catalog`, `leg_reset`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
-| `bin/` | Helper command symlinks (`submit`, `retract`, `results`) mounted read-only and placed first on every worker's `PATH`. |
+| `bin/` | Helper command symlinks (`submit`, `results`) mounted read-only and placed first on every worker's `PATH`. |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
 | `agents/<n>/` | Current leg's session (`config.json`, `prompt.md`, `task.md`, `journal.jsonl`, `transcript.json`, `inbox/`, `work/`). |
-| `submit/<n>/` | Per-worker spool directory for `submit`, `retract`, and `results` requests (mounted read-write only in slot `<n>`). |
+| `submit/<n>/` | Per-worker spool directory for `submit` and `results` requests (mounted read-write only in slot `<n>`). |
 | `submit-work/` | Host-only staging workspace where spooled requests are moved and verified out of worker reach (hidden from `"bwrap"` sandboxes). |
 | `results/<author>/<id>/` | Immutable copy of submission `<id>`'s files, paired with judgment metadata at `results/<author>/<id>.json` (`<author>` is `"package"` for `result 0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
 | `record/` \| `frontier/` \| `catalog/` | Active objective baton directory matching `judge.json`. |
-| `parts/<part>/` | Sanitized snapshot of `config.json` (with `auth_file` and `auth_base` stripped) and `package` metadata for each `run`, `continue`, or `drain` part. |
 
 ## CLI Subcommand Reference
 

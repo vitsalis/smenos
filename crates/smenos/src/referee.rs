@@ -40,7 +40,7 @@ pub struct ModelEndpoint {
 #[derive(Debug)]
 pub enum RefereeError {
     UsageLimit(String),
-    Transient(String),
+    Transient,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,48 +63,6 @@ pub struct RefereeVerdict {
     pub decision: RefereeDecision,
     pub plateau_score: u8,
     pub diagnosis: String,
-    pub usage: TokenCounts,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StretchTier {
-    Tight,
-    Medium,
-    Bold,
-}
-
-impl StretchTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            StretchTier::Tight => "tight",
-            StretchTier::Medium => "medium",
-            StretchTier::Bold => "bold",
-        }
-    }
-
-    fn range_description(self) -> &'static str {
-        match self {
-            StretchTier::Tight => "tight (1.5% to 3% improvement over the current record)",
-            StretchTier::Medium => "medium (4% to 6% improvement over the current record)",
-            StretchTier::Bold => "bold (8% to 12% improvement over the current record)",
-        }
-    }
-
-    fn fallback_fraction(self) -> f64 {
-        match self {
-            StretchTier::Tight => 0.02,
-            StretchTier::Medium => 0.05,
-            StretchTier::Bold => 0.09,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct StretchOutcome {
-    pub tier: StretchTier,
-    pub current_record: f64,
-    pub target: f64,
-    pub fallback: bool,
     pub usage: TokenCounts,
 }
 
@@ -443,12 +401,53 @@ fn read_leg_trace_steps(
     steps
 }
 
-fn is_write_or_submit_command(command: &str) -> bool {
-    const KEYWORDS: [&str; 16] = [
-        "submit", "retract", ">", "tee ", "cp ", "mv ", "patch", "sed -i", "python", "cargo",
-        "rustc", "gcc", "g++", "clang", "make", "cmake",
-    ];
-    KEYWORDS.iter().any(|kw| command.contains(kw))
+fn is_submit_command(command: &str) -> bool {
+    command
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|token| token == "submit")
+}
+
+fn has_nonzero_exit(output: &str) -> bool {
+    let Some(last) = output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return false;
+    };
+    if last.starts_with("[killed after ") || last.starts_with("[signal ") {
+        return true;
+    }
+    if let Some(rest) = last.strip_prefix("[exit ")
+        && let Some((code_str, _)) = rest.split_once(',')
+        && let Ok(code) = code_str.trim().parse::<i32>()
+    {
+        return code != 0;
+    }
+    false
+}
+
+fn select_earlier_step_indices(earlier: &[DigestStep], max_count: usize) -> Vec<usize> {
+    assert!(max_count > 0, "sample size must be positive");
+    let mut priority = Vec::new();
+    let mut other = Vec::new();
+    for (idx, step) in earlier.iter().enumerate() {
+        if is_submit_command(&step.command) || has_nonzero_exit(&step.output) {
+            priority.push(idx);
+        } else {
+            other.push(idx);
+        }
+    }
+    if priority.len() >= max_count {
+        return even_sample(&priority, max_count);
+    }
+    let remaining = max_count - priority.len();
+    if !other.is_empty() {
+        priority.extend(even_sample(&other, remaining));
+        priority.sort_unstable();
+    }
+    priority
 }
 
 fn compute_milestones(
@@ -658,22 +657,14 @@ pub fn build_leg_digest(
         sections.push("Steps in this leg:\n- none traced yet".to_owned());
     } else {
         let recent_step_start = steps.len().saturating_sub(MAX_RECENT_STEPS);
-        let earlier_steps: Vec<(usize, DigestStep)> = steps[..recent_step_start]
-            .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(_, step)| is_write_or_submit_command(&step.command))
-            .collect();
-        let sampled_earlier = even_sample(&earlier_steps, MAX_SAMPLED_EARLIER_STEPS);
-        if !sampled_earlier.is_empty() {
-            let lines: Vec<String> = sampled_earlier
-                .iter()
-                .map(|(idx, step)| format_step_line(*idx, step, base_at))
+        let earlier = &steps[..recent_step_start];
+        if !earlier.is_empty() {
+            let sampled_indices = select_earlier_step_indices(earlier, MAX_SAMPLED_EARLIER_STEPS);
+            let lines: Vec<String> = sampled_indices
+                .into_iter()
+                .map(|idx| format_step_line(idx, &earlier[idx], base_at))
                 .collect();
-            sections.push(format!(
-                "Earlier write and submit steps:\n{}",
-                lines.join("\n")
-            ));
+            sections.push(format!("Earlier steps:\n{}", lines.join("\n")));
         }
         let recent_lines: Vec<String> = steps[recent_step_start..]
             .iter()
@@ -765,23 +756,15 @@ pub fn parse_referee_verdict(
     usage: TokenCounts,
 ) -> Result<RefereeVerdict, RefereeError> {
     let json_slice = strip_code_fences(raw);
-    let parsed: RawRefereeVerdict = serde_json::from_str(json_slice).map_err(|error| {
-        RefereeError::Transient(format!("referee response is not valid JSON: {error}"))
-    })?;
+    let parsed: RawRefereeVerdict =
+        serde_json::from_str(json_slice).map_err(|_| RefereeError::Transient)?;
     let decision = match parsed.decision.trim() {
         "CONTINUE" => RefereeDecision::Continue,
         "RESET" => RefereeDecision::Reset,
-        other => {
-            return Err(RefereeError::Transient(format!(
-                "referee decision {other:?} is neither CONTINUE nor RESET"
-            )));
-        }
+        _ => return Err(RefereeError::Transient),
     };
     if parsed.plateau_score > 100 {
-        return Err(RefereeError::Transient(format!(
-            "referee plateau_score {} is outside 0..=100",
-            parsed.plateau_score
-        )));
+        return Err(RefereeError::Transient);
     }
     Ok(RefereeVerdict {
         decision,
@@ -802,210 +785,6 @@ pub fn evaluate_referee(
     let user_prompt = format!("Problem summary:\n{summary}\n\nCurrent leg digest:\n{digest}");
     let (text, usage) = call_model(endpoint, &system_prompt, &user_prompt)?;
     parse_referee_verdict(&text, usage)
-}
-
-pub fn select_stretch_tier(
-    agent: u32,
-    new_leg: u64,
-    total_agents: u32,
-    isolated: bool,
-    effective_stalls: u32,
-) -> StretchTier {
-    assert!(agent >= 1, "agent number is 1-indexed");
-    assert!(new_leg >= 1, "leg number is 1-indexed");
-    assert!(total_agents >= 1, "total_agents is at least 1");
-    let base_idx = ((agent as usize - 1) + (new_leg as usize - 1)) % 3;
-    let mut tier = match base_idx {
-        0 => StretchTier::Tight,
-        1 => StretchTier::Medium,
-        _ => StretchTier::Bold,
-    };
-    if (total_agents == 1 || isolated) && tier == StretchTier::Medium {
-        tier = StretchTier::Tight;
-    }
-    if effective_stalls == 1 {
-        if tier == StretchTier::Bold {
-            tier = StretchTier::Medium;
-        }
-    } else if effective_stalls >= 2 {
-        tier = StretchTier::Tight;
-    }
-    tier
-}
-
-pub fn record_trajectory<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-    direction: Direction,
-    min_delta: Option<f64>,
-) -> Vec<f64> {
-    let threshold = min_delta.unwrap_or(0.0);
-    let mut valid: Vec<(u64, f64)> = results
-        .into_iter()
-        .filter_map(|r| r.measure().map(|m| (r.number, m)))
-        .collect();
-    valid.sort_by_key(|&(num, _)| num);
-    let mut trajectory = Vec::new();
-    for (_, measure) in valid {
-        let advances = match (trajectory.last().copied(), direction) {
-            (None, _) => true,
-            (Some(held), Direction::Higher) => measure > held + threshold,
-            (Some(held), Direction::Lower) => measure < held - threshold,
-        };
-        if advances {
-            trajectory.push(measure);
-        }
-    }
-    trajectory
-}
-
-pub fn is_valid_stretch_target(
-    target: f64,
-    current_best: f64,
-    direction: Direction,
-    min_delta: Option<f64>,
-) -> bool {
-    if !target.is_finite() {
-        return false;
-    }
-    let threshold = min_delta.unwrap_or(0.0);
-    match direction {
-        Direction::Higher => target > current_best + threshold,
-        Direction::Lower => {
-            if current_best > 0.0 && target <= 0.0 {
-                return false;
-            }
-            target < current_best - threshold
-        }
-    }
-}
-
-fn clean_float_noise(value: f64) -> Option<f64> {
-    format!("{value:.8}").parse::<f64>().ok()
-}
-
-pub fn fallback_stretch_target(
-    current_best: f64,
-    direction: Direction,
-    min_delta: Option<f64>,
-    tier: StretchTier,
-) -> f64 {
-    assert!(current_best.is_finite(), "current_best must be finite");
-    let pct = tier.fallback_fraction();
-    let threshold = min_delta.unwrap_or(0.0);
-    let raw = match direction {
-        Direction::Higher => {
-            let base = if current_best > 0.0 {
-                current_best * (1.0 + pct)
-            } else if current_best < 0.0 {
-                current_best * (1.0 - pct)
-            } else {
-                pct
-            };
-            if base > current_best + threshold {
-                base
-            } else {
-                current_best + threshold + pct.max(threshold * pct).max(1e-6)
-            }
-        }
-        Direction::Lower => {
-            if current_best > 0.0 {
-                let scaled = current_best * (1.0 - pct);
-                if scaled < current_best - threshold && scaled > 0.0 {
-                    scaled
-                } else if current_best > threshold {
-                    (current_best - threshold) * (1.0 - pct)
-                } else {
-                    current_best * 0.5
-                }
-            } else if current_best < 0.0 {
-                let scaled = current_best * (1.0 + pct);
-                if scaled < current_best - threshold {
-                    scaled
-                } else {
-                    current_best - threshold - pct.max(threshold * pct).max(1e-6)
-                }
-            } else {
-                -(threshold + pct.max(1e-6))
-            }
-        }
-    };
-    if let Some(cleaned) = clean_float_noise(raw)
-        && is_valid_stretch_target(cleaned, current_best, direction, min_delta)
-    {
-        return cleaned;
-    }
-    raw
-}
-
-fn parse_stretch_target_json(raw: &str) -> Option<f64> {
-    let json_slice = strip_code_fences(raw);
-    let parsed: Value = serde_json::from_str(json_slice).ok()?;
-    parsed.get("stretch_target")?.as_f64()
-}
-
-pub fn generate_stretch_target(
-    endpoint: &ModelEndpoint,
-    problem: &str,
-    direction: Direction,
-    min_delta: Option<f64>,
-    trajectory: &[f64],
-    tier: StretchTier,
-) -> Result<StretchOutcome, RefereeError> {
-    let Some(&current_best) = trajectory.last() else {
-        unreachable!("stretch target requires a non-empty record trajectory");
-    };
-    let dir_str = match direction {
-        Direction::Higher => "higher",
-        Direction::Lower => "lower",
-    };
-    let system_prompt = "You set a numeric stretch target for the next clean leg of an optimization agent. Respond with a single JSON object {\"stretch_target\": <number>} and no prose.";
-    let summary = truncate_chars(problem, PROBLEM_SUMMARY_CHARS);
-    let traj_json =
-        serde_json::to_string(trajectory).unwrap_or_else(|_| format!("[{current_best}]"));
-    let user_prompt = format!(
-        "Problem summary:\n{summary}\n\n\
-         Optimization direction: {dir_str} is better.\n\
-         Chronological record trajectory: {traj_json}\n\
-         Current record: {current_best}\n\
-         Target tier: {}\n\n\
-         Return strict JSON: {{\"stretch_target\": <number>}}",
-        tier.range_description()
-    );
-
-    match call_model(endpoint, system_prompt, &user_prompt) {
-        Ok((text, usage)) => {
-            if let Some(candidate) = parse_stretch_target_json(&text)
-                && is_valid_stretch_target(candidate, current_best, direction, min_delta)
-            {
-                return Ok(StretchOutcome {
-                    tier,
-                    current_record: current_best,
-                    target: candidate,
-                    fallback: false,
-                    usage,
-                });
-            }
-            let target = fallback_stretch_target(current_best, direction, min_delta, tier);
-            Ok(StretchOutcome {
-                tier,
-                current_record: current_best,
-                target,
-                fallback: true,
-                usage,
-            })
-        }
-        Err(RefereeError::UsageLimit(msg)) => Err(RefereeError::UsageLimit(msg)),
-        Err(RefereeError::Transient(_)) => {
-            let target = fallback_stretch_target(current_best, direction, min_delta, tier);
-            Ok(StretchOutcome {
-                tier,
-                current_record: current_best,
-                target,
-                fallback: true,
-                usage: TokenCounts::default(),
-            })
-        }
-    }
 }
 
 fn build_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
@@ -1035,7 +814,7 @@ pub fn call_model(
         &endpoint.auth_file,
         None,
     )
-    .map_err(|err| RefereeError::Transient(err.into_message()))?;
+    .map_err(|_| RefereeError::Transient)?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
     let max_output_tokens = match (endpoint.provider, endpoint.max_output_tokens) {
         (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
@@ -1057,17 +836,17 @@ pub fn call_model(
         call_request(&http, &request, Target::Direct { token: &token }).map_err(|failure| {
             match failure {
                 Failure::UsageLimit(msg) => RefereeError::UsageLimit(msg),
-                Failure::Rejected(msg)
-                | Failure::Connection(msg)
-                | Failure::Retry(msg)
-                | Failure::Fatal(msg) => RefereeError::Transient(msg),
+                Failure::Rejected(_)
+                | Failure::Connection(_)
+                | Failure::Retry(_)
+                | Failure::Fatal(_) => RefereeError::Transient,
             }
         })?;
     let text = reply_text(endpoint.provider, &reply.items);
     let counts = TokenCounts::from(reply.usage);
     counts
         .validate("referee usage")
-        .map_err(RefereeError::Transient)?;
+        .map_err(|_| RefereeError::Transient)?;
     Ok((text, counts))
 }
 
@@ -1084,39 +863,32 @@ mod tests {
     }
 
     #[test]
-    fn stretch_tier_selection_respects_rotation_isolation_and_stall_cooling() {
-        assert_eq!(select_stretch_tier(1, 1, 3, false, 0), StretchTier::Tight);
-        assert_eq!(select_stretch_tier(1, 2, 3, false, 0), StretchTier::Medium);
-        assert_eq!(select_stretch_tier(1, 3, 3, false, 0), StretchTier::Bold);
-        assert_eq!(select_stretch_tier(1, 2, 1, false, 0), StretchTier::Tight);
-        assert_eq!(select_stretch_tier(1, 2, 3, true, 0), StretchTier::Tight);
-        assert_eq!(select_stretch_tier(1, 3, 3, false, 1), StretchTier::Medium);
-        assert_eq!(select_stretch_tier(1, 3, 3, false, 2), StretchTier::Tight);
-        assert_eq!(select_stretch_tier(1, 2, 3, false, 3), StretchTier::Tight);
-    }
+    fn earlier_step_selection_retains_submits_and_nonzero_exits_plus_even_samples() {
+        let mk = |cmd: &str, out: &str| DigestStep {
+            at: 0,
+            thought: String::new(),
+            command: cmd.to_owned(),
+            output: out.to_owned(),
+        };
+        let steps = vec![
+            mk("ls -la", "ok\n[exit 0, 0.1 s]"),
+            mk("cat data.txt", "ok\n[exit 0, 0.1 s]"),
+            mk("my_tool run", "boom\n[exit 2, 0.3 s]"),
+            mk("cat other.txt", "ok\n[exit 0, 0.1 s]"),
+            mk("echo hi && submit answer", "1\n[exit 0, 0.2 s]"),
+            mk("sleep 10", "[killed after 10.0 s]"),
+            mk("wc -l notes.txt", "ok\n[exit 0, 0.1 s]"),
+            mk("echo done", "ok\n[exit 0, 0.1 s]"),
+        ];
+        assert!(is_submit_command("echo hi && submit answer"));
+        assert!(is_submit_command("/run/bin/submit answer"));
+        assert!(!is_submit_command("echo submitted"));
+        assert!(!has_nonzero_exit("ok\n[exit 0, 0.1 s]"));
+        assert!(has_nonzero_exit("boom\n[exit 2, 0.3 s]"));
+        assert!(has_nonzero_exit("[killed after 10.0 s]"));
+        assert!(has_nonzero_exit("[signal 9, 0.5 s]"));
 
-    #[test]
-    fn fallback_stretch_target_is_always_strictly_better_and_positive_when_lower() {
-        let t_low = fallback_stretch_target(10.0, Direction::Lower, None, StretchTier::Tight);
-        assert!((t_low - 9.8).abs() < 1e-9);
-        assert!(is_valid_stretch_target(t_low, 10.0, Direction::Lower, None));
-
-        let t_high = fallback_stretch_target(100.0, Direction::Higher, None, StretchTier::Bold);
-        assert!((t_high - 109.0).abs() < 1e-9);
-        assert!(is_valid_stretch_target(
-            t_high,
-            100.0,
-            Direction::Higher,
-            None
-        ));
-
-        let neg_low = fallback_stretch_target(-10.0, Direction::Lower, None, StretchTier::Medium);
-        assert!((neg_low - -10.5).abs() < 1e-9);
-        assert!(is_valid_stretch_target(
-            neg_low,
-            -10.0,
-            Direction::Lower,
-            None
-        ));
+        let selected = select_earlier_step_indices(&steps, 5);
+        assert_eq!(selected, vec![0, 2, 4, 5, 7]);
     }
 }

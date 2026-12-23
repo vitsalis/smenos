@@ -7,13 +7,12 @@ mod referee;
 mod results;
 mod sandbox;
 mod scaffold;
-mod snapshot;
 mod spend;
 mod spool;
 mod status;
 mod supervise;
 
-use config::{RESULTS_COMMAND, RETRACT_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
+use config::{RESULTS_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -122,7 +121,6 @@ fn main() -> ExitCode {
     let rest: Vec<String> = arguments.collect();
     let outcome = match (invoked.as_str(), rest.as_slice()) {
         (SUBMIT_COMMAND, arguments) => spool::submit(arguments),
-        (RETRACT_COMMAND, arguments) => spool::retract(arguments),
         (RESULTS_COMMAND, arguments) => spool::results(arguments),
         (_, [flag]) if is_help_flag(flag) => {
             println!("{USAGE}");

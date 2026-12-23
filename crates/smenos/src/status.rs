@@ -58,7 +58,6 @@ pub struct Event {
     then: Option<String>,
     window_restarts: Option<u64>,
     pub reason: Option<String>,
-    pub percent: Option<u64>,
     triggered_by: Option<u32>,
     output_last_line: Option<String>,
 }
@@ -971,9 +970,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     if retracted_count > 0 {
         summary_parts.push(format!("{retracted_count} retracted"));
     }
-    if let Some(failures) = results::format_non_scientific_failures(
-        judged.iter().filter(|result| result.agent.is_some()),
-    ) {
+    if let Some(failures) =
+        results::format_non_rejected_failures(judged.iter().filter(|result| result.agent.is_some()))
+    {
         summary_parts.push(failures);
     }
     if summary_parts.is_empty() {

@@ -1,30 +1,28 @@
 use crate::config::{
-    AGENT_VARIABLE, Objective, RECORD_FILE_NAME, RESULTS_COMMAND, RETRACT_COMMAND, RUN_VARIABLE,
-    SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME, directory_create,
+    AGENT_VARIABLE, Objective, RECORD_FILE_NAME, RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND,
+    SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME, directory_create,
 };
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, has_control_char, live_cleanup_mode,
-    open_dir_nofollow, open_regular_nofollow, open_staged_regular_at, proc_fd_child_path,
-    read_dir_at, read_staged_regular_at, remove_dir_all_safe, remove_untrusted_dir,
-    validate_filename,
+    open_dir_nofollow, open_regular_nofollow, open_staged_regular_at, read_dir_at,
+    read_staged_regular_at, remove_dir_all_safe, remove_untrusted_dir, validate_filename,
 };
 use crate::judge::POLL_PAUSE;
 use crate::results::{self, Judged, Score, Verdict, author_directory, files_directory};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TEMPORARY_SUFFIX: &str = ".tmp";
 const REPLY_SUFFIX: &str = ".reply";
 const REPLY_TEMP_INFIX: &str = ".reply.";
-const RETRACT_SUFFIX: &str = ".retract";
 const RESULTS_SUFFIX: &str = ".results";
 const REQUEST_FILE_NAME: &str = "request.json";
 const ATTACHMENT_PREFIX: &str = "att.";
@@ -39,7 +37,6 @@ static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpooledKind {
     Submit,
-    Retract,
     Results,
 }
 
@@ -174,23 +171,10 @@ impl StagedPublishDir {
     }
 }
 
-pub struct StagedSubmit {
-    pub staged: StagedPublishDir,
-    pub replaces: Vec<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RetractRequest {
-    submission: u64,
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SubmitRequest {
     files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    replaces: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,20 +184,9 @@ struct ResultsRequest {}
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpoolReply {
-    Submitted {
-        number: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        notes: Vec<String>,
-    },
-    Retracted {
-        message: String,
-    },
-    Results {
-        output: String,
-    },
-    Error {
-        error: String,
-    },
+    Submitted { number: u64 },
+    Results { output: String },
+    Error { error: String },
 }
 
 pub fn directory(run: &Path, agent: u32) -> PathBuf {
@@ -264,53 +237,10 @@ fn copy_client_file(source: &Path, target: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot copy {}: {error}", source.display()))
 }
 
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    if !arg.starts_with("--") || arg == "--" {
-        return None;
-    }
-    match arg.split_once('=') {
-        Some((flag, value)) => Some((flag, Some(value))),
-        None => Some((arg, None)),
-    }
-}
-
-fn take_value<'a>(
-    flag: &str,
-    inline: Option<&'a str>,
-    args: &'a [String],
-    index: &mut usize,
-) -> Result<&'a str, String> {
-    if let Some(value) = inline {
-        return Ok(value);
-    }
-    let Some(next) = args.get(*index) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *index += 1;
-    Ok(next.as_str())
-}
-
-fn parse_submission_number(raw: &str) -> Result<u64, String> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!(
-            "invalid submission number {raw:?}; give a positive submission number such as 1"
-        ));
-    }
-    let number: u64 = raw.parse().map_err(|_| {
-        format!("invalid submission number {raw:?}; give a positive submission number such as 1")
-    })?;
-    if number == 0 {
-        return Err(format!(
-            "invalid submission number {raw:?}; submission numbers start at 1"
-        ));
-    }
-    Ok(number)
-}
-
 fn caller() -> Result<(PathBuf, u32), String> {
     let outside = || {
         format!(
-            "{RUN_VARIABLE} and {AGENT_VARIABLE} are not both set: `{SUBMIT_COMMAND}`, `{RETRACT_COMMAND}` and `{RESULTS_COMMAND}` are run by an agent of a swarm; use `smenos status <run>` to see a run from outside"
+            "{RUN_VARIABLE} and {AGENT_VARIABLE} are not both set: `{SUBMIT_COMMAND}` and `{RESULTS_COMMAND}` are run by an agent of a swarm; use `smenos status <run>` to see a run from outside"
         )
     };
     let run = std::env::var(RUN_VARIABLE).map_err(|_| outside())?;
@@ -325,7 +255,7 @@ fn caller() -> Result<(PathBuf, u32), String> {
     let spool_dir = directory(&run_path, agent);
     let metadata = std::fs::symlink_metadata(&spool_dir).map_err(|error| {
         format!(
-            "spool directory {} is unavailable ({error}); `{SUBMIT_COMMAND}`, `{RETRACT_COMMAND}` and `{RESULTS_COMMAND}` must run inside an active agent session",
+            "spool directory {} is unavailable ({error}); `{SUBMIT_COMMAND}` and `{RESULTS_COMMAND}` must run inside an active agent session",
             spool_dir.display()
         )
     })?;
@@ -359,52 +289,25 @@ fn wait_for_reply(complete: &Path) -> Result<SpoolReply, String> {
 
 pub fn submit(arguments: &[String]) -> Result<(), String> {
     let (run, agent) = caller()?;
-    let mut replaces: Vec<u64> = Vec::new();
-    let mut seen_replaces: HashSet<u64> = HashSet::new();
     let mut files: Vec<String> = Vec::new();
     let mut positional_only = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        let arg = &arguments[index];
-        index += 1;
+    for arg in arguments {
         if !positional_only && arg == "--" {
             positional_only = true;
             continue;
         }
-        if !positional_only && let Some((flag, inline)) = split_flag(arg) {
-            match flag {
-                "--replaces" => {
-                    let value = take_value(flag, inline, arguments, &mut index)?;
-                    if value.is_empty() {
-                        return Err(
-                            "--replaces requires one or more submission numbers such as 1,2"
-                                .to_owned(),
-                        );
-                    }
-                    for part in value.split(',') {
-                        let id = parse_submission_number(part)?;
-                        if !seen_replaces.insert(id) {
-                            return Err(format!("--replaces names submission {id} more than once"));
-                        }
-                        replaces.push(id);
-                    }
-                }
-                _ => {
-                    return Err(format!(
-                        "unknown flag {flag:?}; use `{SUBMIT_COMMAND} [--replaces <n>]... <file>...`"
-                    ));
-                }
-            }
-        } else {
-            files.push(arg.clone());
+        if !positional_only && arg.starts_with("--") {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            return Err(format!(
+                "unknown flag {flag:?}; use `{SUBMIT_COMMAND} <file>...`"
+            ));
         }
+        files.push(arg.clone());
     }
     if files.is_empty() {
-        return Err(if replaces.is_empty() {
-            format!("no file was named; use `{SUBMIT_COMMAND} <file>...`")
-        } else {
-            format!("no file was named; use `{SUBMIT_COMMAND} [--replaces <n>]... <file>...`")
-        });
+        return Err(format!(
+            "no file was named; use `{SUBMIT_COMMAND} <file>...`"
+        ));
     }
     let mut names = HashSet::new();
     let mut ordered_names = Vec::with_capacity(files.len());
@@ -438,7 +341,6 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
     let request = SubmitRequest {
         files: ordered_names.clone(),
-        replaces,
     };
     let Ok(bytes) = serde_json::to_vec(&request) else {
         unreachable!("submit request serializes");
@@ -459,67 +361,12 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         return Err(format!("cannot complete {}: {error}", complete.display()));
     }
     match wait_for_reply(&complete)? {
-        SpoolReply::Submitted { number, notes } => {
+        SpoolReply::Submitted { number } => {
             println!("{number}");
-            for note in notes {
-                eprintln!("smenos: {note}");
-            }
             Ok(())
         }
         SpoolReply::Error { error } => Err(error),
-        SpoolReply::Retracted { .. } | SpoolReply::Results { .. } => {
-            Err("unexpected spool reply for submit".to_owned())
-        }
-    }
-}
-
-pub fn retract(arguments: &[String]) -> Result<(), String> {
-    let (run, agent) = caller()?;
-    let submission = match arguments {
-        [] => {
-            return Err(format!(
-                "missing submission number; use `{RETRACT_COMMAND} <n>`"
-            ));
-        }
-        [raw] => parse_submission_number(raw)?,
-        [_, extra, ..] => {
-            return Err(format!(
-                "unexpected argument {extra:?}; use `{RETRACT_COMMAND} <n>`"
-            ));
-        }
-    };
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        unreachable!("the clock is after 1970");
-    };
-    let complete = directory(&run, agent).join(format!(
-        "{}-{}{RETRACT_SUFFIX}",
-        since.as_nanos(),
-        std::process::id()
-    ));
-    let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
-    std::fs::create_dir(&temporary)
-        .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
-    let request = RetractRequest { submission };
-    let Ok(bytes) = serde_json::to_vec(&request) else {
-        unreachable!("retract request serializes");
-    };
-    if let Err(error) = std::fs::write(temporary.join(REQUEST_FILE_NAME), &bytes) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot write retract request: {error}"));
-    }
-    if let Err(error) = std::fs::rename(&temporary, &complete) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot complete {}: {error}", complete.display()));
-    }
-    match wait_for_reply(&complete)? {
-        SpoolReply::Retracted { message } => {
-            println!("{message}");
-            Ok(())
-        }
-        SpoolReply::Error { error } => Err(error),
-        SpoolReply::Submitted { .. } | SpoolReply::Results { .. } => {
-            Err("unexpected spool reply for retract".to_owned())
-        }
+        SpoolReply::Results { .. } => Err("unexpected spool reply for submit".to_owned()),
     }
 }
 
@@ -661,9 +508,7 @@ pub fn results(arguments: &[String]) -> Result<(), String> {
             Ok(())
         }
         SpoolReply::Error { error } => Err(error),
-        SpoolReply::Submitted { .. } | SpoolReply::Retracted { .. } => {
-            Err("unexpected spool reply for results".to_owned())
-        }
+        SpoolReply::Submitted { .. } => Err("unexpected spool reply for results".to_owned()),
     }
 }
 
@@ -674,98 +519,6 @@ fn spool_entry_ignored(name: &[u8]) -> bool {
         || name
             .windows(REPLY_TEMP_INFIX.len())
             .any(|window| window == REPLY_TEMP_INFIX.as_bytes())
-}
-
-fn is_submit_staging_dir_name(name: &str) -> bool {
-    name.len() <= SPOOL_NAME_BYTES_MAX
-        && !has_control_char(name)
-        && name.ends_with(TEMPORARY_SUFFIX)
-        && !name.ends_with(".retract.tmp")
-        && !name.ends_with(".results.tmp")
-        && !name.contains(REPLY_TEMP_INFIX)
-        && !name.contains(".unreadable-")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StagingDirState {
-    pub dev: u64,
-    pub ino: u64,
-    pub bytes: u64,
-}
-
-pub fn inflight_submit_staging_dirs(
-    run: &Path,
-    agent: u32,
-    scan_deadline: Instant,
-) -> BTreeMap<String, StagingDirState> {
-    if Instant::now() >= scan_deadline {
-        return BTreeMap::new();
-    }
-    let spool_dir = directory(run, agent);
-    let Ok(dir_fd) = open_dir_nofollow(&spool_dir) else {
-        return BTreeMap::new();
-    };
-    let Ok(entries) = read_dir_at(&dir_fd, &spool_dir) else {
-        return BTreeMap::new();
-    };
-    let mut staged = BTreeMap::new();
-    for entry in entries {
-        if Instant::now() >= scan_deadline {
-            return BTreeMap::new();
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if !is_submit_staging_dir_name(&name) {
-            continue;
-        }
-        let child_path = proc_fd_child_path(&dir_fd, &name);
-        let Ok(sub_fd) = open_dir_nofollow(&child_path) else {
-            continue;
-        };
-        let Ok(sub_meta) = sub_fd.metadata() else {
-            continue;
-        };
-        if !sub_meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(sub_entries) = read_dir_at(&sub_fd, &child_path) else {
-            continue;
-        };
-        let mut dir_bytes = 0_u64;
-        for sub_entry in sub_entries {
-            if Instant::now() >= scan_deadline {
-                return BTreeMap::new();
-            }
-            let Ok(sub_entry) = sub_entry else {
-                continue;
-            };
-            let Ok(sub_name) = sub_entry.file_name().into_string() else {
-                continue;
-            };
-            if validate_filename(&sub_name).is_err() {
-                continue;
-            }
-            let file_path = proc_fd_child_path(&sub_fd, &sub_name);
-            if let Ok(file_meta) = std::fs::symlink_metadata(&file_path)
-                && file_meta.file_type().is_file()
-            {
-                dir_bytes = dir_bytes.saturating_add(file_meta.len());
-            }
-        }
-        staged.insert(
-            name,
-            StagingDirState {
-                dev: sub_meta.dev(),
-                ino: sub_meta.ino(),
-                bytes: dir_bytes,
-            },
-        );
-    }
-    staged
 }
 
 pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
@@ -814,9 +567,7 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(error) => return Err(unreadable(error)),
             };
-            let kind = if name.ends_with(RETRACT_SUFFIX) {
-                SpooledKind::Retract
-            } else if name.ends_with(RESULTS_SUFFIX) {
+            let kind = if name.ends_with(RESULTS_SUFFIX) {
                 SpooledKind::Results
             } else {
                 SpooledKind::Submit
@@ -1012,22 +763,6 @@ pub fn stage_spooled(run: &Path, spooled: &Spooled) -> Result<Option<StagedSpool
     }))
 }
 
-pub fn read_retract(staged: &StagedSpool) -> Result<u64, String> {
-    assert!(
-        staged.kind == SpooledKind::Retract,
-        "read_retract only handles retract spool requests"
-    );
-    let dir = open_dir_nofollow(&staged.staged_directory)?;
-    let bytes = read_staged_regular_at(&dir, &staged.staged_directory, REQUEST_FILE_NAME)?;
-    check_only_request(&dir, &staged.staged_directory)?;
-    let request: RetractRequest = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid retract request: {error}"))?;
-    if request.submission == 0 {
-        return Err("cannot retract submission 0: submission numbers start at 1".to_owned());
-    }
-    Ok(request.submission)
-}
-
 pub fn read_results(staged: &StagedSpool) -> Result<(), String> {
     assert!(
         staged.kind == SpooledKind::Results,
@@ -1045,7 +780,7 @@ pub fn read_submit(
     run: &Path,
     staged: &StagedSpool,
     forbid_record_json: bool,
-) -> Result<StagedSubmit, StageError> {
+) -> Result<StagedPublishDir, StageError> {
     assert!(
         staged.kind == SpooledKind::Submit,
         "read_submit only handles submit spool requests"
@@ -1057,23 +792,10 @@ pub fn read_submit(
         .map_err(|error| StageError::Rejected(format!("invalid submit request: {error}")))?;
     if request.files.is_empty() {
         return Err(StageError::Rejected(format!(
-            "no file was named; use `{SUBMIT_COMMAND} [--replaces <n>]... <file>...`"
+            "no file was named; use `{SUBMIT_COMMAND} <file>...`"
         )));
     }
-    let mut seen_replaces = HashSet::new();
-    for &target in &request.replaces {
-        if target == 0 {
-            return Err(StageError::Rejected(
-                "invalid --replaces target 0: submission numbers start at 1".to_owned(),
-            ));
-        }
-        if !seen_replaces.insert(target) {
-            return Err(StageError::Rejected(format!(
-                "--replaces names submission {target} more than once"
-            )));
-        }
-    }
-    let staged_publish = check_attachments_and_stage(
+    check_attachments_and_stage(
         &work_directory(run),
         &dir,
         &staged.staged_directory,
@@ -1081,11 +803,7 @@ pub fn read_submit(
         &request.files,
         forbid_record_json,
         "spool",
-    )?;
-    Ok(StagedSubmit {
-        staged: staged_publish,
-        replaces: request.replaces,
-    })
+    )
 }
 
 fn write_reply(spooled_dir: &Path, reply: &SpoolReply) -> Result<(), String> {

@@ -2,7 +2,7 @@ use crate::config::{JOURNAL_FILE_NAME, Prices};
 use crate::status::Event as RunEvent;
 use crate::supervise::{
     AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_MODIFIED, EVENT_AGENT_REPLACED, EVENT_LEG_RESET,
-    EVENT_REFEREE_CHECK, EVENT_START, EVENT_STRETCH_TARGET,
+    EVENT_REFEREE_CHECK, EVENT_START,
 };
 use agent::{EndReason, JournalEvent, JournalRecord};
 use serde::{Deserialize, Serialize};
@@ -351,7 +351,7 @@ pub fn agent_spend_state(
 pub fn referee_spend_total(run: &Path, events: &[RunEvent]) -> Result<f64, String> {
     let mut total = 0.0_f64;
     for event in events {
-        if (event.event == EVENT_REFEREE_CHECK || event.event == EVENT_STRETCH_TARGET)
+        if event.event == EVENT_REFEREE_CHECK
             && let Some(dollars) = event.referee_spend_dollars
         {
             if !dollars.is_finite() || dollars < 0.0 {
@@ -374,7 +374,6 @@ pub struct AgentJournal {
     input_tokens: u64,
     cached_input_tokens: u64,
     output_tokens: u64,
-    last_context_tokens: u64,
     peak_context_tokens: u64,
     pub last_at: Option<u64>,
     pub tool_calls: u64,
@@ -392,7 +391,6 @@ impl AgentJournal {
             input_tokens: 0,
             cached_input_tokens: 0,
             output_tokens: 0,
-            last_context_tokens: 0,
             peak_context_tokens: 0,
             last_at: None,
             tool_calls: 0,
@@ -400,10 +398,6 @@ impl AgentJournal {
             last_end_reason: None,
             last_end_fatal: false,
         }
-    }
-
-    pub fn last_context_tokens(&self) -> u64 {
-        self.last_context_tokens
     }
 
     pub fn peak_context_tokens(&self) -> u64 {
@@ -523,7 +517,6 @@ impl AgentJournal {
                 self.cached_input_tokens = next_cached;
                 self.output_tokens = next_output;
                 let context_tokens = input.saturating_add(output);
-                self.last_context_tokens = context_tokens;
                 self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
                 self.clear_last_end();
             }

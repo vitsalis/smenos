@@ -4,7 +4,7 @@ use crate::config::{
     CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config, Direction,
     FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
     NativeRunner, Objective, PACKAGE_VARIABLE, Package, Prices, Provider, RECORD_DIRECTORY_NAME,
-    RECORD_FILE_NAME, RESULTS_COMMAND, RETRACT_COMMAND, RUN_VARIABLE, RoleSlot, SUBMIT_COMMAND,
+    RECORD_FILE_NAME, RESULTS_COMMAND, RUN_VARIABLE, RoleSlot, SUBMIT_COMMAND,
     SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE, clean_absolute_path,
     directory_create, file_read, files_copy, files_regular, prices_check, resolve_cli_path,
     scrub_proxy_env, text_read, validate_role_name,
@@ -12,9 +12,8 @@ use crate::config::{
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, is_atomic_write_temp_name,
     is_untrusted_cleanup_name, next_untrusted_cleanup_path, open_append_regular_in_dir_nofollow,
-    open_dir_nofollow, open_regular_nofollow, proc_fd_child_path, read_dir_at,
-    read_regular_at_capped, read_regular_nofollow, remove_dir_all_safe, remove_untrusted_dir,
-    write_atomic_in_dir_nofollow,
+    open_dir_nofollow, proc_fd_child_path, read_dir_at, read_regular_at_capped,
+    read_regular_nofollow, remove_dir_all_safe, remove_untrusted_dir, write_atomic_in_dir_nofollow,
 };
 use crate::judge::{
     CommitDelta, JudgeRuntime, Judging, JudgingOutcome, Judgment, Outcome, POLL_PAUSE,
@@ -22,9 +21,7 @@ use crate::judge::{
     combine_recheck_spend, duplicate_finding, withdraws_wrong,
 };
 use crate::proxy::{PROXY_SOCKET_INSIDE, Proxy};
-use crate::referee::{
-    self, ModelEndpoint, RefereeDecision, RefereeError, RefereeVerdict, StretchOutcome,
-};
+use crate::referee::{self, ModelEndpoint, RefereeDecision, RefereeError, RefereeVerdict};
 use crate::results::{
     self, FailureReason, Judged, Score, Verdict, author_directory, files_directory,
 };
@@ -32,7 +29,6 @@ use crate::sandbox::{
     Bind, Bwrap, Confinement, MemoryLimit, OomPolicy, PACKAGE_INSIDE, SANDBOX_TMP,
     package_binds_for_agent,
 };
-use crate::snapshot::{self, PartAssets, SnapshotMode};
 use crate::spend::{
     AgentEpoch, AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars, agent_spend_state,
     referee_spend_total,
@@ -45,7 +41,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -85,9 +81,8 @@ pub const EVENT_CATALOG: &str = "catalog";
 pub const EVENT_AGENT_REPLACED: &str = "agent_replaced";
 pub const EVENT_AGENT_MODIFIED: &str = "agent_modified";
 pub const EVENT_LEG_RESET: &str = "leg_reset";
-pub const EVENT_LEG_CAP_WARNING: &str = "leg_cap_warning";
 pub const EVENT_REFEREE_CHECK: &str = "referee_check";
-pub const EVENT_STRETCH_TARGET: &str = "stretch_target";
+const MAX_PENDING_PER_AGENT: usize = 1;
 const INBOX_PART_KIND: &str = "continues";
 const INBOX_MODIFY_KIND: &str = "modified";
 const INBOX_CONTINUE_IMMEDIATE: &str = "Continue.\n";
@@ -110,7 +105,6 @@ const OUTPUT_FILE_NAME: &str = "output";
 const TRACES_DIRECTORY_NAME: &str = "traces";
 const PROMPT_FILE_NAME: &str = "prompt.md";
 const TASK_FILE_NAME: &str = "task.md";
-const TRANSCRIPT_FILE_NAME: &str = "transcript.json";
 const BATON_STAGING_NAME: &str = "baton.tmp";
 const STARTING_RECORD_NUMBER: u64 = 0;
 const AGENT_REPLIED_STATUS: i32 = 0;
@@ -129,8 +123,6 @@ const LIVE_TASK_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const LIVE_FIELD_BYTES_MAX: usize = 256;
 const UNIX_SUN_PATH_LIMIT: usize = 107;
 const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
-const SESSION_WARNED_FILE_PREFIX: &str = ".warned-";
-const SESSION_LATCHED_FILE_PREFIX: &str = ".latched-";
 const UNSEEDED_SESSION_LEG: u64 = 0;
 const DEFAULT_AGENT_PROMPT: &str = include_str!("../../agent/prompt.md");
 const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
@@ -159,12 +151,6 @@ struct Prior {
     current_legs: Vec<u64>,
     leg_trace_offsets: Vec<u64>,
     leg_submissions: Vec<u64>,
-    pool_consecutive_stalls: u32,
-    baton_advance_epoch: u64,
-    leg_seed_baton_epochs: Vec<u64>,
-    consecutive_stalls: Vec<u32>,
-    leg_advanced_batons: Vec<bool>,
-    leg_cap_warnings: Vec<Option<(String, u64)>>,
     referee_spent: f64,
     submissions: u64,
     unjudged: VecDeque<Accepted>,
@@ -217,7 +203,6 @@ impl Reason {
 
 #[derive(Clone, Copy)]
 enum RefereeTrigger {
-    ContextGrowth,
     Interval,
     ExitZero,
 }
@@ -225,7 +210,6 @@ enum RefereeTrigger {
 impl RefereeTrigger {
     fn as_str(self) -> &'static str {
         match self {
-            RefereeTrigger::ContextGrowth => "context_growth",
             RefereeTrigger::Interval => "interval",
             RefereeTrigger::ExitZero => "exit_0",
         }
@@ -235,7 +219,6 @@ impl RefereeTrigger {
 struct InFlightReferee {
     leg: u64,
     trigger: RefereeTrigger,
-    ctx_at_trigger: u64,
     tool_calls_at_trigger: u64,
     handle: JoinHandle<Result<RefereeVerdict, RefereeError>>,
 }
@@ -243,7 +226,6 @@ struct InFlightReferee {
 #[derive(Clone, Default)]
 struct LegTaskHints {
     seeded_line: Option<String>,
-    stretch_line: Option<String>,
 }
 
 #[derive(Clone)]
@@ -269,12 +251,11 @@ impl LegResetReason {
 }
 
 enum Life {
-    PreparingLeg {
-        leg: u64,
-        direction: Direction,
-        handle: JoinHandle<Result<StretchOutcome, RefereeError>>,
-    },
     Running(Running),
+    WaitingCapReset {
+        reason: LegResetReason,
+        notice: Option<String>,
+    },
     WaitingRefereeContinue {
         after: Option<Instant>,
     },
@@ -338,27 +319,13 @@ impl Running {
     }
 }
 
-struct LatchedHardCap {
-    reason: LegResetReason,
-    tokens_at_cap: TokenCounts,
-    tool_calls_at_cap: u64,
-    deadline: Instant,
-    tracked_staging: BTreeMap<String, spool::StagingDirState>,
-}
-
 struct Agent {
     number: u32,
     current_leg: u64,
     leg_submissions: u64,
-    consecutive_stalls: u32,
-    leg_advanced_baton: bool,
-    leg_seed_baton_epoch: u64,
     leg_resumed: bool,
-    leg_cap_warned: bool,
-    latched_hard_cap: Option<LatchedHardCap>,
     leg_trace_start_offset: u64,
     leg_start_at: u64,
-    last_referee_ctx: u64,
     last_referee_tool_calls: u64,
     last_referee_at: Instant,
     in_flight_referee: Option<InFlightReferee>,
@@ -383,8 +350,8 @@ impl Agent {
     fn is_active(&self) -> bool {
         matches!(
             self.life,
-            Life::PreparingLeg { .. }
-                | Life::Running(_)
+            Life::Running(_)
+                | Life::WaitingCapReset { .. }
                 | Life::WaitingRefereeContinue { .. }
                 | Life::WaitingContinue { .. }
                 | Life::WaitingRestart { .. }
@@ -789,42 +756,6 @@ enum DispatchBudget<'a> {
     Paused,
 }
 
-enum RetractFailure {
-    InvalidNumber,
-    CannotReplaceSelf,
-    AlreadyPreflighting,
-    AlreadyJudging,
-    AlreadyRetracted,
-    AlreadySettled { verdict: String },
-    NotFound,
-}
-
-impl RetractFailure {
-    fn detail(&self) -> String {
-        match self {
-            RetractFailure::InvalidNumber => "submission numbers start at 1".to_owned(),
-            RetractFailure::CannotReplaceSelf => "a submission cannot replace itself".to_owned(),
-            RetractFailure::AlreadyPreflighting => "it is already running preflight".to_owned(),
-            RetractFailure::AlreadyJudging => "it is already judging".to_owned(),
-            RetractFailure::AlreadyRetracted => "it was already retracted".to_owned(),
-            RetractFailure::AlreadySettled { verdict } => {
-                format!("it is already settled ({verdict})")
-            }
-            RetractFailure::NotFound => "it was not found".to_owned(),
-        }
-    }
-}
-
-enum RetractOutcome {
-    Retracted {
-        leg_number: u64,
-    },
-    Rejected {
-        leg_number: u64,
-        reason: RetractFailure,
-    },
-}
-
 struct InFlightPreflight {
     accepted: Accepted,
     preflighting: Preflighting,
@@ -903,8 +834,6 @@ struct Supervisor {
     withdrawal_commit_versions: Vec<CommittedWithdrawal>,
     usage_limited: Vec<(u64, u32, u64, u64)>,
     referee_spent: f64,
-    pool_consecutive_stalls: u32,
-    baton_advance_epoch: u64,
     budget_dollars: f64,
     judge_concurrency: u32,
     part_start_at: u64,
@@ -925,16 +854,8 @@ fn settled(
     judgment: Judgment,
 ) -> Judgment {
     assert!(
-        judgment.withdraws.is_empty()
-            || matches!(
-                judgment.verdict,
-                Verdict::Valid { .. }
-                    | Verdict::Invalid {
-                        failure_reason: FailureReason::Scientific,
-                        ..
-                    }
-            ),
-        "only valid or scientific-invalid judgments may carry withdrawals"
+        judgment.withdraws.is_empty() || matches!(judgment.verdict, Verdict::Valid { .. }),
+        "only valid judgments may carry withdrawals"
     );
     let spend_dollars = judgment.spend_dollars;
     if let Err(why) = results::withdrawable(results, number, &judgment.withdraws) {
@@ -1012,16 +933,6 @@ fn session_leg_path(run: &Path, agent: u32) -> PathBuf {
         .join(format!("{SESSION_LEG_FILE_PREFIX}{agent}"))
 }
 
-fn session_warned_path(run: &Path, agent: u32) -> PathBuf {
-    run.join(AGENTS_DIRECTORY_NAME)
-        .join(format!("{SESSION_WARNED_FILE_PREFIX}{agent}"))
-}
-
-fn session_latched_path(run: &Path, agent: u32) -> PathBuf {
-    run.join(AGENTS_DIRECTORY_NAME)
-        .join(format!("{SESSION_LATCHED_FILE_PREFIX}{agent}"))
-}
-
 fn read_text_marker(path: &Path) -> Result<Option<String>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_file() => {}
@@ -1061,52 +972,6 @@ pub(crate) fn read_session_leg(run: &Path, agent: u32) -> Result<Option<u64>, St
     read_u64_marker(&session_leg_path(run, agent))
 }
 
-fn read_warned_leg(run: &Path, agent: u32) -> Result<Option<u64>, String> {
-    read_u64_marker(&session_warned_path(run, agent))
-}
-
-fn read_latched_leg_reason(
-    run: &Path,
-    agent: u32,
-    expected_leg: u64,
-) -> Result<Option<LegResetReason>, String> {
-    let path = session_latched_path(run, agent);
-    let Some(trimmed) = read_text_marker(&path)? else {
-        return Ok(None);
-    };
-    if trimmed.is_empty() || trimmed == "0" {
-        return Ok(None);
-    }
-    let mut parts = trimmed.split_whitespace();
-    let (Some(leg_raw), Some(reason_raw), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(format!(
-            "{} does not hold a valid latched reset marker; remove or restore it",
-            path.display()
-        ));
-    };
-    let leg: u64 = leg_raw.parse().map_err(|_| {
-        format!(
-            "{} does not hold a valid latched leg number; remove or restore it",
-            path.display()
-        )
-    })?;
-    let reason = match reason_raw {
-        "leg_budget" => LegResetReason::LegBudget,
-        "context_window" => LegResetReason::ContextWindow,
-        _ => {
-            return Err(format!(
-                "{} does not hold a valid latched reset reason; remove or restore it",
-                path.display()
-            ));
-        }
-    };
-    if leg == expected_leg {
-        Ok(Some(reason))
-    } else {
-        Ok(None)
-    }
-}
-
 fn session_matches_expected_leg(run: &Path, agent: u32, expected_leg: u64) -> Result<bool, String> {
     assert!(expected_leg >= 1, "active leg numbers start at 1");
     Ok(read_session_leg(run, agent)?.is_none_or(|dir_leg| dir_leg == expected_leg))
@@ -1135,43 +1000,13 @@ fn write_session_leg_marker(run: &Path, agent: u32, leg: u64) -> Result<(), Stri
     write_agents_u64_marker(run, SESSION_LEG_FILE_PREFIX, agent, leg)
 }
 
-fn write_warned_leg_marker(run: &Path, agent: u32, leg: u64) -> Result<(), String> {
-    write_agents_u64_marker(run, SESSION_WARNED_FILE_PREFIX, agent, leg)
-}
-
-fn write_latched_leg_marker(
-    run: &Path,
-    agent: u32,
-    leg: u64,
-    reason: &LegResetReason,
-) -> Result<(), String> {
-    assert!(leg >= 1, "active leg numbers start at 1");
-    write_agents_text_marker(
-        run,
-        SESSION_LATCHED_FILE_PREFIX,
-        agent,
-        &format!("{leg} {}\n", reason.as_str()),
-    )
-}
-
-fn clear_latched_leg_marker(run: &Path, agent: u32) -> Result<(), String> {
-    write_agents_u64_marker(
-        run,
-        SESSION_LATCHED_FILE_PREFIX,
-        agent,
-        UNSEEDED_SESSION_LEG,
-    )
-}
-
 fn write_session_leg(run: &Path, agent: u32, leg: u64) -> Result<(), String> {
     assert!(leg >= 1, "active leg numbers start at 1");
     write_session_leg_marker(run, agent, leg)
 }
 
 fn write_session_leg_unseeded(run: &Path, agent: u32) -> Result<(), String> {
-    write_session_leg_marker(run, agent, UNSEEDED_SESSION_LEG)?;
-    write_warned_leg_marker(run, agent, UNSEEDED_SESSION_LEG)?;
-    clear_latched_leg_marker(run, agent)
+    write_session_leg_marker(run, agent, UNSEEDED_SESSION_LEG)
 }
 
 fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
@@ -1627,21 +1462,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     }
     let referee_spent = referee_spend_total(run, &events)?;
     let results = results::read_all(run)?;
-    let result_authors: BTreeMap<u64, (Option<u32>, Option<u64>)> = results
-        .iter()
-        .map(|r| (r.number, (r.agent, r.leg)))
-        .collect();
-    let mut replay_legs = vec![1_u64; config.agents as usize];
-    let mut pool_consecutive_stalls = 0_u32;
-    let mut baton_advance_epoch = 0_u64;
-    let mut leg_seed_baton_epochs = vec![0_u64; config.agents as usize];
-    let mut known_agents = 0_usize;
-    let mut consecutive_stalls = vec![0_u32; config.agents as usize];
-    let mut leg_advanced_batons = vec![false; config.agents as usize];
-    let mut leg_cap_warnings = vec![None; config.agents as usize];
-    let mut prev_record: Option<u64> = None;
-    let mut prev_standing_set: HashSet<u64> = HashSet::new();
-    let mut last_result_number: Option<u64> = None;
     let mut leg_submissions = vec![0_u64; config.agents as usize];
     let mut seen_submissions = HashSet::new();
     let mut unjudged = VecDeque::new();
@@ -1651,23 +1471,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     let mut catalog = Vec::new();
     for event in &events {
         match event.event.as_str() {
-            EVENT_START => {
-                last_result_number = None;
-                if !event.drain
-                    && let Some(part_agents) = event.agents
-                {
-                    let count = (part_agents as usize).min(config.agents as usize);
-                    if count > known_agents {
-                        for slot in &mut leg_seed_baton_epochs[known_agents..count] {
-                            *slot = baton_advance_epoch;
-                        }
-                        known_agents = count;
-                    }
-                }
-            }
-            EVENT_RESULT => {
-                last_result_number = event.number;
-            }
             EVENT_SUBMISSION => {
                 let (Some(number), Some(agent)) = (event.number, event.agent) else {
                     return Err(format!(
@@ -1717,29 +1520,9 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
             }
             EVENT_RECORD => {
                 record = event.number;
-                if let Some(num) = event.number
-                    && prev_record != Some(num)
-                {
-                    prev_record = Some(num);
-                    if Some(num) == last_result_number
-                        && let Some(&(Some(ag), Some(sub_leg))) = result_authors.get(&num)
-                    {
-                        pool_consecutive_stalls = 0;
-                        baton_advance_epoch = baton_advance_epoch.saturating_add(1);
-                        if let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                            && idx < config.agents as usize
-                        {
-                            consecutive_stalls[idx] = 0;
-                            if replay_legs[idx] == sub_leg {
-                                leg_advanced_batons[idx] = true;
-                            }
-                        }
-                    }
-                }
             }
             EVENT_RECORD_NONE => {
                 record = None;
-                prev_record = None;
             }
             EVENT_FRONTIER => {
                 let Some(numbers) = &event.numbers else {
@@ -1748,24 +1531,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                         journal.display()
                     ));
                 };
-                for &num in numbers {
-                    if !prev_standing_set.contains(&num)
-                        && Some(num) == last_result_number
-                        && let Some(&(Some(ag), Some(sub_leg))) = result_authors.get(&num)
-                    {
-                        pool_consecutive_stalls = 0;
-                        baton_advance_epoch = baton_advance_epoch.saturating_add(1);
-                        if let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                            && idx < config.agents as usize
-                        {
-                            consecutive_stalls[idx] = 0;
-                            if replay_legs[idx] == sub_leg {
-                                leg_advanced_batons[idx] = true;
-                            }
-                        }
-                    }
-                }
-                prev_standing_set = numbers.iter().copied().collect();
                 frontier = numbers.clone();
             }
             EVENT_CATALOG => {
@@ -1775,70 +1540,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                         journal.display()
                     ));
                 };
-                for &num in numbers {
-                    if !prev_standing_set.contains(&num)
-                        && Some(num) == last_result_number
-                        && let Some(&(Some(ag), Some(sub_leg))) = result_authors.get(&num)
-                    {
-                        pool_consecutive_stalls = 0;
-                        baton_advance_epoch = baton_advance_epoch.saturating_add(1);
-                        if let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                            && idx < config.agents as usize
-                        {
-                            consecutive_stalls[idx] = 0;
-                            if replay_legs[idx] == sub_leg {
-                                leg_advanced_batons[idx] = true;
-                            }
-                        }
-                    }
-                }
-                prev_standing_set = numbers.iter().copied().collect();
                 catalog = numbers.clone();
-            }
-            EVENT_LEG_CAP_WARNING => {
-                if let Some(ag) = event.agent
-                    && let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                    && idx < config.agents as usize
-                    && event
-                        .leg
-                        .is_none_or(|recorded| recorded == replay_legs[idx])
-                {
-                    let reason = event
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "leg_budget".to_owned());
-                    let percent = event.percent.unwrap_or(85);
-                    leg_cap_warnings[idx] = Some((reason, percent));
-                }
-            }
-            EVENT_LEG_RESET => {
-                if let Some(ag) = event.agent
-                    && let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                    && idx < config.agents as usize
-                {
-                    let baton_moved_since_seed = leg_seed_baton_epochs[idx] != baton_advance_epoch;
-                    if !leg_advanced_batons[idx] {
-                        if !baton_moved_since_seed {
-                            pool_consecutive_stalls = pool_consecutive_stalls.saturating_add(1);
-                        }
-                        consecutive_stalls[idx] = consecutive_stalls[idx].saturating_add(1);
-                    }
-                    leg_advanced_batons[idx] = false;
-                    leg_cap_warnings[idx] = None;
-                    leg_seed_baton_epochs[idx] = baton_advance_epoch;
-                    replay_legs[idx] = replay_legs[idx].saturating_add(1);
-                }
-            }
-            EVENT_AGENT_REPLACED => {
-                if let Some(ag) = event.agent
-                    && let Some(idx) = ag.checked_sub(1).map(|i| i as usize)
-                    && idx < config.agents as usize
-                {
-                    leg_advanced_batons[idx] = false;
-                    leg_cap_warnings[idx] = None;
-                    leg_seed_baton_epochs[idx] = baton_advance_epoch;
-                    replay_legs[idx] = replay_legs[idx].saturating_add(1);
-                }
             }
             _ => {}
         }
@@ -1877,12 +1579,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         current_legs,
         leg_trace_offsets,
         leg_submissions,
-        pool_consecutive_stalls,
-        baton_advance_epoch,
-        leg_seed_baton_epochs,
-        consecutive_stalls,
-        leg_advanced_batons,
-        leg_cap_warnings,
         referee_spent,
         submissions,
         unjudged,
@@ -1907,11 +1603,6 @@ fn link(run: &Path, executable: &Path, name: &str) -> Result<(), String> {
 impl Setup {
     fn expose_live_baton(&self) -> bool {
         !self.config.isolated
-            && !(self.config.relay.is_some()
-                && matches!(
-                    self.package.judge.objective,
-                    Objective::SingleDirection { .. }
-                ))
     }
 
     fn package_seen(&self) -> &Path {
@@ -1926,20 +1617,8 @@ impl Setup {
         let run = &self.run;
         let operating_principle = self.operating_principle.as_deref();
         let role = self.effective_role(agent);
-        let auto_replace_clause = if config.max_pending_per_agent == 1 {
-            "if you already have an unstarted queued submission, it is automatically retracted and replaced"
-                .to_owned()
-        } else {
-            format!(
-                "once you have {} unstarted queued submissions, your oldest unstarted queued submission is automatically retracted and replaced",
-                config.max_pending_per_agent
-            )
-        };
         let submit_fact = format!(
-            "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once ({auto_replace_clause}); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
-        );
-        let retract_fact = format!(
-            "- `{RETRACT_COMMAND} <n>` retracts one of your own unstarted queued submissions from this leg before judging begins; `{SUBMIT_COMMAND} --replaces <n> <file>...` queues a new submission and retracts `<n>` if still unstarted."
+            "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
         );
         let results_fact = format!(
             "- `{RESULTS_COMMAND}` lists your settled submissions from this leg, newest first."
@@ -1965,7 +1644,6 @@ impl Setup {
             ),
             work_fact,
             submit_fact,
-            retract_fact,
             results_fact,
             end_fact,
         ];
@@ -2016,9 +1694,6 @@ impl Setup {
         }
         if let Some(seeded_line) = &hints.seeded_line {
             facts.push(seeded_line.clone());
-        }
-        if let Some(stretch_line) = &hints.stretch_line {
-            facts.push(stretch_line.clone());
         }
         let cpus = std::thread::available_parallelism()
             .map(NonZeroUsize::get)
@@ -2243,17 +1918,6 @@ fn inbox_put_to(agent: &Agent, kind: &str, text: &str) -> Result<(), String> {
     write_atomic_in_dir_nofollow(&inbox_dir, &inbox, &name, text.as_bytes())
 }
 
-fn leg_cap_warning_message(reason: &str, percent: u64) -> String {
-    let resource = if reason == "context_window" {
-        "context window"
-    } else {
-        "budget"
-    };
-    format!(
-        "This leg has used {percent}% of its {resource} and resets at 100%, wiping your working directory; submit any verified work now with `{SUBMIT_COMMAND} <file>...`.\n"
-    )
-}
-
 fn sweep_inbox_atomic_temp_files(session: &Path) {
     let Ok(_session_dir) = open_dir_nofollow(session) else {
         return;
@@ -2276,102 +1940,6 @@ fn sweep_inbox_atomic_temp_files(session: &Path) {
     }
 }
 
-fn write_leg_cap_warning_inbox_idempotent(
-    session: &Path,
-    leg: u64,
-    text: &str,
-) -> Result<(), String> {
-    let _session_dir = open_dir_nofollow(session)?;
-    let inbox = session.join(INBOX_DIRECTORY_NAME);
-    let inbox_dir = open_dir_nofollow(&inbox)?;
-    let target_name = format!("{leg}-{EVENT_LEG_CAP_WARNING}.md");
-    write_atomic_in_dir_nofollow(&inbox_dir, &inbox, &target_name, text.as_bytes())?;
-    let suffix = format!("-{EVENT_LEG_CAP_WARNING}.md");
-    if let Ok(entries) = read_dir_at(&inbox_dir, &inbox) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string()
-                && name != target_name
-                && (name.ends_with(&suffix) || is_atomic_write_temp_name(&name))
-            {
-                let child = proc_fd_child_path(&inbox_dir, &name);
-                if std::fs::symlink_metadata(&child).is_ok_and(|meta| meta.file_type().is_file()) {
-                    let _ = std::fs::remove_file(&child);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn remove_delivered_leg_cap_warnings_from_inbox(session: &Path) {
-    let Ok(_session_dir) = open_dir_nofollow(session) else {
-        return;
-    };
-    let inbox = session.join(INBOX_DIRECTORY_NAME);
-    let Ok(inbox_dir) = open_dir_nofollow(&inbox) else {
-        return;
-    };
-    let suffix = format!("-{EVENT_LEG_CAP_WARNING}.md");
-    if let Ok(entries) = read_dir_at(&inbox_dir, &inbox) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string()
-                && (name.ends_with(&suffix) || is_atomic_write_temp_name(&name))
-            {
-                let child = proc_fd_child_path(&inbox_dir, &name);
-                if std::fs::symlink_metadata(&child).is_ok_and(|meta| meta.file_type().is_file()) {
-                    let _ = std::fs::remove_file(&child);
-                }
-            }
-        }
-    }
-}
-
-fn reconcile_leg_cap_warning_inbox(
-    run: &Path,
-    agent: u32,
-    leg: u64,
-    session: &Path,
-    expected_warning: Option<(&str, u64)>,
-) -> Result<(), String> {
-    if session_transcript_has_leg_cap_warning(session) {
-        remove_delivered_leg_cap_warnings_from_inbox(session);
-        if read_warned_leg(run, agent)? != Some(leg) {
-            write_warned_leg_marker(run, agent, leg)?;
-        }
-        return Ok(());
-    }
-    if let Some((reason, percent)) = expected_warning
-        && read_warned_leg(run, agent)? != Some(leg)
-    {
-        let text = leg_cap_warning_message(reason, percent);
-        write_leg_cap_warning_inbox_idempotent(session, leg, &text)?;
-        write_warned_leg_marker(run, agent, leg)?;
-    }
-    Ok(())
-}
-
-fn session_transcript_has_leg_cap_warning(session: &Path) -> bool {
-    let Ok(session_dir) = open_dir_nofollow(session) else {
-        return false;
-    };
-    let path = proc_fd_child_path(&session_dir, TRANSCRIPT_FILE_NAME);
-    let Ok(file) = open_regular_nofollow(&path) else {
-        return false;
-    };
-    let marker = format!(
-        "wiping your working directory; submit any verified work now with `{SUBMIT_COMMAND} <file>...`."
-    );
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            return false;
-        };
-        if line.contains(&marker) {
-            return true;
-        }
-    }
-    false
-}
-
 fn read_existing_task_hints(session: &Path) -> Result<LegTaskHints, String> {
     let Ok(session_dir) = open_dir_nofollow(session) else {
         return Ok(LegTaskHints::default());
@@ -2392,8 +1960,6 @@ fn read_existing_task_hints(session: &Path) -> Result<LegTaskHints, String> {
     for line in text.lines() {
         if line.starts_with("- Your working directory was seeded with ") {
             hints.seeded_line = Some(line.to_owned());
-        } else if line.starts_with("- Stretch target for this leg: ") {
-            hints.stretch_line = Some(line.to_owned());
         }
     }
     Ok(hints)
@@ -2472,15 +2038,6 @@ impl Supervisor {
         self.agent_journal_read(index)?;
         self.agents[index].journal.mark_process_start()?;
         let number = self.agents[index].number;
-        if self.setup.config.relay.is_some() && self.agents[index].has_session {
-            reconcile_leg_cap_warning_inbox(
-                &self.setup.run,
-                number,
-                self.agents[index].current_leg,
-                &self.agents[index].session,
-                None,
-            )?;
-        }
         let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
         let mut command = self.setup.command(number, unit.as_deref())?;
         let output_path = self.agents[index].session.join(OUTPUT_FILE_NAME);
@@ -2673,9 +2230,8 @@ impl Supervisor {
                         };
                         return Ok(None);
                     }
-                    if let Some(hard_reason) = self.pending_hard_leg_cap_reason(index)? {
-                        self.reset_agent_leg(index, hard_reason)?;
-                        return Ok(None);
+                    if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                        return self.begin_or_defer_cap_reset(index, hard_reason, None);
                     }
                     let leg_total_tool_calls = self.agents[index].journal.tool_calls;
                     if self.agents[index].leg_resumed
@@ -2690,7 +2246,6 @@ impl Supervisor {
                         }
                         return Ok(None);
                     }
-                    self.leg_cap_warn(index)?;
                     if self.agents[index].in_flight_referee.is_some()
                         || self.can_trigger_referee(index)
                     {
@@ -2721,11 +2276,9 @@ impl Supervisor {
                         self.agents[index].life = Life::WaitingRestart { after };
                         return Ok(None);
                     }
-                    if let Some(hard_reason) = self.pending_hard_leg_cap_reason(index)? {
-                        self.reset_agent_leg(index, hard_reason)?;
-                        return Ok(None);
+                    if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                        return self.begin_or_defer_cap_reset(index, hard_reason, None);
                     }
-                    self.leg_cap_warn(index)?;
                 }
                 if let Some(delay) = wait_seconds {
                     let after = now
@@ -2828,73 +2381,8 @@ impl Supervisor {
         let left = self.deadline.saturating_duration_since(now);
         for index in 0..self.agents.len() {
             let number = self.agents[index].number;
-            let prep_done = matches!(
-                &self.agents[index].life,
-                Life::PreparingLeg { handle, .. } if handle.is_finished()
-            );
-            if prep_done {
-                let Life::PreparingLeg {
-                    leg,
-                    direction,
-                    handle,
-                } = std::mem::replace(&mut self.agents[index].life, Life::Ended)
-                else {
-                    unreachable!("matched finished PreparingLeg");
-                };
-                let outcome = handle.join().map_err(|_| {
-                    format!("stretch target worker thread panicked for agent {number}")
-                })?;
-                match outcome {
-                    Ok(stretch) => {
-                        let call_dollars = self.record_referee_tokens(number, stretch.usage)?;
-                        self.journal.event(json!({
-                            "event": EVENT_STRETCH_TARGET,
-                            "agent": number,
-                            "leg": leg,
-                            "tier": stretch.tier.as_str(),
-                            "current_record": stretch.current_record,
-                            "stretch_target": stretch.target,
-                            "fallback": stretch.fallback,
-                            "input_tokens": stretch.usage.input_tokens,
-                            "cached_input_tokens": stretch.usage.cached_input_tokens,
-                            "output_tokens": stretch.usage.output_tokens,
-                            "referee_spend_dollars": call_dollars,
-                        }))?;
-                        if self.spend()? >= self.budget_dollars {
-                            return Ok(Some(Reason::Budget));
-                        }
-                        if Instant::now() >= self.deadline {
-                            return Ok(Some(Reason::Time));
-                        }
-                        if self.agents[index].current_leg == leg {
-                            let op = match direction {
-                                Direction::Lower => "<=",
-                                Direction::Higher => ">=",
-                            };
-                            self.agents[index].task_hints.stretch_line = Some(format!(
-                                "- Stretch target for this leg: aim for measure {op} {} (current record: {}).",
-                                stretch.target, stretch.current_record
-                            ));
-                            self.setup.session_refresh_with_hints(
-                                number,
-                                &self.agents[index].task_hints,
-                            )?;
-                            self.agent_start(index)?;
-                        }
-                    }
-                    Err(RefereeError::UsageLimit(msg)) => {
-                        if let Some(reason) = self.handle_usage_limit(index, Some(msg))? {
-                            return Ok(Some(reason));
-                        }
-                    }
-                    Err(RefereeError::Transient(msg)) => {
-                        return Err(format!("unexpected stretch target error: {msg}"));
-                    }
-                }
-                continue;
-            }
             match &mut self.agents[index].life {
-                Life::PreparingLeg { .. } | Life::WaitingRefereeContinue { .. } => {}
+                Life::WaitingCapReset { .. } | Life::WaitingRefereeContinue { .. } => {}
                 Life::Running(running) => {
                     let waited = running
                         .child
@@ -2916,12 +2404,13 @@ impl Supervisor {
                             "agent": number,
                         }))?;
                     } else if now >= after && now < self.deadline {
-                        if let Some(hard_reason) = self.pending_hard_leg_cap_reason(index)? {
-                            self.reset_agent_leg(index, hard_reason)?;
-                        } else {
-                            if self.setup.config.relay.is_some() {
-                                self.leg_cap_warn(index)?;
+                        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                            if let Some(reason) =
+                                self.begin_or_defer_cap_reset(index, hard_reason, None)?
+                            {
+                                return Ok(Some(reason));
                             }
+                        } else {
                             let text = if self.agents[index].continue_streak > 0 {
                                 continue_notice_with_prefix(
                                     &self.setup.config,
@@ -2939,12 +2428,13 @@ impl Supervisor {
                 Life::WaitingRestart { after } => {
                     let after = *after;
                     if now >= after && now < self.deadline {
-                        if let Some(hard_reason) = self.pending_hard_leg_cap_reason(index)? {
-                            self.reset_agent_leg(index, hard_reason)?;
-                        } else {
-                            if self.setup.config.relay.is_some() {
-                                self.leg_cap_warn(index)?;
+                        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                            if let Some(reason) =
+                                self.begin_or_defer_cap_reset(index, hard_reason, None)?
+                            {
+                                return Ok(Some(reason));
                             }
+                        } else {
                             self.agent_start(index)?;
                         }
                     }
@@ -3070,29 +2560,23 @@ impl Supervisor {
             .map(|item| item.leg_number)
     }
 
-    fn try_retract(
+    fn retract_unstarted_queued(
         &mut self,
         agent: u32,
         current_leg: u64,
         target_leg_number: u64,
-        replaced_by: Option<(u64, u64)>,
-    ) -> Result<RetractOutcome, String> {
-        if target_leg_number == 0 {
-            return Ok(RetractOutcome::Rejected {
-                leg_number: 0,
-                reason: RetractFailure::InvalidNumber,
-            });
-        }
-        if replaced_by.is_some_and(|(_, rep_leg_num)| rep_leg_num == target_leg_number) {
-            return Ok(RetractOutcome::Rejected {
-                leg_number: target_leg_number,
-                reason: RetractFailure::CannotReplaceSelf,
-            });
-        }
+        replacement_global: u64,
+        replacement_leg: u64,
+    ) -> Result<(), String> {
+        assert!(target_leg_number >= 1, "leg submission numbers start at 1");
+        assert_ne!(
+            replacement_leg, target_leg_number,
+            "a submission cannot replace itself"
+        );
         let matches_leg = |item_agent: u32, item_leg: u64, item_leg_number: u64| {
             item_agent == agent && item_leg == current_leg && item_leg_number == target_leg_number
         };
-        let removed_queued = if let Some(position) = self
+        let accepted = if let Some(position) = self
             .preflight_pending
             .iter()
             .position(|item| matches_leg(item.agent, item.leg, item.leg_number))
@@ -3100,235 +2584,98 @@ impl Supervisor {
             let Some(accepted) = self.preflight_pending.remove(position) else {
                 unreachable!("preflight-pending submission at found position exists");
             };
-            Some(accepted)
+            accepted
         } else if let Some(&global_key) = self.pending.iter().find_map(|(key, item)| {
             matches_leg(item.agent, item.leg, item.leg_number).then_some(key)
         }) {
             let Some(accepted) = self.pending.remove(&global_key) else {
                 unreachable!("pending submission at found key exists");
             };
-            Some(accepted)
+            accepted
         } else {
-            None
+            unreachable!("oldest unstarted queued submission is retractable");
         };
-        if let Some(accepted) = removed_queued {
-            let target_global = accepted.number;
-            assert_eq!(accepted.agent, agent);
-            assert_eq!(accepted.leg, current_leg);
-            assert_eq!(accepted.leg_number, target_leg_number);
-            assert!(
-                !results::path(&self.setup.run, Some(agent), target_global).exists(),
-                "retracted submission {target_global} has no prior result file"
-            );
-            assert!(
-                self.results
-                    .iter()
-                    .all(|result| result.number != target_global),
-                "retracted submission {target_global} is not already in results"
-            );
-            assert!(
-                self.preflight_pending
-                    .iter()
-                    .all(|item| item.number != target_global),
-                "retracted submission {target_global} is not in preflight_pending"
-            );
-            assert!(
-                self.preflighting
-                    .iter()
-                    .all(|item| item.accepted.number != target_global),
-                "retracted submission {target_global} is not in preflighting"
-            );
-            assert!(
-                !self.pending.contains_key(&target_global),
-                "retracted submission {target_global} is not in pending"
-            );
-            assert!(
-                self.judging
-                    .iter()
-                    .all(|item| item.accepted.number != target_global),
-                "retracted submission {target_global} is not in judging"
-            );
-            assert!(
-                !self.ready.contains_key(&target_global),
-                "retracted submission {target_global} is not in ready"
-            );
-            assert!(
-                self.rechecking
-                    .as_ref()
-                    .is_none_or(|active| active.number != target_global),
-                "retracted submission {target_global} is not in rechecking"
-            );
-            let replaced_by_global = replaced_by.map(|(global, _)| global);
-            let notes = match replaced_by {
-                Some((_, replacement_leg)) => format!(
-                    "retracted by author before judging; replaced by submission {replacement_leg}"
-                ),
-                None => "retracted by author before judging".to_owned(),
-            };
-            let files = accepted.files;
-            let at = since_epoch().as_secs();
-            let judged = Judged {
-                number: target_global,
-                agent: Some(agent),
-                leg: Some(current_leg),
-                leg_number: Some(target_leg_number),
-                at,
-                files,
-                verdict: Verdict::Retracted {
-                    replaced_by: replaced_by_global,
-                    notes,
-                },
-            };
-            judged.write(&self.setup.run)?;
-            let mut event = json!({
-                "event": EVENT_RETRACTED,
-                "number": target_global,
-                "agent": agent,
-                "leg": current_leg,
-                "leg_number": target_leg_number,
-            });
-            if let Some(replacement_global) = replaced_by_global {
-                event["replaced_by"] = json!(replacement_global);
-            }
-            self.journal.event_at(event, at)?;
-            self.results.push(judged);
-            return Ok(RetractOutcome::Retracted {
-                leg_number: target_leg_number,
-            });
-        }
-        if self.preflighting.iter().any(|item| {
-            matches_leg(
-                item.accepted.agent,
-                item.accepted.leg,
-                item.accepted.leg_number,
-            )
-        }) {
-            return Ok(RetractOutcome::Rejected {
-                leg_number: target_leg_number,
-                reason: RetractFailure::AlreadyPreflighting,
-            });
-        }
-        if self.judging.iter().any(|item| {
-            matches_leg(
-                item.accepted.agent,
-                item.accepted.leg,
-                item.accepted.leg_number,
-            )
-        }) || self
-            .ready
-            .values()
-            .any(|item| matches_leg(item.agent, item.leg, item.leg_number))
-            || self
-                .rechecking
-                .as_ref()
-                .is_some_and(|active| matches_leg(active.agent, active.leg, active.leg_number))
-            || self
-                .usage_limited
+        let target_global = accepted.number;
+        assert_eq!(accepted.agent, agent);
+        assert_eq!(accepted.leg, current_leg);
+        assert_eq!(accepted.leg_number, target_leg_number);
+        assert!(
+            !results::path(&self.setup.run, Some(agent), target_global).exists(),
+            "retracted submission {target_global} has no prior result file"
+        );
+        assert!(
+            self.results
                 .iter()
-                .any(|&(_, owner, leg, leg_num)| matches_leg(owner, leg, leg_num))
-        {
-            return Ok(RetractOutcome::Rejected {
-                leg_number: target_leg_number,
-                reason: RetractFailure::AlreadyJudging,
-            });
-        }
-        if let Some(result) = self.results.iter().find(|result| {
-            result.agent == Some(agent)
-                && result.leg == Some(current_leg)
-                && result.leg_number == Some(target_leg_number)
-        }) {
-            let reason = if result.is_retracted() {
-                RetractFailure::AlreadyRetracted
-            } else {
-                RetractFailure::AlreadySettled {
-                    verdict: result.verdict.label(),
-                }
-            };
-            return Ok(RetractOutcome::Rejected {
-                leg_number: target_leg_number,
-                reason,
-            });
-        }
-        Ok(RetractOutcome::Rejected {
-            leg_number: target_leg_number,
-            reason: RetractFailure::NotFound,
-        })
-    }
-
-    fn apply_standalone_retract(
-        &mut self,
-        agent: u32,
-        current_leg: u64,
-        target_leg_number: u64,
-    ) -> Result<Result<String, String>, String> {
-        match self.try_retract(agent, current_leg, target_leg_number, None)? {
-            RetractOutcome::Retracted { leg_number } => {
-                self.deliver_to_agent_if_leg(
-                    agent,
-                    current_leg,
-                    &format!("retract-{leg_number}"),
-                    &format!("Submission {leg_number} was retracted before judging.\n"),
-                )?;
-                Ok(Ok(format!("submission {leg_number} retracted")))
-            }
-            RetractOutcome::Rejected { leg_number, reason } => {
-                let detail = reason.detail();
-                self.deliver_to_agent_if_leg(
-                    agent,
-                    current_leg,
-                    &format!("retract-{leg_number}"),
-                    &format!("Cannot retract submission {leg_number}: {detail}.\n"),
-                )?;
-                Ok(Err(format!(
-                    "cannot retract submission {leg_number}: {detail}"
-                )))
-            }
-        }
-    }
-
-    fn apply_replaces(
-        &mut self,
-        agent: u32,
-        current_leg: u64,
-        replacement_global: u64,
-        replacement_leg: u64,
-        targets: &[u64],
-    ) -> Result<Vec<String>, String> {
-        let mut notes = Vec::new();
-        for &target_leg in targets {
-            match self.try_retract(
-                agent,
-                current_leg,
-                target_leg,
-                Some((replacement_global, replacement_leg)),
-            )? {
-                RetractOutcome::Retracted { leg_number } => {
-                    self.deliver_to_agent_if_leg(
-                        agent,
-                        current_leg,
-                        &format!("retract-{leg_number}"),
-                        &format!(
-                            "Submission {leg_number} was retracted before judging (replaced by submission {replacement_leg}).\n"
-                        ),
-                    )?;
-                }
-                RetractOutcome::Rejected { leg_number, reason } => {
-                    let detail = reason.detail();
-                    notes.push(format!(
-                        "submission {leg_number} was not retracted: {detail}"
-                    ));
-                    self.deliver_to_agent_if_leg(
-                        agent,
-                        current_leg,
-                        &format!("retract-{leg_number}"),
-                        &format!(
-                            "Submission {replacement_leg} was queued, but submission {leg_number} was not retracted: {detail}.\n"
-                        ),
-                    )?;
-                }
-            }
-        }
-        Ok(notes)
+                .all(|result| result.number != target_global),
+            "retracted submission {target_global} is not already in results"
+        );
+        assert!(
+            self.preflight_pending
+                .iter()
+                .all(|item| item.number != target_global),
+            "retracted submission {target_global} is not in preflight_pending"
+        );
+        assert!(
+            self.preflighting
+                .iter()
+                .all(|item| item.accepted.number != target_global),
+            "retracted submission {target_global} is not in preflighting"
+        );
+        assert!(
+            !self.pending.contains_key(&target_global),
+            "retracted submission {target_global} is not in pending"
+        );
+        assert!(
+            self.judging
+                .iter()
+                .all(|item| item.accepted.number != target_global),
+            "retracted submission {target_global} is not in judging"
+        );
+        assert!(
+            !self.ready.contains_key(&target_global),
+            "retracted submission {target_global} is not in ready"
+        );
+        assert!(
+            self.rechecking
+                .as_ref()
+                .is_none_or(|active| active.number != target_global),
+            "retracted submission {target_global} is not in rechecking"
+        );
+        let notes =
+            format!("retracted by author before judging; replaced by submission {replacement_leg}");
+        let files = accepted.files;
+        let at = since_epoch().as_secs();
+        let judged = Judged {
+            number: target_global,
+            agent: Some(agent),
+            leg: Some(current_leg),
+            leg_number: Some(target_leg_number),
+            at,
+            files,
+            verdict: Verdict::Retracted {
+                replaced_by: Some(replacement_global),
+                notes,
+            },
+        };
+        judged.write(&self.setup.run)?;
+        let event = json!({
+            "event": EVENT_RETRACTED,
+            "number": target_global,
+            "agent": agent,
+            "leg": current_leg,
+            "leg_number": target_leg_number,
+            "replaced_by": replacement_global,
+        });
+        self.journal.event_at(event, at)?;
+        self.results.push(judged);
+        self.deliver_to_agent_if_leg(
+            agent,
+            current_leg,
+            &format!("retract-{target_leg_number}"),
+            &format!(
+                "Submission {target_leg_number} was retracted before judging (replaced by submission {replacement_leg}).\n"
+            ),
+        )
     }
 
     fn spool_accept(&mut self) -> Result<(), String> {
@@ -3377,85 +2724,42 @@ impl Supervisor {
                         )?;
                         continue;
                     };
-                    let names =
-                        match staged
-                            .staged
-                            .publish(&self.setup.run, staged_spool.agent, number)
-                        {
-                            Ok(names) => names,
-                            Err(error) => {
-                                spool::cleanup_staged(&self.setup.run, &staged_spool);
-                                return Err(error);
-                            }
-                        };
+                    let names = match staged.publish(&self.setup.run, staged_spool.agent, number) {
+                        Ok(names) => names,
+                        Err(error) => {
+                            spool::cleanup_staged(&self.setup.run, &staged_spool);
+                            return Err(error);
+                        }
+                    };
                     self.submissions = number;
                     self.agents[agent_index].leg_submissions = leg_number;
-                    let mut sub_event = json!({
+                    let sub_event = json!({
                         "event": EVENT_SUBMISSION,
                         "number": number,
                         "agent": staged_spool.agent,
                         "leg": current_leg,
                         "leg_number": leg_number,
                     });
-                    if !staged.replaces.is_empty() {
-                        sub_event["replaces"] = json!(staged.replaces);
-                    }
                     if let Err(error) = self.journal.event(sub_event) {
                         spool::cleanup_staged(&self.setup.run, &staged_spool);
                         return Err(error);
                     }
-                    let notes = if staged.replaces.is_empty() {
-                        Vec::new()
-                    } else {
-                        match self.apply_replaces(
-                            staged_spool.agent,
-                            current_leg,
-                            number,
-                            leg_number,
-                            &staged.replaces,
-                        ) {
-                            Ok(notes) => notes,
-                            Err(error) => {
-                                spool::cleanup_staged(&self.setup.run, &staged_spool);
-                                return Err(error);
-                            }
-                        }
-                    };
                     while self.unstarted_queued_count(staged_spool.agent, current_leg)
-                        >= self.setup.config.max_pending_per_agent
+                        >= MAX_PENDING_PER_AGENT
                     {
                         let Some(oldest_leg_number) = self
                             .oldest_unstarted_queued_leg_number(staged_spool.agent, current_leg)
                         else {
                             unreachable!(
-                                "unstarted queued count is at least max_pending_per_agent >= 1"
+                                "unstarted queued count is at least MAX_PENDING_PER_AGENT >= 1"
                             );
                         };
-                        let outcome = match self.try_retract(
+                        if let Err(error) = self.retract_unstarted_queued(
                             staged_spool.agent,
                             current_leg,
                             oldest_leg_number,
-                            Some((number, leg_number)),
-                        ) {
-                            Ok(outcome) => outcome,
-                            Err(error) => {
-                                spool::cleanup_staged(&self.setup.run, &staged_spool);
-                                return Err(error);
-                            }
-                        };
-                        let RetractOutcome::Retracted {
-                            leg_number: retracted_leg,
-                        } = outcome
-                        else {
-                            unreachable!("oldest unstarted queued submission is retractable");
-                        };
-                        if let Err(error) = self.deliver_to_agent_if_leg(
-                            staged_spool.agent,
-                            current_leg,
-                            &format!("retract-{retracted_leg}"),
-                            &format!(
-                                "Submission {retracted_leg} was retracted before judging (replaced by submission {leg_number}).\n"
-                            ),
+                            number,
+                            leg_number,
                         ) {
                             spool::cleanup_staged(&self.setup.run, &staged_spool);
                             return Err(error);
@@ -3471,37 +2775,8 @@ impl Supervisor {
                     spool::finish_staged(
                         &self.setup.run,
                         &staged_spool,
-                        &SpoolReply::Submitted {
-                            number: leg_number,
-                            notes,
-                        },
+                        &SpoolReply::Submitted { number: leg_number },
                     )?;
-                }
-                SpooledKind::Retract => {
-                    let submission = match spool::read_retract(&staged_spool) {
-                        Ok(submission) => submission,
-                        Err(error) => {
-                            spool::finish_staged(
-                                &self.setup.run,
-                                &staged_spool,
-                                &SpoolReply::Error { error },
-                            )?;
-                            continue;
-                        }
-                    };
-                    let reply = match self.apply_standalone_retract(
-                        staged_spool.agent,
-                        current_leg,
-                        submission,
-                    ) {
-                        Ok(Ok(message)) => SpoolReply::Retracted { message },
-                        Ok(Err(error)) => SpoolReply::Error { error },
-                        Err(error) => {
-                            spool::cleanup_staged(&self.setup.run, &staged_spool);
-                            return Err(error);
-                        }
-                    };
-                    spool::finish_staged(&self.setup.run, &staged_spool, &reply)?;
                 }
                 SpooledKind::Results => {
                     let reply = match spool::read_results(&staged_spool) {
@@ -4075,16 +3350,8 @@ impl Supervisor {
             "result {number} is judged once"
         );
         assert!(
-            judgment.withdraws.is_empty()
-                || matches!(
-                    judged.verdict,
-                    Verdict::Valid { .. }
-                        | Verdict::Invalid {
-                            failure_reason: FailureReason::Scientific,
-                            ..
-                        }
-                ),
-            "only valid or scientific-invalid judgments may withdraw earlier results"
+            judgment.withdraws.is_empty() || matches!(judged.verdict, Verdict::Valid { .. }),
+            "only valid judgments may withdraw earlier results"
         );
         let mut withdrawn_events = Vec::new();
         let mut withdrawn_owners = Vec::new();
@@ -4149,49 +3416,7 @@ impl Supervisor {
                 "withdrawn_by": number,
             }))?;
         }
-        let prev_contains_number = match &self.standing {
-            Standing::SingleDirection(held) => *held == Some(number),
-            Standing::ParetoFrontier(numbers) | Standing::Catalog(numbers) => {
-                numbers.contains(&number)
-            }
-        };
         self.standing_refresh()?;
-        let global_advanced = !prev_contains_number
-            && match &self.standing {
-                Standing::SingleDirection(held) => *held == Some(number),
-                Standing::ParetoFrontier(numbers) | Standing::Catalog(numbers) => {
-                    numbers.contains(&number)
-                }
-            };
-        if let Some((author_agent, sub_leg, _)) = author {
-            if global_advanced {
-                self.pool_consecutive_stalls = 0;
-                self.baton_advance_epoch = self.baton_advance_epoch.saturating_add(1);
-            }
-            let agent_advanced = if self.setup.config.isolated {
-                results::frontier(
-                    self.results.iter().filter(|result| {
-                        result.agent.is_none() || result.agent == Some(author_agent)
-                    }),
-                    &self.setup.package.judge.objective,
-                )
-                .iter()
-                .any(|result| result.number == number)
-            } else {
-                global_advanced
-            };
-            if agent_advanced
-                && let Some(slot) = self
-                    .agents
-                    .iter_mut()
-                    .find(|entry| entry.number == author_agent)
-            {
-                slot.consecutive_stalls = 0;
-                if slot.current_leg == sub_leg {
-                    slot.leg_advanced_baton = true;
-                }
-            }
-        }
         if let Some((author_agent, sub_leg, sub_leg_number)) = author {
             let text = match &self.results[added].verdict {
                 Verdict::Valid { score, notes } => {
@@ -4867,14 +4092,9 @@ impl Supervisor {
         }
         self.agents[index].current_leg = new_leg;
         self.agents[index].leg_submissions = 0;
-        self.agents[index].leg_advanced_baton = false;
-        self.agents[index].leg_seed_baton_epoch = self.baton_advance_epoch;
         self.agents[index].leg_resumed = false;
-        self.agents[index].leg_cap_warned = false;
-        self.agents[index].latched_hard_cap = None;
         self.agents[index].leg_trace_start_offset = trace_offset;
         self.agents[index].leg_start_at = since_epoch().as_secs();
-        self.agents[index].last_referee_ctx = 0;
         self.agents[index].last_referee_tool_calls = 0;
         self.agents[index].last_referee_at = Instant::now();
         self.agents[index].task_hints = LegTaskHints::default();
@@ -4947,7 +4167,7 @@ impl Supervisor {
             {
                 return Ok(ControlReply::Error { error });
             }
-            if let Err(error) = self.prepare_and_start_leg(index) {
+            if let Err(error) = self.agent_start(index) {
                 return Ok(ControlReply::Error { error });
             }
         } else {
@@ -5040,15 +4260,21 @@ impl Supervisor {
             .as_ref()
             .map(|roles| roles[index].clone());
         let saved_override = self.setup.slot_overrides[index].clone();
-        if need_restart {
+        let saved_waiting_cap_reset = if need_restart {
             self.agents[index].in_flight_referee = None;
-            if let Life::Running(running) =
-                std::mem::replace(&mut self.agents[index].life, Life::Ended)
-            {
-                stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-            }
+            let waiting = match std::mem::replace(&mut self.agents[index].life, Life::Ended) {
+                Life::Running(running) => {
+                    stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
+                    None
+                }
+                Life::WaitingCapReset { reason, notice } => Some((reason, notice)),
+                _ => None,
+            };
             self.agent_journal_read(index)?;
-        }
+            waiting
+        } else {
+            None
+        };
         self.apply_slot_overrides(update, brief_text, None);
         let task_changed = match self
             .setup
@@ -5060,6 +4286,9 @@ impl Supervisor {
                     roles[index] = previous;
                 }
                 self.setup.slot_overrides[index] = saved_override;
+                if let Some((reason, notice)) = saved_waiting_cap_reset {
+                    self.agents[index].life = Life::WaitingCapReset { reason, notice };
+                }
                 return Ok(ControlReply::Error { error });
             }
         };
@@ -5101,6 +4330,9 @@ impl Supervisor {
             let _ = self
                 .setup
                 .session_refresh_with_hints(agent, &self.agents[index].task_hints);
+            if let Some((reason, notice)) = saved_waiting_cap_reset {
+                self.agents[index].life = Life::WaitingCapReset { reason, notice };
+            }
             return Ok(ControlReply::Error { error });
         }
         let new_epoch = if model_changed || prices_changed {
@@ -5133,31 +4365,61 @@ impl Supervisor {
             self.agents[index].restart_times.clear();
             self.agents[index].continue_streak = 0;
             self.agents[index].unhealthy_streak = 0;
-            match self.pending_hard_leg_cap_reason(index) {
-                Ok(Some(hard_reason)) => {
-                    let formatted = post_reset_message.map(|mut msg| {
-                        if !msg.ends_with('\n') {
-                            msg.push('\n');
+            match self.hard_leg_cap_reason(index) {
+                Ok(hard_reason) => {
+                    let (saved_reason, saved_notice) = match saved_waiting_cap_reset {
+                        Some((reason, notice)) => (Some(reason), notice),
+                        None => (None, None),
+                    };
+                    match hard_reason.or(saved_reason) {
+                        Some(reset_reason) => {
+                            let formatted = post_reset_message.map(|mut msg| {
+                                if !msg.ends_with('\n') {
+                                    msg.push('\n');
+                                }
+                                msg
+                            });
+                            let combined_notice = match (saved_notice, formatted) {
+                                (Some(mut existing), Some(next)) => {
+                                    existing.push_str(&next);
+                                    Some(existing)
+                                }
+                                (Some(existing), None) => Some(existing),
+                                (None, Some(next)) => Some(next),
+                                (None, None) => None,
+                            };
+                            if let Err(error) =
+                                self.begin_or_defer_cap_reset(index, reset_reason, combined_notice)
+                            {
+                                return Ok(ControlReply::Error { error });
+                            }
                         }
-                        msg
-                    });
-                    if let Err(error) =
-                        self.reset_agent_leg_with_notice(index, hard_reason, formatted.as_deref())
-                    {
-                        return Ok(ControlReply::Error { error });
+                        None => {
+                            if let Err(error) = self.agent_start(index) {
+                                return Ok(ControlReply::Error { error });
+                            }
+                        }
                     }
                 }
-                Ok(None) => {
-                    if self.setup.config.relay.is_some()
-                        && let Err(error) = self.leg_cap_warn(index)
-                    {
-                        return Ok(ControlReply::Error { error });
+                Err(error) => {
+                    if let Some((reason, notice)) = saved_waiting_cap_reset {
+                        self.agents[index].life = Life::WaitingCapReset { reason, notice };
                     }
-                    if let Err(error) = self.agent_start(index) {
-                        return Ok(ControlReply::Error { error });
-                    }
+                    return Ok(ControlReply::Error { error });
                 }
-                Err(error) => return Ok(ControlReply::Error { error }),
+            }
+        } else if let Life::WaitingCapReset {
+            notice: pending_notice,
+            ..
+        } = &mut self.agents[index].life
+            && let Some(mut msg) = post_reset_message
+        {
+            if !msg.ends_with('\n') {
+                msg.push('\n');
+            }
+            match pending_notice {
+                Some(existing) => existing.push_str(&msg),
+                None => *pending_notice = Some(msg),
             }
         }
         Ok(ControlReply::AgentModified {
@@ -5341,25 +4603,6 @@ impl Supervisor {
         Ok(call_dollars)
     }
 
-    fn effective_stalls(&self, index: usize) -> u32 {
-        if self.setup.config.isolated {
-            self.agents[index].consecutive_stalls
-        } else {
-            assert!(
-                self.setup.config.agents >= 1,
-                "validated agents is at least one"
-            );
-            self.pool_consecutive_stalls / self.setup.config.agents
-        }
-    }
-
-    fn referee_headroom_floor(&self, index: usize) -> u64 {
-        let Some(window) = self.setup.config.context_window_tokens() else {
-            return 0;
-        };
-        u64::from(self.effective_stalls(index).min(4)).saturating_mul(window / 10)
-    }
-
     fn has_unsettled_submission(&self, agent: u32, leg: u64) -> bool {
         self.preflight_pending
             .iter()
@@ -5413,161 +4656,43 @@ impl Supervisor {
         Ok(None)
     }
 
-    fn leg_cap_warning_trigger(
+    fn begin_or_defer_cap_reset(
         &mut self,
         index: usize,
-    ) -> Result<Option<(&'static str, u64)>, String> {
-        let Some(relay) = &self.setup.config.relay else {
-            return Ok(None);
-        };
-        let Some(min_pct) = relay.warning_percent() else {
-            return Ok(None);
-        };
-        let leg_budget_dollars = relay.leg_budget_dollars;
-        self.agent_journal_read(index)?;
-        let number = self.agents[index].number;
-        let tokens = self.agents[index].journal.tokens();
-        let prices = self.setup.effective_prices(number);
-        let leg_dollars = self.agents[index]
-            .spend_state
-            .current_session_dollars(tokens, prices, number)?;
-        if reached_budget_cap(leg_dollars, leg_budget_dollars) {
-            return Ok(None);
-        }
-        let window = self.setup.config.context_window_tokens();
-        let peak_ctx = self.agents[index].journal.peak_context_tokens();
-        if window.is_some_and(|limit| peak_ctx >= limit) {
-            return Ok(None);
-        }
-        let last_ctx = self.agents[index].journal.last_context_tokens();
-        let budget_pct = reached_budget_percent(leg_dollars, leg_budget_dollars, min_pct);
-        let ctx_pct = window.and_then(|limit| reached_context_percent(last_ctx, limit, min_pct));
-        Ok(match (budget_pct, ctx_pct) {
-            (Some(b), Some(c)) if c > b => Some(("context_window", c)),
-            (Some(b), _) => Some(("leg_budget", b)),
-            (None, Some(c)) => Some(("context_window", c)),
-            (None, None) => None,
-        })
-    }
-
-    fn leg_cap_warn(&mut self, index: usize) -> Result<(), String> {
-        if self.agents[index].leg_cap_warned || !self.agents[index].has_session {
-            return Ok(());
-        }
-        let Some((reason, percent)) = self.leg_cap_warning_trigger(index)? else {
-            return Ok(());
-        };
-        self.agents[index].leg_cap_warned = true;
-        let text = leg_cap_warning_message(reason, percent);
-        let number = self.agents[index].number;
-        let leg = self.agents[index].current_leg;
-        self.journal.event(json!({
-            "event": EVENT_LEG_CAP_WARNING,
-            "agent": number,
-            "leg": leg,
-            "reason": reason,
-            "percent": percent,
-        }))?;
-        write_leg_cap_warning_inbox_idempotent(&self.agents[index].session, leg, &text)?;
-        self.agents[index].continue_streak = 0;
-        match &mut self.agents[index].life {
-            Life::WaitingContinue { after } => *after = Instant::now(),
-            Life::WaitingRefereeContinue { after } => *after = None,
-            _ => {}
-        }
-        write_warned_leg_marker(&self.setup.run, number, leg)
-    }
-
-    fn pending_hard_leg_cap_reason(
-        &mut self,
-        index: usize,
-    ) -> Result<Option<LegResetReason>, String> {
-        if self.setup.config.relay.is_none() {
-            return Ok(None);
-        }
-        self.agent_journal_read(index)?;
-        if let Some(latched) = self.agents[index].latched_hard_cap.take() {
-            return Ok(Some(latched.reason));
-        }
-        let number = self.agents[index].number;
+        reason: LegResetReason,
+        initial_modify_notice: Option<String>,
+    ) -> Result<Option<Reason>, String> {
+        let agent = self.agents[index].number;
         let current_leg = self.agents[index].current_leg;
-        if let Some(persisted) = read_latched_leg_reason(&self.setup.run, number, current_leg)? {
-            return Ok(Some(persisted));
+        self.agents[index].in_flight_referee = None;
+        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
+        {
+            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
         }
-        self.hard_leg_cap_reason(index)
-    }
-
-    fn poll_hard_leg_cap(&mut self, index: usize) -> Result<Option<LegResetReason>, String> {
         self.agent_journal_read(index)?;
-        let number = self.agents[index].number;
-        if let Some(mut latched) = self.agents[index].latched_hard_cap.take() {
-            if !matches!(self.agents[index].life, Life::Running(_)) {
-                return Ok(Some(latched.reason));
-            }
-            if self.agents[index].journal.tokens() != latched.tokens_at_cap
-                || self.agents[index].journal.tool_calls != latched.tool_calls_at_cap
-            {
-                return Ok(Some(latched.reason));
-            }
-            let now = Instant::now();
-            if now >= latched.deadline {
-                return Ok(Some(latched.reason));
-            }
-            let scan_deadline = (now + POLL_PAUSE).min(latched.deadline);
-            let current_staging =
-                spool::inflight_submit_staging_dirs(&self.setup.run, number, scan_deadline);
-            let mut next_tracked = BTreeMap::new();
-            for (name, prev) in &latched.tracked_staging {
-                if let Some(cur) = current_staging.get(name)
-                    && cur.dev == prev.dev
-                    && cur.ino == prev.ino
-                    && cur.bytes > prev.bytes
-                {
-                    next_tracked.insert(name.clone(), *cur);
-                }
-            }
-            if !next_tracked.is_empty() {
-                latched.tracked_staging = next_tracked;
-                self.agents[index].latched_hard_cap = Some(latched);
-                return Ok(None);
-            }
-            return Ok(Some(latched.reason));
+        self.spool_accept()?;
+        if self.spend()? >= self.budget_dollars {
+            self.agents[index].life = Life::WaitingCapReset {
+                reason,
+                notice: initial_modify_notice,
+            };
+            return Ok(Some(Reason::Budget));
         }
-        let Some(reason) = self.hard_leg_cap_reason(index)? else {
+        if Instant::now() >= self.deadline {
+            self.agents[index].life = Life::WaitingCapReset {
+                reason,
+                notice: initial_modify_notice,
+            };
+            return Ok(Some(Reason::Time));
+        }
+        if self.has_unsettled_submission(agent, current_leg) {
+            self.agents[index].life = Life::WaitingCapReset {
+                reason,
+                notice: initial_modify_notice,
+            };
             return Ok(None);
-        };
-        if !matches!(self.agents[index].life, Life::Running(_)) {
-            return Ok(Some(reason));
         }
-        let Some(timeout_secs) = self.setup.config.bash_timeout_seconds() else {
-            return Ok(Some(reason));
-        };
-        let now = Instant::now();
-        let Some(deadline) = now.checked_add(Duration::from_secs(timeout_secs)) else {
-            return Ok(Some(reason));
-        };
-        if now >= deadline {
-            return Ok(Some(reason));
-        }
-        let scan_deadline = (now + POLL_PAUSE).min(deadline);
-        let tracked_staging =
-            spool::inflight_submit_staging_dirs(&self.setup.run, number, scan_deadline);
-        if tracked_staging.is_empty() {
-            return Ok(Some(reason));
-        }
-        write_latched_leg_marker(
-            &self.setup.run,
-            number,
-            self.agents[index].current_leg,
-            &reason,
-        )?;
-        self.agents[index].latched_hard_cap = Some(LatchedHardCap {
-            reason,
-            tokens_at_cap: self.agents[index].journal.tokens(),
-            tool_calls_at_cap: self.agents[index].journal.tool_calls,
-            deadline,
-            tracked_staging,
-        });
+        self.reset_agent_leg_with_notice(index, reason, initial_modify_notice.as_deref())?;
         Ok(None)
     }
 
@@ -5578,7 +4703,6 @@ impl Supervisor {
         let agent = &self.agents[index];
         agent.in_flight_referee.is_none()
             && agent.journal.tool_calls >= relay.min_tool_calls
-            && agent.journal.peak_context_tokens() >= self.referee_headroom_floor(index)
             && !self.has_unsettled_submission(agent.number, agent.current_leg)
     }
 
@@ -5592,7 +4716,6 @@ impl Supervisor {
         let leg_trace_start_offset = self.agents[index].leg_trace_start_offset;
         let leg_start_at = self.agents[index].leg_start_at;
         let agent_is_running = matches!(self.agents[index].life, Life::Running(_));
-        let ctx_at_trigger = self.agents[index].journal.last_context_tokens();
         let tool_calls_at_trigger = self.agents[index].journal.tool_calls;
         let trace_path = self
             .setup
@@ -5623,18 +4746,17 @@ impl Supervisor {
         self.agents[index].in_flight_referee = Some(InFlightReferee {
             leg: current_leg,
             trigger,
-            ctx_at_trigger,
             tool_calls_at_trigger,
             handle,
         });
     }
 
-    fn resume_after_referee_continue(&mut self, index: usize) -> Result<(), String> {
+    fn resume_after_referee_continue(&mut self, index: usize) -> Result<Option<Reason>, String> {
         let Life::WaitingRefereeContinue { after } = self.agents[index].life else {
-            return Ok(());
+            return Ok(None);
         };
-        if let Some(hard_reason) = self.pending_hard_leg_cap_reason(index)? {
-            return self.reset_agent_leg(index, hard_reason);
+        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+            return self.begin_or_defer_cap_reset(index, hard_reason, None);
         }
         let number = self.agents[index].number;
         let now = Instant::now();
@@ -5642,21 +4764,19 @@ impl Supervisor {
         if left < self.setup.config.continue_min() {
             self.agents[index].life = Life::Finished;
             self.agents[index].continue_streak = 0;
-            return self.journal.event(json!({
+            self.journal.event(json!({
                 "event": EVENT_AGENT_FINISHED,
                 "agent": number,
-            }));
+            }))?;
+            return Ok(None);
         }
         if let Some(after) = after
             && now < after
         {
             self.agents[index].life = Life::WaitingContinue { after };
-            return Ok(());
+            return Ok(None);
         }
         if now < self.deadline {
-            if self.setup.config.relay.is_some() {
-                self.leg_cap_warn(index)?;
-            }
             let text = if self.agents[index].continue_streak > 0 {
                 continue_notice_with_prefix(&self.setup.config, INBOX_CONTINUES_BACKOFF)
             } else if after.is_some() {
@@ -5668,11 +4788,10 @@ impl Supervisor {
             self.agents[index].leg_resumed = true;
             self.agent_start(index)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn seed_leg_workspace(&mut self, index: usize) -> Result<(), String> {
-        self.agents[index].leg_seed_baton_epoch = self.baton_advance_epoch;
         let agent = self.agents[index].number;
         let new_leg = self.agents[index].current_leg;
         let work_dir = session_directory(&self.setup.run, agent).join(WORK_DIRECTORY_NAME);
@@ -5783,67 +4902,6 @@ impl Supervisor {
         Ok(())
     }
 
-    fn prepare_and_start_leg(&mut self, index: usize) -> Result<(), String> {
-        let agent = self.agents[index].number;
-        let leg = self.agents[index].current_leg;
-        let want_stretch = self
-            .setup
-            .config
-            .relay
-            .as_ref()
-            .is_some_and(|relay| relay.stretch_targets && (leg >= 2 || relay.hint_first_leg));
-        if want_stretch
-            && let Objective::SingleDirection {
-                direction,
-                min_delta,
-            } = self.setup.package.judge.objective
-        {
-            let trajectory = if self.setup.config.isolated {
-                referee::record_trajectory(
-                    self.results
-                        .iter()
-                        .filter(|result| result.agent.is_none() || result.agent == Some(agent)),
-                    direction,
-                    min_delta,
-                )
-            } else {
-                referee::record_trajectory(&self.results, direction, min_delta)
-            };
-            if !trajectory.is_empty() {
-                self.setup
-                    .session_refresh_with_hints(agent, &self.agents[index].task_hints)?;
-                let tier = referee::select_stretch_tier(
-                    agent,
-                    leg,
-                    self.setup.config.agents,
-                    self.setup.config.isolated,
-                    self.effective_stalls(index),
-                );
-                let endpoint = self.model_endpoint_for_referee(agent);
-                let problem = self.setup.package.problem.clone();
-                let handle = std::thread::spawn(move || {
-                    referee::generate_stretch_target(
-                        &endpoint,
-                        &problem,
-                        direction,
-                        min_delta,
-                        &trajectory,
-                        tier,
-                    )
-                });
-                self.agents[index].life = Life::PreparingLeg {
-                    leg,
-                    direction,
-                    handle,
-                };
-                return Ok(());
-            }
-        }
-        self.setup
-            .session_refresh_with_hints(agent, &self.agents[index].task_hints)?;
-        self.agent_start(index)
-    }
-
     fn reset_agent_leg(&mut self, index: usize, reason: LegResetReason) -> Result<(), String> {
         self.reset_agent_leg_with_notice(index, reason, None)
     }
@@ -5867,14 +4925,6 @@ impl Supervisor {
         self.agent_journal_read(index)?;
         self.spool_accept()?;
         reset_agent_spool_directory(&self.setup.run, agent)?;
-        if !self.agents[index].leg_advanced_baton {
-            if self.agents[index].leg_seed_baton_epoch == self.baton_advance_epoch {
-                self.pool_consecutive_stalls = self.pool_consecutive_stalls.saturating_add(1);
-            }
-            self.agents[index].consecutive_stalls =
-                self.agents[index].consecutive_stalls.saturating_add(1);
-        }
-        self.agents[index].leg_advanced_baton = false;
         self.agents[index].leg_resumed = false;
         let tokens = self.agents[index].journal.tokens();
         let prices = self.setup.effective_prices(agent).clone();
@@ -5908,11 +4958,8 @@ impl Supervisor {
         }
         self.agents[index].current_leg = new_leg;
         self.agents[index].leg_submissions = 0;
-        self.agents[index].leg_cap_warned = false;
-        self.agents[index].latched_hard_cap = None;
         self.agents[index].leg_trace_start_offset = trace_offset;
         self.agents[index].leg_start_at = since_epoch().as_secs();
-        self.agents[index].last_referee_ctx = 0;
         self.agents[index].last_referee_tool_calls = 0;
         self.agents[index].last_referee_at = Instant::now();
         self.agents[index].task_hints = LegTaskHints::default();
@@ -5972,14 +5019,13 @@ impl Supervisor {
         if let Some(notice) = initial_modify_notice {
             inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
         }
-        self.prepare_and_start_leg(index)
+        self.agent_start(index)
     }
 
     fn relay_poll(&mut self) -> Result<Option<Reason>, String> {
         let Some(relay) = self.setup.config.relay.clone() else {
             return Ok(None);
         };
-        let window_tokens = self.setup.config.context_window_tokens();
         for index in 0..self.agents.len() {
             let finished_ref = self.agents[index]
                 .in_flight_referee
@@ -5995,7 +5041,6 @@ impl Supervisor {
                     .join()
                     .map_err(|_| format!("referee worker thread panicked for agent {number}"))?;
                 self.agent_journal_read(index)?;
-                let current_ctx = self.agents[index].journal.last_context_tokens();
                 match outcome {
                     Ok(verdict) => {
                         let call_dollars = self.record_referee_tokens(number, verdict.usage)?;
@@ -6037,14 +5082,14 @@ impl Supervisor {
                             )?;
                             continue;
                         }
-                        self.agents[index].last_referee_ctx =
-                            current_ctx.max(inflight.ctx_at_trigger);
                         self.agents[index].last_referee_tool_calls = self.agents[index]
                             .journal
                             .tool_calls
                             .max(inflight.tool_calls_at_trigger);
                         self.agents[index].last_referee_at = Instant::now();
-                        self.resume_after_referee_continue(index)?;
+                        if let Some(reason) = self.resume_after_referee_continue(index)? {
+                            return Ok(Some(reason));
+                        }
                     }
                     Err(RefereeError::UsageLimit(msg)) => {
                         if let Some(reason) = self.handle_usage_limit(index, Some(msg))? {
@@ -6052,53 +5097,61 @@ impl Supervisor {
                         }
                         continue;
                     }
-                    Err(RefereeError::Transient(_)) => {
+                    Err(RefereeError::Transient) => {
                         if self.agents[index].current_leg == inflight.leg
                             && self.agents[index].is_active()
                         {
-                            self.agents[index].last_referee_ctx =
-                                current_ctx.max(inflight.ctx_at_trigger);
                             self.agents[index].last_referee_tool_calls = self.agents[index]
                                 .journal
                                 .tool_calls
                                 .max(inflight.tool_calls_at_trigger);
                             self.agents[index].last_referee_at = Instant::now();
-                            self.resume_after_referee_continue(index)?;
+                            if let Some(reason) = self.resume_after_referee_continue(index)? {
+                                return Ok(Some(reason));
+                            }
                         }
                     }
                 }
             }
 
-            if !self.agents[index].is_active()
-                || matches!(self.agents[index].life, Life::PreparingLeg { .. })
-            {
+            if !self.agents[index].is_active() {
                 continue;
             }
 
-            if let Some(hard_reason) = self.poll_hard_leg_cap(index)? {
-                self.reset_agent_leg(index, hard_reason)?;
+            if matches!(self.agents[index].life, Life::WaitingCapReset { .. }) {
+                let number = self.agents[index].number;
+                let current_leg = self.agents[index].current_leg;
+                if !self.has_unsettled_submission(number, current_leg) {
+                    if self.spend()? >= self.budget_dollars {
+                        return Ok(Some(Reason::Budget));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Ok(Some(Reason::Time));
+                    }
+                    let Life::WaitingCapReset { reason, notice } =
+                        std::mem::replace(&mut self.agents[index].life, Life::Ended)
+                    else {
+                        unreachable!("matched WaitingCapReset");
+                    };
+                    self.reset_agent_leg_with_notice(index, reason, notice.as_deref())?;
+                }
                 continue;
             }
-            if self.agents[index].latched_hard_cap.is_some() {
-                continue;
-            }
-            self.leg_cap_warn(index)?;
 
-            let current_ctx = self.agents[index].journal.last_context_tokens();
-            if current_ctx < self.agents[index].last_referee_ctx {
-                self.agents[index].last_referee_ctx = current_ctx;
+            if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                if self.spend()? >= self.budget_dollars {
+                    return Ok(Some(Reason::Budget));
+                }
+                if Instant::now() >= self.deadline {
+                    return Ok(Some(Reason::Time));
+                }
+                if let Some(reason) = self.begin_or_defer_cap_reset(index, hard_reason, None)? {
+                    return Ok(Some(reason));
+                }
+                continue;
             }
 
             if !self.can_trigger_referee(index) {
-                continue;
-            }
-
-            let growth_trigger = window_tokens.is_some_and(|window| {
-                let step = (window / 20).max(1);
-                current_ctx >= self.agents[index].last_referee_ctx.saturating_add(step)
-            });
-            if growth_trigger {
-                self.spawn_referee_check(index, RefereeTrigger::ContextGrowth);
                 continue;
             }
 
@@ -6296,9 +5349,9 @@ impl Supervisor {
             | Reason::Drained
             | Reason::DrainLimit => {}
         }
-        self.journal.event(event)?;
         self.control_poll()?;
         self.control = None;
+        self.journal.event(event)?;
         println!("smenos: the run ended: {}", reason.name());
         if self.is_first_part
             && matches!(reason, Reason::AgentsEnded)
@@ -6624,6 +5677,11 @@ fn stop_not_active_error(run: &Path) -> String {
     format!("run {} is not active", run.display())
 }
 
+enum ControlSendError {
+    Inactive,
+    Failed(String),
+}
+
 fn control_send(run: &Path, request: &ControlRequest) -> Result<ControlReply, String> {
     control_send_with_inactive(run, request, not_active_error)
 }
@@ -6633,59 +5691,87 @@ fn control_send_with_inactive(
     request: &ControlRequest,
     on_inactive: impl Fn(&Path) -> String,
 ) -> Result<ControlReply, String> {
+    control_send_raw(run, request).map_err(|error| match error {
+        ControlSendError::Inactive => on_inactive(run),
+        ControlSendError::Failed(message) => message,
+    })
+}
+
+fn control_send_raw(
+    run: &Path,
+    request: &ControlRequest,
+) -> Result<ControlReply, ControlSendError> {
     let socket_path = run.join(CONTROL_SOCKET_FILE_NAME);
     match std::fs::symlink_metadata(&socket_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
+            return Err(ControlSendError::Failed(format!(
                 "{} is a symlink; refusing to connect",
                 socket_path.display()
-            ));
+            )));
         }
         Ok(metadata) if metadata.file_type().is_socket() => {}
         Ok(_) => {
-            return Err(format!("{} is not a Unix socket", socket_path.display()));
+            return Err(ControlSendError::Failed(format!(
+                "{} is not a Unix socket",
+                socket_path.display()
+            )));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(on_inactive(run));
+            return Err(ControlSendError::Inactive);
         }
         Err(error) => {
-            return Err(format!("cannot inspect {}: {error}", socket_path.display()));
+            return Err(ControlSendError::Failed(format!(
+                "cannot inspect {}: {error}",
+                socket_path.display()
+            )));
         }
     }
-    let run_dir =
-        File::open(run).map_err(|error| format!("cannot open {}: {error}", run.display()))?;
+    let run_dir = File::open(run).map_err(|error| {
+        ControlSendError::Failed(format!("cannot open {}: {error}", run.display()))
+    })?;
     let connect_path = control_socket_access_path(&run_dir, &socket_path);
     let mut stream = UnixStream::connect(&connect_path).map_err(|error| match error.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => on_inactive(run),
-        _ => format!("cannot connect to {}: {error}", socket_path.display()),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => ControlSendError::Inactive,
+        _ => ControlSendError::Failed(format!(
+            "cannot connect to {}: {error}",
+            socket_path.display()
+        )),
     })?;
     drop(run_dir);
     stream
         .set_read_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
-        .map_err(|error| format!("cannot set control read timeout: {error}"))?;
+        .map_err(|error| {
+            ControlSendError::Failed(format!("cannot set control read timeout: {error}"))
+        })?;
     stream
         .set_write_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
-        .map_err(|error| format!("cannot set control write timeout: {error}"))?;
+        .map_err(|error| {
+            ControlSendError::Failed(format!("cannot set control write timeout: {error}"))
+        })?;
     let Ok(mut payload) = serde_json::to_string(request) else {
         unreachable!("control request serializes");
     };
     if payload.len() > CONTROL_REQUEST_BYTES_MAX {
-        return Err(format!(
+        return Err(ControlSendError::Failed(format!(
             "control request exceeds {CONTROL_REQUEST_BYTES_MAX} bytes; shorten --message or other arguments"
-        ));
+        )));
     }
     payload.push('\n');
     stream
         .write_all(payload.as_bytes())
         .and_then(|()| stream.flush())
-        .map_err(|error| format!("cannot send control request: {error}"))?;
+        .map_err(|error| {
+            ControlSendError::Failed(format!("cannot send control request: {error}"))
+        })?;
     let reply_bytes = control_read_line_capped(
         &mut stream,
         CONTROL_RESPONSE_BYTES_MAX,
         CONTROL_CLIENT_IO_TIMEOUT,
-    )?;
-    serde_json::from_slice(&reply_bytes)
-        .map_err(|error| format!("invalid control reply from supervisor: {error}"))
+    )
+    .map_err(ControlSendError::Failed)?;
+    serde_json::from_slice(&reply_bytes).map_err(|error| {
+        ControlSendError::Failed(format!("invalid control reply from supervisor: {error}"))
+    })
 }
 
 fn parse_agent_number(agent: &str) -> Result<u32, String> {
@@ -7066,6 +6152,97 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
     }
 }
 
+fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
+    let config = Config::read(run)?;
+    let events = status::events(run)?;
+    let mut journal = journal_append(run)?;
+    let prior_replaces = events
+        .iter()
+        .filter(|event| {
+            (event.event == EVENT_AGENT_REPLACED || event.event == EVENT_LEG_RESET)
+                && event.agent == Some(number)
+        })
+        .count() as u64;
+    let Some(old_leg) = prior_replaces.checked_add(1) else {
+        return Err("agent leg counter reached maximum value".to_owned());
+    };
+    let Some(new_leg) = old_leg.checked_add(1) else {
+        return Err("agent leg counter reached maximum value".to_owned());
+    };
+    sweep_run_quarantines(run)?;
+    if let Some(dir_leg) = read_session_leg(run, number)?
+        && dir_leg != old_leg
+    {
+        retire_session_directory(run, number)?;
+        reset_agent_spool_directory(run, number)?;
+        write_session_leg_unseeded(run, number)?;
+    }
+    let session = session_directory(run, number);
+    let session_meta = match std::fs::symlink_metadata(&session) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(format!(
+                "agent {number} has no session in {}: it was replaced already or the run never had it; `smenos status` lists the agents",
+                run.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", session.display()));
+        }
+    };
+    if session_meta.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; session directory must be a directory",
+            session.display()
+        ));
+    }
+    if !session_meta.file_type().is_dir() {
+        return Err(format!(
+            "{} is not a directory; session directory must be a directory",
+            session.display()
+        ));
+    }
+    let fallback_prices = if number >= 1 && number <= config.agents {
+        config.prices_for_agent(number)
+    } else {
+        &config.prices
+    };
+    let fallback_model = if number >= 1 && number <= config.agents {
+        config.model_for_agent(number)
+    } else {
+        &config.model
+    };
+    let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
+    agent_journal.read()?;
+    let tokens = agent_journal.tokens();
+    let spend_state = agent_spend_state(run, &events, number)?;
+    let session_dollars = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
+    let (active_model, active_prices) = match spend_state.active_epoch() {
+        Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
+        None => (fallback_model.to_owned(), fallback_prices.clone()),
+    };
+    reset_agent_spool_directory(run, number)?;
+    write_session_leg(run, number, old_leg)?;
+    journal.event(json!({
+        "event": EVENT_AGENT_REPLACED,
+        "agent": number,
+        "leg": new_leg,
+        "model": active_model,
+        "prices": active_prices,
+        "input_tokens": tokens.input_tokens,
+        "cached_input_tokens": tokens.cached_input_tokens,
+        "output_tokens": tokens.output_tokens,
+        "dollars": session_dollars,
+    }))?;
+    retire_session_directory(run, number)?;
+    write_session_leg_unseeded(run, number)?;
+    println!(
+        "smenos: removed the session of agent {number} ({}); the agent starts fresh at the next `smenos continue`",
+        session.display()
+    );
+    Ok(())
+}
+
 pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
     let number = parse_agent_number(agent)?;
     let flags = parse_agent_update_flags(arguments, false, true, REPLACE_USAGE)?;
@@ -7081,99 +6258,10 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                     run.display()
                 ));
             }
-            let _lock = lock_file;
-            let config = Config::read(&run)?;
-            let events = status::events(&run)?;
-            let mut journal = journal_append(&run)?;
-            let prior_replaces = events
-                .iter()
-                .filter(|event| {
-                    (event.event == EVENT_AGENT_REPLACED || event.event == EVENT_LEG_RESET)
-                        && event.agent == Some(number)
-                })
-                .count() as u64;
-            let Some(old_leg) = prior_replaces.checked_add(1) else {
-                return Err("agent leg counter reached maximum value".to_owned());
-            };
-            let Some(new_leg) = old_leg.checked_add(1) else {
-                return Err("agent leg counter reached maximum value".to_owned());
-            };
-            sweep_run_quarantines(&run)?;
-            if let Some(dir_leg) = read_session_leg(&run, number)?
-                && dir_leg != old_leg
-            {
-                retire_session_directory(&run, number)?;
-                reset_agent_spool_directory(&run, number)?;
-                write_session_leg_unseeded(&run, number)?;
-            }
-            let session = session_directory(&run, number);
-            let session_meta = match std::fs::symlink_metadata(&session) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    return Err(format!(
-                        "agent {number} has no session in {}: it was replaced already or the run never had it; `smenos status` lists the agents",
-                        run.display()
-                    ));
-                }
-                Err(error) => {
-                    return Err(format!("cannot inspect {}: {error}", session.display()));
-                }
-            };
-            if session_meta.file_type().is_symlink() {
-                return Err(format!(
-                    "{} is a symlink; session directory must be a directory",
-                    session.display()
-                ));
-            }
-            if !session_meta.file_type().is_dir() {
-                return Err(format!(
-                    "{} is not a directory; session directory must be a directory",
-                    session.display()
-                ));
-            }
-            let fallback_prices = if number >= 1 && number <= config.agents {
-                config.prices_for_agent(number)
-            } else {
-                &config.prices
-            };
-            let fallback_model = if number >= 1 && number <= config.agents {
-                config.model_for_agent(number)
-            } else {
-                &config.model
-            };
-            let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-            agent_journal.read()?;
-            let tokens = agent_journal.tokens();
-            let spend_state = agent_spend_state(&run, &events, number)?;
-            let session_dollars =
-                spend_state.current_session_dollars(tokens, fallback_prices, number)?;
-            let (active_model, active_prices) = match spend_state.active_epoch() {
-                Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
-                None => (fallback_model.to_owned(), fallback_prices.clone()),
-            };
-            reset_agent_spool_directory(&run, number)?;
-            write_session_leg(&run, number, old_leg)?;
-            journal.event(json!({
-                "event": EVENT_AGENT_REPLACED,
-                "agent": number,
-                "leg": new_leg,
-                "model": active_model,
-                "prices": active_prices,
-                "input_tokens": tokens.input_tokens,
-                "cached_input_tokens": tokens.cached_input_tokens,
-                "output_tokens": tokens.output_tokens,
-                "dollars": session_dollars,
-            }))?;
-            retire_session_directory(&run, number)?;
-            write_session_leg_unseeded(&run, number)?;
-            println!(
-                "smenos: removed the session of agent {number} ({}); the agent starts fresh at the next `smenos continue`",
-                session.display()
-            );
-            Ok(())
+            replace_offline(&run, number, lock_file)
         }
         Err(TryLockError::WouldBlock) => {
-            drop(lock_file);
+            let is_offline_eligible = flags.is_empty();
             let model_without_prices = flags.model.is_some() && flags.prices.is_none();
             let auth_file = match flags.account.as_deref() {
                 Some(account) => Some(resolve_account_auth_file(account)?),
@@ -7192,13 +6280,14 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                 auth_file,
                 message: flags.message,
             };
-            match control_send(&run, &request)? {
-                ControlReply::AgentReplaced {
+            match control_send_raw(&run, &request) {
+                Ok(ControlReply::AgentReplaced {
                     agent,
                     role,
                     model,
                     prices,
-                } => {
+                }) => {
+                    drop(lock_file);
                     let role_label = role.as_deref().unwrap_or("-");
                     let price_note = if model_without_prices {
                         format!(
@@ -7213,8 +6302,16 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                     );
                     Ok(())
                 }
-                ControlReply::Error { error } => Err(error),
-                _ => Err("unexpected control reply from supervisor".to_owned()),
+                Ok(ControlReply::Error { error }) => Err(error),
+                Ok(_) => Err("unexpected control reply from supervisor".to_owned()),
+                Err(ControlSendError::Inactive) if is_offline_eligible => {
+                    lock_file
+                        .lock()
+                        .map_err(|error| format!("cannot lock {}: {error}", run.display()))?;
+                    replace_offline(&run, number, lock_file)
+                }
+                Err(ControlSendError::Inactive) => Err(not_active_error(&run)),
+                Err(ControlSendError::Failed(error)) => Err(error),
             }
         }
         Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", run.display())),
@@ -7277,7 +6374,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             next
         }
     };
-    snapshot::check_target(&run, part_number)?;
     let package = Package::read(&config.package)?;
     if paths_overlap(&run, &package.directory) {
         return Err(format!(
@@ -7285,17 +6381,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             run.display(),
             package.directory.display()
         ));
-    }
-    if config
-        .relay
-        .as_ref()
-        .is_some_and(|relay| relay.stretch_targets)
-        && !matches!(package.judge.objective, Objective::SingleDirection { .. })
-    {
-        return Err(
-            "relay.stretch_targets: true is only supported when judge.json objective.kind is \"single-direction\"; set relay.stretch_targets to false or use a single-direction package"
-                .to_owned(),
-        );
     }
     package.judge.check_concurrency(config.judge_concurrency)?;
     if let Some(prior) = &prior {
@@ -7565,40 +6650,9 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         let leg_submissions = prior
             .as_ref()
             .map_or(0, |prior| prior.leg_submissions[number as usize - 1]);
-        let consecutive_stalls = prior
-            .as_ref()
-            .map_or(0, |prior| prior.consecutive_stalls[number as usize - 1]);
-        let leg_advanced_baton = prior
-            .as_ref()
-            .is_some_and(|prior| prior.leg_advanced_batons[number as usize - 1]);
-        let leg_seed_baton_epoch = if fresh {
-            prior.as_ref().map_or(0, |prior| prior.baton_advance_epoch)
-        } else {
-            prior
-                .as_ref()
-                .map_or(0, |prior| prior.leg_seed_baton_epochs[number as usize - 1])
-        };
         let leg_resumed = !fresh;
-        let initial_ctx = journal.last_context_tokens();
         if !fresh && !is_drain {
             sweep_inbox_atomic_temp_files(&session);
-        }
-        let prior_leg_warning = if !fresh && !is_drain {
-            prior
-                .as_ref()
-                .and_then(|prior| prior.leg_cap_warnings[number as usize - 1].clone())
-        } else {
-            None
-        };
-        let leg_cap_warned = prior_leg_warning.is_some();
-        if !fresh && !is_drain {
-            reconcile_leg_cap_warning_inbox(
-                &run,
-                number,
-                current_leg,
-                &session,
-                prior_leg_warning.as_ref().map(|(r, p)| (r.as_str(), *p)),
-            )?;
         }
         let trace_path = run
             .join(TRACES_DIRECTORY_NAME)
@@ -7621,15 +6675,9 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 number,
                 current_leg,
                 leg_submissions,
-                consecutive_stalls,
-                leg_advanced_baton,
-                leg_seed_baton_epoch,
                 leg_resumed,
-                leg_cap_warned,
-                latched_hard_cap: None,
                 leg_trace_start_offset,
                 leg_start_at: boot_at,
-                last_referee_ctx: initial_ctx,
                 last_referee_tool_calls: initial_tools,
                 last_referee_at: boot_instant,
                 in_flight_referee: None,
@@ -7684,7 +6732,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     }
     if !is_drain {
         spool::directories_create(&run, config.agents)?;
-        for name in [SUBMIT_COMMAND, RETRACT_COMMAND, RESULTS_COMMAND] {
+        for name in [SUBMIT_COMMAND, RESULTS_COMMAND] {
             link(&run, &executable, name)?;
         }
     }
@@ -7819,36 +6867,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let control = ControlSocket::bind(&setup.run, &lock)?;
     let start_epoch = since_epoch();
     let part_start_at = start_epoch.as_secs();
-    let (snapshot_mode, snapshot_max_submissions) = match part {
-        Part::First => (SnapshotMode::Run, None),
-        Part::Next => (SnapshotMode::Continue, None),
-        Part::Drain { max_submissions } => {
-            (SnapshotMode::Drain, max_submissions.map(NonZeroUsize::get))
-        }
-    };
-    let role_brief_refs: Option<Vec<Option<&[u8]>>> = setup.slot_roles.as_ref().map(|entries| {
-        entries
-            .iter()
-            .map(|slot| slot.brief.as_deref().map(str::as_bytes))
-            .collect()
-    });
-    let part_assets = PartAssets {
-        problem: setup.package.problem.as_bytes(),
-        judge_json: &setup.package.judge_json,
-        agent_prompt: setup.prompt.as_deref().map(str::as_bytes),
-        operating_principle: setup.operating_principle.as_deref().map(str::as_bytes),
-        role_briefs: role_brief_refs,
-    };
-    snapshot::write(
-        &setup.run,
-        part_number,
-        part_start_at,
-        snapshot_mode,
-        snapshot_max_submissions,
-        &setup.config,
-        &setup.package,
-        &part_assets,
-    )?;
     let journal = match journal {
         Some(journal) => journal,
         None => Journal {
@@ -7881,10 +6899,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         judge_concurrency > 0,
         "validated judge_concurrency is at least one"
     );
-    let initial_pool_stalls = prior
-        .as_ref()
-        .map_or(0, |prior| prior.pool_consecutive_stalls);
-    let initial_baton_epoch = prior.as_ref().map_or(0, |prior| prior.baton_advance_epoch);
     let mut supervisor = Supervisor {
         setup,
         is_first_part: part == Part::First,
@@ -7904,8 +6918,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         withdrawal_commit_versions: Vec::new(),
         usage_limited: Vec::new(),
         referee_spent: prior_referee_spent,
-        pool_consecutive_stalls: initial_pool_stalls,
-        baton_advance_epoch: initial_baton_epoch,
         budget_dollars,
         judge_concurrency,
         part_start_at,
@@ -8007,13 +7019,14 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                         supervisor.agents[index].number,
                         supervisor.agents[index].current_leg,
                     )?;
-                    supervisor.prepare_and_start_leg(index)?;
-                } else if let Some(hard_reason) = supervisor.pending_hard_leg_cap_reason(index)? {
-                    supervisor.reset_agent_leg(index, hard_reason)?;
-                } else {
-                    if supervisor.setup.config.relay.is_some() {
-                        supervisor.leg_cap_warn(index)?;
+                    supervisor.agent_start(index)?;
+                } else if let Some(hard_reason) = supervisor.hard_leg_cap_reason(index)? {
+                    if let Some(reason) =
+                        supervisor.begin_or_defer_cap_reset(index, hard_reason, None)?
+                    {
+                        return supervisor.finish(reason);
                     }
+                } else {
                     supervisor.agent_start(index)?;
                 }
             }
@@ -8042,89 +7055,23 @@ fn reached_budget_cap(leg_dollars: f64, leg_budget_dollars: f64) -> bool {
 }
 
 #[cfg(test)]
-fn reached_budget_percent_for_test(
-    leg_dollars: f64,
-    leg_budget_dollars: f64,
-    min_pct: u8,
-) -> Option<u64> {
-    reached_budget_percent(leg_dollars, leg_budget_dollars, min_pct)
-}
-
-fn reached_budget_percent(leg_dollars: f64, leg_budget_dollars: f64, min_pct: u8) -> Option<u64> {
-    assert!(
-        (1..=99).contains(&min_pct),
-        "warning threshold percentage must be in 1..=99"
-    );
-    if !leg_dollars.is_finite()
-        || !leg_budget_dollars.is_finite()
-        || leg_budget_dollars <= 0.0
-        || leg_dollars < 0.0
-        || reached_budget_cap(leg_dollars, leg_budget_dollars)
-    {
-        return None;
-    }
-    let scaled = leg_dollars * 100.0;
-    if !scaled.is_finite() {
-        return None;
-    }
-    for pct in (min_pct..=99).rev() {
-        let target = leg_budget_dollars * f64::from(pct);
-        let tolerance = target * (16.0 * f64::EPSILON);
-        if scaled + tolerance >= target {
-            return Some(u64::from(pct));
-        }
-    }
-    None
-}
-
-fn reached_context_percent(last_ctx: u64, window: u64, min_pct: u8) -> Option<u64> {
-    assert!(
-        (1..=99).contains(&min_pct),
-        "warning threshold percentage must be in 1..=99"
-    );
-    if window == 0 || last_ctx >= window {
-        return None;
-    }
-    let scaled = u128::from(last_ctx).saturating_mul(100);
-    let threshold = u128::from(window).saturating_mul(u128::from(min_pct));
-    if scaled >= threshold {
-        Some((scaled / u128::from(window)).min(99) as u64)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::{
-        CredentialIdentity, reached_budget_cap_for_test, reached_budget_percent_for_test,
-        reached_context_percent, resolve_auth_file_identity, select_usage_limit, shares_credential,
+        CredentialIdentity, reached_budget_cap_for_test, resolve_auth_file_identity,
+        select_usage_limit, shares_credential,
     };
     use crate::config::Provider;
     use std::path::PathBuf;
 
     #[test]
-    fn warning_percent_helpers_handle_ieee754_boundaries_and_u64_max_without_narrowing() {
-        assert_eq!(reached_budget_percent_for_test(0.952, 1.12, 85), Some(85));
-        assert_eq!(reached_budget_percent_for_test(0.9519, 1.12, 85), None);
-        assert_eq!(reached_budget_percent_for_test(0.119, 0.14, 85), Some(85));
-        assert_eq!(reached_budget_percent_for_test(0.118999, 0.14, 85), None);
-        assert_eq!(reached_budget_percent_for_test(1.12, 1.12, 85), None);
-        assert_eq!(reached_budget_percent_for_test(1.20, 1.12, 85), None);
-
+    fn budget_cap_helper_handles_ieee754_boundaries() {
         let exact_50k = (50_000.0 * 9.2) / 1_000_000.0;
         let below_50k = (49_999.0 * 9.2) / 1_000_000.0;
         let above_50k = (50_001.0 * 9.2) / 1_000_000.0;
         assert!(exact_50k < 0.46, "reproduces IEEE-754 underflow below 0.46");
         assert!(reached_budget_cap_for_test(exact_50k, 0.46));
-        assert_eq!(reached_budget_percent_for_test(exact_50k, 0.46, 85), None);
         assert!(!reached_budget_cap_for_test(below_50k, 0.46));
-        assert_eq!(
-            reached_budget_percent_for_test(below_50k, 0.46, 85),
-            Some(99)
-        );
         assert!(reached_budget_cap_for_test(above_50k, 0.46));
-        assert_eq!(reached_budget_percent_for_test(above_50k, 0.46, 85), None);
 
         let two_epoch_exact = (700_000.0 * 1.0) / 1_000_000.0 + (100_000.0 * 1.0) / 1_000_000.0;
         let two_epoch_below = (700_000.0 * 1.0) / 1_000_000.0 + (99_999.0 * 1.0) / 1_000_000.0;
@@ -8134,34 +7081,8 @@ mod tests {
             "reproduces IEEE-754 underflow below 0.80"
         );
         assert!(reached_budget_cap_for_test(two_epoch_exact, 0.80));
-        assert_eq!(
-            reached_budget_percent_for_test(two_epoch_exact, 0.80, 85),
-            None
-        );
         assert!(!reached_budget_cap_for_test(two_epoch_below, 0.80));
-        assert_eq!(
-            reached_budget_percent_for_test(two_epoch_below, 0.80, 85),
-            Some(99)
-        );
         assert!(reached_budget_cap_for_test(two_epoch_above, 0.80));
-        assert_eq!(
-            reached_budget_percent_for_test(two_epoch_above, 0.80, 85),
-            None
-        );
-
-        assert_eq!(reached_context_percent(8_500, 10_000, 85), Some(85));
-        assert_eq!(reached_context_percent(8_499, 10_000, 85), None);
-        assert_eq!(reached_context_percent(10_000, 10_000, 85), None);
-        assert_eq!(reached_context_percent(1_u64 << 62, 1, 85), None);
-        let exact_u64_85 = ((u128::from(u64::MAX) * 85).div_ceil(100)) as u64;
-        assert_eq!(
-            reached_context_percent(exact_u64_85, u64::MAX, 85),
-            Some(85)
-        );
-        assert_eq!(
-            reached_context_percent(exact_u64_85 - 1, u64::MAX, 85),
-            None
-        );
     }
 
     #[test]

@@ -471,11 +471,9 @@ fn invalid_notes(result: &Value) -> &str {
 #[test]
 fn a_better_submission_becomes_the_record_and_a_worse_or_invalid_one_does_not() {
     let swarm = Swarm::new(&[r#"
-for answer in 5 7 bad 3; do echo "$answer" > answer; submit answer >> submitted; done
-await judged 4
+for answer in 5 7 bad 3; do echo "$answer" > answer; n=$(submit answer); echo "$n" >> submitted; await judged "$n"; done
 results > listing
-exit 1"#])
-    .with("max_pending_per_agent", json!(4));
+exit 1"#]);
     swarm.ended("agents_ended");
     assert_eq!(read(&swarm.work(1, "submitted")), "1\n2\n3\n4\n");
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 5.0));
@@ -494,7 +492,7 @@ exit 1"#])
         read(&swarm.work(1, "listing")),
         "number\tverdict\tmeasure\trecord\tnotes\n\
          4\tvalid\t3\trecord\t\"ok\"\n\
-         3\tinvalid (scientific)\t-\t-\t\"bad answer\"\n\
+         3\tinvalid (rejected)\t-\t-\t\"bad answer\"\n\
          2\tvalid\t7\t-\t\"ok\"\n\
          1\tvalid\t5\t-\t\"ok\"\n"
     );
@@ -518,13 +516,11 @@ exit 1"#])
 #[test]
 fn a_starting_record_is_result_zero_and_holds_until_beaten() {
     let swarm = Swarm::new(&[r#"
-echo 9 > answer; submit answer
-echo 10 > answer; submit answer
-await judged 2
+echo 9 > answer; n=$(submit answer); await judged "$n"
+echo 10 > answer; n=$(submit answer); await judged "$n"
 results > listing
 exit 1"#])
-    .starting_record("9\n")
-    .with("max_pending_per_agent", json!(2));
+    .starting_record("9\n");
     swarm.ended("agents_ended");
     assert_eq!(swarm.result("package", 0), valid(0, Value::Null, 9.0));
     assert_eq!(swarm.events_named("record").len(), 1);
@@ -582,11 +578,9 @@ fn a_starting_record_the_judge_rejects_refuses_the_run() {
 #[test]
 fn a_malformed_verdict_a_judge_timeout_and_a_failing_judge_are_invalid_with_a_reason() {
     let swarm = Swarm::new(&[r#"
-for answer in garbage slow fail 6; do echo "$answer" > answer; submit answer; done
-await judged 4
+for answer in garbage slow fail 6; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done
 exit 1"#])
-    .judge_time_limit(1)
-    .with("max_pending_per_agent", json!(4));
+    .judge_time_limit(1);
     swarm.ended("agents_ended");
     let malformed = swarm.result("1", 1);
     assert!(
@@ -646,17 +640,15 @@ fn record_file_names(swarm: &Swarm) -> Vec<String> {
 #[test]
 fn a_judge_withdraws_earlier_results_and_the_record_is_found_again() {
     let swarm = Swarm::new(&[r#"
-for answer in 5 7 3 "refute [3]" "withdraw 6 [1]" run; do echo "$answer" > answer; submit answer >> submitted; done
-await judged 6
+for answer in 5 7 3 "withdraw 8 [3]" "withdraw 6 [1]" run; do echo "$answer" > answer; n=$(submit answer); echo "$n" >> submitted; await judged "$n"; done
 results > listing
-exit 1"#])
-    .with("max_pending_per_agent", json!(6));
+exit 1"#]);
     swarm.ended("agents_ended");
     assert_eq!(read(&swarm.work(1, "submitted")), "1\n2\n3\n4\n5\n6\n");
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 5));
     assert_eq!(swarm.result("1", 2), valid(2, json!(1), 7.0));
     assert_eq!(swarm.result("1", 3), withdrawn(3, json!(1), 3.0, 4));
-    assert_eq!(invalid_notes(&swarm.result("1", 4)), "refuted");
+    assert_eq!(swarm.result("1", 4), valid(4, json!(1), 8.0));
     assert_eq!(swarm.result("1", 5), valid(5, json!(1), 6.0));
     let changes: Vec<Value> = swarm
         .events()
@@ -688,9 +680,9 @@ exit 1"#])
         read(&swarm.work(1, "listing")),
         format!(
             "number\tverdict\tmeasure\trecord\tnotes\n\
-             6\tinvalid (scientific)\t-\t-\t\"run {} 6\"\n\
+             6\tinvalid (rejected)\t-\t-\t\"run {} 6\"\n\
              5\tvalid\t6\trecord\t\"ok\"\n\
-             4\tinvalid (scientific)\t-\t-\t\"refuted\"\n\
+             4\tvalid\t8\t-\t\"ok\"\n\
              3\twithdrawn\t3\t-\t\"ok\"\n\
              2\tvalid\t7\t-\t\"ok\"\n\
              1\twithdrawn\t5\t-\t\"ok\"\n",
@@ -706,81 +698,50 @@ exit 1"#])
         "{status}"
     );
     assert!(
-        status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t6\t2\t6\t"),
+        status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t6\t3\t6\t"),
         "{status}"
     );
 }
 
 #[test]
-fn when_no_valid_result_is_left_there_is_no_record_until_the_next_valid_one() {
+fn valid_withdrawal_supersedes_starting_record_while_invalid_withdrawal_is_judge_error() {
     let swarm = Swarm::new(&[
         r#"
-echo "refute [0]" > answer; submit answer
+echo "refute [0]" > answer; n=$(submit answer); await judged "$n"
+touch $ROOT/refute-done
 await test -e $ROOT/go
-echo 12 > answer; submit answer
+echo "withdraw 12 [0]" > answer; n=$(submit answer); await judged "$n"
+touch $ROOT/replaced-zero
 await test -e $ROOT/two-heard
 exit 1"#,
         r#"
-await test -e $ROOT/go
-await test -e "$SMENOS_RUN/record/record.json"
+await test -e $ROOT/replaced-zero
 cp "$SMENOS_RUN/record/record.json" seen_record.json
 touch $ROOT/two-heard
 exit 1"#,
     ])
     .starting_record("9\n");
     let child = swarm.spawn();
-    wait_for("the record to be withdrawn", || {
-        !swarm.events_named("record_none").is_empty()
+    wait_for("invalid refute settled as judge_error", || {
+        swarm.root.join("refute-done").exists()
     });
-    assert_eq!(
-        swarm.result("package", 0),
-        withdrawn(0, Value::Null, 9.0, 1)
-    );
-    assert_eq!(record_file_names(&swarm), Vec::<String>::new());
-    let status = swarm.status();
-    assert!(
-        status.contains("\nsubmissions\t1\nrecord\tnone\n"),
-        "{status}"
-    );
+    assert_eq!(swarm.result("package", 0), valid(0, Value::Null, 9.0));
+    assert_eq!(swarm.result("1", 1)["verdict"], "invalid");
+    assert_eq!(swarm.result("1", 1)["failure_reason"], "judge_error");
+    assert_eq!(record_file_names(&swarm), ["answer", "record.json"]);
     std::fs::write(swarm.root.join("go"), "").expect("let agent 1 go on");
     finished(child);
     assert_eq!(swarm.end()["reason"], "agents_ended");
-    let changes: Vec<String> = swarm
-        .events()
-        .iter()
-        .filter_map(|event| {
-            let name = event["event"].as_str().expect("an event name");
-            ["record", "withdrawn", "record_none"]
-                .contains(&name)
-                .then(|| format!("{name} {}", event["number"]))
-        })
-        .collect();
     assert_eq!(
-        changes,
-        ["record 0", "withdrawn 0", "record_none null", "record 2"]
+        swarm.result("package", 0),
+        withdrawn(0, Value::Null, 9.0, 2)
     );
     assert_eq!(swarm.result("1", 2), valid(2, json!(1), 12.0));
     assert_eq!(record_file_names(&swarm), ["answer", "record.json"]);
-    assert_eq!(read(&swarm.run.join("record/answer")), "12\n");
+    assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 12 [0]\n");
     let seen_record: Value =
         serde_json::from_str(&read(&swarm.work(2, "seen_record.json"))).expect("seen record.json");
     assert_eq!(seen_record, json!({"id": 2, "measure": 12.0}));
-    assert!(inbox_names(&swarm, 2).is_empty());
-    let one_inbox = inbox_names(&swarm, 1);
-    assert!(
-        one_inbox
-            .iter()
-            .all(|name| !name.contains("withdrawn") && !name.contains("record")),
-        "{one_inbox:?}"
-    );
-    assert!(
-        one_inbox.iter().any(|name| name.ends_with("-result-1.md")),
-        "{one_inbox:?}"
-    );
-    assert!(
-        one_inbox.iter().any(|name| name.ends_with("-result-2.md")),
-        "{one_inbox:?}"
-    );
     let status = swarm.status();
     assert!(
         status.contains("\nrecord\tresult 2, agent 1, measure 12\n"),
@@ -792,12 +753,10 @@ exit 1"#,
 fn a_wrong_withdraws_list_makes_the_judgment_invalid_and_withdraws_nothing() {
     let swarm = Swarm::new(&[r#"
 for answer in 5 bad "withdraw 1 [9]" "withdraw 1 [4]" "withdraw 1 [2]" "withdraw 1 [1,1]" \
-    "withdraw 1 [1.5]" "withdraw 1 7" "refute [1,2]" "refute [1]" "refute [1]"; do
-    echo "$answer" > answer; submit answer
+    "withdraw 1 [1.5]" "withdraw 1 7" "refute [1]" "withdraw 8 [1]" "withdraw 9 [1]"; do
+    echo "$answer" > answer; n=$(submit answer); await judged "$n"
 done
-await judged 11
-exit 1"#])
-    .with("max_pending_per_agent", json!(11));
+exit 1"#]);
     swarm.ended("agents_ended");
     for (number, why) in [
         (3, "there is no result 9"),
@@ -806,7 +765,6 @@ exit 1"#])
         (6, "it names 1 twice"),
         (7, "1.5 is not a submission number"),
         (8, "it is 7, which is not a list"),
-        (9, "result 2 is invalid"),
         (11, "result 1 was already withdrawn by submission 10"),
     ] {
         assert_eq!(
@@ -816,7 +774,14 @@ exit 1"#])
             )
         );
     }
-    assert_eq!(invalid_notes(&swarm.result("1", 10)), "refuted");
+    assert_eq!(swarm.result("1", 9)["verdict"], "invalid");
+    assert_eq!(swarm.result("1", 9)["failure_reason"], "judge_error");
+    assert!(
+        invalid_notes(&swarm.result("1", 9)).contains("withdraws"),
+        "{}",
+        swarm.result("1", 9)
+    );
+    assert_eq!(swarm.result("1", 10), valid(10, json!(1), 8.0));
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 10));
     let withdrawn_by: Vec<u64> = swarm
         .events_named("withdrawn")
@@ -831,10 +796,10 @@ exit 1"#])
             .position(|event| event["event"] == name && event["number"] == number)
             .expect("the event")
     };
-    assert_eq!(swarm.events_named("record").len(), 1);
+    assert_eq!(swarm.events_named("record").len(), 2);
     assert!(position("result", 9) < position("withdrawn", 1));
-    assert_eq!(swarm.events_named("record_none").len(), 1);
-    assert_eq!(record_file_names(&swarm), Vec::<String>::new());
+    assert!(swarm.events_named("record_none").is_empty());
+    assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 8 [1]\n");
 }
 
 #[test]
@@ -895,7 +860,7 @@ exit 1"#]);
     assert_eq!(read(&swarm.work(1, "submitted")), "1\n");
     assert_eq!(
         read(&swarm.work(1, "inbox_verdict")),
-        "Submission 1 is invalid (scientific). Notes: \"bad answer\"\n"
+        "Submission 1 is invalid (rejected). Notes: \"bad answer\"\n"
     );
 }
 
@@ -938,7 +903,7 @@ cat "$session"/inbox/*-withdrawn-1.md > withdrawn_notice
 exit 1"#,
         r#"
 await test -e $ROOT/one-judged
-echo "refute [1]" > answer
+echo "withdraw 7 [1]" > answer
 submit answer > /dev/null
 verdict() { ls "$session"/inbox/*-result-1.md; }
 await verdict
@@ -952,7 +917,7 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(2, "verdict")),
-        "Submission 1 is invalid (scientific). Notes: \"refuted\"\n"
+        "Submission 1 is valid (record): measure 7. Notes: \"ok\"\n"
     );
     let two_inbox = inbox_names(&swarm, 2);
     assert!(
@@ -1047,7 +1012,6 @@ exit 1"#,
              - The problem package is in {}.\n\
              - Commands start in {}. Keep your files there.\n\
              - `submit <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `results`.\n\
-             - `retract <n>` retracts one of your own unstarted queued submissions from this leg before judging begins; `submit --replaces <n> <file>...` queues a new submission and retracts `<n>` if still unstarted.\n\
              - `results` lists your settled submissions from this leg, newest first.\n\
              {}\
              - A reply without a tool call does not end your work: a message then tells you to continue.\n\
@@ -1138,7 +1102,6 @@ exit 1"#,
              - The problem package is in {}.\n\
              - Commands start in {}. Keep your files there.\n\
              - `submit <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `results`.\n\
-             - `retract <n>` retracts one of your own unstarted queued submissions from this leg before judging begins; `submit --replaces <n> <file>...` queues a new submission and retracts `<n>` if still unstarted.\n\
              - `results` lists your settled submissions from this leg, newest first.\n\
              {}\
              - A reply without a tool call does not end your work: a message then tells you to continue.\n\
@@ -2191,7 +2154,7 @@ idle"#,
         read(&swarm.work(1, "listing")),
         format!(
             "number\tverdict\tmeasure\trecord\tnotes\n\
-             2\tinvalid (scientific)\t-\t-\t\"from {}\"\n\
+             2\tinvalid (rejected)\t-\t-\t\"from {}\"\n\
              1\tvalid\t5\trecord\t\"ok\"\n",
             swarm.package.display()
         )
@@ -2216,7 +2179,6 @@ idle"#,
              - The problem package is in /package.\n\
              - Commands start in {}. Keep your files there or in /tmp.\n\
              - `submit <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `results`.\n\
-             - `retract <n>` retracts one of your own unstarted queued submissions from this leg before judging begins; `submit --replaces <n> <file>...` queues a new submission and retracts `<n>` if still unstarted.\n\
              - `results` lists your settled submissions from this leg, newest first.\n\
              {}\
              - A reply without a tool call does not end your work: a message then tells you to continue.\n\
@@ -3181,7 +3143,7 @@ fn a_continued_run_keeps_what_was_withdrawn_and_can_withdraw_more() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
 case "$(wc -l < starts)" in
-1) for answer in 5 3 'refute [1]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
+1) for answer in 5 3 'withdraw 8 [1]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
 2) results > listing; echo 'withdraw 4 [2]' > answer; n=$(submit answer); await judged "$n";;
 esac
 exit 1"#]);
@@ -3207,7 +3169,7 @@ exit 1"#]);
     assert_eq!(
         read(&swarm.work(1, "listing")),
         "number\tverdict\tmeasure\trecord\tnotes\n\
-         3\tinvalid (scientific)\t-\t-\t\"refuted\"\n\
+         3\tvalid\t8\t-\t\"ok\"\n\
          2\tvalid\t3\trecord\t\"ok\"\n\
          1\twithdrawn\t5\t-\t\"ok\"\n"
     );
@@ -3227,8 +3189,8 @@ exit 1"#]);
         r#"
 echo start >> starts
 case "$(wc -l < starts)" in
-1) for answer in 5 'refute [1]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
-2) for answer in 7 'refute [3]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
+1) for answer in 5 'withdraw 6 [1]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
+2) for answer in 7 'withdraw 8 [2]'; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done;;
 esac
 exit 1"#,
         "idle",
@@ -3243,7 +3205,7 @@ exit 1"#,
         "submission",
         "result",
         "withdrawn",
-        "record_none",
+        "record",
         "agent_exit",
     ];
     let child = swarm.spawn();
@@ -3253,28 +3215,19 @@ exit 1"#,
     signal(&child, "TERM");
     finished(child);
     swarm.wait_end("interrupted");
-    assert_eq!(
-        std::fs::read_dir(swarm.run.join("record"))
-            .expect("read the record")
-            .count(),
-        0
-    );
+    assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 6 [1]\n");
     let child = swarm.start("continue");
     wait_for("the second part's work", || {
-        swarm.names().len() == 2 * part.len() + 1
+        swarm.names().len() == 2 * part.len()
     });
     signal(&child, "TERM");
     finished(child);
     wait_for("the end of the part", || {
         swarm.events_named("end").len() == 2
     });
-    let mut names = part.to_vec();
-    names.push("end");
-    names.extend(part);
-    names.push("end");
-    assert_eq!(swarm.names(), names);
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 2));
-    assert_eq!(swarm.result("1", 3), withdrawn(3, json!(1), 7.0, 4));
+    assert_eq!(swarm.result("1", 2), withdrawn(2, json!(1), 6.0, 4));
+    assert_eq!(read(&swarm.run.join("record/answer")), "7\n");
     for agent in [1, 2] {
         let names = inbox_names(&swarm, agent);
         let count = |kind: &str| names.iter().filter(|name| name.ends_with(kind)).count();
@@ -3288,18 +3241,10 @@ fn judgments_run_concurrently_up_to_judge_concurrency() {
     let swarm = Swarm::new(&[
         "echo 'hold a 5' > answer; submit answer > sub1; idle",
         "await test -e \"$PACKAGE/started-a\"; echo 'hold b 5' > answer; submit answer > sub2; idle",
-        r#"
-await test -e "$PACKAGE/started-b"
-echo 'hold c 5' > answer
-submit answer > sub3 &
-await grep -qx 1 sub3
-echo 'hold d 5' > answer
-submit answer > sub4 &
-await grep -qx 2 sub4
-idle"#,
+        "await test -e \"$PACKAGE/started-b\"; echo 'hold c 5' > answer; submit answer > sub3; touch $ROOT/sub3-done; idle",
+        "await test -e $ROOT/sub3-done; echo 'hold d 5' > answer; submit answer > sub4; idle",
     ])
-    .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2));
+    .with("judge_concurrency", json!(2));
     let mut child = swarm.spawn();
     wait_for("two concurrent judgments", || {
         swarm.package.join("started-a").exists() && swarm.package.join("started-b").exists()
@@ -3336,25 +3281,16 @@ idle"#,
         valid_leg(3, json!(3), json!(1), json!(1), 5.0)
     );
     assert_eq!(
-        swarm.result("3", 4),
-        valid_leg(4, json!(3), json!(1), json!(2), 5.0)
+        swarm.result("4", 4),
+        valid_leg(4, json!(4), json!(1), json!(1), 5.0)
     );
 
     let serial = Swarm::new(&[
         "echo 'hold a 5' > answer; submit answer > sub1; exit 1",
-        r#"
-await test -e "$PACKAGE/started-a"
-echo 'hold b 5' > answer
-submit answer > sub2 &
-await grep -qx 1 sub2
-echo 'hold c 5' > answer
-submit answer > sub3 &
-await grep -qx 2 sub3
-wait
-exit 1"#,
+        "await test -e \"$PACKAGE/started-a\"; echo 'hold b 5' > answer; submit answer > sub2; touch $ROOT/sub2-done; exit 1",
+        "await test -e $ROOT/sub2-done; echo 'hold c 5' > answer; submit answer > sub3; exit 1",
     ])
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
+    .with("judge_concurrency", json!(1));
     let child = serial.spawn();
     wait_for("three accepted submissions", || {
         serial.events_named("submission").len() == 3
@@ -3381,8 +3317,8 @@ exit 1"#,
         valid_leg(2, json!(2), json!(1), json!(1), 5.0)
     );
     assert_eq!(
-        serial.result("2", 3),
-        valid_leg(3, json!(2), json!(1), json!(2), 5.0)
+        serial.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 5.0)
     );
 }
 
@@ -3976,12 +3912,11 @@ for line in \
     '{"valid":true,"metrics":{"gap":1,"work":2},"notes":"good"}'
 do
     printf '%s\n' "$line" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 10
 exit 1"#])
-    .judge_metrics(json!({ "gap": "lower", "work": "higher" }))
-    .with("max_pending_per_agent", json!(10));
+    .judge_metrics(json!({ "gap": "lower", "work": "higher" }));
     swarm.ended("agents_ended");
     assert!(
         invalid_notes(&swarm.result("1", 1))
@@ -4019,9 +3954,9 @@ for line in \
     '{"valid":true,"measure":5,"notes":"ok"}'
 do
     printf '%s\n' "$line" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 3
 exit 1"#])
     .judge_json(json!({
         "sandbox": "none",
@@ -4032,8 +3967,7 @@ exit 1"#])
         },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }))
-    .with("max_pending_per_agent", json!(3));
+    }));
     single.ended("agents_ended");
     assert!(
         invalid_notes(&single.result("1", 1)).contains("this package uses measure, not metrics")
@@ -4200,7 +4134,7 @@ exit 1"#,
         read(&swarm.work(1, "listing")),
         "number\tverdict\tmetrics\tfrontier\tnotes\n\
          4\tvalid\tct_excess=0 gap=7 work=82\tfrontier\t\"s7\"\n\
-         3\tinvalid (scientific)\t-\t-\t\"broken\"\n\
+         3\tinvalid (rejected)\t-\t-\t\"broken\"\n\
          2\tvalid\tct_excess=0 gap=8.5 work=85.25\tfrontier\t\"s5\"\n\
          1\tvalid\tct_excess=0 gap=4 work=90\t-\t\"s1\"\n"
     );
@@ -4380,8 +4314,8 @@ case "$(wc -l < starts)" in
     ;;
 3)
     await test -e $ROOT/p3-go
-    cp "$SMENOS_RUN/frontier/frontier.json" one_empty_frontier.json
-    ls "$SMENOS_RUN/frontier" | sort > one_empty_entries
+    cp "$SMENOS_RUN/frontier/frontier.json" one_mid_frontier.json
+    ls "$SMENOS_RUN/frontier" | sort > one_mid_entries
     printf '%s\n' '{"valid":true,"metrics":{"a":3,"b":4},"notes":"s6"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-s6
@@ -4393,17 +4327,17 @@ echo start >> starts
 case "$(wc -l < starts)" in
 1)
     await test -e $ROOT/p1-submitted
-    printf '%s\n' '{"valid":false,"notes":"refuted 2","withdraws":[2]}' > answer
+    printf '%s\n' '{"valid":true,"metrics":{"a":10,"b":1},"notes":"supersedes 2","withdraws":[2]}' > answer
     n=$(submit answer); await judged "$n"
     ;;
 2)
     ;;
 3)
-    printf '%s\n' '{"valid":false,"notes":"refuted 1","withdraws":[1]}' > answer
+    printf '%s\n' '{"valid":true,"metrics":{"a":5,"b":2},"notes":"supersedes 1","withdraws":[1]}' > answer
     n=$(submit answer); await judged "$n"
     printf '%s\n' '{"valid":false,"notes":"still bad"}' > answer
     n=$(submit answer); await judged "$n"
-    touch $ROOT/p3-empty
+    touch $ROOT/p3-after-w1
     await test -e $ROOT/p3-s6
     cp "$SMENOS_RUN/frontier/frontier.json" two_final_frontier.json
     ls "$SMENOS_RUN/frontier" | sort > two_final_entries
@@ -4442,7 +4376,7 @@ exit 1"#,
         status_p1.ends_with(
             "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
              1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t1\t1\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t0\t-\t-\tnone\n"
+             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t-\t-\tnone\n"
         ),
         "{status_p1}"
     );
@@ -4456,13 +4390,13 @@ exit 1"#,
     assert_eq!(p2_frontiers, [json!([1]), json!([2]), json!([1])]);
 
     let child = swarm.start("continue");
-    wait_for("frontier to become empty in part 3", || {
-        swarm.root.join("p3-empty").exists()
+    wait_for("frontier updated after withdrawing 1 in part 3", || {
+        swarm.root.join("p3-after-w1").exists()
     });
-    let status_empty = swarm.status();
+    let status_mid = swarm.status();
     assert!(
-        status_empty.contains("\nfrontier\tnone\n"),
-        "{status_empty}"
+        status_mid.contains("\nfrontier\tresult 4, agent 2, a=5 b=2\n"),
+        "{status_mid}"
     );
     assert_eq!(swarm.events_named("frontier").len(), 4);
     std::fs::write(swarm.root.join("p3-go"), "").expect("let agent 1 submit s6");
@@ -4475,12 +4409,18 @@ exit 1"#,
         .collect();
     assert_eq!(
         p3_frontiers,
-        [json!([1]), json!([2]), json!([1]), json!([]), json!([6])]
+        [json!([1]), json!([2]), json!([1]), json!([4]), json!([6])]
     );
-    let empty_frontier: Value =
-        serde_json::from_str(&read(&swarm.work(1, "one_empty_frontier.json"))).expect("empty");
-    assert_eq!(empty_frontier, json!([]));
-    assert_eq!(read(&swarm.work(1, "one_empty_entries")), "frontier.json\n");
+    let mid_frontier: Value =
+        serde_json::from_str(&read(&swarm.work(1, "one_mid_frontier.json"))).expect("mid");
+    assert_eq!(
+        mid_frontier,
+        json!([{ "id": 4, "metrics": { "a": 5.0, "b": 2.0 } }])
+    );
+    assert_eq!(
+        read(&swarm.work(1, "one_mid_entries")),
+        "4\nfrontier.json\n"
+    );
     let final_frontier: Value =
         serde_json::from_str(&read(&swarm.work(2, "two_final_frontier.json"))).expect("final");
     assert_eq!(
@@ -4500,7 +4440,7 @@ exit 1"#,
         status_p3.ends_with(
             "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
              1\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t1\t1\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t0\t-\t-\tnone\n"
+             2\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t2\t-\t-\tnone\n"
         ),
         "{status_p3}"
     );
@@ -5979,12 +5919,11 @@ for line in \
     '{"valid":true,"dedup_key":"parser/oob","tags":{"severity":"high","subsystem":"parser"},"notes":"with tags"}'
 do
     printf '%s\n' "$line" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 15
 exit 1"#])
-    .judge_collection()
-    .with("max_pending_per_agent", json!(15));
+    .judge_collection();
     swarm.ended("agents_ended");
     assert!(
         invalid_notes(&swarm.result("1", 1)).contains("catalog"),
@@ -6028,9 +5967,9 @@ for line in \
     '{"valid":true,"measure":5,"tags":{"severity":"high"},"notes":"ok"}'
 do
     printf '%s\n' "$line" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 2
 exit 1"#])
     .judge_json(json!({
         "sandbox": "none",
@@ -6041,8 +5980,7 @@ exit 1"#])
         },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }))
-    .with("max_pending_per_agent", json!(3));
+    }));
     single.ended("agents_ended");
     assert_eq!(single.result("1", 1)["verdict"], "invalid");
     assert_eq!(single.result("1", 2)["verdict"], "invalid");
@@ -6053,12 +5991,11 @@ for line in \
     '{"valid":true,"metrics":{"gap":1},"tags":{"severity":"high"},"notes":"ok"}'
 do
     printf '%s\n' "$line" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 2
 exit 1"#])
-    .judge_metrics(json!({ "gap": "lower" }))
-    .with("max_pending_per_agent", json!(2));
+    .judge_metrics(json!({ "gap": "lower" }));
     frontier.ended("agents_ended");
     assert_eq!(frontier.result("1", 1)["verdict"], "invalid");
     assert_eq!(frontier.result("1", 2)["verdict"], "invalid");
@@ -6086,10 +6023,10 @@ await w1
 cat "$session"/inbox/*-withdrawn-1.md > withdrawn1
 touch $ROOT/s4-done
 await test -e $ROOT/s5-done
-printf '%s\n' '{"valid":false,"withdraws":[2],"notes":"parser oom not reachable"}' > answer
+printf '%s\n' '{"valid":false,"withdraws":[2],"notes":"invalid cannot withdraw"}' > answer
 submit answer > /dev/null
 await judged 3
-printf '%s\n' '{"valid":true,"dedup_key":"parser/oom","tags":{"severity":"low","subsystem":"parser"},"notes":"reachable via header"}' > answer
+printf '%s\n' '{"valid":true,"dedup_key":"parser/oom","tags":{"severity":"low","subsystem":"parser"},"withdraws":[2],"notes":"reachable via header"}' > answer
 submit answer > /dev/null
 await judged 4
 results > listing
@@ -6129,7 +6066,7 @@ exit 1"#,
     assert_eq!(swarm.result("1", 1)["withdrawn_by"], 4);
     assert_eq!(swarm.result("1", 1)["dedup_key"], "auth/jwt-none");
     assert_eq!(swarm.result("2", 2)["verdict"], "withdrawn");
-    assert_eq!(swarm.result("2", 2)["withdrawn_by"], 6);
+    assert_eq!(swarm.result("2", 2)["withdrawn_by"], 7);
     let r3 = swarm.result("2", 3);
     assert_eq!(r3["verdict"], "invalid");
     let dup3 = invalid_notes(&r3);
@@ -6141,6 +6078,7 @@ exit 1"#,
     let dup5 = invalid_notes(&r5);
     assert!(dup5.contains("duplicate") && dup5.contains("R-4"), "{dup5}");
     assert_eq!(swarm.result("1", 6)["verdict"], "invalid");
+    assert_eq!(swarm.result("1", 6)["failure_reason"], "judge_error");
     assert_eq!(swarm.result("1", 7)["verdict"], "valid");
     assert_eq!(swarm.result("1", 7)["dedup_key"], "parser/oom");
 
@@ -6194,13 +6132,7 @@ exit 1"#,
         .collect();
     assert_eq!(
         catalog_events,
-        vec![
-            json!([1]),
-            json!([1, 2]),
-            json!([2, 4]),
-            json!([4]),
-            json!([4, 7]),
-        ]
+        vec![json!([1]), json!([1, 2]), json!([2, 4]), json!([4, 7]),]
     );
 
     let listing = read(&swarm.work(1, "listing"));
@@ -6260,12 +6192,16 @@ exit 1"#,
 
 #[test]
 fn collection_concurrent_duplicate_accepts_only_one() {
-    let swarm = Swarm::new(&[r#"
+    let swarm = Swarm::new(&[
+        r#"
 printf '%s\n' 'hold 1 {"valid":true,"dedup_key":"race/key","tags":{"severity":"high"},"notes":"first"}' > answer
 submit answer > /dev/null
+exit 1"#,
+        r#"
 printf '%s\n' 'hold 2 {"valid":true,"dedup_key":"race/key","tags":{"severity":"high"},"notes":"second"}' > answer
 submit answer > /dev/null
-exit 1"#])
+exit 1"#,
+    ])
     .judge_collection()
     .with("judge_concurrency", json!(2));
     let child = swarm.spawn();
@@ -6282,7 +6218,7 @@ exit 1"#])
     );
 
     let r1 = swarm.result("1", 1);
-    let r2 = swarm.result("1", 2);
+    let r2 = swarm.result("2", 2);
     let valid_count = [&r1, &r2]
         .iter()
         .filter(|result| result["verdict"] == "valid")
@@ -6299,44 +6235,6 @@ exit 1"#])
         notes.contains("duplicate") && notes.contains(&format!("R-{winner}")),
         "{notes}"
     );
-}
-
-#[test]
-fn collection_withdrawing_last_finding_emits_empty_news_and_status_none() {
-    let swarm = Swarm::new(&[
-        r#"
-printf '%s\n' '{"valid":true,"dedup_key":"only/bug","tags":{"severity":"high"},"notes":"poc"}' > answer
-submit answer > /dev/null
-await judged 1
-touch $ROOT/s1-done
-await test -e $ROOT/s2-done
-cp "$SMENOS_RUN/catalog/catalog.json" empty_catalog.json
-ls "$SMENOS_RUN/catalog" | sort > empty_entries
-exit 1"#,
-        r#"
-await test -e $ROOT/s1-done
-printf '%s\n' '{"valid":false,"withdraws":[1],"notes":"false positive"}' > answer
-submit answer > /dev/null
-await judged 1
-touch $ROOT/s2-done
-exit 1"#,
-    ])
-    .judge_collection();
-    swarm.ended("agents_ended");
-
-    let empty_catalog: Value =
-        serde_json::from_str(&read(&swarm.work(1, "empty_catalog.json"))).expect("empty catalog");
-    assert_eq!(empty_catalog, json!([]));
-    assert_eq!(read(&swarm.work(1, "empty_entries")), "catalog.json\n");
-    let status = swarm.status();
-    assert!(status.contains("findings\tnone\n"), "{status}");
-    let catalog_events: Vec<Value> = swarm
-        .events()
-        .into_iter()
-        .filter(|event| event["event"] == "catalog")
-        .map(|event| event["numbers"].clone())
-        .collect();
-    assert_eq!(catalog_events, vec![json!([1]), json!([])]);
 }
 
 #[test]
@@ -9685,28 +9583,16 @@ idle"#])
 
 #[test]
 fn swarm_extend_adjusts_judge_concurrency_live_up_and_down() {
-    let swarm = Swarm::new(&[r#"
-echo 'hold a 10' > answer
-submit answer > sub1
-await test -e "$PACKAGE/started-a"
-echo 'hold b 20' > answer
-submit answer > sub2
-await grep -qx 2 sub2
-echo 'hold c 30' > answer
-submit answer > sub3
-await grep -qx 3 sub3
-echo 'hold d 40' > answer
-submit answer > sub4
-await grep -qx 4 sub4
-await test -e "$ROOT/submit-e"
-echo 'hold e 50' > answer
-submit answer > sub5
-await grep -qx 5 sub5
-idle"#])
+    let swarm = Swarm::new(&[
+        "echo 'hold a 10' > answer; submit answer > sub1; idle",
+        "await test -e \"$PACKAGE/started-a\"; echo 'hold b 20' > answer; submit answer > sub2; touch \"$ROOT/s2\"; idle",
+        "await test -e \"$ROOT/s2\"; echo 'hold c 30' > answer; submit answer > sub3; touch \"$ROOT/s3\"; idle",
+        "await test -e \"$ROOT/s3\"; echo 'hold d 40' > answer; submit answer > sub4; idle",
+        "await test -e \"$ROOT/submit-e\"; echo 'hold e 50' > answer; submit answer > sub5; idle",
+    ])
     .with("minutes", json!(1.0))
     .with("budget_dollars", json!(10.0))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(4));
+    .with("judge_concurrency", json!(1));
 
     let child = swarm.spawn();
     wait_for("four submissions accepted with judge a running", || {
@@ -9771,7 +9657,7 @@ idle"#])
         "{mid_status}"
     );
     assert_eq!(read(&swarm.run.join("config.json")), config_before);
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(swarm.events_named("agent_start").len(), 5);
     assert!(
         !inbox_names(&swarm, 1)
             .iter()
@@ -9819,14 +9705,14 @@ idle"#])
     );
     assert!(swarm.run.join("judge/2").exists());
     assert!(swarm.run.join("judge/3").exists());
-    assert!(!swarm.run.join("results/1/2.json").exists());
-    assert!(!swarm.run.join("results/1/3.json").exists());
+    assert!(!swarm.run.join("results/2/2.json").exists());
+    assert!(!swarm.run.join("results/3/3.json").exists());
     assert!(!swarm.run.join("judge/4").exists());
     assert!(!swarm.package.join("started-d").exists());
 
     std::fs::write(swarm.package.join("open-b"), "").expect("open gate b");
     wait_for("submission 2 finished while c keeps running", || {
-        swarm.run.join("results/1/2.json").exists()
+        swarm.run.join("results/2/2.json").exists()
     });
     let sync_after_2 = swarm
         .command("extend")
@@ -9839,13 +9725,13 @@ idle"#])
         String::from_utf8_lossy(&sync_after_2.stderr)
     );
     assert!(swarm.run.join("judge/3").exists());
-    assert!(!swarm.run.join("results/1/3.json").exists());
+    assert!(!swarm.run.join("results/3/3.json").exists());
     assert!(!swarm.run.join("judge/4").exists());
     assert!(!swarm.package.join("started-d").exists());
 
     std::fs::write(swarm.package.join("open-c"), "").expect("open gate c");
     wait_for("submission 3 finished and submission 4 started", || {
-        swarm.run.join("results/1/3.json").exists() && swarm.package.join("started-d").exists()
+        swarm.run.join("results/3/3.json").exists() && swarm.package.join("started-d").exists()
     });
     assert!(swarm.run.join("judge/4").exists());
     assert!(!swarm.run.join("judge/5").exists());
@@ -9853,11 +9739,11 @@ idle"#])
 
     std::fs::write(swarm.package.join("open-d"), "").expect("open gate d");
     wait_for("submission 4 finished and submission 5 started", || {
-        swarm.run.join("results/1/4.json").exists() && swarm.package.join("started-e").exists()
+        swarm.run.join("results/4/4.json").exists() && swarm.package.join("started-e").exists()
     });
     std::fs::write(swarm.package.join("open-e"), "").expect("open gate e");
     wait_for("submission 5 finished", || {
-        swarm.run.join("results/1/5.json").exists()
+        swarm.run.join("results/5/5.json").exists()
     });
 
     signal(&child, "TERM");
@@ -9865,10 +9751,22 @@ idle"#])
     swarm.wait_end("interrupted");
 
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 10.0));
-    assert_eq!(swarm.result("1", 2), valid(2, json!(1), 20.0));
-    assert_eq!(swarm.result("1", 3), valid(3, json!(1), 30.0));
-    assert_eq!(swarm.result("1", 4), valid(4, json!(1), 40.0));
-    assert_eq!(swarm.result("1", 5), valid(5, json!(1), 50.0));
+    assert_eq!(
+        swarm.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 20.0)
+    );
+    assert_eq!(
+        swarm.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 30.0)
+    );
+    assert_eq!(
+        swarm.result("4", 4),
+        valid_leg(4, json!(4), json!(1), json!(1), 40.0)
+    );
+    assert_eq!(
+        swarm.result("5", 5),
+        valid_leg(5, json!(5), json!(1), json!(1), 50.0)
+    );
     assert_eq!(read(&swarm.run.join("config.json")), config_before);
 
     let concurrency_only_journal = format!(
@@ -9914,19 +9812,13 @@ idle"#])
 
 #[test]
 fn swarm_extend_judge_concurrency_during_post_deadline_drain() {
-    let deadline = Swarm::new(&[r#"
-echo "$$" > "$ROOT/agent-pid"
-echo 'hold a 1' > answer
-submit answer > sub1
-echo 'hold b 2' > answer
-submit answer > sub2
-echo 'hold c 3' > answer
-submit answer > sub3
-touch "$ROOT/submitted"
-idle"#])
+    let deadline = Swarm::new(&[
+        "echo \"$$\" > \"$ROOT/agent-pid\"; echo 'hold a 1' > answer; submit answer > sub1; idle",
+        "await test -e \"$PACKAGE/started-a\"; echo 'hold b 2' > answer; submit answer > sub2; touch \"$ROOT/s2\"; idle",
+        "await test -e \"$ROOT/s2\"; echo 'hold c 3' > answer; submit answer > sub3; touch \"$ROOT/submitted\"; idle",
+    ])
     .with("minutes", json!(0.05))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(3));
+    .with("judge_concurrency", json!(1));
 
     let child = deadline.spawn();
     wait_for("three submissions accepted before deadline", || {
@@ -10016,26 +9908,29 @@ idle"#])
     );
     assert_eq!(deadline.end()["reason"], "time");
     assert_eq!(deadline.result("1", 1), valid(1, json!(1), 1.0));
-    assert_eq!(deadline.result("1", 2), valid(2, json!(1), 2.0));
-    assert_eq!(deadline.result("1", 3), valid(3, json!(1), 3.0));
+    assert_eq!(
+        deadline.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 2.0)
+    );
+    assert_eq!(
+        deadline.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 3.0)
+    );
     assert!(!deadline.run.join("control.sock").exists());
     assert!(deadline.status().starts_with("run\tended: time\n"));
 
-    let drain_down = Swarm::new(&[r#"
-echo "$$" > "$ROOT/agent-pid"
-echo 'hold a 1' > answer; submit answer > sub1
-echo 'hold b 2' > answer; submit answer > sub2
-echo 'hold c 3' > answer; submit answer > sub3
+    let drain_down = Swarm::new(&[
+        "echo \"$$\" > \"$ROOT/agent-pid\"; echo 'hold a 1' > answer; submit answer > sub1; idle",
+        "await test -e \"$PACKAGE/started-a\"; echo 'hold b 2' > answer; submit answer > sub2; idle",
+        "await test -e \"$PACKAGE/started-b\"; echo 'hold c 3' > answer; submit answer > sub3; idle",
+        r#"await test -e "$PACKAGE/started-c"
 echo 'hold d 4' > answer; submit answer > sub4
-await test -e "$PACKAGE/started-a"
-await test -e "$PACKAGE/started-b"
-await test -e "$PACKAGE/started-c"
 printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-idle"#])
+idle"#,
+    ])
     .with("minutes", json!(1.0))
     .with("budget_dollars", json!(1.0))
-    .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(4));
+    .with("judge_concurrency", json!(3));
 
     let down_child = drain_down.spawn();
     wait_for("three judges active and four accepted", || {
@@ -10086,7 +9981,7 @@ idle"#])
 
     std::fs::write(drain_down.package.join("open-b"), "").expect("open b");
     wait_for("sub 2 done", || {
-        drain_down.run.join("results/1/2.json").exists()
+        drain_down.run.join("results/2/2.json").exists()
     });
     let sync_drain_2 = drain_down
         .command("extend")
@@ -10104,7 +9999,7 @@ idle"#])
 
     std::fs::write(drain_down.package.join("open-c"), "").expect("open c");
     wait_for("sub 3 done and sub 4 started", || {
-        drain_down.run.join("results/1/3.json").exists()
+        drain_down.run.join("results/3/3.json").exists()
             && drain_down.package.join("started-d").exists()
     });
     std::fs::write(drain_down.package.join("open-d"), "").expect("open d");
@@ -10117,9 +10012,18 @@ idle"#])
     );
     assert_eq!(drain_down.end()["reason"], "budget");
     assert_eq!(drain_down.result("1", 1), valid(1, json!(1), 1.0));
-    assert_eq!(drain_down.result("1", 2), valid(2, json!(1), 2.0));
-    assert_eq!(drain_down.result("1", 3), valid(3, json!(1), 3.0));
-    assert_eq!(drain_down.result("1", 4), valid(4, json!(1), 4.0));
+    assert_eq!(
+        drain_down.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 2.0)
+    );
+    assert_eq!(
+        drain_down.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 3.0)
+    );
+    assert_eq!(
+        drain_down.result("4", 4),
+        valid_leg(4, json!(4), json!(1), json!(1), 4.0)
+    );
 }
 
 #[test]
@@ -11738,16 +11642,20 @@ touch "$PACKAGE/started-$1"
 until [ -e "$PACKAGE/open-$1" ]; do sleep 0.02; done
 echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}""#;
 
-    let swarm = Swarm::new(&[r#"
+    let swarm = Swarm::new(&[
+        r#"
 echo start >> starts
 echo 'a 10' > answer
 submit answer > sub1 || exit 2
+idle"#,
+        r#"
+await test -e "$PACKAGE/a-started"
 echo 'b 5' > answer
 submit answer > sub2 || exit 2
-idle"#])
+idle"#,
+    ])
     .with("sandbox", json!("bwrap"))
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -11759,6 +11667,8 @@ idle"#])
     std::fs::write(swarm.package.join("judge-limit"), "judge quota exhausted\n")
         .expect("set judge limit");
     let run_child = swarm.spawn();
+    wait_for("first judge started", || swarm.run.join("judge/1").exists());
+    std::fs::write(swarm.package.join("a-started"), "").expect("mark a started");
     wait_for("both submissions accepted and first judge started", || {
         swarm.events_named("submission").len() == 2 && swarm.run.join("judge/1").exists()
     });
@@ -11773,7 +11683,7 @@ idle"#])
         String::from_utf8_lossy(&run_out.stdout),
         "smenos: the run ended: judge_usage_limit\n"
     );
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(swarm.events_named("agent_start").len(), 2);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
 
     let task_before = read(&swarm.run.join("agents/1/task.md"));
@@ -11874,7 +11784,7 @@ idle"#])
         "smenos: the run ended: drained\n"
     );
     assert_eq!(swarm.last_end()["reason"], "drained");
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(swarm.events_named("agent_start").len(), 2);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
     assert_eq!(read(&swarm.run.join("agents/1/task.md")), task_before);
     assert_eq!(read(&swarm.run.join("agents/1/config.json")), cfg_before);
@@ -11892,7 +11802,10 @@ idle"#])
         "drain must not send continue inbox messages"
     );
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 10.0));
-    assert_eq!(swarm.result("1", 2), valid(2, json!(1), 5.0));
+    assert_eq!(
+        swarm.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 5.0)
+    );
     assert_eq!(read(&swarm.run.join("record/answer")), "b 5\n");
     let status_after = swarm.status();
     assert!(
@@ -12058,17 +11971,12 @@ if [ -e "$PACKAGE/gated" ]; then
 fi
 echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}""#;
 
-    let swarm = Swarm::new(&[r#"
-echo start >> starts
-echo 'a 30' > answer
-submit answer > sub1 || exit 2
-echo 'b 20' > answer
-submit answer > sub2 || exit 2
-echo 'c 10' > answer
-submit answer > sub3 || exit 2
-idle"#])
+    let swarm = Swarm::new(&[
+        "echo start >> starts; echo 'a 30' > answer; submit answer > sub1 || exit 2; touch \"$ROOT/s1\"; idle",
+        "await test -e \"$ROOT/s1\"; echo 'b 20' > answer; submit answer > sub2 || exit 2; touch \"$ROOT/s2\"; idle",
+        "await test -e \"$ROOT/s2\"; echo 'c 10' > answer; submit answer > sub3 || exit 2; idle",
+    ])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -12105,11 +12013,11 @@ idle"#])
         "smenos: the run ended: drain_limit\n"
     );
     assert_eq!(swarm.last_end()["reason"], "drain_limit");
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(swarm.events_named("agent_start").len(), 3);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 30.0));
-    assert!(!swarm.run.join("results/1/2.json").exists());
-    assert!(!swarm.run.join("results/1/3.json").exists());
+    assert!(!swarm.run.join("results/2/2.json").exists());
+    assert!(!swarm.run.join("results/3/3.json").exists());
     assert_eq!(read(&swarm.package.join("judged-log")), "1\n");
 
     let status_mid = swarm.status();
@@ -12137,10 +12045,16 @@ idle"#])
         "smenos: the run ended: drained\n"
     );
     assert_eq!(swarm.last_end()["reason"], "drained");
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(swarm.events_named("agent_start").len(), 3);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
-    assert_eq!(swarm.result("1", 2), valid(2, json!(1), 20.0));
-    assert_eq!(swarm.result("1", 3), valid(3, json!(1), 10.0));
+    assert_eq!(
+        swarm.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 20.0)
+    );
+    assert_eq!(
+        swarm.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 10.0)
+    );
     let mut logged: Vec<String> = read(&swarm.package.join("judged-log"))
         .lines()
         .map(str::to_owned)
@@ -12158,21 +12072,38 @@ idle"#])
     );
     assert!(!status_final.contains("pending)"), "{status_final}");
 
-    let resume_swarm = Swarm::new(&[r#"
+    let resume_swarm = Swarm::new(&[
+        r#"
 echo start >> starts
 if [ "$(wc -l < starts)" -eq 1 ]; then
   echo 'a 30' > answer
   submit answer > sub1 || exit 2
+  touch "$ROOT/r1"
+  idle
+fi
+exit 1"#,
+        r#"
+echo start >> starts
+if [ "$(wc -l < starts)" -eq 1 ]; then
+  await test -e "$ROOT/r1"
   echo 'b 20' > answer
   submit answer > sub2 || exit 2
+  touch "$ROOT/r2"
+  idle
+fi
+exit 1"#,
+        r#"
+echo start >> starts
+if [ "$(wc -l < starts)" -eq 1 ]; then
+  await test -e "$ROOT/r2"
   echo 'c 10' > answer
   submit answer > sub3 || exit 2
   idle
 fi
-await judged 3
-exit 1"#])
+await judged 1
+exit 1"#,
+    ])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -12208,7 +12139,7 @@ exit 1"#])
         "smenos: the run ended: drain_limit\n"
     );
     assert_eq!(resume_swarm.result("1", 1), valid(1, json!(1), 30.0));
-    assert!(!resume_swarm.run.join("results/1/2.json").exists());
+    assert!(!resume_swarm.run.join("results/2/2.json").exists());
 
     std::fs::write(resume_swarm.package.join("gated"), "").expect("enable gates");
     let mut interrupt_drain = resume_swarm
@@ -12244,9 +12175,12 @@ exit 1"#])
         },
     );
     assert_eq!(resume_swarm.last_end()["reason"], "interrupted");
-    assert_eq!(resume_swarm.result("1", 2), valid(2, json!(1), 20.0));
+    assert_eq!(
+        resume_swarm.result("2", 2),
+        valid_leg(2, json!(2), json!(1), json!(1), 20.0)
+    );
     assert!(!resume_swarm.package.join("started-c").exists());
-    assert!(!resume_swarm.run.join("results/1/3.json").exists());
+    assert!(!resume_swarm.run.join("results/3/3.json").exists());
     assert!(
         resume_swarm
             .status()
@@ -12255,7 +12189,10 @@ exit 1"#])
 
     std::fs::write(resume_swarm.package.join("open-c"), "").expect("open gate c");
     resume_swarm.continued("agents_ended");
-    assert_eq!(resume_swarm.result("1", 3), valid(3, json!(1), 10.0));
+    assert_eq!(
+        resume_swarm.result("3", 3),
+        valid_leg(3, json!(3), json!(1), json!(1), 10.0)
+    );
     assert_eq!(read(&resume_swarm.run.join("record/answer")), "c 10\n");
     assert_eq!(read(&resume_swarm.package.join("judged-log")), "1\n2\n3\n");
     assert!(resume_swarm.status().contains("\nsubmissions\t3\n"));
@@ -12442,7 +12379,7 @@ submit_and_record() {
 
 submit_and_record 1 '{"valid":true,"dedup_key":"bug/one","tags":{"severity":"high"},"notes":"real bug"}'
 submit_and_record 2 '{"valid":false,"notes":"weak poc"}'
-submit_and_record 3 '{"valid":false,"failure_reason":"scientific","notes":"explicit science"}'
+submit_and_record 3 '{"valid":false,"failure_reason":"rejected","notes":"explicit rejection"}'
 submit_and_record 4 '{"valid":false,"failure_reason":"invalid_submission","notes":"missing report"}'
 submit_and_record 5 '{"valid":false,"failure_reason":"judge_refusal","notes":"provider refused"}'
 submit_and_record 6 'crash'
@@ -12452,7 +12389,7 @@ submit_and_record 9 '{"valid":true,"dedup_key":"bug/one","notes":"dup"}'
 submit_and_record 10 '{"valid":true,"dedup_key":"bug/two","withdraws":[99],"notes":"bad withdraw"}'
 submit_and_record 11 '{"valid":false,"failure_reason":"judge_timeout","withdraws":[1],"notes":"spoofed"}'
 submit_and_record 12 '{"valid":false,"failure_reason":"made_up","notes":"bogus"}'
-submit_and_record 13 '{"valid":true,"dedup_key":"bug/three","failure_reason":"scientific","withdraws":[1],"notes":"contradictory"}'
+submit_and_record 13 '{"valid":true,"dedup_key":"bug/three","failure_reason":"rejected","withdraws":[1],"notes":"contradictory"}'
 submit_and_record 14 '{"valid":true,"dedup_key":"bug/four","failure_reason":null,"notes":"null on valid"}'
 submit_and_record 15 '{"valid":false,"failure_reason":42,"notes":"int reason"}'
 submit_and_record 16 '{"valid":false,"failure_reason":"duplicate_key","notes":"spoofed duplicate"}'
@@ -12479,8 +12416,8 @@ exit 1
     assert!(!swarm.run.join("results-meta").exists());
 
     let expected_reasons = [
-        (2_u64, "scientific"),
-        (3, "scientific"),
+        (2_u64, "rejected"),
+        (3, "rejected"),
         (4, "invalid_submission"),
         (5, "judge_refusal"),
         (6, "judge_error"),
@@ -12576,16 +12513,16 @@ exit 1
         "{status}"
     );
     assert!(
-        !status.contains("scientific="),
-        "scientific invalids must not be listed in non-scientific breakdown: {status}"
+        !status.contains("rejected="),
+        "rejected invalids must not be listed in non-rejected breakdown: {status}"
     );
 
     let folder_swarm = Swarm::new(&[r#"
 for mode in ok bad bad_submission judge_timeout_a judge_timeout judge_crash bad_submission; do
     echo "$mode" > answer
-    submit answer > /dev/null
+    n=$(submit answer)
+    await judged "$n"
 done
-await judged 7
 results > listing
 exit 1
 "#])
@@ -12595,12 +12532,11 @@ exit 1
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 1,
         "memory_bytes": 67108864,
-    }))
-    .with("max_pending_per_agent", json!(7));
+    }));
     folder_swarm.ended("agents_ended");
 
     assert_eq!(folder_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", 2)["failure_reason"], "scientific");
+    assert_eq!(folder_swarm.result("1", 2)["failure_reason"], "rejected");
     assert_eq!(
         folder_swarm.result("1", 3)["failure_reason"],
         "invalid_submission"
@@ -12641,7 +12577,7 @@ exit 1
         "{listing}"
     );
     assert!(
-        listing.contains("2\tinvalid (scientific)\t-\t-\t\"wrong\"\n"),
+        listing.contains("2\tinvalid (rejected)\t-\t-\t\"wrong\"\n"),
         "{listing}"
     );
     let folder_status = folder_swarm.status();
@@ -12699,7 +12635,7 @@ exit 1
             "files": ["answer"],
             "verdict": "valid",
             "measure": 1.0,
-            "failure_reason": "scientific",
+            "failure_reason": "rejected",
             "notes": "corrupt",
         })
         .to_string(),
@@ -12907,20 +12843,21 @@ exec sleep 100000
 }
 
 #[test]
-fn non_scientific_invalid_judgments_forbid_withdraws_and_never_withdraw() {
+fn invalid_judgments_forbid_withdraws_and_never_withdraw() {
     let swarm = Swarm::new(&[r#"
 for payload in \
     '{"valid":true,"dedup_key":"bug/alpha","notes":"first"}' \
     '{"valid":true,"dedup_key":"bug/beta","notes":"second"}' \
     '{"valid":false,"failure_reason":"judge_refusal","withdraws":[],"notes":"refusal with empty withdraws"}' \
     '{"valid":false,"failure_reason":"invalid_submission","withdraws":[],"notes":"invalid_submission with empty withdraws"}' \
+    '{"valid":false,"failure_reason":"rejected","withdraws":[],"notes":"rejected with empty withdraws"}' \
     '{"valid":false,"failure_reason":"judge_refusal","withdraws":[1],"notes":"refusal attempting withdraw"}' \
     '{"valid":false,"failure_reason":"invalid_submission","withdraws":[1],"notes":"invalid_submission attempting withdraw"}' \
-    '{"valid":false,"failure_reason":"judge_refusal","withdraws":[999],"notes":"refusal nonexistent withdraw"}' \
-    '{"valid":false,"failure_reason":"invalid_submission","withdraws":[999],"notes":"invalid_submission nonexistent withdraw"}' \
+    '{"valid":false,"failure_reason":"rejected","withdraws":[1],"notes":"rejected attempting withdraw"}' \
+    '{"valid":false,"withdraws":[2],"notes":"default rejected attempting withdraw"}' \
     '{"valid":false,"failure_reason":"judge_refusal","withdraws":7,"notes":"refusal malformed withdraws"}' \
     '{"valid":false,"failure_reason":"invalid_submission","withdraws":"bad","notes":"invalid_submission malformed withdraws"}' \
-    '{"valid":false,"failure_reason":"scientific","withdraws":[2],"notes":"scientific refutation"}'; do
+    '{"valid":true,"dedup_key":"bug/beta","withdraws":[2],"notes":"valid supersedes 2"}'; do
     printf '%s\n' "$payload" > answer
     s=$(submit answer) || exit 2
     await judged "$s"
@@ -12933,14 +12870,16 @@ exit 1
 
     assert_eq!(swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm.result("1", 2)["verdict"], "withdrawn");
-    assert_eq!(swarm.result("1", 2)["withdrawn_by"], 11);
+    assert_eq!(swarm.result("1", 2)["withdrawn_by"], 12);
 
     assert_eq!(swarm.result("1", 3)["verdict"], "invalid");
     assert_eq!(swarm.result("1", 3)["failure_reason"], "judge_refusal");
     assert_eq!(swarm.result("1", 4)["verdict"], "invalid");
     assert_eq!(swarm.result("1", 4)["failure_reason"], "invalid_submission");
+    assert_eq!(swarm.result("1", 5)["verdict"], "invalid");
+    assert_eq!(swarm.result("1", 5)["failure_reason"], "rejected");
 
-    for number in 5..=10 {
+    for number in 6..=11 {
         let res = swarm.result("1", number);
         assert_eq!(res["verdict"], "invalid", "result {number}: {res}");
         assert_eq!(
@@ -12953,943 +12892,12 @@ exit 1
         );
     }
 
-    assert_eq!(swarm.result("1", 11)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 11)["failure_reason"], "scientific");
+    assert_eq!(swarm.result("1", 12)["verdict"], "valid");
 
     let withdrawn_events = swarm.events_named("withdrawn");
     assert_eq!(withdrawn_events.len(), 1, "{withdrawn_events:?}");
     assert_eq!(withdrawn_events[0]["number"], 2);
-    assert_eq!(withdrawn_events[0]["withdrawn_by"], 11);
-}
-
-#[test]
-fn standalone_retract_cancels_unstarted_submissions_and_survives_continue_and_drain() {
-    let folder_judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
-n=$(cat answer)
-case "$n" in
-    hold\ *)
-        set -f
-        set -- $n
-        touch "$PACKAGE/started-$2"
-        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
-        ;;
-    *)
-        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
-        ;;
-esac
-"#;
-    let folder_swarm = Swarm::new(&[r#"
-echo start >> starts
-case "$(wc -l < starts)" in
-1)
-    printf 'hold g1 10\n' > answer
-    submit answer > sub1 || exit 2
-    await test -e "$PACKAGE/started-g1"
-    printf 'hold g2 5\n' > answer
-    submit answer > sub2 || exit 2
-    printf 'hold g3 3\n' > answer
-    submit answer > sub3 || exit 2
-    retract 2 > retract_out 2> retract_err
-    echo $? > retract_code
-    if [ "$(cat retract_code)" = "0" ]; then
-        r2_inbox() { ls "$session"/inbox/*-retract-2.md; }
-        await r2_inbox
-        cat "$session"/inbox/*-retract-2.md > retract_inbox
-    fi
-    touch ready_for_status
-    await judged 3
-    results > listing
-    exit 1
-    ;;
-*)
-    exit 1
-    ;;
-esac
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": folder_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    let child = folder_swarm.spawn();
-    wait_for(
-        "folder agent retracted submission 2 while 1 is judging",
-        || folder_swarm.work(1, "ready_for_status").exists(),
-    );
-    let live_status = folder_swarm.status();
-    assert!(
-        live_status.contains("\nsubmissions\t1 (2 pending; 1 retracted)\n"),
-        "{live_status}"
-    );
-    std::fs::write(folder_swarm.package.join("open-g1"), "").expect("open g1");
-    std::fs::write(folder_swarm.package.join("open-g3"), "").expect("open g3");
-    let output = finished(child);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(folder_swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&folder_swarm.work(1, "sub1")), "1\n");
-    assert_eq!(read(&folder_swarm.work(1, "sub2")), "2\n");
-    assert_eq!(read(&folder_swarm.work(1, "sub3")), "3\n");
-    assert_eq!(read(&folder_swarm.work(1, "retract_code")), "0\n");
-    assert_eq!(
-        read(&folder_swarm.work(1, "retract_out")),
-        "submission 2 retracted\n"
-    );
-    assert_eq!(read(&folder_swarm.work(1, "retract_err")), "");
-    assert_eq!(
-        read(&folder_swarm.work(1, "retract_inbox")),
-        "Submission 2 was retracted before judging.\n"
-    );
-    assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n3\n");
-
-    let r2 = folder_swarm.result("1", 2);
-    assert_eq!(r2["verdict"], "retracted", "{r2}");
-    assert_eq!(r2["notes"], "retracted by author before judging", "{r2}");
-    for forbidden in [
-        "failure_reason",
-        "measure",
-        "metrics",
-        "dedup_key",
-        "tags",
-        "withdrawn_by",
-        "replaced_by",
-    ] {
-        assert!(
-            r2.get(forbidden).is_none(),
-            "retracted result must omit {forbidden}: {r2}"
-        );
-    }
-    assert!(!folder_swarm.run.join("results-meta").exists());
-
-    let retracted_events = folder_swarm.events_named("retracted");
-    assert_eq!(retracted_events.len(), 1, "{retracted_events:?}");
-    assert_eq!(retracted_events[0]["number"], 2);
-    assert_eq!(retracted_events[0]["agent"], 1);
-    assert!(retracted_events[0].get("replaced_by").is_none());
-    let judged_event_numbers: Vec<u64> = folder_swarm
-        .events_named("result")
-        .iter()
-        .map(|event| event["number"].as_u64().expect("result number"))
-        .collect();
-    assert_eq!(judged_event_numbers, [1, 3]);
-
-    let listing = read(&folder_swarm.work(1, "listing"));
-    assert_eq!(
-        listing,
-        "number\tverdict\tmeasure\trecord\tnotes\n\
-         3\tvalid\t3\trecord\t\"ok\"\n\
-         2\tretracted\t-\t-\t\"retracted by author before judging\"\n\
-         1\tvalid\t10\t-\t\"ok\"\n"
-    );
-
-    let final_status = folder_swarm.status();
-    assert!(
-        final_status.contains("\nsubmissions\t3 (1 retracted)\n"),
-        "{final_status}"
-    );
-    assert!(
-        final_status.contains("\nrecord\tresult 3, agent 1, measure 3\n"),
-        "{final_status}"
-    );
-    assert!(
-        final_status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t3\t2\t3\t"),
-        "{final_status}"
-    );
-
-    let drained = folder_swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain folder run");
-    assert!(
-        drained.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drained.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&drained.stdout),
-        "smenos: the run ended: drained\n"
-    );
-    assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n3\n");
-
-    folder_swarm.continued("agents_ended");
-    assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n3\n");
-
-    let limit_judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
-n=$(cat answer)
-case "$n" in
-    limit\ *)
-        set -f
-        set -- $n
-        touch "$PACKAGE/started-$2"
-        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        if [ -e "$PACKAGE/judge-limit" ]; then
-            echo "quota reached" >&2
-            exit 3
-        fi
-        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
-        ;;
-    *)
-        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
-        ;;
-esac
-"#;
-    let limit_swarm = Swarm::new(&[r#"
-if [ -e started_once ]; then
-    results > list_after_drain
-    exit 1
-fi
-touch started_once
-printf 'limit l1 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-l1"
-printf '5\n' > answer
-submit answer > sub2 || exit 2
-printf '3\n' > answer
-submit answer > sub3 || exit 2
-retract 2 > retract_out 2> retract_err
-echo $? > retract_code
-if [ "$(cat retract_code)" = "0" ]; then
-    r2_inbox() { ls "$session"/inbox/*-retract-2.md; }
-    await r2_inbox
-    cat "$session"/inbox/*-retract-2.md > retract_inbox
-fi
-touch ready_for_limit
-idle
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": limit_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    std::fs::write(limit_swarm.package.join("judge-limit"), "limit\n").expect("arm judge limit");
-    let limit_child = limit_swarm.spawn();
-    wait_for("agent retracted submission 2 before judge limit", || {
-        limit_swarm.work(1, "ready_for_limit").exists()
-    });
-    let limit_live_status = limit_swarm.status();
-    assert!(
-        limit_live_status.contains("\nsubmissions\t1 (2 pending; 1 retracted)\n"),
-        "{limit_live_status}"
-    );
-
-    std::fs::write(limit_swarm.package.join("open-l1"), "").expect("open l1");
-    let limit_out = finished(limit_child);
-    assert!(
-        limit_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&limit_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&limit_out.stdout),
-        "smenos: the run ended: judge_usage_limit\n"
-    );
-
-    assert_eq!(read(&limit_swarm.work(1, "retract_code")), "0\n");
-    assert_eq!(
-        read(&limit_swarm.work(1, "retract_out")),
-        "submission 2 retracted\n"
-    );
-    assert_eq!(read(&limit_swarm.work(1, "retract_err")), "");
-    assert_eq!(
-        read(&limit_swarm.work(1, "retract_inbox")),
-        "Submission 2 was retracted before judging.\n"
-    );
-
-    std::fs::remove_file(limit_swarm.package.join("judge-limit")).expect("clear judge limit");
-    let limit_drained = limit_swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain run after judge limit and retract");
-    assert!(
-        limit_drained.status.success(),
-        "{}",
-        String::from_utf8_lossy(&limit_drained.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&limit_drained.stdout),
-        "smenos: the run ended: drained\n"
-    );
-    assert_eq!(read(&limit_swarm.package.join("judge_log")), "1\n1\n3\n");
-    limit_swarm.continued("agents_ended");
-    let list_text = read(&limit_swarm.work(1, "list_after_drain"));
-    assert!(
-        list_text.contains("2\tretracted\t-\t-\t\"retracted by author before judging\"\n"),
-        "{list_text}"
-    );
-}
-
-#[test]
-fn submit_replaces_retracts_unstarted_and_keeps_in_flight_across_folder_and_collection() {
-    let collection_judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
-line=$(cat answer)
-case "$line" in
-    hold\ *)
-        rest=${line#hold }
-        gate=${rest%% *}
-        payload=${rest#* }
-        touch "$PACKAGE/started-$gate"
-        until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done
-        printf '%s\n' "$payload"
-        ;;
-    *)
-        printf '%s\n' "$line"
-        ;;
-esac
-"#;
-    let collection_swarm = Swarm::new(&[r#"
-printf 'hold c1 {"valid":true,"dedup_key":"bug/auth","tags":{"severity":"high"},"notes":"v1"}\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-c1"
-
-printf '{"valid":true,"dedup_key":"bug/reentrancy","tags":{"severity":"high"},"notes":"draft"}\n' > answer
-submit answer > sub2 || exit 2
-
-printf '{"valid":true,"dedup_key":"bug/reentrancy","tags":{"severity":"high"},"notes":"fixed"}\n' > answer
-submit --replaces 2 answer > sub3 2> err3
-echo $? > code3
-if [ "$(cat code3)" = "0" ]; then
-    r2_inbox() { ls "$session"/inbox/*-retract-2.md; }
-    await r2_inbox
-    cat "$session"/inbox/*-retract-2.md > inbox_retract_2
-fi
-
-printf '{"valid":true,"dedup_key":"bug/oracle","tags":{"severity":"medium"},"notes":"oracle"}\n' > answer
-submit --replaces 1 answer > sub4 2> err4
-echo $? > code4
-if [ "$(cat code4)" = "0" ]; then
-    r1_inbox() { ls "$session"/inbox/*-retract-1.md; }
-    await r1_inbox
-    cat "$session"/inbox/*-retract-1.md > inbox_retract_1
-fi
-
-touch ready_open
-if [ "$(cat code4)" = "0" ]; then
-    res4() { ls "$session"/inbox/*-result-4.md; }
-    await res4
-fi
-results > list_results
-exit 1
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": collection_judge,
-        "objective": { "kind": "catalog" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    let child = collection_swarm.spawn();
-    wait_for("collection agent submitted replacements", || {
-        collection_swarm.work(1, "ready_open").exists()
-    });
-    std::fs::write(collection_swarm.package.join("open-c1"), "").expect("open c1");
-    let out = finished(child);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(collection_swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&collection_swarm.work(1, "sub1")), "1\n");
-    assert_eq!(read(&collection_swarm.work(1, "sub2")), "2\n");
-    assert_eq!(read(&collection_swarm.work(1, "code3")), "0\n");
-    assert_eq!(read(&collection_swarm.work(1, "sub3")), "3\n");
-    assert_eq!(read(&collection_swarm.work(1, "err3")), "");
-    assert_eq!(
-        read(&collection_swarm.work(1, "inbox_retract_2")),
-        "Submission 2 was retracted before judging (replaced by submission 3).\n"
-    );
-
-    assert_eq!(read(&collection_swarm.work(1, "code4")), "0\n");
-    assert_eq!(read(&collection_swarm.work(1, "sub4")), "4\n");
-    let err4 = read(&collection_swarm.work(1, "err4"));
-    assert!(
-        err4.contains("submission 1 was not retracted: it is already judging"),
-        "{err4}"
-    );
-    assert_eq!(
-        read(&collection_swarm.work(1, "inbox_retract_1")),
-        "Submission 4 was queued, but submission 1 was not retracted: it is already judging.\n"
-    );
-
-    assert_eq!(
-        read(&collection_swarm.package.join("judge_log")),
-        "1\n3\n4\n"
-    );
-    assert_eq!(collection_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(collection_swarm.result("1", 1)["dedup_key"], "bug/auth");
-
-    let r2 = collection_swarm.result("1", 2);
-    assert_eq!(r2["verdict"], "retracted", "{r2}");
-    assert_eq!(r2["replaced_by"], 3, "{r2}");
-    assert_eq!(
-        r2["notes"], "retracted by author before judging; replaced by submission 3",
-        "{r2}"
-    );
-    assert!(r2.get("dedup_key").is_none(), "{r2}");
-    assert!(r2.get("tags").is_none(), "{r2}");
-    assert!(r2.get("failure_reason").is_none(), "{r2}");
-
-    assert_eq!(collection_swarm.result("1", 3)["verdict"], "valid");
-    assert_eq!(
-        collection_swarm.result("1", 3)["dedup_key"],
-        "bug/reentrancy"
-    );
-    assert_eq!(collection_swarm.result("1", 3)["notes"], "fixed");
-    assert_eq!(collection_swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(collection_swarm.result("1", 4)["dedup_key"], "bug/oracle");
-
-    let sub_events = collection_swarm.events_named("submission");
-    let sub3_event = sub_events
-        .iter()
-        .find(|event| event["number"] == 3)
-        .expect("submission 3 event");
-    assert_eq!(sub3_event["replaces"], json!([2]), "{sub3_event}");
-    let ret_events = collection_swarm.events_named("retracted");
-    assert_eq!(ret_events.len(), 1, "{ret_events:?}");
-    assert_eq!(ret_events[0]["number"], 2);
-    assert_eq!(ret_events[0]["replaced_by"], 3);
-
-    let list_results = read(&collection_swarm.work(1, "list_results"));
-    assert!(
-        list_results.contains(
-            "2\tretracted\t-\t-\t\"retracted by author before judging; replaced by submission 3\"\n"
-        ),
-        "{list_results}"
-    );
-
-    let status = collection_swarm.status();
-    assert!(
-        status.contains("\nsubmissions\t4 (1 retracted)\n"),
-        "{status}"
-    );
-    assert!(
-        status.contains("\nfindings\t3 (severity: high=2, medium=1)\n"),
-        "{status}"
-    );
-    assert!(
-        status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t3\t3\t"),
-        "{status}"
-    );
-
-    let folder_judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
-n=$(cat answer)
-case "$n" in
-    hold\ *)
-        set -f
-        set -- $n
-        touch "$PACKAGE/started-$2"
-        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
-        ;;
-    *)
-        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
-        ;;
-esac
-"#;
-    let folder_swarm = Swarm::new(&[r#"
-printf 'hold f1 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-f1"
-printf '5\n' > answer
-submit answer > sub2 || exit 2
-printf '6\n' > answer
-submit answer > sub3 || exit 2
-printf '2\n' > answer
-submit --replaces 2,1 --replaces 3 -- answer > sub4 2> err4
-echo $? > code4
-touch ready_open
-await judged 4
-results > listing
-exit 1
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": folder_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(3));
-
-    let fchild = folder_swarm.spawn();
-    wait_for("folder agent sent multi-replaces", || {
-        folder_swarm.work(1, "ready_open").exists()
-    });
-    std::fs::write(folder_swarm.package.join("open-f1"), "").expect("open f1");
-    let fout = finished(fchild);
-    assert!(
-        fout.status.success(),
-        "{}",
-        String::from_utf8_lossy(&fout.stderr)
-    );
-    assert_eq!(folder_swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&folder_swarm.work(1, "code4")), "0\n");
-    assert_eq!(read(&folder_swarm.work(1, "sub4")), "4\n");
-    let ferr4 = read(&folder_swarm.work(1, "err4"));
-    assert!(
-        ferr4.contains("submission 1 was not retracted: it is already judging"),
-        "{ferr4}"
-    );
-    assert!(!ferr4.contains("submission 2"), "{ferr4}");
-    assert!(!ferr4.contains("submission 3"), "{ferr4}");
-    assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n4\n");
-    assert_eq!(folder_swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(folder_swarm.result("1", 2)["replaced_by"], 4);
-    assert_eq!(folder_swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(folder_swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(folder_swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", 4)["measure"], 2.0);
-    let fstatus = folder_swarm.status();
-    assert!(
-        fstatus.contains("\nsubmissions\t4 (2 retracted)\n"),
-        "{fstatus}"
-    );
-}
-
-#[test]
-fn retract_enforces_ownership_rejects_invalid_targets_and_blocks_downstream_use() {
-    let judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
-n=$(cat answer)
-case "$n" in
-    hold\ *)
-        set -f
-        set -- $n
-        touch "$PACKAGE/started-$2"
-        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
-        ;;
-    withdraw\ *)
-        set -f
-        set -- $n
-        echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}"
-        ;;
-    *)
-        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
-        ;;
-esac
-"#;
-
-    let folder_swarm = Swarm::new(&[
-        r#"
-printf 'hold s1 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-s1"
-printf '4\n' > answer
-submit answer > sub2 || exit 2
-touch queued
-await judged 2
-exit 1
-"#,
-        r#"
-await test -e queued
-
-retract 2 > r2_out 2> r2_err
-echo $? > r2_code
-if [ "$(cat r2_code)" = "1" ]; then
-    r2_inbox() { ls "$session"/inbox/*-retract-2.md; }
-    await r2_inbox
-    cat "$session"/inbox/*-retract-2.md > r2_inbox
-fi
-
-retract 1 > r1_out 2> r1_err
-echo $? > r1_code
-
-SMENOS_AGENT=1 retract 2 > spoof_out 2> spoof_err
-echo $? > spoof_code
-
-mkdir -p "$SMENOS_RUN/submit/2/forged_author.retract.tmp"
-printf '{"submission":2,"agent":1}\n' > "$SMENOS_RUN/submit/2/forged_author.retract.tmp/request.json"
-mv "$SMENOS_RUN/submit/2/forged_author.retract.tmp" "$SMENOS_RUN/submit/2/forged_author.retract"
-await test -e "$SMENOS_RUN/submit/2/forged_author.retract.reply"
-cat "$SMENOS_RUN/submit/2/forged_author.retract.reply" > forged_author_reply
-rm -f "$SMENOS_RUN/submit/2/forged_author.retract.reply"
-
-mkdir -p "$SMENOS_RUN/submit/2/forged_cross.retract.tmp"
-printf '{"submission":2}\n' > "$SMENOS_RUN/submit/2/forged_cross.retract.tmp/request.json"
-mv "$SMENOS_RUN/submit/2/forged_cross.retract.tmp" "$SMENOS_RUN/submit/2/forged_cross.retract"
-await test -e "$SMENOS_RUN/submit/2/forged_cross.retract.reply"
-cat "$SMENOS_RUN/submit/2/forged_cross.retract.reply" > forged_cross_reply
-rm -f "$SMENOS_RUN/submit/2/forged_cross.retract.reply"
-
-mkdir -p "$SMENOS_RUN/submit/2/sym_att.replace.tmp"
-printf '{"files":["answer"],"replaces":[2]}\n' > "$SMENOS_RUN/submit/2/sym_att.replace.tmp/request.json"
-ln -s /etc/hostname "$SMENOS_RUN/submit/2/sym_att.replace.tmp/att.answer"
-mv "$SMENOS_RUN/submit/2/sym_att.replace.tmp" "$SMENOS_RUN/submit/2/sym_att.replace"
-await test -e "$SMENOS_RUN/submit/2/sym_att.replace.reply"
-cat "$SMENOS_RUN/submit/2/sym_att.replace.reply" > sym_att_reply
-rm -f "$SMENOS_RUN/submit/2/sym_att.replace.reply"
-
-mkdir -p "$SMENOS_RUN/submit/2/fifo_req.retract.tmp"
-mkfifo "$SMENOS_RUN/submit/2/fifo_req.retract.tmp/request.json"
-mv "$SMENOS_RUN/submit/2/fifo_req.retract.tmp" "$SMENOS_RUN/submit/2/fifo_req.retract"
-await test -e "$SMENOS_RUN/submit/2/fifo_req.retract.reply"
-cat "$SMENOS_RUN/submit/2/fifo_req.retract.reply" > fifo_req_reply
-rm -f "$SMENOS_RUN/submit/2/fifo_req.retract.reply"
-
-printf 'untouched\n' > victim.txt
-ln -s "$PWD/victim.txt" "$SMENOS_RUN/submit/2/rep_sym.retract.reply"
-mkdir -p "$SMENOS_RUN/submit/2/rep_sym.retract.tmp"
-printf '{"submission":2}\n' > "$SMENOS_RUN/submit/2/rep_sym.retract.tmp/request.json"
-mv "$SMENOS_RUN/submit/2/rep_sym.retract.tmp" "$SMENOS_RUN/submit/2/rep_sym.retract"
-is_reg_reply() { [ -f "$SMENOS_RUN/submit/2/rep_sym.retract.reply" ] && [ ! -L "$SMENOS_RUN/submit/2/rep_sym.retract.reply" ]; }
-await is_reg_reply
-cat "$SMENOS_RUN/submit/2/rep_sym.retract.reply" > rep_sym_reply
-rm -f "$SMENOS_RUN/submit/2/rep_sym.retract.reply"
-
-printf '8\n' > answer
-submit --replaces 2 answer > sub3 2> err3
-echo $? > code3
-
-touch ready_open
-await judged 1
-exit 1
-"#,
-    ])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    let child = folder_swarm.spawn();
-    wait_for("agent 1 queued submission 2", || {
-        folder_swarm.work(1, "queued").exists() && folder_swarm.work(2, ".").exists()
-    });
-    std::fs::write(folder_swarm.work(2, "queued"), "").expect("release agent 2");
-    wait_for("agent 2 finished cross-agent probes", || {
-        folder_swarm.work(2, "ready_open").exists()
-    });
-    std::fs::write(folder_swarm.package.join("open-s1"), "").expect("open s1");
-    let out = finished(child);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(folder_swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&folder_swarm.work(2, "r2_code")), "1\n");
-    assert!(
-        read(&folder_swarm.work(2, "r2_err")).contains("was not found"),
-        "{}",
-        read(&folder_swarm.work(2, "r2_err"))
-    );
-    assert!(
-        read(&folder_swarm.work(2, "r2_inbox")).contains("was not found"),
-        "{}",
-        read(&folder_swarm.work(2, "r2_inbox"))
-    );
-    assert_eq!(read(&folder_swarm.work(2, "r1_code")), "1\n");
-    let r1_err = read(&folder_swarm.work(2, "r1_err"));
-    assert!(r1_err.contains("was not found"), "{r1_err}");
-    assert!(!r1_err.contains("judging"), "{r1_err}");
-
-    assert_eq!(read(&folder_swarm.work(2, "spoof_code")), "1\n");
-
-    let forged_author: Value =
-        serde_json::from_str(&read(&folder_swarm.work(2, "forged_author_reply")))
-            .expect("forged author reply");
-    assert_eq!(forged_author["status"], "error", "{forged_author}");
-    assert!(
-        forged_author["error"]
-            .as_str()
-            .expect("error text")
-            .contains("unknown field"),
-        "{forged_author}"
-    );
-    let forged_cross: Value =
-        serde_json::from_str(&read(&folder_swarm.work(2, "forged_cross_reply")))
-            .expect("forged cross reply");
-    assert_eq!(forged_cross["status"], "error", "{forged_cross}");
-    assert!(
-        forged_cross["error"]
-            .as_str()
-            .expect("error text")
-            .contains("was not found"),
-        "{forged_cross}"
-    );
-    let sym_att: Value =
-        serde_json::from_str(&read(&folder_swarm.work(2, "sym_att_reply"))).expect("sym att reply");
-    assert_eq!(sym_att["status"], "error", "{sym_att}");
-    assert!(
-        sym_att["error"]
-            .as_str()
-            .expect("error text")
-            .contains("not a regular file"),
-        "{sym_att}"
-    );
-    let fifo_req: Value = serde_json::from_str(&read(&folder_swarm.work(2, "fifo_req_reply")))
-        .expect("fifo req reply");
-    assert_eq!(fifo_req["status"], "error", "{fifo_req}");
-    assert!(
-        fifo_req["error"]
-            .as_str()
-            .expect("error text")
-            .contains("not a regular file"),
-        "{fifo_req}"
-    );
-    let rep_sym: Value =
-        serde_json::from_str(&read(&folder_swarm.work(2, "rep_sym_reply"))).expect("rep sym reply");
-    assert_eq!(rep_sym["status"], "error", "{rep_sym}");
-    assert_eq!(read(&folder_swarm.work(2, "victim.txt")), "untouched\n");
-
-    assert_eq!(read(&folder_swarm.work(2, "code3")), "0\n");
-    assert_eq!(read(&folder_swarm.work(2, "sub3")), "1\n");
-    assert!(
-        read(&folder_swarm.work(2, "err3")).contains("was not found"),
-        "{}",
-        read(&folder_swarm.work(2, "err3"))
-    );
-
-    assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n2\n3\n");
-    assert_eq!(folder_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", 2)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", 2)["measure"], 4.0);
-    assert_eq!(folder_swarm.result("2", 3)["verdict"], "valid");
-
-    let target_swarm = Swarm::new(&[
-        r#"
-printf 'hold g1 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-g1"
-printf '5\n' > answer
-submit answer > sub2 || exit 2
-touch sub2_queued
-await test -e a2_done
-
-retract 2 > r2_ok 2> r2_ok_err
-echo $? > r2_ok_code
-
-retract 2 > r2_again_out 2> r2_again_err
-echo $? > r2_again_code
-
-retract 999 > r999_out 2> r999_err
-echo $? > r999_code
-
-retract 0 2> err_zero
-echo $? > code_zero
-retract R-0 2> err_rzero
-echo $? > code_rzero
-retract -1 2> err_neg
-echo $? > code_neg
-retract abc 2> err_alpha
-echo $? > code_alpha
-
-printf '7\n' > answer
-submit --replaces 0 answer 2> err_rep_zero
-echo $? > code_rep_zero
-submit --replaces R-0 answer 2> err_rep_rzero
-echo $? > code_rep_rzero
-submit --replaces -1 answer 2> err_rep_neg
-echo $? > code_rep_neg
-submit --replaces abc answer 2> err_rep_alpha
-echo $? > code_rep_alpha
-submit --replaces 2,2 answer 2> err_rep_dup
-echo $? > code_rep_dup
-
-submit --replaces 3 answer > sub3 2> err_self_replace
-echo $? > code_self_replace
-
-touch ready_open
-res3() { ls "$session"/inbox/*-result-3.md; }
-await res3
-
-retract 1 > r1_settled_out 2> r1_settled_err
-echo $? > r1_settled_code
-
-printf 'withdraw 2 [2]\n' > answer
-submit answer > sub4 || exit 2
-res4() { ls "$session"/inbox/*-result-4.md; }
-await res4
-exit 1
-"#,
-        r#"
-await test -e sub2_queued
-
-retract 2 > a2_r2_out 2> a2_r2_err
-echo $? > a2_r2_code
-
-touch a2_done
-exit 1
-"#,
-    ])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    let lchild = target_swarm.spawn();
-    wait_for("agent 1 queued sub2 in target_swarm", || {
-        target_swarm.work(1, "sub2_queued").exists() && target_swarm.work(2, ".").exists()
-    });
-    std::fs::write(target_swarm.work(2, "sub2_queued"), "").expect("release agent 2");
-    wait_for("agent 2 finished retract probe", || {
-        target_swarm.work(2, "a2_done").exists()
-    });
-    std::fs::write(target_swarm.work(1, "a2_done"), "").expect("release agent 1");
-    wait_for("agent 1 ready to open g1", || {
-        target_swarm.work(1, "ready_open").exists()
-    });
-    std::fs::write(target_swarm.package.join("open-g1"), "").expect("open g1");
-    let lout = finished(lchild);
-    assert!(
-        lout.status.success(),
-        "{}",
-        String::from_utf8_lossy(&lout.stderr)
-    );
-    assert_eq!(target_swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&target_swarm.work(2, "a2_r2_code")), "1\n");
-    assert!(
-        read(&target_swarm.work(2, "a2_r2_err")).contains("was not found"),
-        "{}",
-        read(&target_swarm.work(2, "a2_r2_err"))
-    );
-
-    assert_eq!(read(&target_swarm.work(1, "r2_ok_code")), "0\n");
-    assert_eq!(
-        read(&target_swarm.work(1, "r2_ok")),
-        "submission 2 retracted\n"
-    );
-
-    assert_eq!(read(&target_swarm.work(1, "r2_again_code")), "1\n");
-    assert!(
-        read(&target_swarm.work(1, "r2_again_err")).contains("already retracted"),
-        "{}",
-        read(&target_swarm.work(1, "r2_again_err"))
-    );
-    assert_eq!(read(&target_swarm.work(1, "r999_code")), "1\n");
-    assert!(
-        read(&target_swarm.work(1, "r999_err")).contains("not found"),
-        "{}",
-        read(&target_swarm.work(1, "r999_err"))
-    );
-
-    for (code_file, err_file) in [
-        ("code_zero", "err_zero"),
-        ("code_rzero", "err_rzero"),
-        ("code_neg", "err_neg"),
-        ("code_alpha", "err_alpha"),
-        ("code_rep_zero", "err_rep_zero"),
-        ("code_rep_rzero", "err_rep_rzero"),
-        ("code_rep_neg", "err_rep_neg"),
-        ("code_rep_alpha", "err_rep_alpha"),
-        ("code_rep_dup", "err_rep_dup"),
-    ] {
-        assert_eq!(
-            read(&target_swarm.work(1, code_file)),
-            "1\n",
-            "{code_file}: {}",
-            read(&target_swarm.work(1, err_file))
-        );
-    }
-
-    assert_eq!(read(&target_swarm.work(1, "code_self_replace")), "0\n");
-    assert_eq!(read(&target_swarm.work(1, "sub3")), "3\n");
-    assert!(
-        read(&target_swarm.work(1, "err_self_replace"))
-            .contains("a submission cannot replace itself"),
-        "{}",
-        read(&target_swarm.work(1, "err_self_replace"))
-    );
-
-    assert_eq!(read(&target_swarm.work(1, "r1_settled_code")), "1\n");
-    assert!(
-        read(&target_swarm.work(1, "r1_settled_err")).contains("already settled (valid)"),
-        "{}",
-        read(&target_swarm.work(1, "r1_settled_err"))
-    );
-
-    assert_eq!(read(&target_swarm.package.join("judge_log")), "1\n3\n4\n");
-    assert_eq!(target_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(target_swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(target_swarm.result("1", 3)["verdict"], "valid");
-    assert_eq!(target_swarm.result("1", 3)["measure"], 7.0);
-    assert_eq!(target_swarm.result("1", 4)["verdict"], "invalid");
-    assert_eq!(
-        target_swarm.result("1", 4)["failure_reason"],
-        "invalid_withdrawal"
-    );
-
-    let ldrain = target_swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain run after retract");
-    assert!(
-        ldrain.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ldrain.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&ldrain.stdout),
-        "smenos: the run ended: drained\n"
-    );
-
-    std::fs::write(
-        target_swarm.run.join("results/1/5.json"),
-        json!({
-            "number": 5,
-            "agent": 1,
-            "leg": 1,
-            "leg_number": 5,
-            "at": 1,
-            "files": ["answer"],
-            "verdict": "retracted",
-            "failure_reason": "scientific",
-            "notes": "corrupt retracted",
-        })
-        .to_string(),
-    )
-    .expect("write corrupt retracted result");
-    let corrupt_err = target_swarm.refuses("status", &[]);
-    assert!(
-        corrupt_err.contains("failure_reason"),
-        "corrupt retracted result with failure_reason must be rejected: {corrupt_err}"
-    );
+    assert_eq!(withdrawn_events[0]["withdrawn_by"], 12);
 }
 
 #[test]
@@ -13931,8 +12939,7 @@ def run_dos(name, payload):
     return dirfd, stop, t
 
 dos_handles = [
-    run_dos("dos_retract.retract", '{"submission":99}'),
-    run_dos("dos_replace.replace", '{"files":["answer"],"replaces":[99]}'),
+    run_dos("dos_results.results", '{}'),
 ]
 
 raw_tmp = os.path.join(spool, "dos_raw.tmp")
@@ -13983,12 +12990,12 @@ def swap_symlink_storm(dirfd, victim, stop_event):
         flip += 1
 
 def send_probe(tag):
-    probe_tmp = os.path.join(spool, f"{tag}.retract.tmp")
-    probe_live = os.path.join(spool, f"{tag}.retract")
+    probe_tmp = os.path.join(spool, f"{tag}.results.tmp")
+    probe_live = os.path.join(spool, f"{tag}.results")
     probe_reply = probe_live + ".reply"
     os.mkdir(probe_tmp)
     with open(os.path.join(probe_tmp, "request.json"), "w") as f:
-        f.write('{"submission":99}')
+        f.write('{}')
     os.rename(probe_tmp, probe_live)
     deadline = time.monotonic() + 5.0
     while not os.path.exists(probe_reply) and time.monotonic() < deadline:
@@ -13997,8 +13004,7 @@ def send_probe(tag):
     os.remove(probe_reply)
 
 for idx, (suffix, payload) in enumerate([
-    (".retract", '{"submission":99}'),
-    (".replace", '{"files":["answer"],"replaces":[99]}'),
+    (".results", '{}'),
     ("", None),
 ]):
     tmp = os.path.join(spool, f"symrace{idx}{suffix}.tmp")
@@ -14246,11 +13252,11 @@ exit 1"#])
 
     let stateless = Swarm::new(&[r#"
 echo 1 > answer; submit answer > /dev/null
+await test -e "$SMENOS_RUN/judge/1/work/started"
 echo 2 > answer; submit answer > /dev/null
 await judged 2
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "command": gated_bwrap_judge,
         "sandbox": "bwrap",
@@ -14311,14 +13317,16 @@ PY"#;
 
     let swarm = Swarm::new(&[r#"
 echo 'g1 10 [0]' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 echo 'g2 20 []' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g2"
 echo 'g3 30 []' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g3"
 echo 'g4 40 []' > answer; submit answer > /dev/null
 await judged 4
 exit 1"#])
     .starting_record("g0 100 []\n")
     .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -14437,11 +13445,11 @@ exit 1"#])
 
     let serial_swarm = Swarm::new(&[r#"
 echo 's1 10 []' > answer; submit answer > /dev/null
+await judged 1
 echo 's2 20 []' > answer; submit answer > /dev/null
 await judged 2
 exit 1"#])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -14467,12 +13475,12 @@ fn judge_recheck_resolves_all_four_e1_conflict_classes() {
     let swarm_a = Swarm::new(&[r#"
 printf 'hold g1 {"valid":true,"dedup_key":"vuln/reentrancy","notes":"sub1"}\n' > answer
 submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 printf 'hold g2 {"valid":true,"dedup_key":"vuln/reentrancy","notes":"sub2"}\n' > answer
 submit answer > /dev/null
 await judged 2
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": FRONTIER_JUDGE,
@@ -14533,12 +13541,12 @@ PY"#;
     let swarm_b = Swarm::new(&[r#"
 printf 'hold g1 {"valid":true,"dedup_key":"vault/bug-a","tags":{"root_cause":"rounding"},"notes":"sub1"}\n' > answer
 submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 printf 'hold g2 {"valid":true,"dedup_key":"vault/bug-b","tags":{"root_cause":"rounding"},"notes":"sub2"}\n' > answer
 submit answer > /dev/null
 await judged 2
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": FRONTIER_JUDGE,
@@ -14568,7 +13576,7 @@ exit 1"#])
     );
     assert_eq!(swarm_b.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm_b.result("1", 2)["verdict"], "invalid");
-    assert_eq!(swarm_b.result("1", 2)["failure_reason"], "scientific");
+    assert_eq!(swarm_b.result("1", 2)["failure_reason"], "rejected");
     assert!(
         swarm_b.result("1", 2)["notes"]
             .as_str()
@@ -14610,13 +13618,14 @@ print(json.dumps(j))
 PY"#;
     let swarm_c = Swarm::new(&[r#"
 echo 'g1 withdraw0' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 echo 'g2 withdraw0' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g2"
 echo 'g3 cites0' > answer; submit answer > /dev/null
 await judged 3
 exit 1"#])
     .starting_record("g0 base\n")
     .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_c,
@@ -14653,7 +13662,7 @@ exit 1"#])
     assert_eq!(swarm_c.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm_c.result("1", 2)["verdict"], "valid");
     assert_eq!(swarm_c.result("1", 3)["verdict"], "invalid");
-    assert_eq!(swarm_c.result("1", 3)["failure_reason"], "scientific");
+    assert_eq!(swarm_c.result("1", 3)["failure_reason"], "rejected");
     assert!(
         swarm_c.result("1", 3)["notes"]
             .as_str()
@@ -14684,14 +13693,15 @@ PY"#;
     let swarm_d = Swarm::new(&[r#"
 printf 'hold g1 {"valid":true,"metrics":{"gap":2,"work":5},"notes":"strong"}\n' > answer
 submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 printf 'hold g2 {"valid":true,"metrics":{"gap":4,"work":10},"notes":"weaker"}\n' > answer
 submit answer > /dev/null
+await test -e "$PACKAGE/started-g2"
 printf 'hold g3 {"valid":true,"metrics":{"gap":2,"work":5},"notes":"tie"}\n' > answer
 submit answer > /dev/null
 await judged 3
 exit 1"#])
     .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": FRONTIER_JUDGE,
@@ -14727,9 +13737,9 @@ exit 1"#])
     );
     assert_eq!(swarm_d.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm_d.result("1", 2)["verdict"], "invalid");
-    assert_eq!(swarm_d.result("1", 2)["failure_reason"], "scientific");
+    assert_eq!(swarm_d.result("1", 2)["failure_reason"], "rejected");
     assert_eq!(swarm_d.result("1", 3)["verdict"], "invalid");
-    assert_eq!(swarm_d.result("1", 3)["failure_reason"], "scientific");
+    assert_eq!(swarm_d.result("1", 3)["failure_reason"], "rejected");
     assert_judge_dir_empty(&swarm_d);
 }
 
@@ -14866,6 +13876,7 @@ PY"#;
 
     let swarm = Swarm::new(&[r#"
 echo 10 > answer; submit answer > /dev/null
+await test -e "$SMENOS_RUN/judge/1/work/started"
 echo 20 > answer; submit answer > /dev/null
 await judged 2
 exit 1"#]);
@@ -14886,7 +13897,6 @@ exit 1"#]);
 
     let swarm = swarm
         .with("judge_concurrency", json!(2))
-        .with("max_pending_per_agent", json!(2))
         .with(
             "judge_proxy",
             json!({
@@ -14936,101 +13946,7 @@ exit 1"#]);
 }
 
 #[test]
-fn judge_recheck_lifecycle_retract_non_scientific_skip_and_usage_limit_resume() {
-    let retract_judge = r#"set -f; set -- $(cat answer)
-gate=$1
-measure=$2
-touch "$PACKAGE/started-$gate"
-until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done
-echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"ok\"}""#;
-    let retract_recheck = r#"touch "$PACKAGE/recheck-started-$SMENOS_SUBMISSION"
-until [ -e "$PACKAGE/open-recheck-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
-cat "$SMENOS_JUDGMENT""#;
-
-    let retract_swarm = Swarm::new(&[
-        r#"
-echo 'g1 10' > answer; submit answer > /dev/null
-echo 'g2 20' > answer; submit answer > /dev/null
-await test -e "$PACKAGE/test-retract-ready"
-retract 2 > a1_ready_out 2> a1_ready_err
-echo $? > a1_ready_code
-touch "$PACKAGE/a1-done-ready"
-await test -e "$PACKAGE/test-retract-rechecking"
-retract 2 > a1_recheck_out 2> a1_recheck_err
-echo $? > a1_recheck_code
-touch "$PACKAGE/a1-done-rechecking"
-await judged 2
-exit 1"#,
-        r#"
-await test -e "$PACKAGE/test-retract-ready"
-retract 2 > a2_ready_out 2> a2_ready_err
-echo $? > a2_ready_code
-touch "$PACKAGE/a2-done-ready"
-await test -e "$PACKAGE/test-retract-rechecking"
-retract 2 > a2_recheck_out 2> a2_recheck_err
-echo $? > a2_recheck_code
-touch "$PACKAGE/a2-done-rechecking"
-exit 1"#,
-    ])
-    .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": retract_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
-        "recheck": {
-            "command": retract_recheck,
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
-    }));
-
-    let rchild = retract_swarm.spawn();
-    wait_for("retract test sub 1 and sub 2 started", || {
-        retract_swarm.package.join("started-g1").exists()
-            && retract_swarm.package.join("started-g2").exists()
-    });
-    std::fs::write(retract_swarm.package.join("open-g2"), "").expect("open g2");
-    wait_for("sub 2 sitting in ready", || {
-        !retract_swarm.run.join("judge/2/work").exists()
-            && retract_swarm.run.join("judge/2").exists()
-    });
-    std::fs::write(retract_swarm.package.join("test-retract-ready"), "").expect("trigger ready");
-    wait_for("both agents tested retract on ready", || {
-        retract_swarm.package.join("a1-done-ready").exists()
-            && retract_swarm.package.join("a2-done-ready").exists()
-    });
-    std::fs::write(retract_swarm.package.join("open-g1"), "").expect("open g1");
-    wait_for("sub 2 entered rechecking", || {
-        retract_swarm.package.join("recheck-started-2").exists()
-    });
-    std::fs::write(retract_swarm.package.join("test-retract-rechecking"), "")
-        .expect("trigger rechecking");
-    wait_for("both agents tested retract on rechecking", || {
-        retract_swarm.package.join("a1-done-rechecking").exists()
-            && retract_swarm.package.join("a2-done-rechecking").exists()
-    });
-    std::fs::write(retract_swarm.package.join("open-recheck-2"), "").expect("open recheck 2");
-    let rout = finished(rchild);
-    assert!(
-        rout.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rout.stderr)
-    );
-    assert_eq!(read(&retract_swarm.work(1, "a1_ready_code")), "1\n");
-    assert!(read(&retract_swarm.work(1, "a1_ready_err")).contains("it is already judging"));
-    assert_eq!(read(&retract_swarm.work(2, "a2_ready_code")), "1\n");
-    assert!(read(&retract_swarm.work(2, "a2_ready_err")).contains("was not found"));
-    assert_eq!(read(&retract_swarm.work(1, "a1_recheck_code")), "1\n");
-    assert!(read(&retract_swarm.work(1, "a1_recheck_err")).contains("it is already judging"));
-    assert_eq!(read(&retract_swarm.work(2, "a2_recheck_code")), "1\n");
-    assert!(read(&retract_swarm.work(2, "a2_recheck_err")).contains("was not found"));
-    assert_eq!(retract_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(retract_swarm.result("1", 2)["verdict"], "valid");
-    assert_judge_dir_empty(&retract_swarm);
-
+fn judge_recheck_lifecycle_invalid_skip_and_usage_limit_resume() {
     let skip_judge = r#"val=$(cat answer)
 case "$val" in
   hold1)
@@ -15039,13 +13955,16 @@ case "$val" in
     echo '{"valid":true,"measure":10,"notes":"sub1","withdraws":[0]}'
     ;;
   bad-sub)
+    touch "$PACKAGE/started-2"
     echo '{"valid":false,"failure_reason":"invalid_submission","notes":"bad format"}'
     ;;
   refusal)
+    touch "$PACKAGE/started-3"
     echo '{"valid":false,"failure_reason":"judge_refusal","notes":"refused"}'
     ;;
-  sci-refute)
-    echo '{"valid":false,"notes":"refutes R-0","withdraws":[0]}'
+  rejected-sub)
+    touch "$PACKAGE/started-4"
+    echo '{"valid":false,"notes":"did not meet target"}'
     ;;
   good)
     echo '{"valid":true,"measure":20,"notes":"sub5"}'
@@ -15059,26 +13978,24 @@ with open(os.path.join(pkg, "rechecked"), "a") as f:
     f.write(f"{sub}\n")
 with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-with open(os.environ["SMENOS_COMMIT_DELTA"]) as f:
-    d = json.load(f)
-if not j["valid"]:
-    assert j["failure_reason"] == "scientific", j
-    withdrawn = {entry["number"] for entry in d["withdrawn"]}
-    j["withdraws"] = [n for n in j.get("withdraws", []) if n not in withdrawn]
-    j["notes"] = j["notes"] + ":rechecked"
+assert j["valid"], j
+j["notes"] = j["notes"] + ":rechecked"
 print(json.dumps(j))
 PY"#;
     let skip_swarm = Swarm::new(&[r#"
 echo hold1 > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-1"
 echo bad-sub > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-2"
 echo refusal > answer; submit answer > /dev/null
-echo sci-refute > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-3"
+echo rejected-sub > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-4"
 echo good > answer; submit answer > /dev/null
 await judged 5
 exit 1"#])
     .starting_record("good\n")
     .with("judge_concurrency", json!(5))
-    .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
         "sandbox": "none",
         "command": skip_judge,
@@ -15092,19 +14009,19 @@ exit 1"#])
         },
     }));
     let schild = skip_swarm.spawn();
-    wait_for("sub 1 started and non-scientific subs finished", || {
+    wait_for("sub 1 started and invalid subs finished", || {
         skip_swarm.package.join("started-1").exists()
             && !skip_swarm.run.join("judge/2").exists()
             && !skip_swarm.run.join("judge/3").exists()
-            && skip_swarm.run.join("judge/4").exists()
-            && !skip_swarm.run.join("judge/4/work").exists()
+            && !skip_swarm.run.join("judge/4").exists()
             && skip_swarm.run.join("judge/5").exists()
             && !skip_swarm.run.join("judge/5/work").exists()
     });
     assert!(
         !skip_swarm.run.join("results/1/2.json").exists()
-            && !skip_swarm.run.join("results/1/3.json").exists(),
-        "non-scientific failures must still wait for arrival order"
+            && !skip_swarm.run.join("results/1/3.json").exists()
+            && !skip_swarm.run.join("results/1/4.json").exists(),
+        "invalid failures must still wait for arrival order"
     );
     std::fs::write(skip_swarm.package.join("open-1"), "").expect("open sub 1");
     let sout = finished(schild);
@@ -15126,10 +14043,11 @@ exit 1"#])
         "invalid_submission"
     );
     assert_eq!(skip_swarm.result("1", 3)["failure_reason"], "judge_refusal");
-    assert_eq!(skip_swarm.result("1", 4)["failure_reason"], "scientific");
-    assert_eq!(skip_swarm.result("1", 4)["notes"], "refutes R-0:rechecked");
+    assert_eq!(skip_swarm.result("1", 4)["failure_reason"], "rejected");
+    assert_eq!(skip_swarm.result("1", 4)["notes"], "did not meet target");
     assert_eq!(skip_swarm.result("1", 5)["verdict"], "valid");
-    assert_eq!(read(&skip_swarm.package.join("rechecked")), "4\n5\n");
+    assert_eq!(skip_swarm.result("1", 5)["notes"], "sub5:rechecked");
+    assert_eq!(read(&skip_swarm.package.join("rechecked")), "5\n");
     assert_judge_dir_empty(&skip_swarm);
 
     let limit_judge = r#"set -f; set -- $(cat answer)
@@ -15151,11 +14069,12 @@ echo "$SMENOS_SUBMISSION" >> "$PACKAGE/recheck-ok"
 cat "$SMENOS_JUDGMENT""#;
     let limit_swarm = Swarm::new(&[r#"
 echo 'g1 10' > answer; submit answer > /dev/null || exit 2
+await test -e "$PACKAGE/started-g1"
 echo 'g2 20' > answer; submit answer > /dev/null || exit 2
+await test -e "$PACKAGE/started-g2"
 echo 'g3 30' > answer; submit answer > /dev/null || exit 2
 idle"#])
     .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": limit_judge,
@@ -15285,14 +14204,17 @@ PY"#;
 
     let err_swarm = Swarm::new(&[r#"
 echo 'g1 ok' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 echo 'g2 timeout' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g2"
 echo 'g3 crash' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g3"
 echo 'g4 badjson' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g4"
 echo 'g5 refusal' > answer; submit answer > /dev/null
 await judged 5
 exit 1"#])
     .with("judge_concurrency", json!(5))
-    .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
         "sandbox": "none",
         "command": err_judge,
@@ -15362,15 +14284,17 @@ cat "$SMENOS_JUDGMENT""#;
 if [ ! -e submitted ]; then
   touch submitted
   echo 'g1' > answer; submit answer > /dev/null
+  await test -e "$PACKAGE/started-g1"
   echo 'g2' > answer; submit answer > /dev/null
+  await test -e "$PACKAGE/started-g2"
   echo 'g3' > answer; submit answer > /dev/null
+  await test -e "$PACKAGE/started-g3"
   echo 'g4' > answer; submit answer > /dev/null
   idle
 fi
 await judged 4
 exit 1"#])
     .with("judge_concurrency", json!(3))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
         "command": tie_judge,
@@ -15448,16 +14372,18 @@ exit 1"#])
 
     let sig_swarm = Swarm::new(&[r#"
 echo 'g1' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/arm-started-g1"
 echo 'g2' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/arm-started-g2"
 echo 'g3' > answer; submit answer > /dev/null
 idle"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": r#"set -f; set -- $(cat answer)
 gate=$1
 if [ -e "$PACKAGE/arm-limit" ]; then
+  touch "$PACKAGE/arm-started-$gate"
   until [ -e "$PACKAGE/fire-limit" ]; do sleep 0.02; done
   echo "limit" >&2
   exit 3
@@ -15781,6 +14707,7 @@ if leaked:
     sys.exit(2)
 PY
 echo 10 > answer; submit answer > /dev/null
+await test -e "$PACKAGE/sub1-started"
 echo 20 > answer; submit answer > /dev/null
 await judged 2
 exit 1
@@ -15927,7 +14854,6 @@ PY
     let swarm = swarm
         .with("sandbox", json!("bwrap"))
         .with("judge_concurrency", json!(2))
-        .with("max_pending_per_agent", json!(2))
         .with(
             "judge_proxy",
             json!({
@@ -15974,10 +14900,12 @@ PY
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn multi-endpoint run");
-    wait_for("sub 1 started and sub 2 buffered for recheck", || {
+    wait_for("sub 1 started in judge", || {
         swarm.run.join("judge/1/work/started").exists()
-            && swarm.run.join("judge/2").is_dir()
-            && !swarm.run.join("judge/2/work").exists()
+    });
+    std::fs::write(swarm.package.join("sub1-started"), "").expect("mark sub 1 started");
+    wait_for("sub 2 buffered for recheck", || {
+        swarm.run.join("judge/2").is_dir() && !swarm.run.join("judge/2/work").exists()
     });
     std::fs::write(swarm.package.join("open-1"), "").expect("open sub 1");
     let out = finished(child);
@@ -16324,6 +15252,7 @@ PY"#;
     let dc_judge = r#"
 set -eu
 if [ -e /package/judge-limit ]; then
+  until [ -e /package/both-submitted ]; do sleep 0.02; done
   echo "judge limit hit" >&2
   exit 3
 fi
@@ -16353,17 +15282,28 @@ print(json.dumps({"valid": True, "measure": float(open("answer").read().strip())
 PY
 "#;
 
-    let dc_swarm = Swarm::new(&[r#"
+    let dc_swarm = Swarm::new(&[
+        r#"
 if [ ! -e submitted ]; then
   touch submitted
   echo 5 > answer; submit answer > /dev/null
-  echo 3 > answer; submit answer > /dev/null
+  touch sub1_done
   idle
 fi
-await judged 2
-exit 1"#])
+await judged 1
+exit 1"#,
+        r#"
+if [ ! -e submitted ]; then
+  touch submitted
+  await test -e "$PACKAGE/sub1-submitted"
+  echo 3 > answer; submit answer > /dev/null
+  touch sub2_done
+  idle
+fi
+await judged 1
+exit 1"#,
+    ])
     .with("sandbox", json!("bwrap"))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "command": dc_judge,
         "sandbox": "bwrap",
@@ -16397,7 +15337,18 @@ exit 1"#])
     );
 
     std::fs::write(dc_swarm.package.join("judge-limit"), "limit\n").expect("set limit");
-    dc_swarm.ended("judge_usage_limit");
+    let dc_child = dc_swarm.spawn();
+    wait_for("sub 1 submitted", || dc_swarm.work(1, "sub1_done").exists());
+    std::fs::write(dc_swarm.package.join("sub1-submitted"), "").expect("mark sub1");
+    wait_for("sub 2 submitted", || dc_swarm.work(2, "sub2_done").exists());
+    std::fs::write(dc_swarm.package.join("both-submitted"), "").expect("mark both");
+    let dc_out = finished(dc_child);
+    assert!(
+        dc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dc_out.stderr)
+    );
+    assert_eq!(dc_swarm.end()["reason"], "judge_usage_limit");
     std::fs::remove_file(dc_swarm.package.join("judge-limit")).expect("clear limit");
 
     let saved_agent_auth = read(&dc_swarm.root.join("auth/auth.json"));
@@ -16422,7 +15373,7 @@ exit 1"#])
         dc_swarm.result("1", 1)["notes"],
         "haiku:haiku-dc,or-1:or-dc"
     );
-    assert!(!dc_swarm.run.join("results/1/2.json").exists());
+    assert!(!dc_swarm.run.join("results/2/2.json").exists());
 
     std::fs::create_dir_all(dc_swarm.root.join("auth")).expect("recreate agent auth dir");
     std::fs::write(dc_swarm.root.join("auth/auth.json"), saved_agent_auth)
@@ -16444,7 +15395,7 @@ exit 1"#])
     );
     dc_swarm.continued("agents_ended");
     assert_eq!(
-        dc_swarm.result("1", 2)["notes"],
+        dc_swarm.result("2", 2)["notes"],
         "extra:extra-dc,haiku:haiku-dc"
     );
     assert!(
@@ -16453,394 +15404,6 @@ exit 1"#])
             .iter()
             .all(|r| r.2.as_deref() == Some("Bearer tok-dc-extra"))
     );
-}
-
-fn collect_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .expect("read snapshot dir")
-        .map(|entry| entry.expect("dir entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let meta = std::fs::symlink_metadata(&path).expect("metadata");
-        assert!(
-            !meta.file_type().is_symlink(),
-            "snapshot tree must not contain symlinks: {}",
-            path.display()
-        );
-        if meta.file_type().is_dir() {
-            collect_files_under(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
-#[test]
-fn immutable_per_part_snapshots_across_run_continue_drain_redact_secrets_and_stay_unmounted() {
-    let judge_cmd = r#"if [ -e /package/judge-limit ]; then
-  echo "judge limit" >&2
-  exit 3
-fi
-if [ -e "$SMENOS_HOST_PARTS_PROBE" ]; then
-  echo '{"valid":false,"notes":"parts leaked into judge"}'
-  exit 0
-fi
-echo '{"valid":true,"measure":5,"notes":"ok"}'"#;
-
-    let swarm = Swarm::new(&[
-        r#"
-echo start >> starts
-if [ -e "$SMENOS_RUN/parts" ]; then
-  echo "parts visible in agent" > leaked_parts
-  exit 9
-fi
-ls "$SMENOS_RUN" > seen_root
-if [ "$(wc -l < starts)" -eq 1 ]; then
-  echo 5 > answer
-  submit answer > sub1 || exit 2
-  idle
-fi
-exit 1"#,
-        r#"
-if [ -e "$SMENOS_RUN/parts" ]; then
-  echo "parts visible in agent 2" > leaked_parts
-  exit 9
-fi
-exit 1"#,
-        r#"
-if [ -e "$SMENOS_RUN/parts" ]; then
-  echo "parts visible in agent 3" > leaked_parts
-  exit 9
-fi
-exit 0"#,
-    ]);
-
-    let probe_judge_cmd = judge_cmd.replace(
-        "$SMENOS_HOST_PARTS_PROBE",
-        &swarm
-            .run
-            .join("parts/1/snapshot.json")
-            .display()
-            .to_string(),
-    );
-    let judge_json_v1 = json!({
-        "command": probe_judge_cmd,
-        "sandbox": "bwrap",
-        "mount_results": true,
-        "preflight": {
-            "command": "test -f answer",
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
-        "recheck": {
-            "command": "cat \"$SMENOS_JUDGMENT\"",
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
-        "objective": {"kind": "single-direction", "direction": "lower"},
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
-    });
-
-    let op_path = swarm.root.join("operating_principle.md");
-    std::fs::write(&op_path, "Operating principle v1.\n").expect("write op v1");
-    let brief_a = swarm.brief("explorer-a.md", b"Explorer A v1.\n");
-    let brief_b = swarm.brief("explorer-b.md", b"Explorer B v1.\n");
-    let scout_brief = swarm.brief("scout-role.md", b"Scout role v1.\n");
-
-    let role_auth_dir = swarm.root.join("role-secret-auth");
-    std::fs::create_dir_all(&role_auth_dir).expect("create role auth dir");
-    let role_auth = role_auth_dir.join("role-secret.json");
-    std::fs::write(&role_auth, r#"{"api_key":"sk-role-secret-token"}"#).expect("write role auth");
-
-    let judge_auth_dir = swarm.root.join("judge-secret-auth");
-    std::fs::create_dir_all(&judge_auth_dir).expect("create judge auth dir");
-    let judge_auth = judge_auth_dir.join("judge-secret.json");
-    std::fs::write(&judge_auth, r#"{"api_key":"sk-judge-secret-token"}"#)
-        .expect("write judge auth");
-
-    let secret_auth_base = "http://auth-secret-base.invalid";
-    let swarm = swarm
-        .judge_json(judge_json_v1.clone())
-        .with("sandbox", json!("bwrap"))
-        .with("auth_base", json!(secret_auth_base))
-        .with("continue_minutes_min", json!(2.0))
-        .with("operating_principle", json!(&op_path))
-        .with(
-            "judge_proxy",
-            json!({
-                "default": {
-                    "provider": "openrouter",
-                    "api_base": "http://judge-upstream.invalid/api/v1",
-                    "auth_file": &judge_auth,
-                    "timeout_seconds": 45,
-                },
-            }),
-        )
-        .with(
-            "roles",
-            json!([
-                {
-                    "name": "explorer",
-                    "count": 1,
-                    "brief": &brief_a,
-                    "model": "model-exp-a",
-                    "reasoning_effort": "medium",
-                    "prices": { "input": 3.0, "cached_input": 1.5, "output": 6.0 },
-                },
-                {
-                    "name": "explorer",
-                    "count": 1,
-                    "brief": &brief_b,
-                    "provider": "openrouter",
-                    "model": "model-exp-b",
-                    "api_base": "http://openrouter.invalid/api/v1",
-                    "auth_file": &role_auth,
-                    "max_output_tokens": 2048,
-                    "prices": { "input": 4.0, "cached_input": 2.0, "output": 8.0 },
-                },
-                {
-                    "name": "scout",
-                    "count": 1,
-                    "brief": &scout_brief,
-                    "model": "scout-model-1",
-                    "reasoning_effort": "high",
-                    "allow_host_network": true,
-                    "prices": { "input": 0.0, "cached_input": 0.0, "output": 0.0 },
-                },
-            ]),
-        );
-
-    std::fs::write(swarm.package.join("judge-limit"), "limit\n").expect("enable judge limit");
-    swarm.ended("judge_usage_limit");
-    assert!(!swarm.work(1, "leaked_parts").exists());
-    assert!(!swarm.work(2, "leaked_parts").exists());
-    assert!(!swarm.work(3, "leaked_parts").exists());
-    assert!(
-        !read(&swarm.work(1, "seen_root")).contains("parts"),
-        "parts must not appear in bwrap SMENOS_RUN"
-    );
-
-    let starts = swarm.events_named("start");
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0]["part"], 1);
-
-    let part1 = swarm.run.join("parts/1");
-    let snap1_path = part1.join("snapshot.json");
-    let snap1_meta = std::fs::symlink_metadata(&snap1_path).expect("snap1 metadata");
-    assert_eq!(snap1_meta.permissions().mode() & 0o777, 0o600);
-    let snap1_text_before = read(&snap1_path);
-    let snap1: Value = serde_json::from_str(&snap1_text_before).expect("snap1 json");
-    assert_eq!(snap1["part"], 1);
-    assert_eq!(snap1["at"], starts[0]["at"]);
-    assert_eq!(snap1["mode"], "run");
-    assert_eq!(snap1["package"], swarm.package.display().to_string());
-    assert_eq!(snap1["agents"], 3);
-    assert_eq!(snap1["budget_dollars"], BUDGET_DOLLARS);
-    assert_eq!(snap1["isolated"], false);
-    assert_eq!(snap1["max_pending_per_agent"], 1);
-    assert!(snap1.get("sharing").is_none());
-    assert_eq!(snap1["sandbox"], "bwrap");
-    assert_eq!(snap1["judge"]["sandbox"], "bwrap");
-    assert_eq!(snap1["judge"]["mount_results"], true);
-    assert_eq!(
-        snap1["judge"]["objective"],
-        json!({"kind": "single-direction", "direction": "lower"})
-    );
-    assert_eq!(snap1["judge"]["preflight"]["time_limit_seconds"], 30);
-    assert!(snap1["judge"].get("verify").is_none());
-    assert_eq!(snap1["judge"]["recheck"]["time_limit_seconds"], 30);
-    assert_eq!(
-        snap1["judge"]["proxy_endpoints"],
-        json!([{
-            "name": "default",
-            "provider": "openrouter",
-            "api_base": "http://judge-upstream.invalid/api/v1",
-            "timeout_seconds": 45,
-        }])
-    );
-
-    let roles1 = snap1["roles_and_agents"].as_array().expect("roles array");
-    assert_eq!(roles1.len(), 3);
-    assert_eq!(roles1[0]["agent"], 1);
-    assert_eq!(roles1[0]["role"], "explorer");
-    assert_eq!(roles1[0]["provider"], "openai-responses");
-    assert_eq!(roles1[0]["model"], "model-exp-a");
-    assert_eq!(roles1[0]["reasoning_effort"], "medium");
-    assert!(roles1[0].get("mount_results").is_none());
-    assert_eq!(roles1[0]["allow_host_network"], false);
-    assert_eq!(
-        roles1[0]["prices"],
-        json!({"input": 3.0, "cached_input": 1.5, "output": 6.0})
-    );
-    let brief1_rel = roles1[0]["brief_snapshot"].as_str().expect("brief 1");
-    assert_eq!(read(&part1.join(brief1_rel)), "Explorer A v1.\n");
-
-    assert_eq!(roles1[1]["agent"], 2);
-    assert_eq!(roles1[1]["role"], "explorer");
-    assert_eq!(roles1[1]["provider"], "openrouter");
-    assert_eq!(roles1[1]["model"], "model-exp-b");
-    assert_eq!(roles1[1]["max_output_tokens"], 2048);
-    let brief2_rel = roles1[1]["brief_snapshot"].as_str().expect("brief 2");
-    assert_ne!(brief1_rel, brief2_rel);
-    assert_eq!(read(&part1.join(brief2_rel)), "Explorer B v1.\n");
-
-    assert_eq!(roles1[2]["agent"], 3);
-    assert_eq!(roles1[2]["role"], "scout");
-    assert_eq!(roles1[2]["provider"], "openai-responses");
-    assert_eq!(roles1[2]["model"], "scout-model-1");
-    assert_eq!(roles1[2]["reasoning_effort"], "high");
-    assert_eq!(roles1[2]["allow_host_network"], true);
-    let brief3_rel = roles1[2]["brief_snapshot"].as_str().expect("brief 3");
-    assert_eq!(read(&part1.join(brief3_rel)), "Scout role v1.\n");
-
-    assert_eq!(read(&part1.join("problem.md")), PROBLEM);
-    assert_eq!(read(&part1.join("judge.json")), judge_json_v1.to_string());
-    assert_eq!(read(&part1.join("agent_prompt.md")), PROMPT);
-    assert_eq!(
-        read(&part1.join("operating_principle.md")),
-        "Operating principle v1.\n"
-    );
-
-    let forbidden_needles = [
-        "auth_file",
-        "auth_base",
-        secret_auth_base,
-        &swarm.root.join("auth/auth.json").display().to_string(),
-        &role_auth.display().to_string(),
-        &judge_auth.display().to_string(),
-        "sk-role-secret-token",
-        "sk-judge-secret-token",
-    ];
-    let mut part1_files = Vec::new();
-    collect_files_under(&part1, &mut part1_files);
-    for file in &part1_files {
-        let body = read(file);
-        for needle in forbidden_needles {
-            assert!(
-                !body.contains(needle),
-                "secret or credential path {needle:?} leaked into {}",
-                file.display()
-            );
-        }
-    }
-
-    std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear judge limit");
-    let drain_out = swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run drain");
-    assert!(
-        drain_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drain_out.stderr)
-    );
-    assert_eq!(swarm.result("1", 1), valid(1, json!(1), 5.0));
-
-    let starts = swarm.events_named("start");
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[1]["part"], 2);
-    let snap2: Value =
-        serde_json::from_str(&read(&swarm.run.join("parts/2/snapshot.json"))).expect("snap2");
-    assert_eq!(snap2["part"], 2);
-    assert_eq!(snap2["at"], starts[1]["at"]);
-    assert_eq!(snap2["mode"], "drain");
-
-    std::fs::write(swarm.package.join("problem.md"), "Updated problem v2.\n")
-        .expect("update problem");
-    std::fs::write(swarm.root.join("prompt.md"), "Updated prompt v2.\n").expect("update prompt");
-    std::fs::write(&op_path, "Operating principle v2.\n").expect("update op");
-    std::fs::write(&brief_a, "Explorer A v2.\n").expect("update brief a");
-    let mut judge_json_v2 = judge_json_v1.clone();
-    judge_json_v2["time_limit_seconds"] = json!(45);
-    let swarm = swarm
-        .judge_json(judge_json_v2.clone())
-        .with("budget_dollars", json!(25.0))
-        .with("continue_message", json!("Focus on v2."));
-    swarm.continued("agents_finished");
-
-    let starts = swarm.events_named("start");
-    assert_eq!(starts.len(), 3);
-    assert_eq!(starts[2]["part"], 3);
-
-    let part3 = swarm.run.join("parts/3");
-    let snap3: Value = serde_json::from_str(&read(&part3.join("snapshot.json"))).expect("snap3");
-    assert_eq!(snap3["part"], 3);
-    assert_eq!(snap3["at"], starts[2]["at"]);
-    assert_eq!(snap3["mode"], "continue");
-    assert_eq!(snap3["budget_dollars"], 25.0);
-    assert_eq!(snap3["continue_message"], "Focus on v2.");
-    assert_eq!(snap3["judge"]["time_limit_seconds"], 45);
-    assert_eq!(read(&part3.join("problem.md")), "Updated problem v2.\n");
-    assert_eq!(read(&part3.join("judge.json")), judge_json_v2.to_string());
-    assert_eq!(read(&part3.join("agent_prompt.md")), "Updated prompt v2.\n");
-    assert_eq!(
-        read(&part3.join("operating_principle.md")),
-        "Operating principle v2.\n"
-    );
-    let brief1_v3 = snap3["roles_and_agents"][0]["brief_snapshot"]
-        .as_str()
-        .expect("brief 1 v3");
-    assert_eq!(read(&part3.join(brief1_v3)), "Explorer A v2.\n");
-
-    let mut part3_files = Vec::new();
-    collect_files_under(&part3, &mut part3_files);
-    for file in &part3_files {
-        let body = read(file);
-        for needle in forbidden_needles {
-            assert!(
-                !body.contains(needle),
-                "secret or credential path {needle:?} leaked into {}",
-                file.display()
-            );
-        }
-    }
-
-    assert_eq!(read(&snap1_path), snap1_text_before);
-    assert_eq!(read(&part1.join("problem.md")), PROBLEM);
-    assert_eq!(read(&part1.join("judge.json")), judge_json_v1.to_string());
-    assert_eq!(read(&part1.join("agent_prompt.md")), PROMPT);
-    assert_eq!(
-        read(&part1.join("operating_principle.md")),
-        "Operating principle v1.\n"
-    );
-    assert_eq!(read(&part1.join(brief1_rel)), "Explorer A v1.\n");
-
-    let events_before_collision = swarm.events().len();
-    std::fs::create_dir_all(swarm.run.join("parts/4")).expect("pre-create parts/4");
-    let collision_err = swarm.refuses("continue", &[]);
-    assert!(collision_err.contains("parts/4"), "{collision_err}");
-    let drain_collision_err = swarm.refuses("drain", &[]);
-    assert!(
-        drain_collision_err.contains("parts/4"),
-        "{drain_collision_err}"
-    );
-    assert_eq!(swarm.events().len(), events_before_collision);
-    std::fs::remove_dir(swarm.run.join("parts/4")).expect("remove dir");
-
-    let symlink_target = swarm.root.join("outside-target");
-    std::fs::create_dir_all(&symlink_target).expect("create target");
-    std::os::unix::fs::symlink(&symlink_target, swarm.run.join("parts/4"))
-        .expect("symlink parts/4");
-    let symlink_err = swarm.refuses("continue", &[]);
-    assert!(symlink_err.contains("symlink"), "{symlink_err}");
-    assert_eq!(swarm.events().len(), events_before_collision);
-    assert!(
-        std::fs::read_dir(&symlink_target)
-            .expect("read target")
-            .next()
-            .is_none()
-    );
-
-    let bad_fresh = Swarm::new(&["exit 1"]);
-    let fresh_target = bad_fresh.root.join("fresh-target");
-    std::fs::create_dir_all(&fresh_target).expect("create fresh target");
-    std::os::unix::fs::symlink(&fresh_target, bad_fresh.run.join("parts")).expect("symlink parts");
-    let fresh_err = bad_fresh.refused();
-    assert!(fresh_err.contains("symlink"), "{fresh_err}");
-    assert!(!bad_fresh.run.join("journal.jsonl").exists());
 }
 
 #[test]
@@ -17018,25 +15581,21 @@ fi"#])
 fn optional_judge_spend_dollars_reporting_recheck_and_strict_validation() {
     let swarm = Swarm::new(&[r#"
 printf '{"event":"model","input_tokens":500000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
-printf '{"valid":true,"dedup_key":"bug/one","notes":"valid one","spend_dollars":0.25}\n' > answer
-submit answer > /dev/null
-printf '{"valid":false,"notes":"sci fail","spend_dollars":0.15}\n' > answer
-submit answer > /dev/null
-printf '{"valid":false,"failure_reason":"judge_refusal","notes":"refused","spend_dollars":0.05}\n' > answer
-submit answer > /dev/null
-printf '{"valid":false,"failure_reason":"invalid_submission","notes":"bad fmt","spend_dollars":0.04}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"dedup_key":"bug/one","notes":"dup","spend_dollars":0.20}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"dedup_key":"bug/bad-w","notes":"bad w","withdraws":[999],"spend_dollars":0.11}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"dedup_key":"bug/free","notes":"no spend"}\n' > answer
-submit answer > /dev/null
-await judged 7
+for payload in \
+  '{"valid":true,"dedup_key":"bug/one","notes":"valid one","spend_dollars":0.25}' \
+  '{"valid":false,"notes":"sci fail","spend_dollars":0.15}' \
+  '{"valid":false,"failure_reason":"judge_refusal","notes":"refused","spend_dollars":0.05}' \
+  '{"valid":false,"failure_reason":"invalid_submission","notes":"bad fmt","spend_dollars":0.04}' \
+  '{"valid":true,"dedup_key":"bug/one","notes":"dup","spend_dollars":0.20}' \
+  '{"valid":true,"dedup_key":"bug/bad-w","notes":"bad w","withdraws":[999],"spend_dollars":0.11}' \
+  '{"valid":true,"dedup_key":"bug/free","notes":"no spend"}'; do
+  printf '%s\n' "$payload" > answer
+  n=$(submit answer)
+  await judged "$n"
+done
 exit 1"#])
     .judge_collection()
     .starting_record(r#"{"valid":true,"dedup_key":"bug/seed","notes":"seed","spend_dollars":0.10}"#)
-    .with("max_pending_per_agent", json!(7))
     .with("budget_dollars", json!(1.0));
 
     swarm.ended("agents_ended");
@@ -17127,13 +15686,15 @@ echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"$mode\",\"spend_dollars\"
 
     let recheck_swarm = Swarm::new(&[r#"
 echo 'first g1 10' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g1"
 echo 'identity g2 8' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g2"
 echo 'additive g3 7' > answer; submit answer > /dev/null
+await test -e "$PACKAGE/started-g3"
 echo 'fail-recheck g4 6' > answer; submit answer > /dev/null
 await judged 4
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
         "command": recheck_judge_cmd,
@@ -17216,21 +15777,18 @@ exit 1"#])
     );
 
     let invalid_spend_swarm = Swarm::new(&[r#"
-printf '{"valid":true,"measure":10,"notes":"seed"}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"measure":5,"notes":"neg","withdraws":[1],"spend_dollars":-0.01}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"measure":5,"notes":"str","withdraws":[1],"spend_dollars":"0.5"}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"measure":5,"notes":"null","withdraws":[1],"spend_dollars":null}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"measure":5,"notes":"bool","withdraws":[1],"spend_dollars":true}\n' > answer
-submit answer > /dev/null
-printf '{"valid":true,"measure":5,"notes":"inf","withdraws":[1],"spend_dollars":1e400}\n' > answer
-submit answer > /dev/null
-await judged 6
+for payload in \
+  '{"valid":true,"measure":10,"notes":"seed"}' \
+  '{"valid":true,"measure":5,"notes":"neg","withdraws":[1],"spend_dollars":-0.01}' \
+  '{"valid":true,"measure":5,"notes":"str","withdraws":[1],"spend_dollars":"0.5"}' \
+  '{"valid":true,"measure":5,"notes":"null","withdraws":[1],"spend_dollars":null}' \
+  '{"valid":true,"measure":5,"notes":"bool","withdraws":[1],"spend_dollars":true}' \
+  '{"valid":true,"measure":5,"notes":"inf","withdraws":[1],"spend_dollars":1e400}'; do
+  printf '%s\n' "$payload" > answer
+  n=$(submit answer)
+  await judged "$n"
+done
 exit 1"#])
-    .with("max_pending_per_agent", json!(6))
     .judge_json(json!({
         "sandbox": "none",
         "command": "cat answer",
@@ -17387,12 +15945,7 @@ idle"#])
         "{}",
         String::from_utf8_lossy(&drain_symlink_out.stderr)
     );
-    assert!(
-        !prompt_drain_swarm
-            .run
-            .join("parts/2/agent_prompt.md")
-            .exists()
-    );
+    assert!(!prompt_drain_swarm.run.join("parts").exists());
 
     std::fs::remove_file(&prompt_path).expect("remove prompt symlink");
     std::fs::write(&prompt_path, "unreadable prompt\n").expect("write prompt");
@@ -17410,12 +15963,7 @@ idle"#])
         "{}",
         String::from_utf8_lossy(&drain_unreadable_out.stderr)
     );
-    assert!(
-        !prompt_drain_swarm
-            .run
-            .join("parts/3/agent_prompt.md")
-            .exists()
-    );
+    assert!(!prompt_drain_swarm.run.join("parts").exists());
 
     let replace_zero = Swarm::new(&["exit 1"]);
     replace_zero.ended_failed("agents_ended");
@@ -18107,14 +16655,8 @@ exit 1"#])
         },
     }));
     ok_swarm.ended("agents_ended");
-    let snap_judge: Value =
-        serde_json::from_str(&read(&ok_swarm.run.join("parts/1/judge.json"))).expect("judge snap");
-    assert_eq!(snap_judge["preflight"]["time_limit_seconds"], 7);
-    assert_eq!(snap_judge["preflight"]["memory_bytes"], 67108864);
-    let snapshot: Value =
-        serde_json::from_str(&read(&ok_swarm.run.join("parts/1/snapshot.json"))).expect("snap");
-    assert_eq!(snapshot["judge"]["preflight"]["time_limit_seconds"], 7);
-    assert_eq!(snapshot["judge"]["preflight"]["memory_bytes"], 67108864);
+    assert!(!ok_swarm.run.join("parts").exists());
+    assert_eq!(ok_swarm.result("1", 1)["verdict"], "valid");
     assert_judge_dir_empty(&ok_swarm);
 }
 
@@ -18147,14 +16689,12 @@ echo "{\"valid\":true,\"measure\":$v,\"notes\":\"llm-ok\"}""#;
     let swarm = Swarm::new(&[r#"
 echo 10 > answer; submit answer > /dev/null
 await test -e "$PACKAGE/llm-started-1"
-echo bad-json > answer; submit answer > /dev/null
-echo bad-stderr > answer; submit answer > /dev/null
-echo bad-exit3 > answer; submit answer > /dev/null
-await judged 4
+echo bad-json > answer; submit answer > /dev/null; await judged 2
+echo bad-stderr > answer; submit answer > /dev/null; await judged 3
+echo bad-exit3 > answer; submit answer > /dev/null; await judged 4
 await judged 1
 exit 1"#])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -18295,11 +16835,11 @@ echo "{\"valid\":true,\"measure\":$m,\"notes\":\"judged-$SMENOS_SUBMISSION\"}""#
 
     let swarm = Swarm::new(&[r#"
 echo reject > answer; submit answer > /dev/null
+await judged 1
 echo 4 > answer; submit answer > /dev/null
 await judged 2
 exit 1"#])
     .starting_record("9\n")
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -18340,11 +16880,10 @@ echo "{\"valid\":true,\"measure\":$(cat answer),\"notes\":\"ok\"}""#;
 
     let swarm = Swarm::new(&[r#"
 echo hang > answer; submit answer > /dev/null
-echo 7 > answer; submit answer > /dev/null
 await judged 1
+echo 7 > answer; submit answer > /dev/null
 await judged 2
 exit 1"#])
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
@@ -18452,8 +16991,8 @@ fn judge_preflight_bwrap_enforces_network_proxy_and_readonly_isolation() {
 
     let swarm_template = Swarm::new(&[r#"
 echo reject-me > answer; submit answer > /dev/null
-echo 42 > answer; submit answer > /dev/null
 await judged 1
+echo 42 > answer; submit answer > /dev/null
 await judged 2
 exit 1"#]);
     let run_str = swarm_template.run.display().to_string();
@@ -18557,7 +17096,6 @@ PY"#;
 
     let swarm = swarm_template
         .with("judge_concurrency", json!(1))
-        .with("max_pending_per_agent", json!(2))
         .with(
             "judge_proxy",
             json!({
@@ -18669,14 +17207,15 @@ PY"#;
 
     let swarm_a = Swarm::new(&[r#"
 echo slow-pass > answer; submit answer > /dev/null
+await test -e "$SMENOS_RUN/judge/preflight-1/home/started"
 echo fast-pass > answer; submit answer > /dev/null
+await test -e "$SMENOS_RUN/judge/2"
 echo fast-fail > answer; submit answer > /dev/null
 await judged 1
 await judged 2
 await judged 3
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "command": judge_a,
         "sandbox": "bwrap",
@@ -18758,12 +17297,12 @@ fi
 exit 0"#;
     let swarm_b = Swarm::new(&[r#"
 echo slow-fail > answer; submit answer > /dev/null
+await test -e "$SMENOS_RUN/judge/preflight-1/home/started"
 echo fast-pass > answer; submit answer > /dev/null
 await judged 1
 await judged 2
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "command": judge_a,
         "sandbox": "bwrap",
@@ -18833,6 +17372,7 @@ until [ -e "$PACKAGE/c-recheck-open-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
 cat "$SMENOS_JUDGMENT""#;
     let swarm_c = Swarm::new(&[r#"
 echo g1 > answer; submit answer > /dev/null
+await test -e "$PACKAGE/c-started-1"
 echo g2 > answer; submit answer > /dev/null
 await test -e "$PACKAGE/c-recheck-started-2"
 echo bad-during-recheck > answer; submit answer > /dev/null
@@ -18842,7 +17382,6 @@ echo spoof > answer; submit answer > /dev/null
 await judged 4
 exit 1"#])
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_c,
@@ -18895,15 +17434,15 @@ exit 1"#])
 }
 
 #[test]
-fn judge_preflight_retract_replace_status_reconciliation_and_drain() {
-    let preflight_retract = r#"v=$(cat answer)
+fn judge_preflight_auto_replace_status_reconciliation_and_drain() {
+    let preflight_auto = r#"v=$(cat answer)
 if [ "$v" = "gate-pre" ]; then
   touch "$PACKAGE/pre-started-$SMENOS_SUBMISSION"
   until [ -e "$PACKAGE/open-pre-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
 fi
 touch "$PACKAGE/pre-done-$SMENOS_SUBMISSION"
 exit 0"#;
-    let judge_retract = r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/llm_log"
+    let judge_auto = r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/llm_log"
 v=$(cat answer)
 if [ "$v" = "hold-llm" ]; then
   touch "$PACKAGE/llm-started-$SMENOS_SUBMISSION"
@@ -18913,124 +17452,38 @@ else
   echo "{\"valid\":true,\"measure\":$v,\"notes\":\"ok\"}"
 fi"#;
 
-    let retract_swarm = Swarm::new(&[
-        r#"
+    let auto_swarm = Swarm::new(&[r#"
 echo hold-llm > answer; submit answer > /dev/null
 await test -e "$PACKAGE/llm-started-1"
 echo 20 > answer; submit answer > /dev/null
 await test -e "$PACKAGE/pre-done-2"
 await test ! -d "$SMENOS_RUN/judge/preflight-2"
-retract 2 > retract2.out
-echo gate-pre > answer; submit answer > /dev/null
-await test -e "$PACKAGE/pre-started-3"
-touch "$PACKAGE/agent1-ready-for-agent2"
-await test -e "$PACKAGE/agent2-done"
-if retract 3 > retract3.out 2> retract3.err; then echo unexpected > retract3.bad; fi
-touch "$PACKAGE/open-pre-3"
+echo 5 > answer; submit answer > /dev/null
 await test -e "$PACKAGE/pre-done-3"
-await test ! -d "$SMENOS_RUN/judge/preflight-3"
-echo 5 > answer; submit --replaces 3 answer > replace4.out 2> replace4.err
 touch "$PACKAGE/open-llm-1"
-await judged 4
-exit 1"#,
-        r#"
-await test -e "$PACKAGE/agent1-ready-for-agent2"
-if retract 3 > other.out 2> other.err; then echo unexpected > other.bad; fi
-touch "$PACKAGE/agent2-done"
-exit 1"#,
-    ])
+await judged 3
+exit 1"#])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
         "sandbox": "none",
-        "command": judge_retract,
+        "command": judge_auto,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
         "memory_bytes": 67108864,
         "preflight": {
-            "command": preflight_retract,
+            "command": preflight_auto,
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
         },
     }));
-    retract_swarm.ended("agents_ended");
-    assert_eq!(
-        read(&retract_swarm.work(1, "retract2.out")).trim(),
-        "submission 2 retracted"
-    );
-    assert!(!retract_swarm.work(1, "retract3.bad").exists());
-    assert!(
-        read(&retract_swarm.work(1, "retract3.err")).contains("preflight"),
-        "{}",
-        read(&retract_swarm.work(1, "retract3.err"))
-    );
-    assert!(!retract_swarm.work(2, "other.bad").exists());
-    assert!(
-        read(&retract_swarm.work(2, "other.err")).contains("was not found"),
-        "{}",
-        read(&retract_swarm.work(2, "other.err"))
-    );
-    assert_eq!(retract_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(retract_swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(retract_swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(retract_swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(retract_swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(retract_swarm.result("1", 4)["measure"], 5.0);
-    assert_eq!(read(&retract_swarm.package.join("llm_log")), "1\n4\n");
-    assert_judge_dir_empty(&retract_swarm);
-
-    let preflight_slots = cpus();
-    let queued_target = preflight_slots + 1;
-    let mut pre_pending_script = String::new();
-    for index in 1..=preflight_slots {
-        pre_pending_script.push_str(&format!(
-            "echo gate > answer; submit answer > /dev/null\nawait test -e \"$PACKAGE/pp-started-{index}\"\n"
-        ));
-    }
-    pre_pending_script.push_str(&format!(
-        "echo queued > answer; submit answer > /dev/null\n\
-         retract {queued_target} > retract_queued.out\n\
-         touch \"$PACKAGE/pp-open\"\n\
-         await judged {preflight_slots}\n\
-         exit 1\n"
-    ));
-    let pre_pending_swarm = Swarm::new(&[&pre_pending_script])
-        .with("judge_concurrency", json!(1))
-        .with("max_pending_per_agent", json!(queued_target + 1))
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/pp_llm_log"; echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"ok\"}""#,
-            "objective": {"kind": "single-direction", "direction": "lower"},
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-            "preflight": {
-                "command": r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/pp_pre_log"; touch "$PACKAGE/pp-started-$SMENOS_SUBMISSION"; until [ -e "$PACKAGE/pp-open" ]; do sleep 0.02; done"#,
-                "time_limit_seconds": 30,
-                "memory_bytes": 67108864,
-            },
-        }));
-    pre_pending_swarm.ended("agents_ended");
-    assert_eq!(
-        read(&pre_pending_swarm.work(1, "retract_queued.out")).trim(),
-        format!("submission {queued_target} retracted")
-    );
-    assert_eq!(
-        pre_pending_swarm.result("1", queued_target as u64)["verdict"],
-        "retracted"
-    );
-    assert!(
-        !read(&pre_pending_swarm.package.join("pp_pre_log"))
-            .lines()
-            .any(|line| line == queued_target.to_string()),
-        "retracted preflight_pending submission must never enter preflight"
-    );
-    assert!(
-        !read(&pre_pending_swarm.package.join("pp_llm_log"))
-            .lines()
-            .any(|line| line == queued_target.to_string()),
-        "retracted preflight_pending submission must never enter judge"
-    );
-    assert_judge_dir_empty(&pre_pending_swarm);
+    auto_swarm.ended("agents_ended");
+    assert_eq!(auto_swarm.result("1", 1)["verdict"], "valid");
+    assert_eq!(auto_swarm.result("1", 2)["verdict"], "retracted");
+    assert_eq!(auto_swarm.result("1", 2)["replaced_by"], 3);
+    assert_eq!(auto_swarm.result("1", 3)["verdict"], "valid");
+    assert_eq!(auto_swarm.result("1", 3)["measure"], 5.0);
+    assert_eq!(read(&auto_swarm.package.join("llm_log")), "1\n3\n");
+    assert_judge_dir_empty(&auto_swarm);
 
     let preflight_drain = r#"if [ "$SMENOS_SUBMISSION" != "1" ] && [ ! -e "$PACKAGE/open-drain-pre" ]; then
   until [ -e "$PACKAGE/open-drain-pre" ]; do sleep 0.02; done
@@ -19049,16 +17502,14 @@ fi
 printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/drain_llm_log"
 echo "{\"valid\":true,\"measure\":$(cat answer),\"notes\":\"ok\"}""#;
 
-    let drain_swarm = Swarm::new(&[r#"
-echo 11 > answer; submit answer > /dev/null
-echo bad > answer; submit answer > /dev/null
-echo 22 > answer; submit answer > /dev/null
-echo bad > answer; submit answer > /dev/null
-echo 33 > answer; submit answer > /dev/null
-touch "$PACKAGE/all-5-submitted"
-idle"#])
+    let drain_swarm = Swarm::new(&[
+        r#"echo 11 > answer; submit answer > /dev/null; touch "$PACKAGE/dsub-1"; idle"#,
+        r#"await test -e "$PACKAGE/dsub-1"; echo bad > answer; submit answer > /dev/null; touch "$PACKAGE/dsub-2"; idle"#,
+        r#"await test -e "$PACKAGE/dsub-2"; echo 22 > answer; submit answer > /dev/null; touch "$PACKAGE/dsub-3"; idle"#,
+        r#"await test -e "$PACKAGE/dsub-3"; echo bad > answer; submit answer > /dev/null; touch "$PACKAGE/dsub-4"; idle"#,
+        r#"await test -e "$PACKAGE/dsub-4"; echo 33 > answer; submit answer > /dev/null; touch "$PACKAGE/all-5-submitted"; idle"#,
+    ])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_drain,
@@ -19092,8 +17543,8 @@ idle"#])
         "smenos: the run ended: drain_limit\n"
     );
     assert_eq!(drain_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(drain_swarm.result("1", 2)["verdict"], "invalid");
-    assert_eq!(drain_swarm.result("1", 2)["failure_reason"], "preflight");
+    assert_eq!(drain_swarm.result("2", 2)["verdict"], "invalid");
+    assert_eq!(drain_swarm.result("2", 2)["failure_reason"], "preflight");
     assert_eq!(read(&drain_swarm.package.join("drain_llm_log")), "1\n");
     let status_mid = drain_swarm.status();
     assert!(
@@ -19115,10 +17566,10 @@ idle"#])
         String::from_utf8_lossy(&drain2.stdout),
         "smenos: the run ended: drained\n"
     );
-    assert_eq!(drain_swarm.result("1", 3)["verdict"], "valid");
-    assert_eq!(drain_swarm.result("1", 4)["verdict"], "invalid");
-    assert_eq!(drain_swarm.result("1", 4)["failure_reason"], "preflight");
-    assert_eq!(drain_swarm.result("1", 5)["verdict"], "valid");
+    assert_eq!(drain_swarm.result("3", 3)["verdict"], "valid");
+    assert_eq!(drain_swarm.result("4", 4)["verdict"], "invalid");
+    assert_eq!(drain_swarm.result("4", 4)["failure_reason"], "preflight");
+    assert_eq!(drain_swarm.result("5", 5)["verdict"], "valid");
     let drain_llm_log = read(&drain_swarm.package.join("drain_llm_log"));
     let drain_llm_lines: Vec<&str> = drain_llm_log.lines().collect();
     assert_eq!(drain_llm_lines.len(), 3, "{drain_llm_lines:?}");
@@ -19155,14 +17606,12 @@ if [ -e "$PACKAGE/arm-gates" ] && [ "$v" = "hold-judge" ]; then
 fi
 echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"ok\"}""#;
 
-    let sigterm_swarm = Swarm::new(&[r#"
-echo slow-pre > answer; submit answer > /dev/null
-echo hold-judge > answer; submit answer > /dev/null
-echo third > answer; submit answer > /dev/null
-touch "$PACKAGE/all-3-submitted"
-idle"#])
+    let sigterm_swarm = Swarm::new(&[
+        r#"echo slow-pre > answer; submit answer > /dev/null; touch "$PACKAGE/ssub-1"; idle"#,
+        r#"await test -e "$PACKAGE/ssub-1"; echo hold-judge > answer; submit answer > /dev/null; touch "$PACKAGE/ssub-2"; idle"#,
+        r#"await test -e "$PACKAGE/ssub-2"; echo third > answer; submit answer > /dev/null; touch "$PACKAGE/all-3-submitted"; idle"#,
+    ])
     .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
         "sandbox": "none",
         "command": sigterm_judge,
@@ -19213,9 +17662,9 @@ idle"#])
     });
     assert_eq!(sigterm_swarm.last_end()["reason"], "interrupted");
     assert_eq!(sigterm_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(sigterm_swarm.result("1", 2)["verdict"], "valid");
+    assert_eq!(sigterm_swarm.result("2", 2)["verdict"], "valid");
     assert!(
-        !sigterm_swarm.run.join("results/1/3.json").exists(),
+        !sigterm_swarm.run.join("results/3/3.json").exists(),
         "sub 3 must remain unjudged after SIGTERM"
     );
     let sigterm_order: Vec<u64> = sigterm_swarm
@@ -19246,7 +17695,7 @@ idle"#])
         String::from_utf8_lossy(&final_drain.stdout),
         "smenos: the run ended: drained\n"
     );
-    assert_eq!(sigterm_swarm.result("1", 3)["verdict"], "valid");
+    assert_eq!(sigterm_swarm.result("3", 3)["verdict"], "valid");
     assert_judge_dir_empty(&sigterm_swarm);
 }
 
@@ -19343,6 +17792,17 @@ def setup_ctrl(d):
 record_case("ctrl", setup_ctrl)
 record_case("empty", lambda d: None)
 
+def wait_judged(num, timeout=10.0):
+    import subprocess
+    deadline = time.monotonic() + timeout
+    prefix = f"{num}\t"
+    while time.monotonic() < deadline:
+        out = subprocess.check_output(["results"], text=True)
+        if any(line.startswith(prefix) for line in out.splitlines()):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"submission {num} not judged in time")
+
 def setup_ro_valid(d):
     with open(os.path.join(d, "request.json"), "w") as f:
         f.write('{"files":["answer"]}')
@@ -19350,6 +17810,7 @@ def setup_ro_valid(d):
         f.write("7\n")
     os.chmod(d, 0o555)
 record_case("ro_valid", setup_ro_valid)
+wait_judged(json.loads(open("reply_ro_valid").read())["number"])
 
 fchmod_tmp = os.path.join(spool, "fchmod_race.tmp")
 fchmod_live = os.path.join(spool, "fchmod_race")
@@ -19479,28 +17940,6 @@ for i in range(16):
     t.join(timeout=2.0)
     os.close(dirfd)
 
-for i in range(8):
-    tmp = os.path.join(spool, f"rep_exchange_{i}.replace.tmp")
-    live = os.path.join(spool, f"rep_exchange_{i}.replace")
-    os.mkdir(tmp)
-    dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "request.json"), "w") as f:
-        f.write('{"files":["answer"],"replaces":[99999]}')
-    with open(os.path.join(tmp, "att.answer"), "w") as f:
-        f.write("11\n")
-    os.symlink(secret, os.path.join(tmp, "att.decoy"))
-    stop = threading.Event()
-    def rep_loop(fd=dirfd, ev=stop):
-        while not ev.is_set():
-            renameat2_exchange(fd, b"att.answer", fd, b"att.decoy")
-    t = threading.Thread(target=rep_loop, daemon=True)
-    t.start()
-    os.rename(tmp, live)
-    wait_reply(live)
-    stop.set()
-    t.join(timeout=2.0)
-    os.close(dirfd)
-
 numsym_live = os.path.join(spool, "numsym")
 os.symlink(victim, numsym_live + ".reply")
 def setup_numsym(d):
@@ -19509,6 +17948,7 @@ def setup_numsym(d):
     with open(os.path.join(d, "att.answer"), "w") as f:
         f.write("13\n")
 record_case("numsym", setup_numsym)
+wait_judged(json.loads(open("reply_numsym").read())["number"])
 PY
 
 echo 3 > answer
@@ -19519,7 +17959,6 @@ exit 1
 "#])
         .with("sandbox", json!("bwrap"))
         .with("isolated", json!(isolated))
-        .with("max_pending_per_agent", json!(100))
         .with("minutes", json!(0.5));
 
         let host_secret = swarm.root.join("host_secret.txt");
@@ -19882,25 +18321,12 @@ assert raw_reply["status"] == "submitted", raw_reply
 with open("raw_num", "w") as f:
     f.write(str(raw_reply["number"]) + "\n")
 
-rep_tmp = os.path.join(spool, "many_rep.replace.tmp")
-rep_live = os.path.join(spool, "many_rep.replace")
-os.mkdir(rep_tmp)
-with open(os.path.join(rep_tmp, "request.json"), "w") as f:
-    json.dump({"files": names, "replaces": [99999]}, f)
-for name in names:
-    with open(os.path.join(rep_tmp, f"att.{name}"), "w") as f:
-        f.write("y")
-os.rename(rep_tmp, rep_live)
-rep_reply = wait_file(rep_live + ".reply")
-with open("rep_reply", "w") as f:
-    f.write(rep_reply)
-
 for tag, bad_name in [("slash", "answer/"), ("slash_dot", "answer/.")]:
-    tmp = os.path.join(spool, f"bad_{tag}.replace.tmp")
-    live = os.path.join(spool, f"bad_{tag}.replace")
+    tmp = os.path.join(spool, f"bad_{tag}.tmp")
+    live = os.path.join(spool, f"bad_{tag}")
     os.mkdir(tmp)
     with open(os.path.join(tmp, "request.json"), "w") as f:
-        json.dump({"files": [bad_name], "replaces": [99999]}, f)
+        json.dump({"files": [bad_name]}, f)
     with open(os.path.join(tmp, "att.answer"), "w") as f:
         f.write("z")
     os.rename(tmp, live)
@@ -19920,7 +18346,6 @@ exit 1
         "memory_bytes": 67108864,
     }))
     .with("sandbox", json!("bwrap"))
-    .with("max_pending_per_agent", json!(4))
     .with("minutes", json!(0.5));
 
     folder_swarm.ended("agents_ended");
@@ -19931,13 +18356,6 @@ exit 1
         .expect("raw submission number");
     assert_eq!(folder_swarm.result("1", raw_num)["verdict"], "valid");
     assert_eq!(folder_swarm.result("1", raw_num)["measure"], 1200.0);
-
-    let rep_reply: Value =
-        serde_json::from_str(&read(&folder_swarm.work(1, "rep_reply"))).expect("rep reply json");
-    assert_eq!(rep_reply["status"], "submitted", "{rep_reply}");
-    let rep_num = rep_reply["number"].as_u64().expect("rep submission number");
-    assert_eq!(folder_swarm.result("1", rep_num)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", rep_num)["measure"], 1200.0);
 
     for tag in ["slash", "slash_dot"] {
         let reply: Value =
@@ -20995,27 +19413,7 @@ idle
         serde_json::from_str(&read(&swarm.run.join("agents/3/config.json"))).expect("cfg3");
     assert_eq!(cfg3["model"], "gpt-verifier");
 
-    let part1 = swarm.run.join("parts/1");
-    assert!(
-        !part1.join("briefs").exists(),
-        "parts/1/briefs must not exist when all roles omit brief"
-    );
-    let snap1: Value = serde_json::from_str(&read(&part1.join("snapshot.json"))).expect("snap1");
-    let snap_roles1 = snap1["roles_and_agents"].as_array().expect("roles1");
-    assert_eq!(snap_roles1.len(), 3);
-    assert_eq!(snap_roles1[0]["role"], "explorer");
-    assert_eq!(snap_roles1[0]["provider"], "openai-responses");
-    assert_eq!(snap_roles1[0]["model"], "gpt-explorer");
-    assert!(snap_roles1[0].get("mount_results").is_none());
-    assert_eq!(snap_roles1[1]["role"], "prover");
-    assert_eq!(snap_roles1[1]["provider"], "anthropic");
-    assert_eq!(snap_roles1[1]["model"], "claude-prover");
-    assert_eq!(snap_roles1[2]["role"], "verifier");
-    assert_eq!(snap_roles1[2]["model"], "gpt-verifier");
-    for entry in snap_roles1 {
-        assert!(entry.get("brief_snapshot").is_none(), "{entry}");
-        assert!(entry.get("runner").is_none(), "{entry}");
-    }
+    assert!(!swarm.run.join("parts").exists());
 
     let mod_out = swarm
         .command("modify")
@@ -21129,19 +19527,7 @@ idle
         "The run continues.\n"
     );
 
-    let part2 = swarm.run.join("parts/2");
-    let snap2: Value = serde_json::from_str(&read(&part2.join("snapshot.json"))).expect("snap2");
-    let snap_roles2 = snap2["roles_and_agents"].as_array().expect("roles2");
-    assert!(snap_roles2[0].get("brief_snapshot").is_none());
-    assert_eq!(snap_roles2[1]["brief_snapshot"], "briefs/prover.md");
-    assert!(snap_roles2[2].get("brief_snapshot").is_none());
-    assert_eq!(
-        read(&part2.join("briefs/prover.md")),
-        "Prover brief for part 2.\n"
-    );
-    let mut briefs_files = Vec::new();
-    collect_files_under(&part2.join("briefs"), &mut briefs_files);
-    assert_eq!(briefs_files, vec![part2.join("briefs/prover.md")]);
+    assert!(!swarm.run.join("parts").exists());
 
     let drain_out = swarm
         .command("drain")
@@ -21153,13 +19539,7 @@ idle
         "{}",
         String::from_utf8_lossy(&drain_out.stderr)
     );
-    assert!(!swarm.run.join("parts/3/briefs").exists());
-    let snap3: Value =
-        serde_json::from_str(&read(&swarm.run.join("parts/3/snapshot.json"))).expect("snap3");
-    assert_eq!(snap3["mode"], "drain");
-    assert_eq!(snap3["roles_and_agents"][0]["role"], "explorer");
-    assert_eq!(snap3["roles_and_agents"][1]["role"], "prover");
-    assert_eq!(snap3["roles_and_agents"][2]["role"], "verifier");
+    assert!(!swarm.run.join("parts").exists());
 
     swarm.replace(1);
     swarm.continued("agents_finished");
@@ -21385,7 +19765,7 @@ case "$mode" in
     if [ -f "/results/1/$target/submission.txt" ] \
         && grep -q "flawed-reduction" "/results/1/$target/submission.txt" \
         && [ "$witness" = "counterexample:x=0" ]; then
-      echo "{\"valid\":false,\"failure_reason\":\"scientific\",\"notes\":\"falsified result $target with $witness\",\"withdraws\":[$target]}"
+      echo "{\"valid\":true,\"measure\":10,\"notes\":\"falsified result $target with $witness\",\"withdraws\":[$target]}"
     else
       echo '{"valid":false,"notes":"challenge did not falsify target"}'
     fi
@@ -21454,8 +19834,8 @@ exit 1
     assert!(r1.get("uses").is_none(), "{r1}");
 
     let r2 = swarm.result("2", 2);
-    assert_eq!(r2["verdict"], "invalid", "{r2}");
-    assert_eq!(r2["failure_reason"], "scientific", "{r2}");
+    assert_eq!(r2["verdict"], "valid", "{r2}");
+    assert_eq!(r2["measure"], 10.0, "{r2}");
     assert!(
         r2["notes"]
             .as_str()
@@ -21468,21 +19848,20 @@ exit 1
         read(&swarm.work(1, "withdrawn_notice")),
         "Submission 1 was withdrawn.\n"
     );
-    assert!(
-        std::fs::read_dir(swarm.run.join("record"))
-            .expect("read record dir")
-            .next()
-            .is_none(),
-        "record/ must be empty after flawed record is withdrawn"
-    );
+    let rec_meta: Value =
+        serde_json::from_str(&read(&swarm.run.join("record/record.json"))).expect("record.json");
+    assert_eq!(rec_meta, json!({ "id": 2, "measure": 10.0 }));
     let after_challenge = read(&swarm.work(2, "after_challenge"));
     assert_eq!(
         after_challenge,
-        "number\tverdict\tmeasure\trecord\tnotes\n1\tinvalid (scientific)\t-\t-\t\"falsified result 1 with counterexample:x=0\"\n",
+        "number\tverdict\tmeasure\trecord\tnotes\n1\tvalid\t10\trecord\t\"falsified result 1 with counterexample:x=0\"\n",
         "{after_challenge}"
     );
     let status = swarm.status();
-    assert!(status.contains("\nrecord\tnone\n"), "{status}");
+    assert!(
+        status.contains("\nrecord\tresult 2, agent 2, measure 10\n"),
+        "{status}"
+    );
     assert!(!status.contains("\nledger\t"), "{status}");
 }
 
@@ -21562,6 +19941,7 @@ submit answer > /dev/null
 await judged 1
 printf 'hold\n10\n' > answer
 submit answer > /dev/null
+await test -e "$PACKAGE/sub2-started"
 printf 'supersede\n25\n' > answer
 submit answer > /dev/null
 await judged 3
@@ -21569,7 +19949,6 @@ exit 1
 "#])
     .with("sandbox", json!("bwrap"))
     .with("judge_concurrency", json!(2))
-    .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
         "command": judge_cmd,
         "sandbox": "bwrap",
@@ -21590,15 +19969,14 @@ exit 1
     }));
 
     let child = swarm.spawn();
-    wait_for(
-        "sub 1 failed preflight, sub 2 held in judge, sub 3 buffered in ready",
-        || {
-            swarm.run.join("results/1/1.json").exists()
-                && swarm.run.join("judge/2/work/started").exists()
-                && swarm.run.join("judge/3").is_dir()
-                && !swarm.run.join("judge/3/work").exists()
-        },
-    );
+    wait_for("sub 1 failed preflight and sub 2 held in judge", || {
+        swarm.run.join("results/1/1.json").exists()
+            && swarm.run.join("judge/2/work/started").exists()
+    });
+    std::fs::write(swarm.package.join("sub2-started"), "").expect("mark sub 2 started");
+    wait_for("sub 3 buffered in ready", || {
+        swarm.run.join("judge/3").is_dir() && !swarm.run.join("judge/3/work").exists()
+    });
     std::fs::write(swarm.package.join("open-sub-2"), "").expect("open sub 2");
     let out = finished(child);
     assert!(
@@ -21990,8 +20368,8 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
         ),
         (
             "max_pending_per_agent",
-            json!(0),
-            "max_pending_per_agent is 0",
+            json!(2),
+            "unknown field `max_pending_per_agent`",
         ),
         ("end_warning_minutes", json!(1.0), "end_warning_minutes"),
     ] {
@@ -22069,7 +20447,7 @@ echo 1.0 > record.json
 submit record.json > raw_rec_out 2> raw_rec_err
 echo $? > raw_rec_code
 echo 1.0 > answer
-submit --replaces 1 record.json > rep_out 2> rep_err
+submit --replaces 1 answer > rep_out 2> rep_err
 echo $? > rep_code
 results > listing
 exit 1
@@ -22100,7 +20478,7 @@ exit 1
     assert_eq!(read(&swarm.work(1, "raw_rec_code")), "1\n");
     assert!(read(&swarm.work(1, "raw_rec_err")).contains("record.json"));
     assert_eq!(read(&swarm.work(1, "rep_code")), "1\n");
-    assert!(read(&swarm.work(1, "rep_err")).contains("record.json"));
+    assert!(read(&swarm.work(1, "rep_err")).contains("unknown flag"));
 }
 
 #[test]
@@ -22394,7 +20772,7 @@ case "$n" in
     refute\ *)
         set -f
         set -- $n
-        echo "{\"valid\":false,\"notes\":\"refuted\",\"withdraws\":$2}"
+        echo "{\"valid\":true,\"measure\":15,\"notes\":\"refuted\",\"withdraws\":$2}"
         ;;
     *)
         echo "{\"valid\":true,\"measure\":$n,\"notes\":\"LEG_NOTES\"}"
@@ -22428,8 +20806,7 @@ else
     await test -e "$PACKAGE/leg1-settled"
     ls "$session/inbox" > leg2_inbox_before
     cp "$SMENOS_RUN/record/record.json" leg2_seen_record.json
-    retract 1 > ret_old_out 2> ret_old_err
-    echo $? > ret_old_code
+    test ! -e "$SMENOS_RUN/bin/retract" || echo LEAK_RETRACT > retract_bin_leak
     echo 5 > answer
     n=$(submit answer)
     echo "$n" > leg2_num
@@ -22535,8 +20912,7 @@ idle
             .expect("leg2 seen record.json");
     assert_eq!(seen_rec, json!({ "id": 2, "measure": 3.0 }));
     assert_eq!(read(&reset_swarm.work(1, "leg2_inbox_before")), "");
-    assert_eq!(read(&reset_swarm.work(1, "ret_old_code")), "1\n");
-    assert!(read(&reset_swarm.work(1, "ret_old_err")).contains("was not found"));
+    assert!(!reset_swarm.work(1, "retract_bin_leak").exists());
     assert_eq!(read(&reset_swarm.work(1, "leg2_num")), "1\n");
     let inbox_after = read(&reset_swarm.work(1, "leg2_inbox_after"));
     assert!(
@@ -22748,12 +21124,16 @@ fn relay_config_validation_rejects_invalid_thresholds_and_objective_mismatches()
             "unknown field",
         ),
         (
-            json!({ "leg_budget_dollars": 1.0, "hint_first_leg": true }),
-            "relay.hint_first_leg requires relay.stretch_targets: true",
+            json!({ "leg_budget_dollars": 1.0, "stretch_targets": true }),
+            "unknown field `stretch_targets`",
         ),
         (
-            json!({ "leg_budget_dollars": 1.0, "stretch_targets": false, "hint_first_leg": true }),
-            "relay.hint_first_leg requires relay.stretch_targets: true",
+            json!({ "leg_budget_dollars": 1.0, "hint_first_leg": true }),
+            "unknown field `hint_first_leg`",
+        ),
+        (
+            json!({ "leg_budget_dollars": 1.0, "leg_cap_warning_percent": 85 }),
+            "unknown field `leg_cap_warning_percent`",
         ),
     ];
 
@@ -22767,49 +21147,16 @@ fn relay_config_validation_rejects_invalid_thresholds_and_objective_mismatches()
         assert!(!swarm.root.join("agent-ran").exists());
         assert!(!swarm.run.join("journal.jsonl").exists());
     }
-
-    let pareto_stretch = Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"])
-        .judge_metrics(json!({ "loss": "lower", "speed": "higher" }))
-        .with(
-            "relay",
-            json!({ "leg_budget_dollars": 2.0, "stretch_targets": true }),
-        );
-    let pareto_err = pareto_stretch.refused();
-    assert!(
-        pareto_err.contains("relay.stretch_targets: true")
-            && pareto_err.contains("single-direction"),
-        "{pareto_err}"
-    );
-    assert!(!pareto_stretch.root.join("agent-ran").exists());
-    assert!(!pareto_stretch.run.join("journal.jsonl").exists());
-
-    let catalog_stretch = Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"])
-        .judge_collection()
-        .with(
-            "relay",
-            json!({ "leg_budget_dollars": 2.0, "stretch_targets": true }),
-        );
-    let catalog_err = catalog_stretch.refused();
-    assert!(
-        catalog_err.contains("relay.stretch_targets: true")
-            && catalog_err.contains("single-direction"),
-        "{catalog_err}"
-    );
-    assert!(!catalog_stretch.root.join("agent-ran").exists());
-    assert!(!catalog_stretch.run.join("journal.jsonl").exists());
 }
 
 #[test]
-fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record_and_injects_stretch_target()
- {
+fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_record() {
     use std::sync::{Arc, Mutex};
 
     let referee_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let stretch_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
     let agent_turns = Arc::new(Mutex::new(0_usize));
 
     let referee_reqs_bg = Arc::clone(&referee_reqs);
-    let stretch_reqs_bg = Arc::clone(&stretch_reqs);
     let agent_turns_bg = Arc::clone(&agent_turns);
 
     let (port, _all_seen) = spawn_concurrent_mock_model_server(move |body, _| {
@@ -22818,19 +21165,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
         if !has_tools {
-            let instructions = body["instructions"].as_str().unwrap_or_default();
-            if instructions.contains("stretch_target") {
-                stretch_reqs_bg
-                    .lock()
-                    .expect("lock stretch")
-                    .push(body.clone());
-                let reply = "Prose analysis SECRET_STRETCH_PROSE_LEAK.\n```json\n{\"stretch_target\": 9.75}\n```";
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_message_with_usage(reply, 10_000, 0, 5_000),
-                );
-            }
             referee_reqs_bg
                 .lock()
                 .expect("lock referee")
@@ -22849,7 +21183,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
         }
 
         let input_str = body["input"].to_string();
-        let is_leg2 = input_str.contains("Stretch target for this leg:");
+        let is_leg2 = input_str.contains("seeded with the current record files (measure: 10)");
         let mut turn_guard = agent_turns_bg.lock().expect("lock turns");
         *turn_guard += 1;
         let call_num = *turn_guard;
@@ -22955,10 +21289,8 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
                 "leg_budget_dollars": 25.0,
                 "plateau_threshold": 80,
                 "min_tool_calls": 2,
-                "referee_interval_seconds": 3600,
+                "referee_interval_seconds": 1,
                 "referee_reasoning_effort": "low",
-                "stretch_targets": true,
-                "hint_first_leg": false,
             }),
         )
         .judge_json(json!({
@@ -22998,12 +21330,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
     assert!(!ref_input.contains("$42.50"), "{ref_input}");
     assert!(!ref_input.contains("$99.99"), "{ref_input}");
 
-    assert_eq!(stretch_reqs.lock().expect("lock stretch").len(), 1);
-    let stretch_body = stretch_reqs.lock().expect("lock stretch")[0].clone();
-    let stretch_input = stretch_body["input"].to_string();
-    assert!(stretch_input.contains("10"), "{stretch_input}");
-    assert!(!stretch_input.contains("sweep.py"), "{stretch_input}");
-
     assert!(!swarm.work(1, "sweep.py").exists());
     assert_eq!(
         read(&swarm.run.join("agents/1/home/leg2_initial_files")),
@@ -23016,24 +21342,13 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
     let leg2_task = read(&swarm.run.join("agents/1/home/leg2_task"));
     assert!(
         leg2_task.contains(
-            "- Stretch target for this leg: aim for measure <= 9.75 (current record: 10)."
+            "- Your working directory was seeded with the current record files (measure: 10)."
         ),
         "{leg2_task}"
     );
-    assert!(
-        !leg2_task.contains("SECRET_STRETCH_PROSE_LEAK"),
-        "{leg2_task}"
-    );
+    assert!(leg2_task.contains("read-only in"), "{leg2_task}");
     assert_eq!(read(&swarm.run.join("agents/1/home/leg2_sub1_num")), "1\n");
-
-    let snap1: Value =
-        serde_json::from_str(&read(&swarm.run.join("parts/1/snapshot.json"))).expect("snap1");
-    assert_eq!(snap1["relay"]["leg_budget_dollars"], 25.0);
-    assert_eq!(snap1["relay"]["plateau_threshold"], 80);
-    assert_eq!(snap1["relay"]["min_tool_calls"], 2);
-    assert_eq!(snap1["relay"]["referee_reasoning_effort"], "low");
-    assert_eq!(snap1["relay"]["stretch_targets"], true);
-    assert_eq!(snap1["relay"]["hint_first_leg"], false);
+    assert!(!swarm.run.join("parts").exists());
 
     let leg_resets = swarm.events_named("leg_reset");
     assert_eq!(leg_resets.len(), 1);
@@ -23055,23 +21370,11 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
             < 1e-9
     );
 
-    let stretch_events = swarm.events_named("stretch_target");
-    assert_eq!(stretch_events.len(), 1);
-    assert_eq!(stretch_events[0]["stretch_target"], 9.75);
-    assert!(
-        (stretch_events[0]["referee_spend_dollars"]
-            .as_f64()
-            .expect("stretch spend")
-            - 0.20)
-            .abs()
-            < 1e-9
-    );
-
     wait_for(
         "status reflects leg 1 frozen + leg 2 live + referee spend",
         || {
             let st = swarm.status();
-            st.contains("\nspend\t$3.90 / $50.00\n") && st.contains("\nreferee_spend\t$0.50\n")
+            st.contains("\nspend\t$3.70 / $50.00\n") && st.contains("\nreferee_spend\t$0.30\n")
         },
     );
 
@@ -23081,11 +21384,11 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
 
     let status_after_part1 = swarm.status();
     assert!(
-        status_after_part1.contains("\nspend\t$3.90 / $50.00\n"),
+        status_after_part1.contains("\nspend\t$3.70 / $50.00\n"),
         "{status_after_part1}"
     );
     assert!(
-        status_after_part1.contains("\nreferee_spend\t$0.50\n"),
+        status_after_part1.contains("\nreferee_spend\t$0.30\n"),
         "{status_after_part1}"
     );
     assert!(status_after_part1.contains("leg 2"), "{status_after_part1}");
@@ -23094,11 +21397,11 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
     assert_eq!(read(&swarm.run.join("agents/1/home/leg2_part2_num")), "2\n");
     let status_after_part2 = swarm.status();
     assert!(
-        status_after_part2.contains("\nspend\t$4.60 / $50.00\n"),
+        status_after_part2.contains("\nspend\t$4.40 / $50.00\n"),
         "{status_after_part2}"
     );
     assert!(
-        status_after_part2.contains("\nreferee_spend\t$0.50\n"),
+        status_after_part2.contains("\nreferee_spend\t$0.30\n"),
         "{status_after_part2}"
     );
 }
@@ -23135,8 +21438,7 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
         }
 
         let input_str = body["input"].to_string();
-        if input_str.contains("Your working directory was seeded with the files of frontier entry")
-        {
+        if input_str.contains("frontier entry 4") {
             let mut g = l3_bg.lock().expect("l3");
             *g += 1;
             let t = *g;
@@ -23161,7 +21463,7 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
             );
         }
 
-        if input_str.contains("LEG2_MARKER_READY") || *l1_bg.lock().expect("l1") >= 2 {
+        if input_str.contains("LEG2_MARKER_READY") || input_str.contains("frontier entry 1") {
             let mut g = l2_bg.lock().expect("l2");
             *g += 1;
             let t = *g;
@@ -23172,7 +21474,7 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l2_c1",
-                        "touch ../home/l2_started && until [ -e \"$PACKAGE/p1-settled\" ]; do sleep 0.02; done && ls -A ../inbox > ../home/l2_inbox_after_p1 && cp \"$SMENOS_RUN/frontier/frontier.json\" ../home/l2_frontier_after_p1.json && touch ../home/l2_checked_p1 && until [ -e \"$PACKAGE/allow-l2-reset\" ]; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":20.0,\"speed\":100.0},\"notes\":\"p2_extreme\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":19.0,\"speed\":96.0},\"notes\":\"p3_crowded\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":5.0,\"speed\":75.0},\"notes\":\"p4_sparse\"}\\n' > answer && submit answer && until results | grep -q '^3\tvalid'; do sleep 0.02; done && echo LEG2_MARKER_READY",
+                        "touch ../home/l2_started && ls -A ../inbox > ../home/l2_inbox_after_p1 && cp \"$SMENOS_RUN/frontier/frontier.json\" ../home/l2_frontier_after_p1.json && touch ../home/l2_checked_p1 && until [ -e \"$PACKAGE/allow-l2-reset\" ]; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":20.0,\"speed\":100.0},\"notes\":\"p2_extreme\"}\\n' > answer && submit answer && until results | grep -q '^1\tvalid'; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":19.0,\"speed\":96.0},\"notes\":\"p3_crowded\"}\\n' > answer && submit answer && until results | grep -q '^2\tvalid'; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":5.0,\"speed\":75.0},\"notes\":\"p4_sparse\"}\\n' > answer && submit answer && until results | grep -q '^3\tvalid'; do sleep 0.02; done && echo LEG2_MARKER_READY",
                         500,
                         0,
                         100,
@@ -23220,7 +21522,6 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .with("sandbox", json!("bwrap"))
         .with("judge_concurrency", json!(2))
-        .with("max_pending_per_agent", json!(4))
         .with("budget_dollars", json!(50.0))
         .with(
             "prices",
@@ -23242,27 +21543,31 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
 
     let mut child = swarm.spawn();
     wait_for(
-        "leg 1 hit leg_budget and leg 2 started while p1 still held",
+        "leg 1 hit leg_budget and waited for p1 to settle before resetting",
         || {
-            swarm.events_named("leg_reset").len() == 1
-                && swarm.run.join("agents/1/home/l2_started").exists()
+            swarm.package.join("started-p1").exists()
+                && swarm.status().contains("\nspend\t$0.25 / $50.00\n")
         },
     );
+    assert!(
+        swarm.events_named("leg_reset").is_empty(),
+        "leg 1 must wait for unsettled submission p1 to settle before resetting"
+    );
     assert!(!swarm.run.join("results/1/1.json").exists());
-    assert_eq!(swarm.events_named("leg_reset")[0]["reason"], "leg_budget");
 
     std::fs::write(swarm.package.join("open-p1"), "").expect("release p1");
-    wait_for("p1 settled on host", || {
-        swarm.run.join("results/1/1.json").exists()
-    });
-    std::fs::write(swarm.package.join("p1-settled"), "").expect("mark p1 settled");
-    wait_for("leg 2 checked inbox and frontier after p1", || {
-        swarm.run.join("agents/1/home/l2_checked_p1").exists()
-    });
+    wait_for(
+        "leg 2 started after p1 settled and checked frontier",
+        || {
+            swarm.events_named("leg_reset").len() == 1
+                && swarm.run.join("agents/1/home/l2_checked_p1").exists()
+        },
+    );
+    assert_eq!(swarm.events_named("leg_reset")[0]["reason"], "leg_budget");
     assert_eq!(
         read(&swarm.run.join("agents/1/home/l2_inbox_after_p1")),
         "",
-        "late settlement of leg 1 submission must not deliver stale inbox message to leg 2"
+        "leg 1 submission settlement must not deliver stale inbox message to leg 2"
     );
     let l2_frontier_after_p1: Value = serde_json::from_str(&read(
         &swarm.run.join("agents/1/home/l2_frontier_after_p1.json"),
@@ -23460,16 +21765,13 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
 }
 
 #[test]
-fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_and_referee_usage_limit_quiesce()
- {
+fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_quiesce() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     let turn_counter = Arc::new(Mutex::new(0_usize));
-    let stretch_calls = Arc::new(Mutex::new(0_usize));
     let tc_bg = Arc::clone(&turn_counter);
-    let sc_bg = Arc::clone(&stretch_calls);
 
     let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _| {
         let has_tools = body
@@ -23477,17 +21779,6 @@ fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
         if !has_tools {
-            let instructions = body["instructions"].as_str().unwrap_or_default();
-            if instructions.contains("stretch_target") {
-                let mut sc = sc_bg.lock().expect("sc");
-                *sc += 1;
-                let bad_reply = json!({ "stretch_target": 15.0 }).to_string();
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_message_with_usage(&bad_reply, 100, 0, 20),
-                );
-            }
             let below_reply = json!({
                 "decision": "RESET",
                 "plateau_score": 79,
@@ -23572,8 +21863,6 @@ fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_
                 "plateau_threshold": 80,
                 "min_tool_calls": 1,
                 "referee_interval_seconds": 3600,
-                "stretch_targets": true,
-                "hint_first_leg": true,
             }),
         );
     write_valid_openai_auth(&swarm);
@@ -23585,15 +21874,6 @@ fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_
     signal(&child, "TERM");
     exited(&mut child);
     swarm.wait_end("interrupted");
-
-    let stretch_ev = swarm.events_named("stretch_target");
-    assert_eq!(stretch_ev.len(), 2);
-    assert_eq!(stretch_ev[0]["leg"], 1);
-    assert_eq!(stretch_ev[0]["fallback"], true);
-    assert!((stretch_ev[0]["stretch_target"].as_f64().expect("t1") - 9.8).abs() < 1e-9);
-    assert_eq!(stretch_ev[1]["leg"], 2);
-    assert_eq!(stretch_ev[1]["fallback"], true);
-    assert!((stretch_ev[1]["stretch_target"].as_f64().expect("t2") - 3.92).abs() < 1e-9);
 
     let ref_ev = swarm.events_named("referee_check");
     assert_eq!(ref_ev.len(), 1);
@@ -23617,7 +21897,7 @@ fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_
     let leg2_task = read(&swarm.run.join("agents/1/home/leg2_task"));
     assert!(
         leg2_task.contains(
-            "- Stretch target for this leg: aim for measure <= 3.92 (current record: 4)."
+            "- Your working directory was seeded with the starting record files (measure: 10)."
         ),
         "{leg2_task}"
     );
@@ -23840,7 +22120,7 @@ fn relay_context_window_cap_first_leg_fallback_stretch_below_threshold_continue_
                 "leg_budget_dollars": 50.0,
                 "plateau_threshold": 80,
                 "min_tool_calls": 1,
-                "referee_interval_seconds": 3600,
+                "referee_interval_seconds": 1,
             }),
         );
 
@@ -24181,17 +22461,8 @@ idle
 }
 
 #[test]
-fn relay_single_direction_hides_live_record_seeds_leg_one_and_live_replace_and_preserves_hints_on_continue()
+fn relay_single_direction_mounts_live_record_seeds_leg_one_and_live_replace_and_preserves_seed_hint_on_continue()
  {
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, _| {
-        let reply = json!({ "stretch_target": 18.5 }).to_string();
-        (
-            200,
-            "text/event-stream",
-            openai_sse_message_with_usage(&reply, 100, 0, 20),
-        )
-    });
-
     let swarm = Swarm::new(&[r#"
 if [ -e "$PACKAGE/part2-continue" ]; then
     cp "$session/task.md" "$session/home/part2_task"
@@ -24229,16 +22500,12 @@ fi
     .starting_record("50\n")
     .with("sandbox", json!("bwrap"))
     .with("minutes", json!(2.0))
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
     .with(
         "relay",
         json!({
             "leg_budget_dollars": 10.0,
-            "stretch_targets": true,
-            "hint_first_leg": false,
         }),
     );
-    write_valid_openai_auth(&swarm);
 
     let mut child = swarm.spawn();
     wait_for("leg 1 ready and submission settled", || {
@@ -24289,8 +22556,8 @@ fi
     exited(&mut child);
     swarm.wait_end("interrupted");
 
-    assert_eq!(leg1_seen_run, "agents\nbin\nsubmit\n");
-    assert_eq!(leg1_record_mount, "ABSENT\n");
+    assert_eq!(leg1_seen_run, "agents\nbin\nrecord\nsubmit\n");
+    assert_eq!(leg1_record_mount, "PRESENT\n");
     assert_eq!(leg1_work_files, "answer\n");
     assert_eq!(leg1_seeded_answer.as_deref(), Some("50\n"));
     assert!(
@@ -24299,12 +22566,11 @@ fi
         ),
         "{leg1_task}"
     );
-    assert!(!leg1_task.contains("read-only in"), "{leg1_task}");
-    assert!(!leg1_task.contains("record.json"), "{leg1_task}");
+    assert!(leg1_task.contains("read-only in"), "{leg1_task}");
     assert_eq!(host_record_after_leg1, json!({ "id": 1, "measure": 20.0 }));
     assert_eq!(read(&swarm.run.join("record/answer")), "20\n");
 
-    assert_eq!(leg2_seen_run, "agents\nbin\nsubmit\n");
+    assert_eq!(leg2_seen_run, "agents\nbin\nrecord\nsubmit\n");
     assert_eq!(leg2_work_files, "answer\n");
     assert_eq!(leg2_seeded_answer.as_deref(), Some("20\n"));
     assert_eq!(leg2_inbox, "Fresh replaced leg\n");
@@ -24314,13 +22580,7 @@ fi
         ),
         "{leg2_task}"
     );
-    assert!(
-        leg2_task.contains(
-            "- Stretch target for this leg: aim for measure <= 18.5 (current record: 20)."
-        ),
-        "{leg2_task}"
-    );
-    assert!(!leg2_task.contains("read-only in"), "{leg2_task}");
+    assert!(leg2_task.contains("read-only in"), "{leg2_task}");
 
     std::fs::write(swarm.package.join("part2-continue"), "").expect("mark part 2");
     swarm.continued("agents_ended");
@@ -24335,12 +22595,7 @@ fi
         ),
         "{part2_task}"
     );
-    assert!(
-        part2_task.contains(
-            "- Stretch target for this leg: aim for measure <= 18.5 (current record: 20)."
-        ),
-        "{part2_task}"
-    );
+    assert!(part2_task.contains("read-only in"), "{part2_task}");
 
     let non_relay = Swarm::new(&[r#"
 ls "$SMENOS_RUN" | sort > "$session/home/seen_run"
@@ -24362,6 +22617,7 @@ exit 1
     );
 
     let isolated_relay = Swarm::new(&[r#"
+ls "$SMENOS_RUN" | sort > "$session/home/iso_seen_run"
 cp answer "$session/home/iso_answer"
 cp "$session/task.md" "$session/home/iso_task"
 exit 1
@@ -24371,6 +22627,10 @@ exit 1
     .with("isolated", json!(true))
     .with("relay", json!({ "leg_budget_dollars": 10.0 }));
     isolated_relay.ended_failed("agents_ended");
+    assert_eq!(
+        read(&isolated_relay.run.join("agents/1/home/iso_seen_run")),
+        "agents\nbin\nsubmit\n"
+    );
     assert_eq!(
         read(&isolated_relay.run.join("agents/1/home/iso_answer")),
         "50\n"
@@ -24382,226 +22642,7 @@ exit 1
         ),
         "{iso_task}"
     );
-}
-
-#[test]
-fn relay_multi_agent_wave_scaled_stalls_ignore_pre_breakthrough_resets_and_survive_continue() {
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, _| {
-        (500, "text/plain", "transient error for fallback".to_owned())
-    });
-
-    let worker = r#"
-if [ -f leg_tag ]; then
-    leg=$(cat leg_tag)
-    touch "$ROOT/resumed_a${SMENOS_AGENT}_l${leg}"
-else
-    prev=0
-    if [ -f "$ROOT/count_a${SMENOS_AGENT}" ]; then
-        prev=$(cat "$ROOT/count_a${SMENOS_AGENT}")
-    fi
-    leg=$((prev + 1))
-    echo "$leg" > "$ROOT/count_a${SMENOS_AGENT}"
-    echo "$leg" > leg_tag
-    touch "$ROOT/ready_a${SMENOS_AGENT}_l${leg}"
-fi
-await test -e "$ROOT/go_a${SMENOS_AGENT}_l${leg}"
-if [ -f "$ROOT/submit_a${SMENOS_AGENT}_l${leg}" ]; then
-    cp "$ROOT/submit_a${SMENOS_AGENT}_l${leg}" answer
-    n=$(submit answer)
-    await judged "$n"
-    touch "$ROOT/submitted_a${SMENOS_AGENT}_l${leg}"
-fi
-if [ -f "$ROOT/hold_a${SMENOS_AGENT}_l${leg}" ]; then
-    await test -e "$ROOT/release_a${SMENOS_AGENT}_l${leg}"
-fi
-printf '%s\n' '{"event":"model","input_tokens":1000,"cached_input_tokens":0,"output_tokens":0}' >> "$session/journal.jsonl"
-idle
-"#;
-
-    let swarm = Swarm::new(&[worker, worker, worker])
-        .starting_record("1000\n")
-        .with("minutes", json!(2.0))
-        .with("budget_dollars", json!(50.0))
-        .with(
-            "prices",
-            json!({ "input": 100.0, "cached_input": 0.0, "output": 0.0 }),
-        )
-        .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 0.10,
-                "stretch_targets": true,
-                "hint_first_leg": true,
-            }),
-        );
-    write_valid_openai_auth(&swarm);
-
-    let stretch_tier = |s: &Swarm, agent: u64, leg: u64| -> (String, f64) {
-        let ev = s
-            .events_named("stretch_target")
-            .into_iter()
-            .find(|e| e["agent"] == agent && e["leg"] == leg)
-            .unwrap_or_else(|| panic!("missing stretch_target for agent {agent} leg {leg}"));
-        assert_eq!(ev["fallback"], json!(true));
-        (
-            ev["tier"].as_str().expect("tier").to_owned(),
-            ev["stretch_target"].as_f64().expect("target"),
-        )
-    };
-
-    let mut child = swarm.spawn();
-    wait_for("all 3 agents started leg 1", || {
-        swarm.root.join("ready_a1_l1").exists()
-            && swarm.root.join("ready_a2_l1").exists()
-            && swarm.root.join("ready_a3_l1").exists()
-    });
-    let a1_l1 = stretch_tier(&swarm, 1, 1);
-    let a2_l1 = stretch_tier(&swarm, 2, 1);
-    let a3_l1 = stretch_tier(&swarm, 3, 1);
-
-    std::fs::write(swarm.root.join("submit_a1_l1"), "500\n").expect("write submit_a1_l1");
-    std::fs::write(swarm.root.join("go_a1_l1"), "").expect("go_a1_l1");
-    wait_for("agent 1 advanced record to 500 and entered leg 2", || {
-        swarm.root.join("ready_a1_l2").exists()
-    });
-    let a1_l2 = stretch_tier(&swarm, 1, 2);
-
-    std::fs::write(swarm.root.join("go_a2_l1"), "").expect("go_a2_l1");
-    wait_for("pre-breakthrough agent 2 entered leg 2", || {
-        swarm.root.join("ready_a2_l2").exists()
-    });
-    let a2_l2 = stretch_tier(&swarm, 2, 2);
-
-    std::fs::write(swarm.root.join("go_a3_l1"), "").expect("go_a3_l1");
-    wait_for("pre-breakthrough agent 3 entered leg 2", || {
-        swarm.root.join("ready_a3_l2").exists()
-    });
-    let a3_l2 = stretch_tier(&swarm, 3, 2);
-
-    std::fs::write(swarm.root.join("go_a1_l2"), "").expect("go_a1_l2");
-    wait_for("post-breakthrough stall 1 of 3 on agent 1 leg 3", || {
-        swarm.root.join("ready_a1_l3").exists()
-    });
-    let a1_l3 = stretch_tier(&swarm, 1, 3);
-
-    std::fs::write(swarm.root.join("go_a3_l2"), "").expect("go_a3_l2");
-    wait_for("post-breakthrough stall 2 of 3 on agent 3 leg 3", || {
-        swarm.root.join("ready_a3_l3").exists()
-    });
-    let a3_l3 = stretch_tier(&swarm, 3, 3);
-
-    signal(&child, "TERM");
-    exited(&mut child);
-    swarm.wait_end("interrupted");
-
-    assert_eq!(a1_l1, ("tight".to_owned(), 980.0));
-    assert_eq!(a2_l1, ("medium".to_owned(), 950.0));
-    assert_eq!(a3_l1, ("bold".to_owned(), 910.0));
-    assert_eq!(a1_l2, ("medium".to_owned(), 475.0));
-    assert_eq!(a2_l2, ("bold".to_owned(), 455.0));
-    assert_eq!(a3_l2, ("tight".to_owned(), 490.0));
-    assert_eq!(a1_l3, ("bold".to_owned(), 455.0));
-    assert_eq!(a3_l3, ("medium".to_owned(), 475.0));
-
-    let mut cont_child = swarm.start("continue");
-    wait_for("all 3 agents resumed on continue", || {
-        swarm.root.join("resumed_a1_l3").exists()
-            && swarm.root.join("resumed_a2_l2").exists()
-            && swarm.root.join("resumed_a3_l3").exists()
-    });
-
-    std::fs::write(swarm.root.join("go_a2_l2"), "").expect("go_a2_l2");
-    wait_for("post-breakthrough stall 3 of 3 completes wave 1", || {
-        swarm.root.join("ready_a2_l3").exists()
-    });
-
-    std::fs::write(swarm.root.join("go_a3_l3"), "").expect("go_a3_l3");
-    wait_for("agent 3 leg 4 sees effective_stalls == 1", || {
-        swarm.root.join("ready_a3_l4").exists()
-    });
-    let a3_l4 = stretch_tier(&swarm, 3, 4);
-
-    std::fs::write(swarm.root.join("go_a1_l3"), "").expect("go_a1_l3");
-    wait_for("post-breakthrough stall 5 on agent 1 leg 4", || {
-        swarm.root.join("ready_a1_l4").exists()
-    });
-
-    std::fs::write(swarm.root.join("go_a2_l3"), "").expect("go_a2_l3");
-    wait_for(
-        "post-breakthrough stall 6 completes wave 2 on agent 2 leg 4",
-        || swarm.root.join("ready_a2_l4").exists(),
-    );
-    let a2_l4 = stretch_tier(&swarm, 2, 4);
-
-    std::fs::write(swarm.root.join("go_a2_l4"), "").expect("go_a2_l4");
-    wait_for("agent 2 leg 5 bold base also cooled to tight", || {
-        swarm.root.join("ready_a2_l5").exists()
-    });
-    let a2_l5 = stretch_tier(&swarm, 2, 5);
-
-    std::fs::write(swarm.root.join("submit_a3_l4"), "400\n").expect("write submit_a3_l4");
-    std::fs::write(swarm.root.join("go_a3_l4"), "").expect("go_a3_l4");
-    wait_for("agent 3 advanced record to 400 and entered leg 5", || {
-        swarm.root.join("ready_a3_l5").exists()
-    });
-
-    std::fs::write(swarm.root.join("go_a1_l4"), "").expect("go_a1_l4");
-    std::fs::write(swarm.root.join("go_a2_l5"), "").expect("go_a2_l5");
-    wait_for("pre-400 siblings moved onto epoch-2 legs", || {
-        swarm.root.join("ready_a1_l5").exists() && swarm.root.join("ready_a2_l6").exists()
-    });
-
-    std::fs::write(swarm.root.join("go_a1_l5"), "").expect("go_a1_l5");
-    std::fs::write(swarm.root.join("go_a2_l6"), "").expect("go_a2_l6");
-    std::fs::write(swarm.root.join("go_a3_l5"), "").expect("go_a3_l5");
-    wait_for(
-        "3 non-advancing resets on record 400 complete wave 1",
-        || {
-            swarm.root.join("ready_a1_l6").exists()
-                && swarm.root.join("ready_a2_l7").exists()
-                && swarm.root.join("ready_a3_l6").exists()
-        },
-    );
-
-    std::fs::write(swarm.root.join("submit_a1_l6"), "withdraw 900 [2]\n")
-        .expect("write withdraw 900 [2]");
-    std::fs::write(swarm.root.join("hold_a1_l6"), "").expect("hold_a1_l6");
-    std::fs::write(swarm.root.join("go_a1_l6"), "").expect("go_a1_l6");
-    wait_for("withdrawal reverted record from 400 back to 500", || {
-        swarm.root.join("submitted_a1_l6").exists()
-    });
-
-    signal(&cont_child, "TERM");
-    exited(&mut cont_child);
-    wait_for("part 2 end event", || swarm.events_named("end").len() == 2);
-    assert_eq!(swarm.last_end()["reason"], "interrupted");
-
-    assert_eq!(a3_l4, ("medium".to_owned(), 475.0));
-    assert_eq!(a2_l4, ("tight".to_owned(), 490.0));
-    assert_eq!(a2_l5, ("tight".to_owned(), 490.0));
-
-    for marker in ["resumed_a1_l3", "resumed_a2_l2", "resumed_a3_l3"] {
-        let _ = std::fs::remove_file(swarm.root.join(marker));
-    }
-
-    let mut part3_child = swarm.start("continue");
-    wait_for("agent 2 leg 7 resumed on part 3", || {
-        swarm.root.join("resumed_a2_l7").exists()
-    });
-    std::fs::write(swarm.root.join("go_a2_l7"), "").expect("go_a2_l7");
-    wait_for(
-        "agent 2 leg 8 started after reverted-record continue",
-        || swarm.root.join("ready_a2_l8").exists(),
-    );
-    let a2_l8 = stretch_tier(&swarm, 2, 8);
-
-    signal(&part3_child, "TERM");
-    exited(&mut part3_child);
-    wait_for("part 3 end event", || swarm.events_named("end").len() == 3);
-    assert_eq!(swarm.last_end()["reason"], "interrupted");
-
-    assert_eq!(a2_l8, ("medium".to_owned(), 475.0));
+    assert!(!iso_task.contains("read-only in"), "{iso_task}");
 }
 
 #[test]
@@ -25696,283 +23737,7 @@ fi
 }
 
 #[test]
-fn relay_leg_cap_warning_delivers_between_tool_calls_for_budget_and_context_and_lets_inflight_submit_finish()
- {
-    use std::sync::{Arc, Mutex};
-
-    for invalid_pct in [100, 150] {
-        let bad = Swarm::new(&["exit 1"]).with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 1.0,
-                "leg_cap_warning_percent": invalid_pct,
-            }),
-        );
-        let err = bad.refused();
-        assert!(
-            err.contains("relay.leg_cap_warning_percent"),
-            "expected leg_cap_warning_percent rejection, got: {err}"
-        );
-        assert!(!bad.run.join("agents").exists());
-    }
-
-    let leg1_calls = Arc::new(Mutex::new(0_usize));
-    let leg2_calls = Arc::new(Mutex::new(0_usize));
-    let budget_warning_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
-    let context_warning_inputs = Arc::new(Mutex::new(Vec::<String>::new()));
-
-    let l1_bg = Arc::clone(&leg1_calls);
-    let l2_bg = Arc::clone(&leg2_calls);
-    let bwarn_bg = Arc::clone(&budget_warning_inputs);
-    let cwarn_bg = Arc::clone(&context_warning_inputs);
-
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _| {
-        let input_str = body["input"].to_string();
-        let is_leg2 = *l1_bg.lock().expect("l1") >= 5 && !input_str.contains("LEG1_STEP1_READY");
-
-        if is_leg2 {
-            let mut g = l2_bg.lock().expect("l2");
-            *g += 1;
-            let c = *g;
-            drop(g);
-            match c {
-                1 => (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l2_c1",
-                        "until ls ../inbox/*-leg_cap_warning.md >/dev/null 2>&1; do sleep 0.02; done && printf '{\"valid\":true,\"dedup_key\":\"vault/context-cap\",\"tags\":{\"severity\":\"medium\"},\"notes\":\"saved on context warning\"}\\n' > poc2.txt && echo LEG2_STEP1_READY",
-                        880_000,
-                        0,
-                        0,
-                    ),
-                ),
-                2 => {
-                    cwarn_bg.lock().expect("cwarn").push(input_str);
-                    (
-                        200,
-                        "text/event-stream",
-                        openai_sse_bash_with_usage(
-                            "l2_c2",
-                            "submit poc2.txt > ../home/l2_sub_num && until results | grep -q '^1\tvalid'; do sleep 0.02; done && ls -A ../inbox > ../home/l2_inbox_after && touch ../home/l2_done",
-                            50_000,
-                            0,
-                            0,
-                        ),
-                    )
-                }
-                _ => (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l2_hold",
-                        "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                        10_000,
-                        0,
-                        0,
-                    ),
-                ),
-            }
-        } else {
-            let mut g = l1_bg.lock().expect("l1");
-            *g += 1;
-            let c = *g;
-            drop(g);
-            match c {
-                1 => (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l1_c1",
-                        "printf '{\"valid\":true,\"dedup_key\":\"vault/budget-cap\",\"tags\":{\"severity\":\"high\"},\"notes\":\"saved on exact 85% budget warning\"}\\n' > poc1.txt && echo LEG1_STEP1_READY",
-                        450_000,
-                        0,
-                        0,
-                    ),
-                ),
-                2 => {
-                    assert!(
-                        !input_str.contains("wiping your working directory"),
-                        "no leg_cap_warning expected below 85% budget: {input_str}"
-                    );
-                    (
-                        200,
-                        "text/event-stream",
-                        openai_sse_bash_with_usage(
-                            "l1_c2",
-                            "touch ../home/l1_one_below && until [ -e \"$PACKAGE/checked-one-below\" ]; do sleep 0.02; done && echo LEG1_STEP2_READY",
-                            501_999,
-                            0,
-                            0,
-                        ),
-                    )
-                }
-                3 => {
-                    assert!(
-                        !input_str.contains("wiping your working directory"),
-                        "no leg_cap_warning expected 1 token below 85% ($0.951999 / $1.12): {input_str}"
-                    );
-                    (
-                        200,
-                        "text/event-stream",
-                        openai_sse_bash_with_usage(
-                            "l1_c3",
-                            "until ls ../inbox/*-leg_cap_warning.md >/dev/null 2>&1; do sleep 0.02; done && echo LEG1_STEP3_WARNED",
-                            1,
-                            0,
-                            0,
-                        ),
-                    )
-                }
-                4 => {
-                    bwarn_bg.lock().expect("bwarn").push(input_str);
-                    (
-                        200,
-                        "text/event-stream",
-                        openai_sse_bash_with_usage(
-                            "l1_c4",
-                            "submit poc1.txt > ../home/l1_sub_num && until results | grep -q '^1\tvalid'; do sleep 0.02; done && echo LEG1_SUBMITTED",
-                            50_000,
-                            0,
-                            0,
-                        ),
-                    )
-                }
-                _ => (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l1_c5",
-                        "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                        200_000,
-                        0,
-                        0,
-                    ),
-                ),
-            }
-        }
-    });
-
-    let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
-        .with("budget_dollars", json!(50.0))
-        .with(
-            "prices",
-            json!({ "input": 1.0, "cached_input": 0.0, "output": 0.0 }),
-        )
-        .with("context_window_tokens", json!(1_000_000))
-        .with("continue_minutes_min", json!(0.0))
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 1.12,
-                "leg_cap_warning_percent": 85,
-                "min_tool_calls": 50,
-                "referee_interval_seconds": 3600,
-            }),
-        )
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": "test -f poc1.txt && cat poc1.txt || cat poc2.txt",
-            "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        }));
-    write_valid_openai_auth(&swarm);
-
-    let mut child = swarm.spawn();
-    wait_for(
-        "leg 1 reached 1 token below 85% ($0.951999 / $1.12)",
-        || swarm.run.join("agents/1/home/l1_one_below").exists(),
-    );
-    assert!(
-        swarm.events_named("leg_cap_warning").is_empty(),
-        "must not warn 1 token below 85%"
-    );
-    std::fs::write(swarm.package.join("checked-one-below"), "").expect("release l1_c2");
-
-    wait_for(
-        "leg 1 and leg 2 both received warnings and submitted findings",
-        || {
-            swarm.run.join("agents/1/home/l2_done").exists()
-                && swarm.events_named("catalog").len() >= 2
-        },
-    );
-
-    signal(&child, "TERM");
-    exited(&mut child);
-    swarm.wait_end("interrupted");
-
-    let snap1: Value =
-        serde_json::from_str(&read(&swarm.run.join("parts/1/snapshot.json"))).expect("snap1");
-    assert_eq!(snap1["relay"]["leg_cap_warning_percent"], 85);
-
-    let bwarns = budget_warning_inputs.lock().expect("bwarn");
-    assert_eq!(bwarns.len(), 1);
-    assert!(
-        bwarns[0].contains("85% of its budget") && bwarns[0].contains("`submit <file>...`"),
-        "expected exact 85% ($0.952 / $1.12) budget leg_cap_warning in turn 4 transcript input, got: {}",
-        bwarns[0]
-    );
-    assert!(
-        !bwarns[0].contains("$0.95") && !bwarns[0].contains("$1.12") && !bwarns[0].contains("$1"),
-        "leg_cap_warning must not leak USD amounts to agent transcript: {}",
-        bwarns[0]
-    );
-
-    let cwarns = context_warning_inputs.lock().expect("cwarn");
-    assert_eq!(cwarns.len(), 1);
-    assert!(
-        cwarns[0].contains("88% of its context window") && cwarns[0].contains("`submit <file>...`"),
-        "expected context_window leg_cap_warning in leg 2 turn 2 transcript input, got: {}",
-        cwarns[0]
-    );
-
-    let l2_inbox_after = read(&swarm.run.join("agents/1/home/l2_inbox_after"));
-    assert!(
-        !l2_inbox_after.contains("leg_cap_warning"),
-        "leg_cap_warning must fire at most once per leg, got inbox: {l2_inbox_after}"
-    );
-
-    let warning_events = swarm.events_named("leg_cap_warning");
-    assert_eq!(warning_events.len(), 2, "{warning_events:?}");
-    assert_eq!(warning_events[0]["agent"], 1);
-    assert_eq!(warning_events[0]["leg"], 1);
-    assert_eq!(warning_events[0]["reason"], "leg_budget");
-    assert_eq!(warning_events[0]["percent"], 85);
-    assert_eq!(warning_events[1]["agent"], 1);
-    assert_eq!(warning_events[1]["leg"], 2);
-    assert_eq!(warning_events[1]["reason"], "context_window");
-    assert_eq!(warning_events[1]["percent"], 88);
-
-    let resets = swarm.events_named("leg_reset");
-    assert_eq!(resets.len(), 1);
-    assert_eq!(resets[0]["from_leg"], 1);
-    assert_eq!(resets[0]["leg"], 2);
-    assert_eq!(resets[0]["reason"], "leg_budget");
-
-    let catalog_json: Value =
-        serde_json::from_str(&read(&swarm.run.join("catalog/catalog.json"))).expect("catalog.json");
-    assert_eq!(
-        catalog_json,
-        json!([
-            {
-                "id": 1,
-                "dedup_key": "vault/budget-cap",
-                "tags": { "severity": "high" }
-            },
-            {
-                "id": 2,
-                "dedup_key": "vault/context-cap",
-                "tags": { "severity": "medium" }
-            }
-        ])
-    );
-}
-
-#[test]
-fn relay_latches_context_cap_during_streaming_spool_staging_recovers_unseeded_and_spool_crashes_and_resets_exceeded_continue()
- {
+fn relay_hard_cap_waits_for_unsettled_submission_blocks_same_leg_restarts_and_recovers_continue() {
     let worker = r#"
 if [ -f "$session/home/my_leg" ]; then
     leg=$(cat "$session/home/my_leg")
@@ -25985,709 +23750,7 @@ else
     echo "$leg" > "$PACKAGE/spawn_seq"
     echo "$leg" > "$session/home/my_leg"
 fi
-
-if [ "$leg" = "1" ]; then
-    tmp_dir="$SMENOS_RUN/submit/1/1000-1.tmp"
-    done_dir="$SMENOS_RUN/submit/1/1000-1"
-    mkdir -p "$tmp_dir"
-    printf '{"files":["answer","pad"]}\n' > "$tmp_dir/request.json"
-    echo 5 > "$tmp_dir/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while [ "$step" -le 25 ]; do
-        sleep 0.004
-        printf '%01024d\n' "$step" >> "$tmp_dir/att.pad"
-        if [ "$step" = "10" ]; then
-            printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        fi
-        step=$((step + 1))
-    done
-    mv "$tmp_dir" "$done_dir"
-    idle
-elif [ "$leg" = "2" ]; then
-    if [ -e "$PACKAGE/part3_exceeded_check" ]; then
-        echo "UNEXPECTED_LEG2_EXECUTION_IN_PART3" > "$PACKAGE/leg2_ran_in_part3"
-        exit 9
-    elif [ -e "$PACKAGE/part2_continue" ]; then
-        printf '{"event":"model","at":%s,"input_tokens":8600,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        touch "$session/home/l2_p2_ready"
-        idle
-    else
-        cp answer "$session/home/l2_seeded_answer"
-        printf '{"event":"model","at":%s,"input_tokens":8500,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        until ls "$session"/inbox/*-leg_cap_warning.md >/dev/null 2>&1; do sleep 0.02; done
-        rm -f "$session"/inbox/*-leg_cap_warning.md
-        printf '{"event":"model","at":%s,"input_tokens":1000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        touch "$session/home/l2_p1_ready"
-        idle
-    fi
-elif [ "$leg" = "3" ]; then
-    cp answer "$session/home/l3_seeded_answer"
-    touch "$session/home/l3_ready"
-    idle
-else
-    if [ -e unseeded_trash ]; then
-        echo "LEAKED_UNSEEDED_TRASH" > "$session/home/leaked_unseeded"
-        exit 9
-    fi
-    cp answer "$session/home/l4_seeded_answer"
-    touch "$session/home/l4_done"
-    exit 1
-fi
-"#;
-
-    let swarm = Swarm::new(&[worker])
-        .starting_record("50\n")
-        .with("minutes", json!(2.0))
-        .with("budget_dollars", json!(50.0))
-        .with("context_window_tokens", json!(10_000))
-        .with(
-            "prices",
-            json!({ "input": 100.0, "cached_input": 0.0, "output": 0.0 }),
-        )
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 5.0,
-                "leg_cap_warning_percent": 80,
-                "min_tool_calls": 50,
-                "referee_interval_seconds": 3600,
-            }),
-        );
-
-    let mut p1 = swarm.spawn();
-    wait_for(
-        "latched context_window reset after streaming spool copy and leg 2 warned once",
-        || {
-            swarm.run.join("agents/1/home/l2_p1_ready").exists()
-                && swarm.events_named("record").len() >= 2
-        },
-    );
-    signal(&p1, "TERM");
-    exited(&mut p1);
-    swarm.wait_end("interrupted");
-
-    let resets_p1 = swarm.events_named("leg_reset");
-    assert_eq!(resets_p1.len(), 1);
-    assert_eq!(resets_p1[0]["from_leg"], 1);
-    assert_eq!(resets_p1[0]["leg"], 2);
-    assert_eq!(
-        resets_p1[0]["reason"], "context_window",
-        "latched context_window cap must fire even after last_context_tokens dropped to 0"
-    );
-    assert_eq!(
-        swarm.events_named("leg_cap_warning").len(),
-        1,
-        "direct jump to 101% on leg 1 must not warn, and leg 2 at 85% warned once"
-    );
-    assert_eq!(swarm.events_named("leg_cap_warning")[0]["leg"], 2);
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/l2_seeded_answer")),
-        "50\n"
-    );
-    assert_eq!(read(&swarm.run.join("record/answer")), "5\n");
-
-    std::fs::write(swarm.package.join("part2_continue"), "").expect("mark part 2");
-    let mut p2 = swarm.start("continue");
-    wait_for(
-        "leg 2 resumed in part 2 and rose back to 86% context",
-        || swarm.run.join("agents/1/home/l2_p2_ready").exists(),
-    );
-    signal(&p2, "TERM");
-    exited(&mut p2);
-    wait_for("part 2 end", || swarm.events_named("end").len() == 2);
-    assert_eq!(swarm.last_end()["reason"], "interrupted");
-
-    let l2_warnings: Vec<Value> = swarm
-        .events_named("leg_cap_warning")
-        .into_iter()
-        .filter(|ev| ev["leg"] == 2)
-        .collect();
-    assert_eq!(
-        l2_warnings.len(),
-        1,
-        "leg_cap_warning must fire at most once per leg across continue parts: {l2_warnings:?}"
-    );
-
-    std::fs::write(swarm.package.join("part3_exceeded_check"), "").expect("mark part 3");
-    let swarm = swarm.with(
-        "relay",
-        json!({
-            "leg_budget_dollars": 1.5,
-            "leg_cap_warning_percent": 80,
-            "min_tool_calls": 50,
-            "referee_interval_seconds": 3600,
-        }),
-    );
-    let mut p3 = swarm.start("continue");
-    wait_for("part 3 immediately reset exceeded leg 2 into leg 3", || {
-        swarm.run.join("agents/1/home/l3_ready").exists()
-    });
-    signal(&p3, "TERM");
-    exited(&mut p3);
-    wait_for("part 3 end", || swarm.events_named("end").len() == 3);
-    assert_eq!(swarm.last_end()["reason"], "interrupted");
-
-    assert!(
-        !swarm.package.join("leg2_ran_in_part3").exists(),
-        "already-exceeded leg 2 must reset before starting an agent turn on continue"
-    );
-    let resets_p3 = swarm.events_named("leg_reset");
-    assert_eq!(resets_p3.len(), 2);
-    assert_eq!(resets_p3[1]["from_leg"], 2);
-    assert_eq!(resets_p3[1]["leg"], 3);
-    assert_eq!(resets_p3[1]["reason"], "leg_budget");
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/l3_seeded_answer")),
-        "5\n"
-    );
-
-    let quarantine_before_replace = swarm.run.join("agents/cleanup-77777-0");
-    std::fs::create_dir_all(&quarantine_before_replace).expect("create quarantine");
-    std::fs::write(quarantine_before_replace.join("trash"), "x").expect("write quarantine file");
-
-    swarm.replace(1);
-    assert!(
-        !quarantine_before_replace.exists(),
-        "offline replace must sweep leftover quarantine directories"
-    );
-    assert!(!swarm.run.join("agents/1").exists());
-    assert_eq!(
-        read(&swarm.run.join("agents/.leg-1")),
-        "0\n",
-        "offline replace must leave explicit unseeded sentinel 0 rather than missing marker"
-    );
-
-    let quarantine_retry = swarm.run.join("agents/cleanup-88888-0");
-    std::fs::create_dir_all(&quarantine_retry).expect("create retry quarantine");
-    let retry_err = swarm.refuses("replace", &["1"]);
-    assert!(retry_err.contains("has no session"), "{retry_err}");
-    assert!(
-        !quarantine_retry.exists(),
-        "offline replace must sweep quarantines even when target session is already absent"
-    );
-
-    let stale_spooled = swarm.run.join("submit/1/9999-1");
-    std::fs::create_dir_all(&stale_spooled).expect("create stale spooled submission");
-    std::fs::write(stale_spooled.join("answer"), "1\n").expect("write stale answer 1");
-
-    let unseeded_work = swarm.run.join("agents/1/work");
-    std::fs::create_dir_all(&unseeded_work).expect("create unseeded agents/1/work");
-    std::fs::write(unseeded_work.join("unseeded_trash"), "stale").expect("write unseeded_trash");
-
-    swarm.continued("agents_ended");
-    assert!(!swarm.run.join("agents/1/home/leaked_unseeded").exists());
-    assert!(swarm.run.join("agents/1/home/l4_done").exists());
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/l4_seeded_answer")),
-        "5\n",
-        "unseeded .leg-1 == 0 directory must be swept and freshly seeded with winning record 5"
-    );
-    assert_eq!(read(&swarm.run.join("agents/.leg-1")), "4\n");
-    assert_eq!(
-        read(&swarm.run.join("record/answer")),
-        "5\n",
-        "old spooled submission from interrupted offline replace must not be accepted onto leg 4"
-    );
-    assert!(!swarm.run.join("results/1/2.json").exists());
-}
-
-#[test]
-fn relay_peak_context_cap_per_dir_staging_idempotent_warning_and_spool_quarantine_recovery() {
-    let worker = r#"
-if [ -f "$session/home/r2_leg" ]; then
-    leg=$(cat "$session/home/r2_leg")
-else
-    prev=0
-    if [ -f "$PACKAGE/r2_seq" ]; then
-        prev=$(cat "$PACKAGE/r2_seq")
-    fi
-    leg=$((prev + 1))
-    echo "$leg" > "$PACKAGE/r2_seq"
-    echo "$leg" > "$session/home/r2_leg"
-fi
-
-if [ "$leg" = "1" ]; then
-    now=$(date +%s)
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n{"event":"model","at":%s,"input_tokens":5000,"cached_input_tokens":0,"output_tokens":0}\n' "$now" "$now" >> "$session/journal.jsonl"
-    idle
-elif [ "$leg" = "2" ]; then
-    if [ -e "$PACKAGE/part2_after_latched_interrupt" ]; then
-        echo "ESCAPED_LATCHED_LEG2" > "$PACKAGE/leg2_escaped"
-        exit 9
-    fi
-    tmp2="$SMENOS_RUN/submit/1/2000-1.tmp"
-    mkdir -p "$tmp2"
-    printf '{"files":["answer","pad"]}\n' > "$tmp2/request.json"
-    echo 45 > "$tmp2/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while :; do
-        sleep 0.004
-        printf '%01024d\n' "$step" >> "$tmp2/att.pad"
-        if [ "$step" = "15" ]; then
-            printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        fi
-        if [ "$step" = "25" ]; then
-            touch "$session/home/leg2_latched_dropped"
-        fi
-        step=$((step + 1))
-    done
-elif [ "$leg" = "3" ]; then
-    big_tmp="$SMENOS_RUN/submit/1/3001-1.tmp"
-    big_done="$SMENOS_RUN/submit/1/3001-1"
-    small_tmp="$SMENOS_RUN/submit/1/3002-1.tmp"
-    small_done="$SMENOS_RUN/submit/1/3002-1"
-    late_tmp="$SMENOS_RUN/submit/1/3003-1.tmp"
-    late_done="$SMENOS_RUN/submit/1/3003-1"
-    mkdir -p "$big_tmp" "$small_tmp"
-    printf '{"files":["answer","pad"]}\n' > "$big_tmp/request.json"
-    printf '{"files":["answer","pad"]}\n' > "$small_tmp/request.json"
-    dd if=/dev/zero bs=4096 count=8 of="$big_tmp/att.pad" 2>/dev/null
-    echo 40 > "$big_tmp/att.answer"
-    echo 30 > "$small_tmp/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while [ "$step" -le 30 ]; do
-        sleep 0.004
-        if [ "$step" -lt 8 ]; then
-            printf '%0512d\n' "$step" >> "$big_tmp/att.pad"
-        elif [ "$step" = "8" ]; then
-            mv "$big_tmp" "$big_done"
-            mkdir -p "$late_tmp"
-            printf '{"files":["answer","pad"]}\n' > "$late_tmp/request.json"
-            echo 10 > "$late_tmp/att.answer"
-        fi
-        if [ "$step" -le 20 ]; then
-            printf '%0512d\n' "$step" >> "$small_tmp/att.pad"
-        fi
-        if [ "$step" -ge 8 ]; then
-            printf '%02048d\n' "$step" >> "$late_tmp/att.pad"
-        fi
-        if [ "$step" = "20" ]; then
-            mv "$small_tmp" "$small_done"
-        fi
-        step=$((step + 1))
-    done
-    mv "$late_tmp" "$late_done" 2>/dev/null || true
-    idle
-elif [ "$leg" = "4" ]; then
-    if [ -e "$PACKAGE/part3_warning_crash_A" ]; then
-        ls "$session"/inbox/*-leg_cap_warning.md | wc -l | tr -d ' ' > "$session/home/warn_count_A"
-        touch "$session/home/leg4_checked_A"
-        idle
-    elif [ -e "$PACKAGE/part4_warning_crash_B" ]; then
-        ls "$session"/inbox/*-leg_cap_warning.md | wc -l | tr -d ' ' > "$session/home/warn_count_B"
-        touch "$session/home/leg4_checked_B"
-        exit 1
-    else
-        touch "$session/home/leg4_started"
-        idle
-    fi
-else
-    exit 1
-fi
-"#;
-
-    let swarm = Swarm::new(&[worker])
-        .starting_record("50\n")
-        .with("minutes", json!(2.0))
-        .with("budget_dollars", json!(50.0))
-        .with("max_pending_per_agent", json!(4))
-        .with("context_window_tokens", json!(10_000))
-        .with(
-            "prices",
-            json!({ "input": 0.0, "cached_input": 0.0, "output": 0.0 }),
-        )
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 5.0,
-                "leg_cap_warning_percent": 85,
-                "min_tool_calls": 50,
-                "referee_interval_seconds": 3600,
-            }),
-        );
-
-    let mut p1 = swarm.spawn();
-    wait_for(
-        "batched 10100+5000 read reset leg 1 and leg 2 latched then dropped context to 0",
-        || {
-            swarm
-                .run
-                .join("agents/1/home/leg2_latched_dropped")
-                .exists()
-        },
-    );
-    assert_eq!(swarm.events_named("leg_reset").len(), 1);
-    assert_eq!(swarm.events_named("leg_reset")[0]["from_leg"], 1);
-    assert_eq!(
-        swarm.events_named("leg_reset")[0]["reason"],
-        "context_window"
-    );
-
-    signal(&p1, "TERM");
-    exited(&mut p1);
-    swarm.wait_end("interrupted");
-    assert_eq!(
-        swarm.events_named("leg_reset").len(),
-        1,
-        "leg 2 must still be unreset when interrupted during active staging grace"
-    );
-
-    std::fs::write(swarm.package.join("part2_after_latched_interrupt"), "").expect("mark part 2");
-    let mut p2 = swarm.start("continue");
-    wait_for(
-        "continue reset leg 2 via peak_context_tokens and leg 3 ran per-dir staging into leg 4",
-        || {
-            swarm.run.join("agents/1/home/leg4_started").exists()
-                && swarm.run.join("results/1/2.json").exists()
-        },
-    );
-    signal(&p2, "TERM");
-    exited(&mut p2);
-    wait_for("part 2 end", || swarm.events_named("end").len() == 2);
-    assert_eq!(swarm.last_end()["reason"], "interrupted");
-
-    assert!(
-        !swarm.package.join("leg2_escaped").exists(),
-        "interrupted latched context_window leg 2 must reset on continue before running"
-    );
-    assert!(!swarm.run.join("submit/1/2000-1.tmp").exists());
-    let resets_after_p2 = swarm.events_named("leg_reset");
-    assert_eq!(resets_after_p2.len(), 3, "{resets_after_p2:?}");
-    assert_eq!(resets_after_p2[1]["from_leg"], 2);
-    assert_eq!(resets_after_p2[1]["leg"], 3);
-    assert_eq!(resets_after_p2[1]["reason"], "context_window");
-    assert_eq!(resets_after_p2[2]["from_leg"], 3);
-    assert_eq!(resets_after_p2[2]["leg"], 4);
-    assert_eq!(resets_after_p2[2]["reason"], "context_window");
-
-    assert_eq!(read(&swarm.run.join("record/answer")), "30\n");
-    assert!(
-        !swarm.run.join("results/1/3.json").exists(),
-        "late.tmp created after cap detection must not receive staging grace"
-    );
-
-    let journal_path = swarm.run.join("journal.jsonl");
-    let prev_journal = read(&journal_path);
-    let injected_warn_ev = json!({
-        "event": "leg_cap_warning",
-        "at": 4102444800_u64,
-        "agent": 1,
-        "leg": 4,
-        "reason": "context_window",
-        "percent": 85
-    })
-    .to_string();
-    let mut jlines: Vec<&str> = prev_journal.lines().collect();
-    let end2 = jlines.pop().expect("pop part 2 end");
-    jlines.push(&injected_warn_ev);
-    jlines.push(end2);
-    std::fs::write(&journal_path, format!("{}\n", jlines.join("\n")))
-        .expect("inject leg_cap_warning before inbox publication");
-    std::fs::write(swarm.run.join("agents/.warned-1"), "0\n").expect("reset .warned-1");
-
-    let orphan_spool_q1 = swarm.run.join("submit/cleanup-55555-0");
-    std::fs::create_dir_all(&orphan_spool_q1).expect("create submit quarantine 1");
-    std::fs::write(orphan_spool_q1.join("answer"), "1\n").expect("write orphan answer");
-
-    std::fs::write(swarm.package.join("part3_warning_crash_A"), "").expect("mark part 3");
-    let mut p3 = swarm.start("continue");
-    wait_for("part 3 reconciled missing inbox warning file", || {
-        swarm.run.join("agents/1/home/leg4_checked_A").exists()
-    });
-    signal(&p3, "TERM");
-    exited(&mut p3);
-    wait_for("part 3 end", || swarm.events_named("end").len() == 3);
-
-    assert!(
-        !orphan_spool_q1.exists(),
-        "swarm continue must sweep submit/cleanup-* quarantine directories"
-    );
-    assert_eq!(read(&swarm.run.join("agents/1/home/warn_count_A")), "1\n");
-    assert_eq!(read(&swarm.run.join("agents/.warned-1")), "4\n");
-    let leg4_warns_after_p3: Vec<Value> = swarm
-        .events_named("leg_cap_warning")
-        .into_iter()
-        .filter(|e| e["leg"] == 4)
-        .collect();
-    assert_eq!(leg4_warns_after_p3.len(), 1);
-
-    let without_warn_journal: String = read(&journal_path)
-        .lines()
-        .filter(|line| {
-            !line.contains("\"event\":\"leg_cap_warning\"") || !line.contains("\"leg\":4")
-        })
-        .map(|line| format!("{line}\n"))
-        .collect();
-    std::fs::write(&journal_path, without_warn_journal)
-        .expect("remove leg 4 warning from journal to simulate crash after inbox write");
-    std::fs::write(swarm.run.join("agents/.warned-1"), "0\n").expect("clear .warned-1");
-    std::fs::write(
-        swarm.run.join("agents/1/inbox/99999999-leg_cap_warning.md"),
-        "This leg has used 85% of its context window and resets at 100%, wiping your working directory; submit any verified work now with `submit <file>...`.\n",
-    )
-    .expect("inject pre-crash timestamped inbox warning");
-    std::fs::write(
-        swarm.run.join("agents/1/journal.jsonl"),
-        "{\"event\":\"model\",\"at\":100,\"input_tokens\":8600,\"cached_input_tokens\":0,\"output_tokens\":0}\n",
-    )
-    .expect("set leg 4 context to 86%");
-
-    let _ = std::fs::remove_file(swarm.package.join("part3_warning_crash_A"));
-    std::fs::write(swarm.package.join("part4_warning_crash_B"), "").expect("mark part 4");
-    swarm.continued("agents_ended");
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/warn_count_B")),
-        "1\n",
-        "crash between inbox write and journal append must not leave duplicate inbox warning files"
-    );
-    let leg4_warns_after_p4: Vec<Value> = swarm
-        .events_named("leg_cap_warning")
-        .into_iter()
-        .filter(|e| e["leg"] == 4)
-        .collect();
-    assert_eq!(leg4_warns_after_p4.len(), 1);
-
-    let orphan_spool_q2 = swarm.run.join("submit/cleanup-66666-0");
-    std::fs::create_dir_all(&orphan_spool_q2).expect("create submit quarantine 2");
-    std::fs::write(orphan_spool_q2.join("answer"), "2\n").expect("write orphan answer 2");
-    swarm.replace(1);
-    assert!(
-        !orphan_spool_q2.exists(),
-        "offline swarm replace must sweep submit/cleanup-* quarantine directories"
-    );
-}
-
-#[test]
-fn relay_blocks_same_leg_restarts_after_hard_cap_verifies_staging_inode_and_sweeps_inbox_temps() {
-    let worker = r#"
-if [ -f "$session/home/r3_leg" ]; then
-    leg=$(cat "$session/home/r3_leg")
-else
-    prev=0
-    if [ -f "$PACKAGE/r3_seq" ]; then
-        prev=$(cat "$PACKAGE/r3_seq")
-    fi
-    leg=$((prev + 1))
-    echo "$leg" > "$PACKAGE/r3_seq"
-    echo "$leg" > "$session/home/r3_leg"
-fi
-echo "$leg" >> "$PACKAGE/r3_starts"
-
-if [ "$leg" = "1" ]; then
-    tmp1="$SMENOS_RUN/submit/1/1001-1.tmp"
-    mkdir -p "$tmp1"
-    printf '{"files":["answer","pad"]}\n' > "$tmp1/request.json"
-    echo 45 > "$tmp1/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while [ "$step" -le 12 ]; do
-        sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp1/att.pad"
-        step=$((step + 1))
-    done
-    exit 1
-elif [ "$leg" = "2" ]; then
-    tmp2="$SMENOS_RUN/submit/1/2001-1.tmp"
-    mkdir -p "$tmp2"
-    printf '{"files":["answer","pad"]}\n' > "$tmp2/request.json"
-    echo 42 > "$tmp2/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while :; do
-        sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp2/att.pad"
-        if [ "$step" = "10" ]; then
-            touch "$session/home/leg2_latched"
-        fi
-        step=$((step + 1))
-    done
-elif [ "$leg" = "3" ]; then
-    cat "$session"/inbox/*-modified.md > "$PACKAGE/observed_leg3_note" 2>/dev/null || true
-    same_tmp="$SMENOS_RUN/submit/1/3001-1.tmp"
-    same_done="$SMENOS_RUN/submit/1/3001-1"
-    other_tmp="$SMENOS_RUN/submit/1/3002-1.tmp"
-    other_done="$SMENOS_RUN/submit/1/3002-1"
-    mkdir -p "$same_tmp" "$other_tmp"
-    printf '{"files":["answer","pad"]}\n' > "$same_tmp/request.json"
-    printf '{"files":["answer","pad"]}\n' > "$other_tmp/request.json"
-    dd if=/dev/zero bs=1024 count=4 of="$same_tmp/att.pad" 2>/dev/null
-    dd if=/dev/zero bs=1024 count=1 of="$other_tmp/att.pad" 2>/dev/null
-    echo 40 > "$same_tmp/att.answer"
-    echo 30 > "$other_tmp/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while [ "$step" -le 10 ]; do
-        sleep 0.004
-        printf '%0256d\n' "$step" >> "$same_tmp/att.pad"
-        printf '%0256d\n' "$step" >> "$other_tmp/att.pad"
-        step=$((step + 1))
-    done
-    mv "$same_tmp" "$same_done"
-    mv "$other_tmp" "$other_done"
-    mkdir -p "$same_tmp"
-    printf '{"files":["answer","pad"]}\n' > "$same_tmp/request.json"
-    dd if=/dev/zero bs=1024 count=32 of="$same_tmp/att.pad" 2>/dev/null
-    echo 10 > "$same_tmp/att.answer"
-    step=1
-    while [ "$step" -le 25 ]; do
-        sleep 0.004
-        printf '%01024d\n' "$step" >> "$same_tmp/att.pad"
-        step=$((step + 1))
-    done
-    mv "$same_tmp" "$SMENOS_RUN/submit/1/3003-1" 2>/dev/null || true
-    idle
-elif [ "$leg" = "4" ]; then
-    if [ -e "$PACKAGE/part2_check_inbox_sweep" ]; then
-        ls -a "$session/inbox" > "$session/home/leg4_inbox_list_p2"
-        touch "$session/home/leg4_checked_p2"
-        idle
-    fi
-    printf 'abandoned' > "$session/inbox/.smenos-tmp-99999-0"
-    printf '{"event":"model","at":%s,"input_tokens":8600,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    until [ -f "$session/inbox/4-leg_cap_warning.md" ]; do
-        sleep 0.005
-    done
-    ls -a "$session/inbox" > "$session/home/leg4_inbox_list_p1"
-    touch "$session/home/leg4_warned_p1"
-    idle
-else
-    exit 0
-fi
-"#;
-
-    let swarm = Swarm::new(&[worker])
-        .starting_record("50\n")
-        .with("minutes", json!(2.0))
-        .with("budget_dollars", json!(50.0))
-        .with("restarts_max", json!(2))
-        .with("continue_wait_seconds", json!(0))
-        .with("max_pending_per_agent", json!(4))
-        .with("context_window_tokens", json!(10_000))
-        .with(
-            "prices",
-            json!({ "input": 0.0, "cached_input": 0.0, "output": 0.0 }),
-        )
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 5.0,
-                "leg_cap_warning_percent": 85,
-                "min_tool_calls": 50,
-                "referee_interval_seconds": 3600,
-            }),
-        );
-
-    let mut p1 = swarm.spawn();
-    wait_for(
-        "leg 1 EXIT_RESTART reset immediately to leg 2 without same-leg restart",
-        || swarm.run.join("agents/1/home/leg2_latched").exists(),
-    );
-    assert_eq!(
-        read(&swarm.package.join("r3_starts")),
-        "1\n2\n",
-        "EXIT_RESTART on capped leg 1 must reset to leg 2 instead of launching another turn on leg 1"
-    );
-    assert_eq!(swarm.events_named("leg_reset").len(), 1);
-    assert_eq!(swarm.events_named("leg_reset")[0]["from_leg"], 1);
-    assert_eq!(swarm.events_named("leg_reset")[0]["leg"], 2);
-    assert_eq!(
-        swarm.events_named("leg_reset")[0]["reason"],
-        "context_window"
-    );
-
-    let mod_out = swarm
-        .command("modify")
-        .args(["1", "--restart", "--message", "operator note"])
-        .output()
-        .expect("run live swarm modify --restart");
-    assert!(
-        mod_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&mod_out.stderr)
-    );
-
-    wait_for(
-        "modify --restart reset capped leg 2 -> leg 3, and leg 3 reset on same-name inode swap -> leg 4",
-        || {
-            swarm.run.join("agents/1/home/leg4_warned_p1").exists()
-                && swarm.run.join("results/1/2.json").exists()
-        },
-    );
-
-    signal(&p1, "TERM");
-    exited(&mut p1);
-    swarm.wait_end("interrupted");
-
-    assert_eq!(
-        read(&swarm.package.join("r3_starts")),
-        "1\n2\n3\n4\n",
-        "neither EXIT_RESTART nor live modify --restart may launch a second process on a capped leg"
-    );
-    assert_eq!(
-        read(&swarm.package.join("observed_leg3_note")),
-        "operator note\n"
-    );
-    let resets = swarm.events_named("leg_reset");
-    assert_eq!(resets.len(), 3, "{resets:?}");
-    assert_eq!(resets[1]["from_leg"], 2);
-    assert_eq!(resets[1]["leg"], 3);
-    assert_eq!(resets[1]["reason"], "context_window");
-    assert_eq!(resets[2]["from_leg"], 3);
-    assert_eq!(resets[2]["leg"], 4);
-    assert_eq!(resets[2]["reason"], "context_window");
-
-    assert_eq!(read(&swarm.run.join("record/answer")), "30\n");
-    assert!(
-        !swarm.run.join("results/1/3.json").exists(),
-        "replacement directory reusing 3001-1.tmp name with new inode must not inherit staging grace"
-    );
-
-    let p1_inbox_list = read(&swarm.run.join("agents/1/home/leg4_inbox_list_p1"));
-    assert!(
-        p1_inbox_list.contains("4-leg_cap_warning.md") && !p1_inbox_list.contains(".smenos-tmp-"),
-        "warning publication must sweep abandoned .smenos-tmp-* files from inbox: {p1_inbox_list:?}"
-    );
-
-    std::fs::write(
-        swarm.run.join("agents/1/inbox/.smenos-tmp-88888-0"),
-        "abandoned on crash",
-    )
-    .expect("plant abandoned temp before continue");
-    std::fs::write(swarm.package.join("part2_check_inbox_sweep"), "").expect("mark part 2");
-    let mut p2 = swarm.start("continue");
-    wait_for("part 2 checked inbox after continue sweep", || {
-        swarm.run.join("agents/1/home/leg4_checked_p2").exists()
-    });
-    signal(&p2, "TERM");
-    exited(&mut p2);
-    wait_for("part 2 end", || swarm.events_named("end").len() == 2);
-
-    let p2_inbox_list = read(&swarm.run.join("agents/1/home/leg4_inbox_list_p2"));
-    assert!(
-        !p2_inbox_list.contains(".smenos-tmp-"),
-        "swarm continue must sweep abandoned .smenos-tmp-* files from inbox: {p2_inbox_list:?}"
-    );
-}
-
-#[test]
-fn relay_ieee754_exact_budget_exhaustion_persisted_latch_across_raised_limits_and_warning_delivery_reconciliation()
- {
-    let worker = r#"
-if [ -f "$session/home/r4_leg" ]; then
-    leg=$(cat "$session/home/r4_leg")
-else
-    prev=0
-    if [ -f "$PACKAGE/r4_seq" ]; then
-        prev=$(cat "$PACKAGE/r4_seq")
-    fi
-    leg=$((prev + 1))
-    echo "$leg" > "$PACKAGE/r4_seq"
-    echo "$leg" > "$session/home/r4_leg"
-fi
-echo "$leg" >> "$PACKAGE/r4_starts"
+echo "$leg" >> "$PACKAGE/starts"
 
 if [ "$leg" = "1" ]; then
     if [ ! -f "$session/home/leg1_turn1_done" ]; then
@@ -26698,59 +23761,36 @@ if [ "$leg" = "1" ]; then
     printf '{"event":"model","at":%s,"input_tokens":1,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     exit 1
 elif [ "$leg" = "2" ]; then
-    printf '{"event":"model","at":%s,"input_tokens":50000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    exit 1
+    printf 'hold c2 5\n' > answer
+    submit answer > /dev/null
+    await test -e "$PACKAGE/started-c2"
+    now=$(date +%s)
+    printf '{"event":"model","at":%s,"input_tokens":101000,"cached_input_tokens":101000,"output_tokens":0}\n{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$now" "$now" >> "$session/journal.jsonl"
+    idle
 elif [ "$leg" = "3" ]; then
-    if [ ! -e "$PACKAGE/part2a_epoch1" ]; then
-        touch "$session/home/leg3_waiting_p1"
-        idle
-    fi
-    if [ ! -e "$PACKAGE/part2_two_epoch" ]; then
-        printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":7000}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        touch "$session/home/leg3_part1_ready"
-        idle
-    fi
-    printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":1000}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    exit 1
-elif [ "$leg" = "4" ]; then
-    if [ -e "$PACKAGE/part3_raised_limits" ]; then
-        echo "ESCAPED_LEG4" > "$PACKAGE/leg4_escaped"
+    if [ -e "$PACKAGE/part2_exceeded" ]; then
+        echo "ESCAPED_LEG3" > "$PACKAGE/leg3_escaped"
         exit 9
     fi
-    tmp4="$SMENOS_RUN/submit/1/4001-1.tmp"
-    mkdir -p "$tmp4"
-    printf '{"files":["answer","pad"]}\n' > "$tmp4/request.json"
-    echo 25 > "$tmp4/att.answer"
-    printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    step=1
-    while :; do
-        sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp4/att.pad"
-        if [ "$step" = "15" ]; then
-            printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-        fi
-        if [ "$step" = "25" ]; then
-            touch "$session/home/leg4_latched_ready"
-        fi
-        step=$((step + 1))
-    done
-elif [ "$leg" = "5" ]; then
-    if [ ! -f "$session/home/leg5_simulated_crash" ]; then
-        touch "$session/home/leg5_simulated_crash"
-        printf '{"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"This leg has used 86%% of its context window and resets at 100%%, wiping your working directory; submit any verified work now with `submit <file>...`."}]}]}\n' > "$session/transcript.json"
-        printf 'This leg has used 86%% of its context window and resets at 100%%, wiping your working directory; submit any verified work now with `submit <file>...`.\n' > "$session/inbox/5-leg_cap_warning.md"
+    cp answer "$session/home/leg3_seeded_answer"
+    printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":7000}\n' "$(date +%s)" >> "$session/journal.jsonl"
+    touch "$session/home/leg3_ready"
+    idle
+elif [ "$leg" = "4" ]; then
+    if [ -e "$PACKAGE/part3_inbox_check" ]; then
+        ls -a "$session/inbox" > "$session/home/leg4_inbox_list"
+        touch "$session/home/leg4_checked_inbox"
         exit 1
     fi
-    if [ -e "$PACKAGE/part4_continue_reconcile" ]; then
-        ls "$session/inbox" > "$session/home/leg5_inbox_after_continue"
-        touch "$session/home/leg5_continue_checked"
-        idle
+    if [ -e unseeded_trash ]; then
+        echo "LEAKED_UNSEEDED_TRASH" > "$session/home/leaked_unseeded"
+        exit 9
     fi
-    ls "$session/inbox" > "$session/home/leg5_inbox_after_restart"
-    touch "$session/home/leg5_restart_checked"
+    cp answer "$session/home/leg4_seeded_answer"
+    touch "$session/home/leg4_ready"
     idle
 else
-    idle
+    exit 1
 fi
 "#;
 
@@ -26769,7 +23809,6 @@ fi
             "relay",
             json!({
                 "leg_budget_dollars": 0.46,
-                "leg_cap_warning_percent": 85,
                 "min_tool_calls": 50,
                 "referee_interval_seconds": 3600,
             }),
@@ -26777,152 +23816,115 @@ fi
 
     let mut p1 = swarm.spawn();
     wait_for(
-        "leg 1 (49999 -> continue -> +1 = 50000 reset) and leg 2 (50000 exact reset) reached leg 3",
-        || swarm.run.join("agents/1/home/leg3_waiting_p1").exists(),
+        "leg 1 reset via exact IEEE-754 leg_budget and leg 2 submitted c2 and hit peak context cap",
+        || {
+            swarm.events_named("leg_reset").len() == 1
+                && swarm.package.join("started-c2").exists()
+                && std::fs::read_to_string(swarm.run.join("agents/1/journal.jsonl"))
+                    .is_ok_and(|s| s.contains("101000"))
+        },
+    );
+    assert_eq!(swarm.events_named("leg_reset")[0]["from_leg"], 1);
+    assert_eq!(swarm.events_named("leg_reset")[0]["reason"], "leg_budget");
+    assert_eq!(swarm.events_named("leg_reset")[0]["input_tokens"], 50_000);
+    assert_eq!(
+        swarm.events_named("leg_reset").len(),
+        1,
+        "leg 2 must wait for unsettled c2 to settle before resetting"
+    );
+
+    std::fs::write(swarm.package.join("open-c2"), "").expect("release c2");
+    wait_for(
+        "leg 2 settled c2, reset via peak context_window, and seeded leg 3 with winning record 5",
+        || swarm.run.join("agents/1/home/leg3_ready").exists(),
     );
     signal(&p1, "TERM");
     exited(&mut p1);
     swarm.wait_end("interrupted");
 
     assert_eq!(
-        read(&swarm.package.join("r4_starts")),
+        read(&swarm.package.join("starts")),
         "1\n1\n2\n3\n",
-        "49,999 tokens must allow one continuation on leg 1, while exact 50,000 tokens ($0.46) must reset immediately on both leg 1 and leg 2"
+        "49999 tokens allowed continuation on leg 1, exact 50000 reset immediately without same-leg restart"
     );
-    let p1_resets = swarm.events_named("leg_reset");
-    assert_eq!(p1_resets.len(), 2);
-    assert_eq!(p1_resets[0]["from_leg"], 1);
-    assert_eq!(p1_resets[0]["reason"], "leg_budget");
-    assert_eq!(p1_resets[0]["input_tokens"], 50_000);
-    assert_eq!(p1_resets[1]["from_leg"], 2);
-    assert_eq!(p1_resets[1]["reason"], "leg_budget");
-    assert_eq!(p1_resets[1]["input_tokens"], 50_000);
-
-    let p1_warnings = swarm.events_named("leg_cap_warning");
+    assert_eq!(swarm.events_named("leg_reset").len(), 2);
+    assert_eq!(swarm.events_named("leg_reset")[1]["from_leg"], 2);
+    assert_eq!(swarm.events_named("leg_reset")[1]["leg"], 3);
     assert_eq!(
-        p1_warnings.len(),
-        1,
-        "leg 1 at 49,999 tokens emits 99% warning, whereas leg 2 jumping straight to 50,000 tokens (100% exhaustion) must emit zero warning: {p1_warnings:?}"
+        swarm.events_named("leg_reset")[1]["reason"],
+        "context_window"
     );
-    assert_eq!(p1_warnings[0]["leg"], 1);
-    assert_eq!(p1_warnings[0]["percent"], 99);
+    assert_eq!(
+        read(&swarm.run.join("agents/1/home/leg3_seeded_answer")),
+        "hold c2 5\n"
+    );
 
-    std::fs::write(swarm.package.join("part2a_epoch1"), "").expect("mark part 2a");
+    std::fs::write(swarm.package.join("part2_exceeded"), "").expect("mark part 2");
     let swarm = swarm
         .with(
             "prices",
             json!({ "input": 0.0, "cached_input": 0.0, "output": 100.0 }),
         )
-        .with("context_window_tokens", json!(10_000))
         .with(
             "relay",
             json!({
-                "leg_budget_dollars": 0.80,
-                "leg_cap_warning_percent": 85,
+                "leg_budget_dollars": 0.01,
                 "min_tool_calls": 50,
                 "referee_interval_seconds": 3600,
             }),
         );
-    let mut p2a = swarm.start("continue");
-    wait_for("leg 3 part 1 recorded $0.70 epoch", || {
-        swarm.run.join("agents/1/home/leg3_part1_ready").exists()
+    let mut p2 = swarm.start("continue");
+    wait_for("part 2 immediately reset exceeded leg 3 into leg 4", || {
+        swarm.run.join("agents/1/home/leg4_ready").exists()
     });
-    signal(&p2a, "TERM");
-    exited(&mut p2a);
-    wait_for("part 2a end", || swarm.events_named("end").len() == 2);
+    signal(&p2, "TERM");
+    exited(&mut p2);
+    wait_for("part 2 end", || swarm.events_named("end").len() == 2);
+    assert!(!swarm.package.join("leg3_escaped").exists());
+    assert_eq!(swarm.events_named("leg_reset").len(), 3);
+    assert_eq!(swarm.events_named("leg_reset")[2]["from_leg"], 3);
+    assert_eq!(swarm.events_named("leg_reset")[2]["leg"], 4);
+    assert_eq!(swarm.events_named("leg_reset")[2]["reason"], "leg_budget");
 
-    std::fs::write(swarm.package.join("part2_two_epoch"), "").expect("mark part 2b");
+    let orphan_agent_q = swarm.run.join("agents/cleanup-77777-0");
+    std::fs::create_dir_all(&orphan_agent_q).expect("create agent quarantine");
+    let orphan_spool_q = swarm.run.join("submit/cleanup-55555-0");
+    std::fs::create_dir_all(&orphan_spool_q).expect("create submit quarantine");
+    std::fs::write(
+        swarm.run.join("agents/1/inbox/.smenos-tmp-88888-0"),
+        "abandoned on crash",
+    )
+    .expect("plant abandoned inbox temp");
+    std::fs::write(swarm.package.join("part3_inbox_check"), "").expect("mark part 3");
     let swarm = swarm.with(
-        "prices",
-        json!({ "input": 0.1, "cached_input": 0.0, "output": 100.0 }),
-    );
-    let mut p2b = swarm.start("continue");
-    wait_for(
-        "two-epoch $0.70 + $0.10 = $0.80 reset leg 3 -> leg 4 and leg 4 armed persisted latch",
-        || {
-            swarm.run.join("agents/1/home/leg4_latched_ready").exists()
-                && swarm.run.join("agents/.latched-1").exists()
-        },
-    );
-    assert_eq!(
-        read(&swarm.run.join("agents/.latched-1")),
-        "4 context_window\n"
-    );
-    signal(&p2b, "TERM");
-    exited(&mut p2b);
-    wait_for("part 2b end", || swarm.events_named("end").len() == 3);
-
-    let p2b_resets = swarm.events_named("leg_reset");
-    assert_eq!(
-        p2b_resets.len(),
-        3,
-        "leg 3 must have reset on $0.70 + $0.10 == $0.80, while leg 4 was interrupted during active staging grace"
-    );
-    assert_eq!(p2b_resets[2]["from_leg"], 3);
-    assert_eq!(p2b_resets[2]["leg"], 4);
-    assert_eq!(p2b_resets[2]["reason"], "leg_budget");
-
-    std::fs::write(swarm.package.join("part3_raised_limits"), "").expect("mark part 3");
-    let swarm = swarm.with("context_window_tokens", json!(50_000)).with(
         "relay",
         json!({
-            "leg_budget_dollars": 10.0,
-            "leg_cap_warning_percent": 85,
+            "leg_budget_dollars": 5.0,
             "min_tool_calls": 50,
             "referee_interval_seconds": 3600,
         }),
     );
-    let mut p3 = swarm.start("continue");
-    wait_for(
-        "persisted .latched-1 reset leg 4 -> leg 5 despite raised limits and EXIT_RESTART reconciled warning inbox",
-        || {
-            swarm
-                .run
-                .join("agents/1/home/leg5_restart_checked")
-                .exists()
-        },
-    );
-    signal(&p3, "TERM");
-    exited(&mut p3);
-    wait_for("part 3 end", || swarm.events_named("end").len() == 4);
-
+    swarm.continued("agents_ended");
+    assert!(!orphan_agent_q.exists());
+    assert!(!orphan_spool_q.exists());
     assert!(
-        !swarm.package.join("leg4_escaped").exists(),
-        "already-latched leg 4 reset must survive raised limits across swarm continue"
-    );
-    assert_eq!(read(&swarm.run.join("agents/.latched-1")), "0\n");
-    let p3_resets = swarm.events_named("leg_reset");
-    assert_eq!(p3_resets.len(), 4);
-    assert_eq!(p3_resets[3]["from_leg"], 4);
-    assert_eq!(p3_resets[3]["leg"], 5);
-    assert_eq!(p3_resets[3]["reason"], "context_window");
-    assert!(
-        !read(&swarm.run.join("agents/1/home/leg5_inbox_after_restart"))
-            .contains("leg_cap_warning"),
-        "EXIT_RESTART must remove un-unlinked leg_cap_warning from inbox when transcript.json already contains it"
+        !read(&swarm.run.join("agents/1/home/leg4_inbox_list")).contains(".smenos-tmp-"),
+        "continue must sweep abandoned .smenos-tmp-* inbox files"
     );
 
-    std::fs::write(
-        swarm.run.join("agents/1/inbox/5-leg_cap_warning.md"),
-        "This leg has used 86% of its context window and resets at 100%, wiping your working directory; submit any verified work now with `submit <file>...`.\n",
-    )
-    .expect("re-plant un-unlinked warning before continue");
-    std::fs::write(swarm.package.join("part4_continue_reconcile"), "").expect("mark part 4");
-    let mut p4 = swarm.start("continue");
-    wait_for("part 4 reconciled warning inbox on continue", || {
-        swarm
-            .run
-            .join("agents/1/home/leg5_continue_checked")
-            .exists()
-    });
-    signal(&p4, "TERM");
-    exited(&mut p4);
-    wait_for("part 4 end", || swarm.events_named("end").len() == 5);
-    assert!(
-        !read(&swarm.run.join("agents/1/home/leg5_inbox_after_continue"))
-            .contains("leg_cap_warning"),
-        "swarm continue must remove un-unlinked leg_cap_warning from inbox when transcript.json already contains it, even when .warned-1 is already set"
-    );
+    let orphan_q2 = swarm.run.join("submit/cleanup-66666-0");
+    std::fs::create_dir_all(&orphan_q2).expect("create submit quarantine 2");
+    swarm.replace(1);
+    assert!(!orphan_q2.exists());
+    assert!(!swarm.run.join("agents/1").exists());
+    assert_eq!(read(&swarm.run.join("agents/.leg-1")), "0\n");
+
+    let unseeded_work = swarm.run.join("agents/1/work");
+    std::fs::create_dir_all(&unseeded_work).expect("create unseeded work");
+    std::fs::write(unseeded_work.join("unseeded_trash"), "stale").expect("write trash");
+    swarm.continued("agents_ended");
+    assert!(!swarm.run.join("agents/1/home/leaked_unseeded").exists());
+    assert_eq!(read(&swarm.run.join("agents/.leg-1")), "5\n");
 }
 
 fn test_url_decode(raw: &str) -> String {
@@ -27788,21 +24790,11 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     );
 
     let embedded_prompt = include_str!("../../../agent/prompt.md");
-    assert_eq!(
-        read(&run_dir.join("parts/1/agent_prompt.md")),
-        embedded_prompt
-    );
-    let snap_cfg: Value =
-        serde_json::from_str(&read(&run_dir.join("parts/1/snapshot.json"))).expect("part snapshot");
-    assert!(snap_cfg.get("auth_file").is_none());
-    assert!(snap_cfg.get("auth_base").is_none());
-    assert!(snap_cfg.get("account").is_none());
-    assert_eq!(snap_cfg["sandbox"], "bwrap");
-    assert_eq!(snap_cfg["roles_and_agents"][0]["reasoning_effort"], "high");
-    assert_eq!(snap_cfg["restarts_max"], 3);
-    assert_eq!(snap_cfg["judge_concurrency"], 1);
+    assert!(!run_dir.join("parts").exists());
+    assert_eq!(read(&run_dir.join("agents/1/prompt.md")), embedded_prompt);
     let agent_snap: Value =
         serde_json::from_str(&read(&run_dir.join("agents/1/config.json"))).expect("agent config");
+    assert_eq!(agent_snap["reasoning_effort"], "high");
     assert_eq!(agent_snap["bash_timeout_seconds"], 120);
     assert_eq!(agent_snap["bash_timeout_seconds_max"], 300);
     assert_eq!(agent_snap["bash_output_bytes_max"], 40000);
@@ -28292,8 +25284,7 @@ echo '{"valid":true,"measure":3,"notes":"ok"}'"#,
 }
 
 #[test]
-fn submit_replaces_in_flight_enforces_max_pending_per_agent_and_unified_spool_rejects_synchronously()
- {
+fn fixed_depth_one_auto_replace_rejects_replaces_flag_and_unified_spool_rejects_synchronously() {
     let logged_judge = r#"
 printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 n=$(cat answer)
@@ -28311,7 +25302,9 @@ case "$n" in
 esac
 "#;
 
-    let bypass_swarm = Swarm::new(&[r#"
+    let swarm = Swarm::new(&[r#"
+test ! -e "$SMENOS_RUN/bin/retract" || exit 9
+
 printf 'hold g1 10\n' > answer
 submit answer > sub1 || exit 2
 await test -e "$PACKAGE/started-g1"
@@ -28320,12 +25313,14 @@ printf '8\n' > answer
 submit answer > sub2 || exit 2
 
 printf '6\n' > answer
-submit --replaces 1 answer > sub3 2> err3
-echo $? > code3
+submit --replaces 1 answer > rep_out 2> rep_err
+echo $? > rep_code
+
+printf '5\n' > answer
+submit answer > sub3 || exit 2
 
 printf '3\n' > answer
-submit --replaces 999 answer > sub4 2> err4
-echo $? > code4
+submit answer > sub4 || exit 2
 
 touch ready_open
 await judged 4
@@ -28350,116 +25345,49 @@ exit 1
         "memory_bytes": 67108864,
     }))
     .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(1));
+    .with("judge_concurrency", json!(1));
 
-    let child = bypass_swarm.spawn();
+    let child = swarm.spawn();
     wait_for(
-        "agent submitted --replaces against in-flight and missing targets",
-        || bypass_swarm.work(1, "ready_open").exists(),
+        "agent queued submissions with fixed depth-1 auto-replace",
+        || swarm.work(1, "ready_open").exists(),
     );
-    std::fs::write(bypass_swarm.package.join("open-g1"), "").expect("open g1");
+    std::fs::write(swarm.package.join("open-g1"), "").expect("open g1");
     let out = finished(child);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(bypass_swarm.end()["reason"], "agents_ended");
+    assert_eq!(swarm.end()["reason"], "agents_ended");
 
-    assert_eq!(
-        read(&bypass_swarm.package.join("judge_log")),
-        "1\n4\n",
-        "max_pending_per_agent=1 must evict queued submissions even when --replaces fails to retract"
-    );
-    assert_eq!(read(&bypass_swarm.work(1, "rec_code")), "1\n");
-    assert_eq!(read(&bypass_swarm.work(1, "rec_out")), "");
+    assert_eq!(read(&swarm.package.join("judge_log")), "1\n4\n");
+    assert_eq!(read(&swarm.work(1, "rep_code")), "1\n");
+    assert_eq!(read(&swarm.work(1, "rep_out")), "");
+    assert!(read(&swarm.work(1, "rep_err")).contains("unknown flag"));
+    assert_eq!(read(&swarm.work(1, "rec_code")), "1\n");
+    assert_eq!(read(&swarm.work(1, "rec_out")), "");
     assert!(
-        read(&bypass_swarm.work(1, "rec_err")).contains("record.json"),
+        read(&swarm.work(1, "rec_err")).contains("record.json"),
         "{}",
-        read(&bypass_swarm.work(1, "rec_err"))
+        read(&swarm.work(1, "rec_err"))
     );
-    let manual_reply: Value =
-        serde_json::from_str(&read(&bypass_swarm.work(1, "bad_manual_reply")))
-            .expect("bad_manual_reply json");
+    let manual_reply: Value = serde_json::from_str(&read(&swarm.work(1, "bad_manual_reply")))
+        .expect("bad_manual_reply json");
     assert_eq!(manual_reply["status"], "error", "{manual_reply}");
 
-    assert_eq!(read(&bypass_swarm.work(1, "sub1")), "1\n");
-    assert_eq!(read(&bypass_swarm.work(1, "sub2")), "2\n");
-    assert_eq!(read(&bypass_swarm.work(1, "code3")), "0\n");
-    assert_eq!(read(&bypass_swarm.work(1, "sub3")), "3\n");
-    assert!(
-        read(&bypass_swarm.work(1, "err3")).contains("it is already judging"),
-        "{}",
-        read(&bypass_swarm.work(1, "err3"))
-    );
-    assert_eq!(read(&bypass_swarm.work(1, "code4")), "0\n");
-    assert_eq!(read(&bypass_swarm.work(1, "sub4")), "4\n");
-    assert!(
-        read(&bypass_swarm.work(1, "err4")).contains("was not found"),
-        "{}",
-        read(&bypass_swarm.work(1, "err4"))
-    );
+    assert_eq!(read(&swarm.work(1, "sub1")), "1\n");
+    assert_eq!(read(&swarm.work(1, "sub2")), "2\n");
+    assert_eq!(read(&swarm.work(1, "sub3")), "3\n");
+    assert_eq!(read(&swarm.work(1, "sub4")), "4\n");
 
-    assert_eq!(
-        read(&bypass_swarm.package.join("judge_log")),
-        "1\n4\n",
-        "max_pending_per_agent=1 must evict queued submissions even when --replaces fails to retract"
-    );
-    assert_eq!(bypass_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(bypass_swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(bypass_swarm.result("1", 2)["replaced_by"], 3);
-    assert_eq!(bypass_swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(bypass_swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(bypass_swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(bypass_swarm.result("1", 4)["measure"], 3.0);
-
-    let slot_swarm = Swarm::new(&[r#"
-printf 'hold g2 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-g2"
-
-printf '5\n' > answer
-submit answer > sub2 || exit 2
-
-printf '7\n' > answer
-submit answer > sub3 || exit 2
-
-printf '4\n' > answer
-submit --replaces 3 answer > sub4 2> err4 || exit 2
-
-touch ready_open
-await judged 2
-await judged 4
-exit 1
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": logged_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
-    .with("max_pending_per_agent", json!(2));
-
-    let schild = slot_swarm.spawn();
-    wait_for("agent replaced slot 3 at pending cap 2", || {
-        slot_swarm.work(1, "ready_open").exists()
-    });
-    std::fs::write(slot_swarm.package.join("open-g2"), "").expect("open g2");
-    let sout = finished(schild);
-    assert!(
-        sout.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sout.stderr)
-    );
-    assert_eq!(read(&slot_swarm.package.join("judge_log")), "1\n2\n4\n");
-    assert_eq!(slot_swarm.result("1", 2)["verdict"], "valid");
-    assert_eq!(slot_swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(slot_swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(slot_swarm.result("1", 4)["verdict"], "valid");
+    assert_eq!(swarm.result("1", 1)["verdict"], "valid");
+    assert_eq!(swarm.result("1", 2)["verdict"], "retracted");
+    assert_eq!(swarm.result("1", 2)["replaced_by"], 3);
+    assert_eq!(swarm.result("1", 3)["verdict"], "retracted");
+    assert_eq!(swarm.result("1", 3)["replaced_by"], 4);
+    assert_eq!(swarm.result("1", 4)["verdict"], "valid");
+    assert_eq!(swarm.result("1", 4)["measure"], 3.0);
 }
 
 #[test]
@@ -28491,9 +25419,7 @@ PY"#,
     default_bwrap.ended("agents_ended");
     let r1 = default_bwrap.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "{r1}");
-    let snap: Value = serde_json::from_str(&read(&default_bwrap.run.join("parts/1/snapshot.json")))
-        .expect("snapshot json");
-    assert_eq!(snap["judge"]["sandbox"], "bwrap");
+    assert!(!default_bwrap.run.join("parts").exists());
 
     let mut events = default_bwrap.events();
     let start_obj = events[0].as_object_mut().expect("start event object");
