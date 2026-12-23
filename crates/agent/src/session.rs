@@ -124,6 +124,8 @@ pub enum JournalEvent {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fatal: bool,
     },
 }
 
@@ -165,6 +167,7 @@ pub enum Stop {
     Rejected(String),
     Locked,
     Failed(String),
+    Fatal(String),
 }
 
 #[derive(Deserialize)]

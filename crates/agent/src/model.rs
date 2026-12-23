@@ -419,7 +419,7 @@ fn call_openai(
             usage_limit(&body, &[&answer])
         } else if status == 400 || status == 413 || status == 422 {
             Failure::Rejected(format!("status {status}: {body}"))
-        } else if status == 429 || status >= 500 {
+        } else if status == 408 || status == 429 || status >= 500 {
             Failure::Retry(format!("status {status}: {body}"))
         } else {
             Failure::Fatal(format!("the model API answered {status}: {body}"))
@@ -516,6 +516,16 @@ fn call_openai(
                         .is_some_and(|kind| REJECTION_TYPES.contains(&kind))
                 }) {
                     Failure::Rejected(data)
+                } else if [&event, &event["response"]].iter().any(|holder| {
+                    matches!(
+                        holder["error"]["type"].as_str(),
+                        Some("authentication_error" | "permission_error" | "not_found_error")
+                    ) || matches!(
+                        holder["error"]["code"].as_str(),
+                        Some("invalid_api_key" | "model_not_found")
+                    )
+                }) {
+                    Failure::Fatal(format!("the model API reported {data}"))
                 } else {
                     Failure::Retry(format!("the model API reported {data}"))
                 });
@@ -597,7 +607,10 @@ fn anthropic_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> 
         return Err(
             if kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind)) {
                 Failure::Rejected(body.to_owned())
-            } else if matches!(kind, Some("authentication_error" | "permission_error")) {
+            } else if matches!(
+                kind,
+                Some("authentication_error" | "permission_error" | "not_found_error")
+            ) {
                 Failure::Fatal(format!("the model API reported {body}"))
             } else {
                 Failure::Retry(format!("the model API reported {body}"))
@@ -659,7 +672,7 @@ fn call_anthropic(
             usage_limit(&body, &[&answer])
         } else if status == 400 || status == 413 || status == 422 {
             Failure::Rejected(format!("status {status}: {body}"))
-        } else if status == 429 || status >= 500 {
+        } else if status == 408 || status == 429 || status >= 500 {
             Failure::Retry(format!("status {status}: {body}"))
         } else {
             Failure::Fatal(format!("the model API answered {status}: {body}"))
@@ -858,7 +871,10 @@ fn call_anthropic(
                 return Err(
                     if kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind)) {
                         Failure::Rejected(data)
-                    } else if matches!(kind, Some("authentication_error" | "permission_error")) {
+                    } else if matches!(
+                        kind,
+                        Some("authentication_error" | "permission_error" | "not_found_error")
+                    ) {
                         Failure::Fatal(format!("the model API reported {data}"))
                     } else {
                         Failure::Retry(format!("the model API reported {data}"))
@@ -894,9 +910,12 @@ fn openrouter_stream_error(data: &str, event: &Value) -> Failure {
         || code_str.is_some_and(|code| REJECTION_TYPES.contains(&code))
     {
         Failure::Rejected(data.to_owned())
-    } else if matches!(code_u64, Some(401 | 403))
-        || matches!(code_str, Some("401" | "403"))
-        || matches!(kind, Some("authentication_error" | "permission_error"))
+    } else if matches!(code_u64, Some(401 | 403 | 404))
+        || matches!(code_str, Some("401" | "403" | "404"))
+        || matches!(
+            kind,
+            Some("authentication_error" | "permission_error" | "not_found_error")
+        )
     {
         Failure::Fatal(format!("the model API reported {data}"))
     } else {
@@ -1144,7 +1163,7 @@ fn call_openrouter(
             usage_limit(&body, &[&answer])
         } else if status == 400 || status == 413 || status == 422 {
             Failure::Rejected(format!("status {status}: {body}"))
-        } else if status == 429 || status >= 500 {
+        } else if status == 408 || status == 429 || status >= 500 {
             Failure::Retry(format!("status {status}: {body}"))
         } else {
             Failure::Fatal(format!("the model API answered {status}: {body}"))

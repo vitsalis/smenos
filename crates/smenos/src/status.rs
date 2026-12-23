@@ -132,9 +132,41 @@ fn live_restart_suffix(window: u64, total: u64, restarts_max: u32) -> String {
     }
 }
 
+fn collapse_single_line(text: &str) -> String {
+    if !text.contains(['\n', '\r']) {
+        return text.to_owned();
+    }
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_measure(value: f64) -> String {
+    let abs = value.abs();
+    if abs != 0.0 && !(1e-4..1e9).contains(&abs) {
+        let formatted = format!("{value:.6e}");
+        if let Some((mantissa, exponent)) = formatted.split_once('e') {
+            let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{trimmed}e{exponent}");
+        }
+        return formatted;
+    }
+    value.to_string()
+}
+
+fn format_sub_cent_dollars(amount: f64) -> String {
+    if amount > 0.0 && amount < 0.01 {
+        format!("${amount:.4}")
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 fn output_cell(line: Option<&str>) -> String {
     match line {
-        Some(line) => serde_json::Value::from(line).to_string(),
+        Some(line) => serde_json::Value::from(collapse_single_line(line)).to_string(),
         None => OUTPUT_EMPTY.to_owned(),
     }
 }
@@ -705,12 +737,12 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 let suffix = live_restart_suffix(window, row.restarts, config.restarts_max);
                 (format!("starting after {how}{suffix}"), output.as_str())
             }
-            (
-                AgentState::PendingContinue { .. }
-                | AgentState::PendingRestart { .. }
-                | AgentState::Running,
-                false,
-            ) => ("stopped".to_owned(), OUTPUT_NOT_SHOWN),
+            (AgentState::PendingRestart { output, .. }, false) => {
+                ("stopped".to_owned(), output.as_str())
+            }
+            (AgentState::PendingContinue { .. } | AgentState::Running, false) => {
+                ("stopped".to_owned(), OUTPUT_NOT_SHOWN)
+            }
             (AgentState::Running, true) => {
                 let state = if row.restarts > 0 {
                     let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
@@ -752,7 +784,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 min_delta,
             } => results::record(own.iter().copied(), *direction, *min_delta)
                 .and_then(|result| result.measure())
-                .map_or("-".to_owned(), |measure| measure.to_string()),
+                .map_or("-".to_owned(), format_measure),
             Objective::ParetoFrontier { .. } | Objective::Catalog => {
                 let count = global_frontier
                     .iter()
@@ -886,10 +918,10 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     );
     println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
     if let Some(judge_spend) = judge_spend_total {
-        println!("judge_spend\t${judge_spend:.2}");
+        println!("judge_spend\t{}", format_sub_cent_dollars(judge_spend));
     }
     if referee_spend > 0.0 {
-        println!("referee_spend\t${referee_spend:.2}");
+        println!("referee_spend\t{}", format_sub_cent_dollars(referee_spend));
     }
     let total_leg_resets: u64 = rows.iter().map(|row| row.leg_resets).sum();
     if config.relay.is_some() || total_leg_resets > 0 {
@@ -956,9 +988,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     "result {}, agent {}, measure {}",
                     result.number,
                     author(result.agent),
-                    result
-                        .measure()
-                        .map_or("-".to_owned(), |measure| measure.to_string())
+                    result.measure().map_or("-".to_owned(), format_measure)
                 ),
                 None => "none".to_owned(),
             };
@@ -972,11 +1002,15 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     let Some(metrics) = result.metrics() else {
                         unreachable!("a frontier result has metrics");
                     };
+                    let formatted = metrics
+                        .iter()
+                        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     println!(
-                        "frontier\tresult {}, agent {}, {}",
+                        "frontier\tresult {}, agent {}, {formatted}",
                         result.number,
                         author(result.agent),
-                        results::format_metrics(metrics)
                     );
                 }
             }

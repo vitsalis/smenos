@@ -34,7 +34,58 @@ const EXTEND_COMMAND: &str = "extend";
 const REPLACE_COMMAND: &str = "replace";
 const MODIFY_COMMAND: &str = "modify";
 const STATUS_COMMAND: &str = "status";
-const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos agent run <session>";
+const AGENT_USAGE: &str = "smenos agent run <session>";
+const AUTH_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>";
+const AUTH_LOGIN_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]";
+const AUTH_LIST_USAGE: &str = "smenos auth list";
+const AUTH_REMOVE_USAGE: &str = "smenos auth remove <account>";
+const INIT_PACKAGE_USAGE: &str =
+    "smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]";
+const INIT_RUN_USAGE: &str = "smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]";
+const RUN_USAGE: &str = "smenos run <run>";
+const CONTINUE_USAGE: &str = "smenos continue <run>";
+const DRAIN_USAGE: &str = "smenos drain <run> [--max-submissions <n>]";
+const STOP_USAGE: &str = "smenos stop <run>";
+const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
+const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
+const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
+const STATUS_USAGE: &str = "smenos status <run> [--json]";
+const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos agent run <session>\n       smenos --help | -h\n       smenos --version | -V";
+
+fn is_help_flag(arg: &str) -> bool {
+    arg == "-h" || arg == "--help"
+}
+
+fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if is_help_flag(arg) {
+            return true;
+        }
+        if value_flags.contains(&arg) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+fn print_help(usage: &str) -> ExitCode {
+    println!("usage: {usage}");
+    ExitCode::SUCCESS
+}
+
+fn usage_error(usage: &str) -> ExitCode {
+    eprintln!("usage: {usage}");
+    ExitCode::from(EXIT_USAGE)
+}
+
+fn leading_dash_error(arg: &str, expected: &str, usage: &str) -> ExitCode {
+    eprintln!("smenos: unexpected flag {arg:?} where {expected} was expected\nusage: {usage}");
+    ExitCode::from(EXIT_USAGE)
+}
 
 fn run(part: &str, directory: &str, extra: &[String]) -> Result<(), String> {
     let resolved = resolve_cli_path(directory, "run directory")?;
@@ -73,51 +124,172 @@ fn main() -> ExitCode {
         (SUBMIT_COMMAND, arguments) => spool::submit(arguments),
         (RETRACT_COMMAND, arguments) => spool::retract(arguments),
         (RESULTS_COMMAND, arguments) => spool::results(arguments),
+        (_, [flag]) if is_help_flag(flag) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        (_, [flag]) if flag == "-V" || flag == "--version" => {
+            println!("smenos {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         (_, [command, arguments @ ..]) if command == AGENT_COMMAND => match arguments {
-            [sub, session] if sub == RUN_COMMAND => {
-                let resolved = match resolve_cli_path(session, "session directory") {
-                    Ok(path) => path,
-                    Err(error) => {
-                        eprintln!("agent: {error}");
-                        return ExitCode::from(EXIT_FAILED);
+            [flag] if is_help_flag(flag) => return print_help(AGENT_USAGE),
+            [sub, tail @ ..] if sub == RUN_COMMAND => {
+                if tail.iter().any(|arg| is_help_flag(arg)) {
+                    return print_help(AGENT_USAGE);
+                }
+                match tail {
+                    [session] => {
+                        if session.starts_with('-') {
+                            return leading_dash_error(session, "<session>", AGENT_USAGE);
+                        }
+                        let resolved = match resolve_cli_path(session, "session directory") {
+                            Ok(path) => path,
+                            Err(error) => {
+                                eprintln!("agent: {error}");
+                                return ExitCode::from(EXIT_FAILED);
+                            }
+                        };
+                        return agent::run_session_cli(&resolved);
                     }
-                };
-                return agent::run_session_cli(&resolved);
+                    _ => return usage_error(AGENT_USAGE),
+                }
             }
-            _ => {
-                eprintln!("usage: smenos agent run <session>");
-                return ExitCode::from(EXIT_USAGE);
-            }
+            _ => return usage_error(AGENT_USAGE),
         },
-        (_, [command, sub, provider, arguments @ ..])
-            if command == AUTH_COMMAND && sub == "login" =>
-        {
-            auth::login(provider, arguments)
+        (_, [command, arguments @ ..]) if command == AUTH_COMMAND => match arguments {
+            [flag] if is_help_flag(flag) => return print_help(AUTH_USAGE),
+            [sub, tail @ ..] if sub == "login" => {
+                if has_help_flag(tail, &["--account", "--client-id", "--auth-base"]) {
+                    return print_help(AUTH_LOGIN_USAGE);
+                }
+                match tail {
+                    [provider, flags @ ..] => {
+                        if provider.starts_with('-') {
+                            return leading_dash_error(provider, "<provider>", AUTH_LOGIN_USAGE);
+                        }
+                        auth::login(provider, flags)
+                    }
+                    [] => return usage_error(AUTH_LOGIN_USAGE),
+                }
+            }
+            [sub, tail @ ..] if sub == "list" => {
+                if tail.iter().any(|arg| is_help_flag(arg)) {
+                    return print_help(AUTH_LIST_USAGE);
+                }
+                if !tail.is_empty() {
+                    return usage_error(AUTH_LIST_USAGE);
+                }
+                auth::list()
+            }
+            [sub, tail @ ..] if sub == "remove" => {
+                if tail.iter().any(|arg| is_help_flag(arg)) {
+                    return print_help(AUTH_REMOVE_USAGE);
+                }
+                match tail {
+                    [account] => {
+                        if account.starts_with('-') {
+                            return leading_dash_error(account, "<account>", AUTH_REMOVE_USAGE);
+                        }
+                        auth::remove(account)
+                    }
+                    _ => return usage_error(AUTH_REMOVE_USAGE),
+                }
+            }
+            _ => return usage_error(AUTH_USAGE),
+        },
+        (_, [command, arguments @ ..]) if command == INIT_PACKAGE_COMMAND => {
+            if has_help_flag(arguments, &["--objective"]) {
+                return print_help(INIT_PACKAGE_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<dir>", INIT_PACKAGE_USAGE);
+                    }
+                    scaffold::init_package(directory, flags)
+                }
+                [] => return usage_error(INIT_PACKAGE_USAGE),
+            }
         }
-        (_, [command, sub]) if command == AUTH_COMMAND && sub == "list" => auth::list(),
-        (_, [command, sub, account]) if command == AUTH_COMMAND && sub == "remove" => {
-            auth::remove(account)
+        (_, [command, arguments @ ..]) if command == INIT_COMMAND => {
+            if has_help_flag(
+                arguments,
+                &[
+                    "--package",
+                    "--provider",
+                    "--model",
+                    "--account",
+                    "--agents",
+                    "--minutes",
+                    "--budget-dollars",
+                    "--prices",
+                ],
+            ) {
+                return print_help(INIT_RUN_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", INIT_RUN_USAGE);
+                    }
+                    scaffold::init_run(directory, flags)
+                }
+                [] => return usage_error(INIT_RUN_USAGE),
+            }
         }
-        (_, [command, directory, arguments @ ..]) if command == INIT_PACKAGE_COMMAND => {
-            scaffold::init_package(directory, arguments)
+        (_, [command, arguments @ ..]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
+            let usage = if command == RUN_COMMAND {
+                RUN_USAGE
+            } else {
+                CONTINUE_USAGE
+            };
+            if arguments.iter().any(|arg| is_help_flag(arg)) {
+                return print_help(usage);
+            }
+            match arguments {
+                [directory] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", usage);
+                    }
+                    run(command, directory, &[])
+                }
+                _ => return usage_error(usage),
+            }
         }
-        (_, [command, directory, arguments @ ..]) if command == INIT_COMMAND => {
-            scaffold::init_run(directory, arguments)
+        (_, [command, arguments @ ..]) if command == DRAIN_COMMAND => {
+            if has_help_flag(arguments, &["--max-submissions"]) {
+                return print_help(DRAIN_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", DRAIN_USAGE);
+                    }
+                    supervise::parse_drain_args(flags).and_then(|max_submissions| {
+                        let extra: Vec<String> = match max_submissions {
+                            Some(limit) => vec!["--max-submissions".to_owned(), limit.to_string()],
+                            None => Vec::new(),
+                        };
+                        run(DRAIN_COMMAND, directory, &extra)
+                    })
+                }
+                [] => return usage_error(DRAIN_USAGE),
+            }
         }
-        (_, [command, directory]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
-            run(command, directory, &[])
-        }
-        (_, [command, directory, arguments @ ..]) if command == DRAIN_COMMAND => {
-            supervise::parse_drain_args(arguments).and_then(|max_submissions| {
-                let extra: Vec<String> = match max_submissions {
-                    Some(limit) => vec!["--max-submissions".to_owned(), limit.to_string()],
-                    None => Vec::new(),
-                };
-                run(DRAIN_COMMAND, directory, &extra)
-            })
-        }
-        (_, [command, directory, arguments @ ..]) if command == STOP_COMMAND => {
-            supervise::stop(directory, arguments)
+        (_, [command, arguments @ ..]) if command == STOP_COMMAND => {
+            if arguments.iter().any(|arg| is_help_flag(arg)) {
+                return print_help(STOP_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", STOP_USAGE);
+                    }
+                    supervise::stop(directory, flags)
+                }
+                [] => return usage_error(STOP_USAGE),
+            }
         }
         (_, [command, part, directory]) if command == SUPERVISE_COMMAND && part == RUN_COMMAND => {
             supervise::run(Path::new(directory), Part::First)
@@ -134,17 +306,97 @@ fn main() -> ExitCode {
                 supervise::run(Path::new(directory), Part::Drain { max_submissions })
             })
         }
-        (_, [command, directory, agent, arguments @ ..]) if command == REPLACE_COMMAND => {
-            supervise::replace(Path::new(directory), agent, arguments)
+        (_, [command, arguments @ ..]) if command == REPLACE_COMMAND => {
+            if has_help_flag(
+                arguments,
+                &[
+                    "--brief",
+                    "--role",
+                    "--model",
+                    "--reasoning-effort",
+                    "--prices",
+                    "--account",
+                    "--message",
+                ],
+            ) {
+                return print_help(REPLACE_USAGE);
+            }
+            match arguments {
+                [directory, agent, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", REPLACE_USAGE);
+                    }
+                    if agent.starts_with('-') {
+                        return leading_dash_error(agent, "<agent>", REPLACE_USAGE);
+                    }
+                    supervise::replace(Path::new(directory), agent, flags)
+                }
+                [directory] if directory.starts_with('-') => {
+                    return leading_dash_error(directory, "<run>", REPLACE_USAGE);
+                }
+                _ => return usage_error(REPLACE_USAGE),
+            }
         }
-        (_, [command, directory, agent, arguments @ ..]) if command == MODIFY_COMMAND => {
-            supervise::modify(Path::new(directory), agent, arguments)
+        (_, [command, arguments @ ..]) if command == MODIFY_COMMAND => {
+            if has_help_flag(
+                arguments,
+                &[
+                    "--brief",
+                    "--role",
+                    "--model",
+                    "--reasoning-effort",
+                    "--prices",
+                    "--message",
+                ],
+            ) {
+                return print_help(MODIFY_USAGE);
+            }
+            match arguments {
+                [directory, agent, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", MODIFY_USAGE);
+                    }
+                    if agent.starts_with('-') {
+                        return leading_dash_error(agent, "<agent>", MODIFY_USAGE);
+                    }
+                    supervise::modify(Path::new(directory), agent, flags)
+                }
+                [directory] if directory.starts_with('-') => {
+                    return leading_dash_error(directory, "<run>", MODIFY_USAGE);
+                }
+                _ => return usage_error(MODIFY_USAGE),
+            }
         }
-        (_, [command, directory, arguments @ ..]) if command == EXTEND_COMMAND => {
-            supervise::extend(Path::new(directory), arguments)
+        (_, [command, arguments @ ..]) if command == EXTEND_COMMAND => {
+            if has_help_flag(
+                arguments,
+                &["--add-minutes", "--budget-dollars", "--judge-concurrency"],
+            ) {
+                return print_help(EXTEND_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", EXTEND_USAGE);
+                    }
+                    supervise::extend(Path::new(directory), flags)
+                }
+                [] => return usage_error(EXTEND_USAGE),
+            }
         }
-        (_, [command, directory, arguments @ ..]) if command == STATUS_COMMAND => {
-            status::print_cli(directory, arguments)
+        (_, [command, arguments @ ..]) if command == STATUS_COMMAND => {
+            if arguments.iter().any(|arg| is_help_flag(arg)) {
+                return print_help(STATUS_USAGE);
+            }
+            match arguments {
+                [directory, flags @ ..] => {
+                    if directory.starts_with('-') {
+                        return leading_dash_error(directory, "<run>", STATUS_USAGE);
+                    }
+                    status::print_cli(directory, flags)
+                }
+                [] => return usage_error(STATUS_USAGE),
+            }
         }
         _ => {
             eprintln!("{USAGE}");

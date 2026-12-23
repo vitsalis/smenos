@@ -380,6 +380,7 @@ pub struct AgentJournal {
     pub tool_calls: u64,
     pub last_event: Option<String>,
     last_end_reason: Option<EndReason>,
+    last_end_fatal: bool,
 }
 
 impl AgentJournal {
@@ -397,6 +398,7 @@ impl AgentJournal {
             tool_calls: 0,
             last_event: None,
             last_end_reason: None,
+            last_end_fatal: false,
         }
     }
 
@@ -418,10 +420,12 @@ impl AgentJournal {
 
     pub fn clear_last_end(&mut self) {
         self.last_end_reason = None;
+        self.last_end_fatal = false;
     }
 
     pub fn mark_process_start(&mut self) -> Result<(), String> {
         self.last_end_reason = None;
+        self.last_end_fatal = false;
         let len = match std::fs::metadata(&self.path) {
             Ok(metadata) => metadata.len(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -437,19 +441,23 @@ impl AgentJournal {
         self.last_end_reason == Some(EndReason::Rejected)
     }
 
+    pub fn ended_fatal(&self) -> bool {
+        self.last_end_reason == Some(EndReason::Failed) && self.last_end_fatal
+    }
+
     pub fn read(&mut self) -> Result<Vec<String>, String> {
         let unreadable = |error| format!("cannot read {}: {error}", self.path.display());
         let mut file = match File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.last_end_reason = None;
+                self.clear_last_end();
                 return Ok(Vec::new());
             }
             Err(error) => return Err(unreadable(error)),
         };
         let len = file.metadata().map_err(unreadable)?.len();
         if len < self.offset {
-            self.last_end_reason = None;
+            self.clear_last_end();
             return Ok(Vec::new());
         }
         file.seek(SeekFrom::Start(self.offset))
@@ -460,7 +468,7 @@ impl AgentJournal {
             return Ok(Vec::new());
         }
         let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-            self.last_end_reason = None;
+            self.clear_last_end();
             return Ok(Vec::new());
         };
         let mut line_start = self.offset;
@@ -469,7 +477,7 @@ impl AgentJournal {
         for line in bytes[..end].split(|byte| *byte == b'\n') {
             let allow_end = line_start >= self.min_end_offset;
             if let Err(error) = self.line(line, allow_end) {
-                self.last_end_reason = None;
+                self.clear_last_end();
                 rejected.push(format!("{error}: {}", String::from_utf8_lossy(line)));
             }
             line_start += line.len() as u64 + 1;
@@ -479,7 +487,7 @@ impl AgentJournal {
             "journal line offsets match read end"
         );
         if end + 1 < bytes.len() {
-            self.last_end_reason = None;
+            self.clear_last_end();
         }
         Ok(rejected)
     }
@@ -517,19 +525,20 @@ impl AgentJournal {
                 let context_tokens = input.saturating_add(output);
                 self.last_context_tokens = context_tokens;
                 self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
-                self.last_end_reason = None;
+                self.clear_last_end();
             }
             JournalEvent::Tool { .. } => {
                 self.tool_calls += 1;
-                self.last_end_reason = None;
+                self.clear_last_end();
             }
-            JournalEvent::End { reason, .. } => {
+            JournalEvent::End { reason, fatal, .. } => {
                 self.last_end_reason = allow_end.then_some(*reason);
+                self.last_end_fatal = allow_end && *fatal;
             }
             JournalEvent::Retry { .. }
             | JournalEvent::Overflow { .. }
             | JournalEvent::Rejected { .. } => {
-                self.last_end_reason = None;
+                self.clear_last_end();
             }
         }
         if let Some(at) = record.at {
