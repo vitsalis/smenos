@@ -120,19 +120,10 @@ pub fn config_root() -> Result<PathBuf, String> {
 
 pub fn resolve_account_auth_file(account: &str) -> Result<PathBuf, String> {
     validate_account_name(account)?;
-    let root = config_root()?;
-    let primary = root
+    Ok(config_root()?
         .join(ACCOUNTS_DIR_NAME)
         .join(account)
-        .join(AUTH_FILE_NAME);
-    if std::fs::symlink_metadata(&primary).is_ok() {
-        return Ok(primary);
-    }
-    let legacy = root.join(account).join(AUTH_FILE_NAME);
-    if std::fs::symlink_metadata(&legacy).is_ok() {
-        return Ok(legacy);
-    }
-    Ok(primary)
+        .join(AUTH_FILE_NAME))
 }
 
 fn unix_seconds() -> u64 {
@@ -729,55 +720,16 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn infer_provider_from_name_or_fields(
-    account: &str,
-    fields: &Map<String, Value>,
-) -> (Option<Provider>, bool) {
-    if let Some(raw) = fields.get("provider") {
-        return match serde_json::from_value::<Provider>(raw.clone()) {
-            Ok(provider) => (Some(provider), true),
-            Err(_) => (None, false),
-        };
-    }
-    if account == "openai" || account.starts_with("openai-") || account.starts_with("openai_") {
-        return (Some(Provider::OpenAiResponses), true);
-    }
-    if account == "anthropic"
-        || account.starts_with("anthropic-")
-        || account.starts_with("anthropic_")
-        || account == "claude"
-        || account.starts_with("claude-")
-        || account.starts_with("claude_")
-    {
-        return (Some(Provider::Anthropic), true);
-    }
-    if account == "openrouter"
-        || account.starts_with("openrouter-")
-        || account.starts_with("openrouter_")
-    {
-        return (Some(Provider::OpenRouter), true);
-    }
-    let has_oauth = fields.contains_key("access_token")
-        || fields.contains_key("refresh_token")
-        || fields.contains_key("client_id");
-    if has_oauth && !fields.contains_key("api_key") {
-        return (Some(Provider::OpenAiResponses), true);
-    }
-    (None, true)
-}
-
-fn classify_account_file(
-    account: &str,
-    auth_path: &Path,
-    now: u64,
-) -> (&'static str, &'static str, &'static str) {
+fn classify_account_file(auth_path: &Path, now: u64) -> (&'static str, &'static str, &'static str) {
     let Ok(bytes) = std::fs::read(auth_path) else {
         return ("unknown", "api_key", "invalid");
     };
     let Ok(fields) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
         return ("unknown", "api_key", "invalid");
     };
-    let (provider, provider_valid) = infer_provider_from_name_or_fields(account, &fields);
+    let provider = fields
+        .get("provider")
+        .and_then(|raw| serde_json::from_value::<Provider>(raw.clone()).ok());
     let provider_label = provider.map_or("unknown", Provider::as_str);
     let has_api_key = fields.contains_key("api_key");
     let has_oauth = fields.contains_key("access_token")
@@ -787,7 +739,7 @@ fn classify_account_file(
         return (provider_label, "api_key", "invalid");
     }
     if has_api_key {
-        if !provider_valid {
+        if provider.is_none() {
             return (provider_label, "api_key", "invalid");
         }
         let valid_key = fields
@@ -808,7 +760,7 @@ fn classify_account_file(
         return (provider_label, "api_key", status);
     }
     if has_oauth {
-        if !provider_valid || matches!(provider, Some(Provider::Anthropic | Provider::OpenRouter)) {
+        if provider != Some(Provider::OpenAiResponses) {
             return (provider_label, "oauth", "invalid");
         }
         let access_ok = fields
@@ -840,33 +792,8 @@ fn classify_account_file(
 }
 
 pub fn list() -> Result<(), String> {
-    let root = config_root()?;
+    let accounts_dir = config_root()?.join(ACCOUNTS_DIR_NAME);
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-    match std::fs::read_dir(&root) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry =
-                    entry.map_err(|error| format!("cannot read {}: {error}", root.display()))?;
-                let Ok(name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if name == ACCOUNTS_DIR_NAME || !is_valid_account_name(&name) {
-                    continue;
-                }
-                let auth_path = entry.path().join(AUTH_FILE_NAME);
-                if std::fs::symlink_metadata(&auth_path)
-                    .is_ok_and(|meta| !meta.file_type().is_dir())
-                {
-                    discovered.insert(name, auth_path);
-                }
-            }
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot read {}: {error}", root.display())),
-    }
-
-    let accounts_dir = root.join(ACCOUNTS_DIR_NAME);
     match std::fs::read_dir(&accounts_dir) {
         Ok(entries) => {
             for entry in entries {
@@ -886,13 +813,13 @@ pub fn list() -> Result<(), String> {
                 }
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(format!("cannot read {}: {error}", accounts_dir.display())),
     }
 
     let now = unix_seconds();
     for (account, auth_path) in discovered {
-        let (provider, kind, status) = classify_account_file(&account, &auth_path, now);
+        let (provider, kind, status) = classify_account_file(&auth_path, now);
         println!("{account}\t{provider}\t{kind}\t{status}");
     }
     Ok(())

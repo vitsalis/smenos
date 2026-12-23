@@ -171,6 +171,7 @@ impl Swarm {
 
     fn judge(self, seconds: u64, direction: &str) -> Self {
         self.judge_json(json!({
+            "sandbox": "none",
             "command": JUDGE,
             "objective": {
                 "kind": "single-direction",
@@ -189,6 +190,7 @@ impl Swarm {
 
     fn judge_metrics(self, metrics: Value) -> Self {
         self.judge_json(json!({
+            "sandbox": "none",
             "command": FRONTIER_JUDGE,
             "objective": {
                 "kind": "pareto-frontier",
@@ -201,6 +203,7 @@ impl Swarm {
 
     fn judge_collection(self) -> Self {
         self.judge_json(json!({
+            "sandbox": "none",
             "command": FRONTIER_JUDGE,
             "objective": {
                 "kind": "catalog",
@@ -760,7 +763,8 @@ for answer in 5 bad "withdraw 1 [9]" "withdraw 1 [4]" "withdraw 1 [2]" "withdraw
     echo "$answer" > answer; submit answer
 done
 await judged 11
-exit 1"#]);
+exit 1"#])
+    .with("max_pending_per_agent", json!(11));
     swarm.ended("agents_ended");
     for (number, why) in [
         (3, "there is no result 9"),
@@ -932,8 +936,11 @@ submit 2> none
 submit absent 2> missing
 submit folder 2> folder-refused
 submit answer other/answer 2> twice
-mkdir -p "$SMENOS_RUN/submit/1/by-hand/nested"
-await judged 1
+mkdir -p "$SMENOS_RUN/submit/1/by-hand.tmp/nested"
+mv "$SMENOS_RUN/submit/1/by-hand.tmp" "$SMENOS_RUN/submit/1/by-hand"
+await test -e "$SMENOS_RUN/submit/1/by-hand.reply"
+cat "$SMENOS_RUN/submit/1/by-hand.reply" > by-hand-reply
+rm -f "$SMENOS_RUN/submit/1/by-hand.reply"
 exit 1"#]);
     swarm.ended("agents_ended");
     assert_eq!(
@@ -949,16 +956,17 @@ exit 1"#]);
         read(&swarm.work(1, "twice")),
         "smenos: two files are named answer; the judge gets the files by name in one directory, so rename one\n"
     );
-    let result = swarm.result("1", 1);
-    let notes = invalid_notes(&result);
+    let reply: Value =
+        serde_json::from_str(&read(&swarm.work(1, "by-hand-reply"))).expect("by-hand reply json");
+    assert_eq!(reply["status"], "error", "{reply}");
     assert!(
-        notes.starts_with("the submission was not judged: nested in "),
-        "{notes}"
+        reply["error"]
+            .as_str()
+            .expect("error string")
+            .contains("request.json"),
+        "{reply}"
     );
-    assert!(
-        notes.ends_with("is not a regular file; send regular files with `submit <file>...`"),
-        "{notes}"
-    );
+    assert!(!swarm.run.join("results/1/1.json").exists());
     assert!(
         swarm
             .run
@@ -3981,6 +3989,7 @@ done
 await judged 3
 exit 1"#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "single-direction",
@@ -5985,6 +5994,7 @@ done
 await judged 2
 exit 1"#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "single-direction",
@@ -6380,6 +6390,7 @@ exit 1"#])
     std::fs::write(
         swarm.package.join("judge.json"),
         json!({
+            "sandbox": "none",
             "command": FRONTIER_JUDGE,
             "objective": {
                 "kind": "single-direction",
@@ -6412,6 +6423,7 @@ exit 1"#]);
     std::fs::write(
         single.package.join("judge.json"),
         json!({
+            "sandbox": "none",
             "command": FRONTIER_JUDGE,
             "objective": { "kind": "catalog" },
             "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -7586,6 +7598,7 @@ submit answer > /dev/null
 await judged 1
 exit 1"#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -11702,6 +11715,7 @@ idle"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -12022,6 +12036,7 @@ idle"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -12125,6 +12140,7 @@ exit 1"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -12411,6 +12427,7 @@ results > list_results
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "catalog" },
         "time_limit_seconds": 1,
@@ -12530,16 +12547,16 @@ exit 1
     );
 
     let folder_swarm = Swarm::new(&[r#"
-for mode in ok bad bad_submission judge_timeout_a judge_timeout judge_crash; do
+for mode in ok bad bad_submission judge_timeout_a judge_timeout judge_crash bad_submission; do
     echo "$mode" > answer
     submit answer > /dev/null
 done
-mkdir -p "$SMENOS_RUN/submit/1/by-hand/nested"
 await judged 7
 results > listing
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": r#"m=$(cat answer); case "$m" in ok) echo '{"valid":true,"measure":2,"notes":"ok"}';; bad) echo '{"valid":false,"notes":"wrong"}';; bad_submission) echo '{"valid":false,"failure_reason":"invalid_submission","notes":"missing poc"}';; judge_timeout_a|judge_timeout) sleep 100;; judge_crash) echo "oops" >&2; exit 2;; esac"#,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 1,
@@ -12667,7 +12684,7 @@ fn status_detects_crashed_supervisor_while_preserving_live_and_ended_states() {
 echo "$$" > "$ROOT/agent-pid"
 now=$(date +%s)
 printf '{"event":"model","at":%s,"turn":1,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0,"seconds":1}\n' "$now" >> "$session/journal.jsonl"
-echo gate > answer
+echo 'hold drain1 1' > answer
 submit answer > number
 exec sleep 100000
 "#]);
@@ -12683,7 +12700,7 @@ exec sleep 100000
     wait_for("submission accepted and judge gated", || {
         swarm.work(1, "number").exists()
             && read(&swarm.work(1, "number")) == "1\n"
-            && swarm.run.join("judge/1/work").exists()
+            && swarm.package.join("started-drain1").exists()
     });
 
     let live_status = swarm.status();
@@ -12801,6 +12818,7 @@ exec sleep 100000
     drop(held_lock);
     assert!(swarm.status().starts_with("run\tcrashed\n"));
 
+    std::fs::remove_file(swarm.package.join("started-drain1")).expect("reset started-drain1");
     let mut drain_supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
         .args(["supervise", "drain"])
@@ -12810,7 +12828,7 @@ exec sleep 100000
         .spawn()
         .expect("start drain supervisor");
     wait_for("drain started and gated judge", || {
-        swarm.events_named("start").len() == 2 && swarm.run.join("judge/1/work").exists()
+        swarm.events_named("start").len() == 2 && swarm.package.join("started-drain1").exists()
     });
     let live_drain = swarm.status();
     assert!(live_drain.starts_with("run\tdraining\n"), "{live_drain}");
@@ -12831,7 +12849,7 @@ exec sleep 100000
         "{crashed_drain}"
     );
 
-    std::fs::write(swarm.package.join("open"), "").expect("open gate");
+    std::fs::write(swarm.package.join("open-drain1"), "").expect("open gate");
     let drained = swarm
         .command("drain")
         .stdin(Stdio::null())
@@ -12956,6 +12974,7 @@ case "$(wc -l < starts)" in
 esac
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": folder_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13117,6 +13136,7 @@ touch ready_for_limit
 idle
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": limit_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13238,6 +13258,7 @@ results > list_results
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": collection_judge,
         "objective": { "kind": "catalog" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13375,6 +13396,7 @@ results > listing
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": folder_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13521,6 +13543,7 @@ exit 1
 "#,
     ])
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13693,6 +13716,7 @@ exit 1
 "#,
     ])
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -13878,7 +13902,7 @@ dos_handles = [
 
 raw_tmp = os.path.join(spool, "dos_raw.tmp")
 raw_live = os.path.join(spool, "dos_raw")
-raw_num = raw_live + ".number"
+raw_reply = raw_live + ".reply"
 os.mkdir(raw_tmp)
 raw_dirfd = os.open(raw_tmp, os.O_RDONLY | os.O_DIRECTORY)
 os.mkdir(os.path.join(raw_tmp, "seed"))
@@ -13887,10 +13911,10 @@ raw_thread = threading.Thread(target=start_mkdir_storm, args=(raw_dirfd, raw_sto
 raw_thread.start()
 os.rename(raw_tmp, raw_live)
 deadline = time.monotonic() + 5.0
-while not os.path.exists(raw_num) and time.monotonic() < deadline:
+while not os.path.exists(raw_reply) and time.monotonic() < deadline:
     time.sleep(0.01)
-assert os.path.exists(raw_num), "no number for dos_raw"
-os.remove(raw_num)
+assert os.path.exists(raw_reply), "no reply for dos_raw"
+os.remove(raw_reply)
 dos_handles.append((raw_dirfd, raw_stop, raw_thread))
 
 def swap_symlink_storm(dirfd, victim, stop_event):
@@ -13944,7 +13968,7 @@ for idx, (suffix, payload) in enumerate([
 ]):
     tmp = os.path.join(spool, f"symrace{idx}{suffix}.tmp")
     live = os.path.join(spool, f"symrace{idx}{suffix}")
-    marker = live + (".reply" if suffix else ".number")
+    marker = live + ".reply"
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
     if payload is not None:
@@ -14091,6 +14115,7 @@ fn judge_recheck_validation_and_stateful_concurrency_guard() {
         ),
     ] {
         let swarm = Swarm::new(&["exit 1"]).judge_json(json!({
+            "sandbox": "none",
             "command": JUDGE,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "time_limit_seconds": 10,
@@ -14260,6 +14285,7 @@ exit 1"#])
     .with("judge_concurrency", json!(3))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -14382,6 +14408,7 @@ exit 1"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -14412,6 +14439,7 @@ exit 1"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": { "kind": "catalog" },
         "time_limit_seconds": 30,
@@ -14477,6 +14505,7 @@ exit 1"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": { "kind": "catalog" },
         "time_limit_seconds": 30,
@@ -14554,6 +14583,7 @@ exit 1"#])
     .with("judge_concurrency", json!(3))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_c,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -14628,6 +14658,7 @@ exit 1"#])
     .with("judge_concurrency", json!(3))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "pareto-frontier",
@@ -14909,6 +14940,7 @@ exit 1"#,
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": retract_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -15013,6 +15045,7 @@ exit 1"#])
     .with("judge_concurrency", json!(5))
     .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
+        "sandbox": "none",
         "command": skip_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -15067,6 +15100,11 @@ exit 1"#])
     let limit_judge = r#"set -f; set -- $(cat answer)
 gate=$1
 measure=$2
+if [ "$gate" = "bad" ]; then
+  touch "$PACKAGE/finished-bad"
+  echo '{"valid":false,"failure_reason":"invalid_submission","notes":"corrupt payload"}'
+  exit 0
+fi
 touch "$PACKAGE/started-$gate"
 until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done
 echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"ok\"}""#;
@@ -15084,6 +15122,7 @@ idle"#])
     .with("judge_concurrency", json!(3))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": limit_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -15125,7 +15164,14 @@ idle"#])
 
     std::fs::remove_file(limit_swarm.package.join("recheck-limit")).expect("clear recheck limit");
     std::fs::remove_file(limit_swarm.run.join("results/1/3/answer"))
-        .expect("make sub 3 unreadable to test unreadable files arrival ordering");
+        .expect("remove sub 3 file to verify corrupt run dir rejection");
+    let missing_files_err = limit_swarm.refuses("drain", &[]);
+    assert!(
+        missing_files_err.contains("holds no files"),
+        "{missing_files_err}"
+    );
+    std::fs::write(limit_swarm.run.join("results/1/3/answer"), "bad 30\n")
+        .expect("write invalid_submission sub 3 payload");
     std::fs::remove_file(limit_swarm.package.join("open-g2")).expect("close g2 for drain");
     std::fs::remove_file(limit_swarm.package.join("started-g2")).expect("clear started-g2");
 
@@ -15136,12 +15182,14 @@ idle"#])
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn drain");
-    wait_for("drain started sub 2", || {
+    wait_for("drain started sub 2 and finished sub 3 command", || {
         limit_swarm.package.join("started-g2").exists()
+            && limit_swarm.package.join("finished-bad").exists()
+            && !limit_swarm.run.join("judge/3").exists()
     });
     assert!(
         !limit_swarm.run.join("results/1/3.json").exists(),
-        "unreadable sub 3 must wait behind in-flight sub 2 in arrival order"
+        "invalid_submission sub 3 must wait behind in-flight sub 2 in arrival order"
     );
     std::fs::write(limit_swarm.package.join("open-g2"), "").expect("open g2 in drain");
     let drain_out = finished(drain_child);
@@ -15211,6 +15259,7 @@ exit 1"#])
     .with("judge_concurrency", json!(5))
     .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
+        "sandbox": "none",
         "command": err_judge,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -15288,6 +15337,7 @@ exit 1"#])
     .with("judge_concurrency", json!(3))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": tie_judge,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -15369,6 +15419,7 @@ idle"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": r#"set -f; set -- $(cat answer)
 gate=$1
 if [ -e "$PACKAGE/arm-limit" ]; then
@@ -17049,6 +17100,7 @@ exit 1"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": recheck_judge_cmd,
         "recheck": {
             "command": recheck_cmd,
@@ -17145,6 +17197,7 @@ await judged 6
 exit 1"#])
     .with("max_pending_per_agent", json!(6))
     .judge_json(json!({
+        "sandbox": "none",
         "command": "cat answer",
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -17960,6 +18013,7 @@ fn judge_preflight_validation_and_snapshot_recording() {
         let swarm = Swarm::new(&["exit 1"])
             .starting_record("10\n")
             .judge_json(json!({
+                "sandbox": "none",
                 "command": JUDGE,
                 "objective": {"kind": "single-direction", "direction": "lower"},
                 "time_limit_seconds": 10,
@@ -17976,6 +18030,7 @@ fn judge_preflight_validation_and_snapshot_recording() {
     let bad_record = Swarm::new(&["exit 1"])
         .starting_record("bad\n")
         .judge_json(json!({
+            "sandbox": "none",
             "command": r#"touch "$PACKAGE/judge-ran"; echo '{"valid":true,"measure":1,"notes":"ok"}'"#,
             "objective": {"kind": "single-direction", "direction": "lower"},
             "time_limit_seconds": 10,
@@ -18004,6 +18059,7 @@ await judged 1
 exit 1"#])
     .starting_record("10\n")
     .judge_json(json!({
+        "sandbox": "none",
         "command": JUDGE,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 10,
@@ -18064,6 +18120,7 @@ exit 1"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -18208,6 +18265,7 @@ exit 1"#])
     .starting_record("9\n")
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 20,
@@ -18252,6 +18310,7 @@ await judged 2
 exit 1"#])
     .with("max_pending_per_agent", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 20,
@@ -18749,6 +18808,7 @@ exit 1"#])
     .with("judge_concurrency", json!(2))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_c,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -18846,6 +18906,7 @@ exit 1"#,
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(4))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_retract,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -18901,6 +18962,7 @@ exit 1"#,
         .with("judge_concurrency", json!(1))
         .with("max_pending_per_agent", json!(queued_target + 1))
         .judge_json(json!({
+            "sandbox": "none",
             "command": r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/pp_llm_log"; echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"ok\"}""#,
             "objective": {"kind": "single-direction", "direction": "lower"},
             "time_limit_seconds": 30,
@@ -18962,6 +19024,7 @@ idle"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(5))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_drain,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -19065,6 +19128,7 @@ idle"#])
     .with("judge_concurrency", json!(1))
     .with("max_pending_per_agent", json!(3))
     .judge_json(json!({
+        "sandbox": "none",
         "command": sigterm_judge,
         "objective": {"kind": "single-direction", "direction": "lower"},
         "time_limit_seconds": 30,
@@ -19167,7 +19231,7 @@ echo $? > cli_ctrl_code
 printf 'untouched\n' > victim.txt
 
 python3 - "$SMENOS_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY'
-import ctypes, os, platform, sys, threading, time
+import ctypes, json, os, platform, sys, threading, time
 
 spool, secret, victim = sys.argv[1], sys.argv[2], sys.argv[3]
 libc = ctypes.CDLL(None, use_errno=True)
@@ -19181,23 +19245,12 @@ def renameat2_exchange(dirfd_a, name_a, dirfd_b, name_b):
     assert sys_renameat2 is not None, f"unsupported arch {arch}"
     return libc.syscall(sys_renameat2, dirfd_a, name_a, dirfd_b, name_b, RENAME_EXCHANGE)
 
-def wait_number(live, timeout=10.0):
-    num_path = live + ".number"
-    deadline = time.monotonic() + timeout
-    while (os.path.islink(num_path) or not os.path.isfile(num_path)) and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert not os.path.islink(num_path) and os.path.isfile(num_path), f"no regular number written for {live}"
-    with open(num_path) as f:
-        num = f.read().strip()
-    os.remove(num_path)
-    return num
-
 def wait_reply(live, timeout=10.0):
     reply_path = live + ".reply"
     deadline = time.monotonic() + timeout
-    while not os.path.exists(reply_path) and time.monotonic() < deadline:
+    while (os.path.islink(reply_path) or not os.path.isfile(reply_path)) and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert os.path.exists(reply_path), f"no reply written for {live}"
+    assert not os.path.islink(reply_path) and os.path.isfile(reply_path), f"no regular reply written for {live}"
     with open(reply_path) as f:
         text = f.read()
     os.remove(reply_path)
@@ -19209,15 +19262,26 @@ def record_case(tag, setup):
     os.mkdir(tmp)
     setup(tmp)
     os.rename(tmp, live)
-    num = wait_number(live)
-    with open(f"num_{tag}", "w") as f:
-        f.write(num + "\n")
+    reply = wait_reply(live)
+    with open(f"reply_{tag}", "w") as f:
+        f.write(reply)
 
-record_case("sym", lambda d: os.symlink(secret, os.path.join(d, "answer")))
-record_case("fifo", lambda d: os.mkfifo(os.path.join(d, "answer")))
+def setup_sym(d):
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    os.symlink(secret, os.path.join(d, "att.answer"))
+record_case("sym", setup_sym)
+
+def setup_fifo(d):
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    os.mkfifo(os.path.join(d, "att.answer"))
+record_case("fifo", setup_fifo)
 
 def setup_subdir(d):
-    sub = os.path.join(d, "nested")
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    sub = os.path.join(d, "att.answer")
     os.mkdir(sub, 0o700)
     with open(os.path.join(sub, "answer"), "w") as f:
         f.write("5\n")
@@ -19228,17 +19292,25 @@ record_case("subdir", setup_subdir)
 keep_link = os.path.join(spool, "keep_hardlink.tmp")
 with open(keep_link, "w") as f:
     f.write("5\n")
-record_case("hardlink", lambda d: os.link(keep_link, os.path.join(d, "answer")))
+def setup_hardlink(d):
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    os.link(keep_link, os.path.join(d, "att.answer"))
+record_case("hardlink", setup_hardlink)
 os.remove(keep_link)
 
 def setup_ctrl(d):
-    with open(os.path.join(d, "bad\tname"), "w") as f:
+    with open(os.path.join(d, "request.json"), "w") as f:
+        json.dump({"files": ["bad\tname"]}, f)
+    with open(os.path.join(d, "att.bad\tname"), "w") as f:
         f.write("5\n")
 record_case("ctrl", setup_ctrl)
 record_case("empty", lambda d: None)
 
 def setup_ro_valid(d):
-    with open(os.path.join(d, "answer"), "w") as f:
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    with open(os.path.join(d, "att.answer"), "w") as f:
         f.write("7\n")
     os.chmod(d, 0o555)
 record_case("ro_valid", setup_ro_valid)
@@ -19268,8 +19340,8 @@ fchmod_thread.start()
 os.rename(fchmod_tmp, fchmod_live)
 deadline = time.monotonic() + 2.0
 while time.monotonic() < deadline:
-    if os.path.exists(fchmod_live + ".number"):
-        os.remove(fchmod_live + ".number")
+    if os.path.exists(fchmod_live + ".reply"):
+        os.remove(fchmod_live + ".reply")
         break
     if not os.path.exists(fchmod_live):
         break
@@ -19287,17 +19359,19 @@ for i in range(16):
     live = os.path.join(spool, f"exchange_{i}")
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "answer"), "w") as f:
+    with open(os.path.join(tmp, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    with open(os.path.join(tmp, "att.answer"), "w") as f:
         f.write("11\n")
-    os.symlink(secret, os.path.join(tmp, "decoy"))
+    os.symlink(secret, os.path.join(tmp, "att.decoy"))
     stop = threading.Event()
     def exchange_loop(fd=dirfd, ev=stop):
         while not ev.is_set():
-            renameat2_exchange(fd, b"answer", fd, b"decoy")
+            renameat2_exchange(fd, b"att.answer", fd, b"att.decoy")
     t = threading.Thread(target=exchange_loop, daemon=True)
     t.start()
     os.rename(tmp, live)
-    wait_number(live)
+    wait_reply(live)
     stop.set()
     t.join(timeout=2.0)
     os.close(dirfd)
@@ -19310,18 +19384,20 @@ for i in range(16):
     live = os.path.join(spool, f"cross_exchange_{i}")
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "answer"), "w") as f:
+    with open(os.path.join(tmp, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    with open(os.path.join(tmp, "att.answer"), "w") as f:
         f.write("11\n")
     evil_name = f"evil_{i}"
     os.symlink(secret, os.path.join(side_dir, evil_name))
     stop = threading.Event()
     def cross_loop(fd=dirfd, sfd=side_fd, ename=evil_name.encode(), ev=stop):
         while not ev.is_set():
-            renameat2_exchange(fd, b"answer", sfd, ename)
+            renameat2_exchange(fd, b"att.answer", sfd, ename)
     t = threading.Thread(target=cross_loop, daemon=True)
     t.start()
     os.rename(tmp, live)
-    wait_number(live)
+    wait_reply(live)
     stop.set()
     t.join(timeout=2.0)
     os.close(dirfd)
@@ -19337,21 +19413,23 @@ for i in range(16):
     live = os.path.join(spool, f"swap_{i}")
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "answer"), "w") as f:
+    with open(os.path.join(tmp, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    with open(os.path.join(tmp, "att.answer"), "w") as f:
         f.write("11\n")
     stop = threading.Event()
     def swap_loop(fd=dirfd, ev=stop):
         flip = 0
         while not ev.is_set():
             try:
-                os.unlink("answer", dir_fd=fd)
+                os.unlink("att.answer", dir_fd=fd)
             except OSError:
                 pass
             try:
                 if flip % 2 == 0:
-                    os.symlink(secret, "answer", dir_fd=fd)
+                    os.symlink(secret, "att.answer", dir_fd=fd)
                 else:
-                    wfd = os.open("answer", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                    wfd = os.open("att.answer", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
                     os.write(wfd, b"11\n")
                     os.close(wfd)
             except OSError:
@@ -19360,7 +19438,7 @@ for i in range(16):
     t = threading.Thread(target=swap_loop, daemon=True)
     t.start()
     os.rename(tmp, live)
-    wait_number(live)
+    wait_reply(live)
     stop.set()
     t.join(timeout=2.0)
     os.close(dirfd)
@@ -19388,8 +19466,13 @@ for i in range(8):
     os.close(dirfd)
 
 numsym_live = os.path.join(spool, "numsym")
-os.symlink(victim, numsym_live + ".number")
-record_case("numsym", lambda d: open(os.path.join(d, "answer"), "w").write("13\n"))
+os.symlink(victim, numsym_live + ".reply")
+def setup_numsym(d):
+    with open(os.path.join(d, "request.json"), "w") as f:
+        f.write('{"files":["answer"]}')
+    with open(os.path.join(d, "att.answer"), "w") as f:
+        f.write("13\n")
+record_case("numsym", setup_numsym)
 PY
 
 echo 3 > answer
@@ -19436,36 +19519,29 @@ exit 1
         );
 
         for tag in ["sym", "fifo", "subdir", "hardlink", "ctrl", "empty"] {
-            let num: u64 = read(&swarm.work(1, &format!("num_{tag}")))
-                .trim()
-                .parse()
-                .expect("submission number");
-            let result = swarm.result("1", num);
+            let reply: Value = serde_json::from_str(&read(&swarm.work(1, &format!("reply_{tag}"))))
+                .expect("rejected spool reply");
             assert_eq!(
-                result["verdict"], "invalid",
-                "isolated={isolated} tag={tag}: {result}"
-            );
-            assert_eq!(
-                result["failure_reason"], "invalid_submission",
-                "isolated={isolated} tag={tag}: {result}"
+                reply["status"], "error",
+                "isolated={isolated} tag={tag}: {reply}"
             );
             assert!(
-                !swarm.run.join(format!("results/1/{num}")).exists(),
-                "isolated={isolated} tag={tag}: rejected submission {num} must not create results payload dir"
+                !reply["error"].as_str().unwrap_or("").is_empty(),
+                "isolated={isolated} tag={tag}: {reply}"
             );
         }
 
-        let ro_num: u64 = read(&swarm.work(1, "num_ro_valid"))
-            .trim()
-            .parse()
-            .expect("ro_valid submission number");
+        let ro_reply: Value = serde_json::from_str(&read(&swarm.work(1, "reply_ro_valid")))
+            .expect("ro_valid reply json");
+        assert_eq!(ro_reply["status"], "submitted", "{ro_reply}");
+        let ro_num = ro_reply["number"].as_u64().expect("ro_valid number");
         assert_eq!(swarm.result("1", ro_num)["verdict"], "valid");
         assert_eq!(swarm.result("1", ro_num)["measure"], 7.0);
 
-        let numsym_num: u64 = read(&swarm.work(1, "num_numsym"))
-            .trim()
-            .parse()
-            .expect("numsym submission number");
+        let numsym_reply: Value =
+            serde_json::from_str(&read(&swarm.work(1, "reply_numsym"))).expect("numsym reply json");
+        assert_eq!(numsym_reply["status"], "submitted", "{numsym_reply}");
+        let numsym_num = numsym_reply["number"].as_u64().expect("numsym number");
         assert_eq!(swarm.result("1", numsym_num)["verdict"], "valid");
         assert_eq!(swarm.result("1", numsym_num)["measure"], 13.0);
         assert_eq!(read(&swarm.work(1, "victim.txt")), "untouched\n");
@@ -19757,18 +19833,21 @@ def wait_file(path, timeout=30.0):
 raw_tmp = os.path.join(spool, "many_raw.tmp")
 raw_live = os.path.join(spool, "many_raw")
 os.mkdir(raw_tmp)
-for i in range(count):
-    with open(os.path.join(raw_tmp, f"f{i:04d}"), "w") as f:
+names = [f"f{i:04d}" for i in range(count)]
+with open(os.path.join(raw_tmp, "request.json"), "w") as f:
+    json.dump({"files": names}, f)
+for name in names:
+    with open(os.path.join(raw_tmp, f"att.{name}"), "w") as f:
         f.write("x")
 os.rename(raw_tmp, raw_live)
-raw_num = wait_file(raw_live + ".number").strip()
+raw_reply = json.loads(wait_file(raw_live + ".reply"))
+assert raw_reply["status"] == "submitted", raw_reply
 with open("raw_num", "w") as f:
-    f.write(raw_num + "\n")
+    f.write(str(raw_reply["number"]) + "\n")
 
 rep_tmp = os.path.join(spool, "many_rep.replace.tmp")
 rep_live = os.path.join(spool, "many_rep.replace")
 os.mkdir(rep_tmp)
-names = [f"f{i:04d}" for i in range(count)]
 with open(os.path.join(rep_tmp, "request.json"), "w") as f:
     json.dump({"files": names, "replaces": [99999]}, f)
 for name in names:
@@ -19797,6 +19876,7 @@ await judged "$raw_num"
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": count_judge,
         "objective": {"kind": "single-direction", "direction": "higher"},
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -20522,6 +20602,7 @@ idle
     ])
     .with("minutes", json!(2.0))
     .judge_json(json!({
+        "sandbox": "none",
         "command": judge_cmd,
         "objective": {"kind": "single-direction", "direction": "higher"},
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -21912,6 +21993,7 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
 #[test]
 fn single_direction_min_delta_hysteresis_baton_metadata_and_record_json_filename_rejection() {
     let seed_collision = Swarm::new(&["exit 1"]).judge_json(json!({
+        "sandbox": "none",
         "command": JUDGE,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -21930,8 +22012,8 @@ for val in 8.5 8.0 7.9 6.0 5.5; do
     await judged "$n"
 done
 echo 1.0 > record.json
-bad_raw=$(submit record.json)
-await judged "$bad_raw"
+submit record.json > raw_rec_out 2> raw_rec_err
+echo $? > raw_rec_code
 echo 1.0 > answer
 submit --replaces 1 record.json > rep_out 2> rep_err
 echo $? > rep_code
@@ -21940,6 +22022,7 @@ exit 1
 "#])
     .starting_record("10.0\n")
     .judge_json(json!({
+        "sandbox": "none",
         "command": JUDGE,
         "objective": { "kind": "single-direction", "direction": "lower", "min_delta": 2.0 },
         "time_limit_seconds": 30,
@@ -21959,16 +22042,9 @@ exit 1
     assert_eq!(baton_meta, json!({ "id": 5, "measure": 5.5 }));
     assert_eq!(read(&swarm.run.join("record/answer")), "5.5\n");
 
-    let r6 = swarm.result("1", 6);
-    assert_eq!(r6["verdict"], "invalid", "{r6}");
-    assert_eq!(r6["failure_reason"], "invalid_submission", "{r6}");
-    assert!(
-        r6["notes"]
-            .as_str()
-            .expect("r6 notes")
-            .contains("record.json"),
-        "{r6}"
-    );
+    assert!(!swarm.run.join("results/1/6.json").exists());
+    assert_eq!(read(&swarm.work(1, "raw_rec_code")), "1\n");
+    assert!(read(&swarm.work(1, "raw_rec_err")).contains("record.json"));
     assert_eq!(read(&swarm.work(1, "rep_code")), "1\n");
     assert!(read(&swarm.work(1, "rep_err")).contains("record.json"));
 }
@@ -21997,6 +22073,7 @@ exit 1
 "#])
     .with("sandbox", json!("bwrap"))
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "pareto-frontier",
@@ -22062,6 +22139,7 @@ await judged "$n2"
 exit 1
 "#])
     .judge_json(json!({
+        "sandbox": "none",
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "pareto-frontier",
@@ -22123,6 +22201,7 @@ exit 1
         ]),
     )
     .judge_json(json!({
+        "sandbox": "none",
         "command": "cat poc.txt",
         "objective": { "kind": "catalog" },
         "time_limit_seconds": 30,
@@ -22182,6 +22261,7 @@ exit 1
     .with("sandbox", json!("bwrap"))
     .with("isolated", json!(true))
     .judge_json(json!({
+        "sandbox": "none",
         "command": JUDGE,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -22225,6 +22305,7 @@ exit 1
     .with("sandbox", json!("bwrap"))
     .with("judge_concurrency", json!(1))
     .judge_json(json!({
+        "sandbox": "none",
         "command": JUDGE,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -22326,6 +22407,7 @@ idle
     .with("sandbox", json!("bwrap"))
     .with("judge_concurrency", json!(2))
     .judge_json(json!({
+        "sandbox": "none",
         "command": reset_judge,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -22826,6 +22908,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_seeds_record
             }),
         )
         .judge_json(json!({
+            "sandbox": "none",
             "command": relay_judge,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "time_limit_seconds": 30,
@@ -23283,6 +23366,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
             }),
         )
         .judge_json(json!({
+            "sandbox": "none",
             "command": "cat poc.txt",
             "objective": { "kind": "catalog" },
             "time_limit_seconds": 30,
@@ -25726,6 +25810,7 @@ fn relay_leg_cap_warning_delivers_between_tool_calls_for_budget_and_context_and_
             }),
         )
         .judge_json(json!({
+            "sandbox": "none",
             "command": "test -f poc1.txt && cat poc1.txt || cat poc2.txt",
             "objective": { "kind": "catalog" },
             "time_limit_seconds": 30,
@@ -25843,12 +25928,13 @@ if [ "$leg" = "1" ]; then
     tmp_dir="$SMENOS_RUN/submit/1/1000-1.tmp"
     done_dir="$SMENOS_RUN/submit/1/1000-1"
     mkdir -p "$tmp_dir"
-    echo 5 > "$tmp_dir/answer"
+    printf '{"files":["answer","pad"]}\n' > "$tmp_dir/request.json"
+    echo 5 > "$tmp_dir/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while [ "$step" -le 25 ]; do
         sleep 0.004
-        printf '%01024d\n' "$step" >> "$tmp_dir/pad"
+        printf '%01024d\n' "$step" >> "$tmp_dir/att.pad"
         if [ "$step" = "10" ]; then
             printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
         fi
@@ -26070,12 +26156,13 @@ elif [ "$leg" = "2" ]; then
     fi
     tmp2="$SMENOS_RUN/submit/1/2000-1.tmp"
     mkdir -p "$tmp2"
-    echo 45 > "$tmp2/answer"
+    printf '{"files":["answer","pad"]}\n' > "$tmp2/request.json"
+    echo 45 > "$tmp2/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while :; do
         sleep 0.004
-        printf '%01024d\n' "$step" >> "$tmp2/pad"
+        printf '%01024d\n' "$step" >> "$tmp2/att.pad"
         if [ "$step" = "15" ]; then
             printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
         fi
@@ -26092,25 +26179,28 @@ elif [ "$leg" = "3" ]; then
     late_tmp="$SMENOS_RUN/submit/1/3003-1.tmp"
     late_done="$SMENOS_RUN/submit/1/3003-1"
     mkdir -p "$big_tmp" "$small_tmp"
-    dd if=/dev/zero bs=4096 count=8 of="$big_tmp/pad" 2>/dev/null
-    echo 40 > "$big_tmp/answer"
-    echo 30 > "$small_tmp/answer"
+    printf '{"files":["answer","pad"]}\n' > "$big_tmp/request.json"
+    printf '{"files":["answer","pad"]}\n' > "$small_tmp/request.json"
+    dd if=/dev/zero bs=4096 count=8 of="$big_tmp/att.pad" 2>/dev/null
+    echo 40 > "$big_tmp/att.answer"
+    echo 30 > "$small_tmp/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while [ "$step" -le 30 ]; do
         sleep 0.004
         if [ "$step" -lt 8 ]; then
-            printf '%0512d\n' "$step" >> "$big_tmp/pad"
+            printf '%0512d\n' "$step" >> "$big_tmp/att.pad"
         elif [ "$step" = "8" ]; then
             mv "$big_tmp" "$big_done"
             mkdir -p "$late_tmp"
-            echo 10 > "$late_tmp/answer"
+            printf '{"files":["answer","pad"]}\n' > "$late_tmp/request.json"
+            echo 10 > "$late_tmp/att.answer"
         fi
         if [ "$step" -le 20 ]; then
-            printf '%0512d\n' "$step" >> "$small_tmp/pad"
+            printf '%0512d\n' "$step" >> "$small_tmp/att.pad"
         fi
         if [ "$step" -ge 8 ]; then
-            printf '%02048d\n' "$step" >> "$late_tmp/pad"
+            printf '%02048d\n' "$step" >> "$late_tmp/att.pad"
         fi
         if [ "$step" = "20" ]; then
             mv "$small_tmp" "$small_done"
@@ -26327,24 +26417,26 @@ echo "$leg" >> "$PACKAGE/r3_starts"
 if [ "$leg" = "1" ]; then
     tmp1="$SMENOS_RUN/submit/1/1001-1.tmp"
     mkdir -p "$tmp1"
-    echo 45 > "$tmp1/answer"
+    printf '{"files":["answer","pad"]}\n' > "$tmp1/request.json"
+    echo 45 > "$tmp1/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while [ "$step" -le 12 ]; do
         sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp1/pad"
+        printf '%0512d\n' "$step" >> "$tmp1/att.pad"
         step=$((step + 1))
     done
     exit 1
 elif [ "$leg" = "2" ]; then
     tmp2="$SMENOS_RUN/submit/1/2001-1.tmp"
     mkdir -p "$tmp2"
-    echo 42 > "$tmp2/answer"
+    printf '{"files":["answer","pad"]}\n' > "$tmp2/request.json"
+    echo 42 > "$tmp2/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while :; do
         sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp2/pad"
+        printf '%0512d\n' "$step" >> "$tmp2/att.pad"
         if [ "$step" = "10" ]; then
             touch "$session/home/leg2_latched"
         fi
@@ -26357,27 +26449,30 @@ elif [ "$leg" = "3" ]; then
     other_tmp="$SMENOS_RUN/submit/1/3002-1.tmp"
     other_done="$SMENOS_RUN/submit/1/3002-1"
     mkdir -p "$same_tmp" "$other_tmp"
-    dd if=/dev/zero bs=1024 count=4 of="$same_tmp/pad" 2>/dev/null
-    dd if=/dev/zero bs=1024 count=1 of="$other_tmp/pad" 2>/dev/null
-    echo 40 > "$same_tmp/answer"
-    echo 30 > "$other_tmp/answer"
+    printf '{"files":["answer","pad"]}\n' > "$same_tmp/request.json"
+    printf '{"files":["answer","pad"]}\n' > "$other_tmp/request.json"
+    dd if=/dev/zero bs=1024 count=4 of="$same_tmp/att.pad" 2>/dev/null
+    dd if=/dev/zero bs=1024 count=1 of="$other_tmp/att.pad" 2>/dev/null
+    echo 40 > "$same_tmp/att.answer"
+    echo 30 > "$other_tmp/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while [ "$step" -le 10 ]; do
         sleep 0.004
-        printf '%0256d\n' "$step" >> "$same_tmp/pad"
-        printf '%0256d\n' "$step" >> "$other_tmp/pad"
+        printf '%0256d\n' "$step" >> "$same_tmp/att.pad"
+        printf '%0256d\n' "$step" >> "$other_tmp/att.pad"
         step=$((step + 1))
     done
     mv "$same_tmp" "$same_done"
     mv "$other_tmp" "$other_done"
     mkdir -p "$same_tmp"
-    dd if=/dev/zero bs=1024 count=32 of="$same_tmp/pad" 2>/dev/null
-    echo 10 > "$same_tmp/answer"
+    printf '{"files":["answer","pad"]}\n' > "$same_tmp/request.json"
+    dd if=/dev/zero bs=1024 count=32 of="$same_tmp/att.pad" 2>/dev/null
+    echo 10 > "$same_tmp/att.answer"
     step=1
     while [ "$step" -le 25 ]; do
         sleep 0.004
-        printf '%01024d\n' "$step" >> "$same_tmp/pad"
+        printf '%01024d\n' "$step" >> "$same_tmp/att.pad"
         step=$((step + 1))
     done
     mv "$same_tmp" "$SMENOS_RUN/submit/1/3003-1" 2>/dev/null || true
@@ -26562,12 +26657,13 @@ elif [ "$leg" = "4" ]; then
     fi
     tmp4="$SMENOS_RUN/submit/1/4001-1.tmp"
     mkdir -p "$tmp4"
-    echo 25 > "$tmp4/answer"
+    printf '{"files":["answer","pad"]}\n' > "$tmp4/request.json"
+    echo 25 > "$tmp4/att.answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     step=1
     while :; do
         sleep 0.004
-        printf '%0512d\n' "$step" >> "$tmp4/pad"
+        printf '%0512d\n' "$step" >> "$tmp4/att.pad"
         if [ "$step" = "15" ]; then
             printf '{"event":"model","at":%s,"input_tokens":0,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
         fi
@@ -27195,26 +27291,42 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
     )
     .expect("write legacy-flat");
 
-    std::fs::create_dir_all(config_dir.join("claude-legacy")).expect("mkdir claude-legacy");
+    std::fs::create_dir_all(config_dir.join("accounts/claude-missing-provider"))
+        .expect("mkdir claude-missing-provider");
     std::fs::write(
-        config_dir.join("claude-legacy/auth.json"),
+        config_dir.join("accounts/claude-missing-provider/auth.json"),
         json!({
             "api_key": "sk-claude-legacy-sec-def",
         })
         .to_string(),
     )
-    .expect("write claude-legacy");
+    .expect("write claude-missing-provider");
 
-    std::fs::create_dir_all(config_dir.join("anthropic-old-oauth"))
-        .expect("mkdir anthropic-old-oauth");
+    std::fs::create_dir_all(config_dir.join("accounts/anthropic-bad-oauth"))
+        .expect("mkdir anthropic-bad-oauth");
     std::fs::write(
-        config_dir.join("anthropic-old-oauth/auth.json"),
+        config_dir.join("accounts/anthropic-bad-oauth/auth.json"),
         json!({
+            "provider": "anthropic",
             "access_token": "at-ant-old-sec-ghi",
         })
         .to_string(),
     )
-    .expect("write anthropic-old-oauth");
+    .expect("write anthropic-bad-oauth");
+
+    std::fs::create_dir_all(config_dir.join("accounts/openai-missing-provider-oauth"))
+        .expect("mkdir openai-missing-provider-oauth");
+    std::fs::write(
+        config_dir.join("accounts/openai-missing-provider-oauth/auth.json"),
+        json!({
+            "access_token": "at-oai-missing-prov-jkl",
+            "refresh_token": "rt-oai-missing-prov-mno",
+            "client_id": "cid",
+            "expires_at": 9_999_999_999_u64,
+        })
+        .to_string(),
+    )
+    .expect("write openai-missing-provider-oauth");
 
     let listed = run_auth(&["auth", "list"], None);
     assert!(
@@ -27237,6 +27349,8 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
         "sk-legacy-sec-abc",
         "sk-claude-legacy-sec-def",
         "at-ant-old-sec-ghi",
+        "at-oai-missing-prov-jkl",
+        "rt-oai-missing-prov-mno",
     ] {
         assert!(
             !list_out.contains(secret),
@@ -27246,14 +27360,14 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
     assert_eq!(
         list_out,
         concat!(
-            "anthropic-old-oauth\tanthropic\toauth\tinvalid\n",
+            "anthropic-bad-oauth\tanthropic\toauth\tinvalid\n",
             "chatgpt-pkce\topenai-responses\toauth\tvalid\n",
-            "claude-legacy\tanthropic\tapi_key\tvalid\n",
+            "claude-missing-provider\tunknown\tapi_key\tinvalid\n",
             "claude-work\tanthropic\tapi_key\tvalid\n",
             "expired-key\tanthropic\tapi_key\texpired\n",
-            "legacy-flat\tanthropic\tapi_key\tvalid\n",
             "mixed-broken\topenai-responses\tapi_key\tinvalid\n",
             "openai\topenai-responses\tapi_key\tvalid\n",
+            "openai-missing-provider-oauth\tunknown\toauth\tinvalid\n",
             "openrouter\topenrouter\tapi_key\tvalid\n",
             "refresh-oauth\topenai-responses\toauth\trefreshable\n",
         )
@@ -27349,12 +27463,47 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     assert_eq!(dup_pkg.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&dup_pkg.stderr).contains("already exists"));
 
+    let init_default = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &config_dir)
+        .current_dir(&root)
+        .args(["init", "./run-default", "--package", "./pkg-single"])
+        .output()
+        .expect("init openai-responses default");
+    assert!(
+        init_default.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_default.stderr)
+    );
+    let default_cfg: Value =
+        serde_json::from_str(&read(&root.join("run-default/config.json"))).expect("default config");
+    assert_eq!(default_cfg.as_object().expect("obj").len(), 7);
+    assert_eq!(
+        default_cfg["package"],
+        root.join("pkg-single").display().to_string()
+    );
+    assert_eq!(default_cfg["provider"], "openai-responses");
+    assert_eq!(default_cfg["model"], "gpt-5");
+    assert_eq!(default_cfg["agents"], 4);
+    assert_eq!(default_cfg["minutes"], 30.0);
+    assert_eq!(default_cfg["budget_dollars"], 25.0);
+    assert_eq!(
+        default_cfg["prices"],
+        json!({"input": 1.25, "cached_input": 0.125, "output": 10.0})
+    );
+
     let init_ant = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &config_dir)
         .current_dir(&root)
-        .args(["init", "./run-ant", "--package", "./pkg-single"])
+        .args([
+            "init",
+            "./run-ant",
+            "--package",
+            "./pkg-single",
+            "--provider",
+            "anthropic",
+        ])
         .output()
-        .expect("init anthropic default");
+        .expect("init anthropic");
     assert!(
         init_ant.status.success(),
         "{}",
@@ -27362,16 +27511,8 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     );
     let ant_cfg: Value =
         serde_json::from_str(&read(&root.join("run-ant/config.json"))).expect("ant config");
-    assert_eq!(ant_cfg.as_object().expect("obj").len(), 7);
-    assert_eq!(
-        ant_cfg["package"],
-        root.join("pkg-single").display().to_string()
-    );
     assert_eq!(ant_cfg["provider"], "anthropic");
     assert_eq!(ant_cfg["model"], "claude-opus-4-6");
-    assert_eq!(ant_cfg["agents"], 4);
-    assert_eq!(ant_cfg["minutes"], 30.0);
-    assert_eq!(ant_cfg["budget_dollars"], 25.0);
     assert_eq!(
         ant_cfg["prices"],
         json!({"input": 5.0, "cached_input": 0.5, "output": 25.0})
@@ -27754,6 +27895,7 @@ exit 1"#])
     std::fs::write(
         fake_home.join("pkg/judge.json"),
         json!({
+            "sandbox": "none",
             "command": JUDGE,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "time_limit_seconds": 30,
@@ -27766,12 +27908,12 @@ exit 1"#])
         .expect("write principle");
     std::fs::write(fake_home.join("role-brief.md"), "Focus on bounds.\n").expect("write brief");
     let cfg_dir = tilde_and_role.root.join("smenos-config");
-    std::fs::create_dir_all(cfg_dir.join("anthropic")).expect("mkdir legacy anthropic");
+    std::fs::create_dir_all(cfg_dir.join("anthropic")).expect("mkdir flat anthropic");
     std::fs::write(
         cfg_dir.join("anthropic/auth.json"),
-        json!({"provider": "anthropic", "api_key": "sk-ant-legacy"}).to_string(),
+        json!({"provider": "anthropic", "api_key": "sk-ant-flat-ignored"}).to_string(),
     )
-    .expect("write legacy anthropic auth");
+    .expect("write flat anthropic auth");
 
     tilde_and_role
         .config
@@ -27790,6 +27932,25 @@ exit 1"#])
         }
     ]);
     tilde_and_role.config_write();
+    let flat_refused = tilde_and_role
+        .command("run")
+        .env("HOME", &fake_home)
+        .output()
+        .expect("run tilde swarm with only flat auth");
+    assert_eq!(flat_refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&flat_refused.stderr).contains("smenos auth login anthropic"),
+        "{}",
+        String::from_utf8_lossy(&flat_refused.stderr)
+    );
+
+    std::fs::create_dir_all(cfg_dir.join("accounts/anthropic")).expect("mkdir accounts anthropic");
+    std::fs::write(
+        cfg_dir.join("accounts/anthropic/auth.json"),
+        json!({"provider": "anthropic", "api_key": "sk-ant-primary"}).to_string(),
+    )
+    .expect("write primary anthropic auth");
+
     let tilde_out = tilde_and_role
         .command("run")
         .env("HOME", &fake_home)
@@ -27808,7 +27969,10 @@ exit 1"#])
     assert_eq!(agent_cfg["max_output_tokens"], 32768);
     assert_eq!(
         agent_cfg["auth_file"],
-        cfg_dir.join("anthropic/auth.json").display().to_string()
+        cfg_dir
+            .join("accounts/anthropic/auth.json")
+            .display()
+            .to_string()
     );
 }
 
@@ -27890,6 +28054,7 @@ open("proxy_reply.json", "w").write(body)
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
         .judge_json(json!({
+            "sandbox": "none",
             "command": r#"v=$(cat answer)
 case "$v" in
   *sk-acct-one*) echo '{"valid":true,"measure":10,"notes":"acct1"}' ;;
@@ -28042,6 +28207,7 @@ esac"#,
     assert_eq!(ended_val["agents"][0]["leg"], 2);
 
     let drain_stop = Swarm::new(&[r#"echo "3" > answer; submit answer; idle"#]).judge_json(json!({
+        "sandbox": "none",
         "command": r#"if [ -e "$PACKAGE/judge-limit" ]; then echo quota >&2; exit 3; fi
 touch "$PACKAGE/started-drain-gate"
 until [ -e "$PACKAGE/open-drain-gate" ]; do sleep 0.02; done
@@ -28075,5 +28241,242 @@ echo '{"valid":true,"measure":3,"notes":"ok"}'"#,
     assert_eq!(
         String::from_utf8_lossy(&drain_finished.stdout),
         "smenos: the run ended: interrupted\n"
+    );
+}
+
+#[test]
+fn submit_replaces_in_flight_enforces_max_pending_per_agent_and_unified_spool_rejects_synchronously()
+ {
+    let logged_judge = r#"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
+n=$(cat answer)
+case "$n" in
+    hold\ *)
+        set -f
+        set -- $n
+        touch "$PACKAGE/started-$2"
+        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
+        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
+        ;;
+    *)
+        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
+        ;;
+esac
+"#;
+
+    let bypass_swarm = Swarm::new(&[r#"
+printf 'hold g1 10\n' > answer
+submit answer > sub1 || exit 2
+await test -e "$PACKAGE/started-g1"
+
+printf '8\n' > answer
+submit answer > sub2 || exit 2
+
+printf '6\n' > answer
+submit --replaces 1 answer > sub3 2> err3
+echo $? > code3
+
+printf '3\n' > answer
+submit --replaces 999 answer > sub4 2> err4
+echo $? > code4
+
+touch ready_open
+await judged 4
+echo 1.0 > record.json
+submit record.json > rec_out 2> rec_err
+echo $? > rec_code
+
+mkdir -p "$SMENOS_RUN/submit/1/bad_manual.tmp/nested"
+mv "$SMENOS_RUN/submit/1/bad_manual.tmp" "$SMENOS_RUN/submit/1/bad_manual"
+await test -e "$SMENOS_RUN/submit/1/bad_manual.reply"
+cat "$SMENOS_RUN/submit/1/bad_manual.reply" > bad_manual_reply
+rm -f "$SMENOS_RUN/submit/1/bad_manual.reply"
+
+results > listing
+exit 1
+"#])
+    .judge_json(json!({
+        "sandbox": "none",
+        "command": logged_judge,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+        "memory_bytes": 67108864,
+    }))
+    .with("sandbox", json!("bwrap"))
+    .with("judge_concurrency", json!(1))
+    .with("max_pending_per_agent", json!(1));
+
+    let child = bypass_swarm.spawn();
+    wait_for(
+        "agent submitted --replaces against in-flight and missing targets",
+        || bypass_swarm.work(1, "ready_open").exists(),
+    );
+    std::fs::write(bypass_swarm.package.join("open-g1"), "").expect("open g1");
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(bypass_swarm.end()["reason"], "agents_ended");
+
+    assert_eq!(
+        read(&bypass_swarm.package.join("judge_log")),
+        "1\n4\n",
+        "max_pending_per_agent=1 must evict queued submissions even when --replaces fails to retract"
+    );
+    assert_eq!(read(&bypass_swarm.work(1, "rec_code")), "1\n");
+    assert_eq!(read(&bypass_swarm.work(1, "rec_out")), "");
+    assert!(
+        read(&bypass_swarm.work(1, "rec_err")).contains("record.json"),
+        "{}",
+        read(&bypass_swarm.work(1, "rec_err"))
+    );
+    let manual_reply: Value =
+        serde_json::from_str(&read(&bypass_swarm.work(1, "bad_manual_reply")))
+            .expect("bad_manual_reply json");
+    assert_eq!(manual_reply["status"], "error", "{manual_reply}");
+
+    assert_eq!(read(&bypass_swarm.work(1, "sub1")), "1\n");
+    assert_eq!(read(&bypass_swarm.work(1, "sub2")), "2\n");
+    assert_eq!(read(&bypass_swarm.work(1, "code3")), "0\n");
+    assert_eq!(read(&bypass_swarm.work(1, "sub3")), "3\n");
+    assert!(
+        read(&bypass_swarm.work(1, "err3")).contains("it is already judging"),
+        "{}",
+        read(&bypass_swarm.work(1, "err3"))
+    );
+    assert_eq!(read(&bypass_swarm.work(1, "code4")), "0\n");
+    assert_eq!(read(&bypass_swarm.work(1, "sub4")), "4\n");
+    assert!(
+        read(&bypass_swarm.work(1, "err4")).contains("was not found"),
+        "{}",
+        read(&bypass_swarm.work(1, "err4"))
+    );
+
+    assert_eq!(
+        read(&bypass_swarm.package.join("judge_log")),
+        "1\n4\n",
+        "max_pending_per_agent=1 must evict queued submissions even when --replaces fails to retract"
+    );
+    assert_eq!(bypass_swarm.result("1", 1)["verdict"], "valid");
+    assert_eq!(bypass_swarm.result("1", 2)["verdict"], "retracted");
+    assert_eq!(bypass_swarm.result("1", 2)["replaced_by"], 3);
+    assert_eq!(bypass_swarm.result("1", 3)["verdict"], "retracted");
+    assert_eq!(bypass_swarm.result("1", 3)["replaced_by"], 4);
+    assert_eq!(bypass_swarm.result("1", 4)["verdict"], "valid");
+    assert_eq!(bypass_swarm.result("1", 4)["measure"], 3.0);
+
+    let slot_swarm = Swarm::new(&[r#"
+printf 'hold g2 10\n' > answer
+submit answer > sub1 || exit 2
+await test -e "$PACKAGE/started-g2"
+
+printf '5\n' > answer
+submit answer > sub2 || exit 2
+
+printf '7\n' > answer
+submit answer > sub3 || exit 2
+
+printf '4\n' > answer
+submit --replaces 3 answer > sub4 2> err4 || exit 2
+
+touch ready_open
+await judged 2
+await judged 4
+exit 1
+"#])
+    .judge_json(json!({
+        "sandbox": "none",
+        "command": logged_judge,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+        "memory_bytes": 67108864,
+    }))
+    .with("sandbox", json!("bwrap"))
+    .with("judge_concurrency", json!(1))
+    .with("max_pending_per_agent", json!(2));
+
+    let schild = slot_swarm.spawn();
+    wait_for("agent replaced slot 3 at pending cap 2", || {
+        slot_swarm.work(1, "ready_open").exists()
+    });
+    std::fs::write(slot_swarm.package.join("open-g2"), "").expect("open g2");
+    let sout = finished(schild);
+    assert!(
+        sout.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sout.stderr)
+    );
+    assert_eq!(read(&slot_swarm.package.join("judge_log")), "1\n2\n4\n");
+    assert_eq!(slot_swarm.result("1", 2)["verdict"], "valid");
+    assert_eq!(slot_swarm.result("1", 3)["verdict"], "retracted");
+    assert_eq!(slot_swarm.result("1", 3)["replaced_by"], 4);
+    assert_eq!(slot_swarm.result("1", 4)["verdict"], "valid");
+}
+
+#[test]
+fn judge_json_defaults_to_bwrap_catalog_tags_sort_lexicographically_and_prior_error_is_clean() {
+    let default_bwrap = Swarm::new(&[r#"
+echo 1 > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_json(json!({
+        "command": r#"python3 - <<'PY'
+import json, os
+pkg = os.environ.get("PACKAGE")
+run_env = os.environ.get("SMENOS_RUN")
+writable = True
+try:
+    with open("/package/probe", "w") as f:
+        f.write("x")
+except OSError:
+    writable = False
+ok = (pkg == "/package") and (run_env is None) and (not writable)
+print(json.dumps({"valid": ok, "measure": 1.0 if ok else 99.0, "notes": f"pkg={pkg} run={run_env} writable={writable}"}))
+PY"#,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 67108864,
+    }));
+    default_bwrap.ended("agents_ended");
+    let r1 = default_bwrap.result("1", 1);
+    assert_eq!(r1["verdict"], "valid", "{r1}");
+    let snap: Value = serde_json::from_str(&read(&default_bwrap.run.join("parts/1/snapshot.json")))
+        .expect("snapshot json");
+    assert_eq!(snap["judge"]["sandbox"], "bwrap");
+
+    let mut events = default_bwrap.events();
+    let start_obj = events[0].as_object_mut().expect("start event object");
+    start_obj.remove("sandbox");
+    let rewritten = events
+        .iter()
+        .map(|ev| format!("{}\n", ev))
+        .collect::<String>();
+    std::fs::write(default_bwrap.run.join("journal.jsonl"), rewritten).expect("rewrite journal");
+    let prior_err = default_bwrap.refuses("continue", &[]);
+    assert!(
+        prior_err.contains("lacks agents, isolated or sandbox"),
+        "{prior_err}"
+    );
+    assert!(
+        !prior_err.contains("earlier swarm"),
+        "pre-v0.1 message remnant must be removed: {prior_err}"
+    );
+
+    let tag_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"valid":true,"dedup_key":"auth/bypass","tags":{"severity":"high","area":"auth","category":"crypto"},"notes":"ok"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_collection();
+    tag_swarm.ended("agents_ended");
+    let tag_status = tag_swarm.status();
+    assert!(
+        tag_status.contains("findings\t1 (area: auth=1; category: crypto=1; severity: high=1)\n"),
+        "{tag_status}"
     );
 }

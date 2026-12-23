@@ -411,7 +411,7 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
         ));
     }
 
-    let provider = provider.unwrap_or(Provider::Anthropic);
+    let provider = provider.unwrap_or_default();
     let (default_model, default_prices) = default_model_and_prices(provider);
     let model = model.unwrap_or_else(|| default_model.to_owned());
     let prices = prices.unwrap_or(default_prices);

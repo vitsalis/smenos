@@ -22,12 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const TEMPORARY_SUFFIX: &str = ".tmp";
-const NUMBER_SUFFIX: &str = ".number";
-const NUMBER_TEMP_INFIX: &str = ".number.";
 const REPLY_SUFFIX: &str = ".reply";
 const REPLY_TEMP_INFIX: &str = ".reply.";
 const RETRACT_SUFFIX: &str = ".retract";
-const REPLACE_SUFFIX: &str = ".replace";
 const RESULTS_SUFFIX: &str = ".results";
 const REQUEST_FILE_NAME: &str = "request.json";
 const ATTACHMENT_PREFIX: &str = "att.";
@@ -41,8 +38,7 @@ static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpooledKind {
-    RawSubmit,
-    ReplaceSubmit,
+    Submit,
     Retract,
     Results,
 }
@@ -67,7 +63,7 @@ pub struct Accepted {
     pub agent: u32,
     pub leg: u64,
     pub leg_number: u64,
-    pub files: Result<Vec<String>, String>,
+    pub files: Vec<String>,
 }
 
 pub enum StageError {
@@ -151,10 +147,6 @@ impl StagedPublishDir {
         self.names.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
     pub fn publish(mut self, run: &Path, agent: u32, number: u64) -> Result<Vec<String>, String> {
         assert!(
             !results::path(run, Some(agent), number).exists(),
@@ -182,7 +174,7 @@ impl StagedPublishDir {
     }
 }
 
-pub struct StagedReplace {
+pub struct StagedSubmit {
     pub staged: StagedPublishDir,
     pub replaces: Vec<u64>,
 }
@@ -195,8 +187,9 @@ struct RetractRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplaceSubmitRequest {
+struct SubmitRequest {
     files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replaces: Vec<u64>,
 }
 
@@ -438,49 +431,17 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
     let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         unreachable!("the clock is after 1970");
     };
-    if replaces.is_empty() {
-        let complete =
-            directory(&run, agent).join(format!("{}-{}", since.as_nanos(), std::process::id()));
-        let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
-        std::fs::create_dir(&temporary)
-            .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
-        for (file, name) in files.iter().zip(&ordered_names) {
-            let target = temporary.join(name);
-            if let Err(error) = copy_client_file(Path::new(file), &target) {
-                let _ = std::fs::remove_dir_all(&temporary);
-                return Err(error);
-            }
-        }
-        std::fs::rename(&temporary, &complete)
-            .map_err(|error| format!("cannot complete {}: {error}", complete.display()))?;
-        let answer = suffixed(&complete, NUMBER_SUFFIX);
-        let number: u64 = loop {
-            if let Ok(text) = std::fs::read_to_string(&answer)
-                && let Some(Ok(number)) = text.strip_suffix('\n').map(str::parse)
-            {
-                break number;
-            }
-            std::thread::sleep(POLL_PAUSE);
-        };
-        std::fs::remove_file(&answer)
-            .map_err(|error| format!("cannot remove {}: {error}", answer.display()))?;
-        println!("{number}");
-        return Ok(());
-    }
-    let complete = directory(&run, agent).join(format!(
-        "{}-{}{REPLACE_SUFFIX}",
-        since.as_nanos(),
-        std::process::id()
-    ));
+    let complete =
+        directory(&run, agent).join(format!("{}-{}", since.as_nanos(), std::process::id()));
     let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
     std::fs::create_dir(&temporary)
         .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
-    let request = ReplaceSubmitRequest {
+    let request = SubmitRequest {
         files: ordered_names.clone(),
         replaces,
     };
     let Ok(bytes) = serde_json::to_vec(&request) else {
-        unreachable!("replace submit request serializes");
+        unreachable!("submit request serializes");
     };
     if let Err(error) = std::fs::write(temporary.join(REQUEST_FILE_NAME), &bytes) {
         let _ = std::fs::remove_dir_all(&temporary);
@@ -709,10 +670,6 @@ pub fn results(arguments: &[String]) -> Result<(), String> {
 fn spool_entry_ignored(name: &[u8]) -> bool {
     name.len() > SPOOL_NAME_BYTES_MAX
         || name.ends_with(TEMPORARY_SUFFIX.as_bytes())
-        || name.ends_with(NUMBER_SUFFIX.as_bytes())
-        || name
-            .windows(NUMBER_TEMP_INFIX.len())
-            .any(|window| window == NUMBER_TEMP_INFIX.as_bytes())
         || name.ends_with(REPLY_SUFFIX.as_bytes())
         || name
             .windows(REPLY_TEMP_INFIX.len())
@@ -725,7 +682,6 @@ fn is_submit_staging_dir_name(name: &str) -> bool {
         && name.ends_with(TEMPORARY_SUFFIX)
         && !name.ends_with(".retract.tmp")
         && !name.ends_with(".results.tmp")
-        && !name.contains(NUMBER_TEMP_INFIX)
         && !name.contains(REPLY_TEMP_INFIX)
         && !name.contains(".unreadable-")
 }
@@ -860,12 +816,10 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
             };
             let kind = if name.ends_with(RETRACT_SUFFIX) {
                 SpooledKind::Retract
-            } else if name.ends_with(REPLACE_SUFFIX) {
-                SpooledKind::ReplaceSubmit
             } else if name.ends_with(RESULTS_SUFFIX) {
                 SpooledKind::Results
             } else {
-                SpooledKind::RawSubmit
+                SpooledKind::Submit
             };
             spooled.push(Spooled {
                 agent,
@@ -880,169 +834,6 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
         (a.modified, a.agent, &a.directory).cmp(&(b.modified, b.agent, &b.directory))
     });
     Ok(spooled)
-}
-
-fn write_number(spooled_dir: &Path, number: u64) -> Result<(), String> {
-    if let Some(parent) = spooled_dir.parent() {
-        let _ = ensure_owner_rwx_io(parent);
-    }
-    let payload = format!("{number}\n");
-    let target = suffixed(spooled_dir, NUMBER_SUFFIX);
-    let pid = std::process::id();
-    let mut retried_chmod = false;
-    let (temp, mut file) = loop {
-        let seq = REPLY_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = suffixed(
-            spooled_dir,
-            &format!("{NUMBER_TEMP_INFIX}{pid}-{seq}{TEMPORARY_SUFFIX}"),
-        );
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) if error.kind() == ErrorKind::PermissionDenied && !retried_chmod => {
-                retried_chmod = true;
-                if let Some(parent) = spooled_dir.parent() {
-                    let _ = ensure_owner_rwx_io(parent);
-                }
-            }
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => return Ok(()),
-            Err(error) => {
-                return Err(format!("cannot create {}: {error}", candidate.display()));
-            }
-        }
-    };
-    if let Err(error) = file.write_all(payload.as_bytes()) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot write {}: {error}", temp.display()));
-    }
-    drop(file);
-    let rename_result = match std::fs::rename(&temp, &target) {
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            if let Some(parent) = spooled_dir.parent() {
-                let _ = ensure_owner_rwx_io(parent);
-            }
-            std::fs::rename(&temp, &target)
-        }
-        other => other,
-    };
-    match rename_result {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::IsADirectory
-                    | ErrorKind::NotADirectory
-                    | ErrorKind::DirectoryNotEmpty
-                    | ErrorKind::NotFound
-                    | ErrorKind::PermissionDenied
-            ) =>
-        {
-            let _ = std::fs::remove_file(&temp);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            Err(format!(
-                "cannot rename {} to {}: {error}",
-                temp.display(),
-                target.display()
-            ))
-        }
-    }
-}
-
-fn stage_raw_submission(
-    work_dir: &Path,
-    directory: &Path,
-    agent: u32,
-    forbid_record_json: bool,
-) -> Result<StagedPublishDir, StageError> {
-    let dir = open_dir_nofollow(directory).map_err(StageError::Rejected)?;
-    let entries = read_dir_at(&dir, directory).map_err(StageError::Rejected)?;
-    let mut staged_publish =
-        StagedPublishDir::create(work_dir, agent).map_err(StageError::Fatal)?;
-    let mut seen = HashSet::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            StageError::Rejected(format!("cannot read {}: {error}", directory.display()))
-        })?;
-        let Ok(name) = entry.file_name().into_string() else {
-            return Err(StageError::Rejected(format!(
-                "{} holds a file whose name is not UTF-8",
-                directory.display()
-            )));
-        };
-        validate_filename(&name).map_err(StageError::Rejected)?;
-        if forbid_record_json && name == RECORD_FILE_NAME {
-            return Err(StageError::Rejected(format!(
-                "file name {RECORD_FILE_NAME:?} is reserved for record metadata on single-direction packages; rename that file"
-            )));
-        }
-        if !seen.insert(name.clone()) {
-            return Err(StageError::Rejected(format!(
-                "{name} in {} appeared more than once",
-                directory.display()
-            )));
-        }
-        let file = open_staged_regular_at(&dir, directory, &name).map_err(StageError::Rejected)?;
-        staged_publish.stream_file(name, file)?;
-    }
-    if staged_publish.is_empty() {
-        return Err(StageError::Rejected(format!(
-            "{} holds no files",
-            directory.display()
-        )));
-    }
-    Ok(staged_publish)
-}
-
-pub fn accept(
-    run: &Path,
-    staged: &StagedSpool,
-    number: u64,
-    leg: u64,
-    leg_number: u64,
-    forbid_record_json: bool,
-) -> Result<Accepted, String> {
-    assert!(
-        staged.kind == SpooledKind::RawSubmit,
-        "accept only handles raw submission directories"
-    );
-    let work_dir = work_directory(run);
-    let files = match stage_raw_submission(
-        &work_dir,
-        &staged.staged_directory,
-        staged.agent,
-        forbid_record_json,
-    ) {
-        Ok(staged_publish) => match staged_publish.publish(run, staged.agent, number) {
-            Ok(names) => Ok(names),
-            Err(error) => {
-                let _ =
-                    remove_untrusted_dir(&work_dir, &staged.staged_directory, live_cleanup_mode());
-                return Err(error);
-            }
-        },
-        Err(StageError::Rejected(reason)) => Err(reason),
-        Err(StageError::Fatal(error)) => {
-            let _ = remove_untrusted_dir(&work_dir, &staged.staged_directory, live_cleanup_mode());
-            return Err(error);
-        }
-    };
-    let write_result = write_number(&staged.spooled_directory, leg_number);
-    let _ = remove_untrusted_dir(&work_dir, &staged.staged_directory, live_cleanup_mode());
-    write_result?;
-    Ok(Accepted {
-        number,
-        agent: staged.agent,
-        leg,
-        leg_number,
-        files,
-    })
 }
 
 fn check_only_request(dir: &File, display_dir: &Path) -> Result<(), String> {
@@ -1170,14 +961,12 @@ pub fn stage_spooled(run: &Path, spooled: &Spooled) -> Result<Option<StagedSpool
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            if spooled.kind != SpooledKind::RawSubmit {
-                let _ = write_reply(
-                    &spooled.directory,
-                    &SpoolReply::Error {
-                        error: format!("cannot stage spool request: permission denied ({error})"),
-                    },
-                );
-            }
+            let _ = write_reply(
+                &spooled.directory,
+                &SpoolReply::Error {
+                    error: format!("cannot stage spool request: permission denied ({error})"),
+                },
+            );
             let ignored = suffixed(
                 &spooled.directory,
                 &format!(".unreadable-{seq}{TEMPORARY_SUFFIX}"),
@@ -1205,16 +994,12 @@ pub fn stage_spooled(run: &Path, spooled: &Spooled) -> Result<Option<StagedSpool
         }
     }
     if let Err(error) = std::fs::set_permissions(&staged, Permissions::from_mode(0o700)) {
-        let reply_result = if spooled.kind != SpooledKind::RawSubmit {
-            write_reply(
-                &spooled.directory,
-                &SpoolReply::Error {
-                    error: format!("cannot prepare {}: {error}", staged.display()),
-                },
-            )
-        } else {
-            Ok(())
-        };
+        let reply_result = write_reply(
+            &spooled.directory,
+            &SpoolReply::Error {
+                error: format!("cannot prepare {}: {error}", staged.display()),
+            },
+        );
         let _ = remove_untrusted_dir(&work_dir, &staged, live_cleanup_mode());
         reply_result?;
         return Ok(None);
@@ -1256,29 +1041,24 @@ pub fn read_results(staged: &StagedSpool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn read_replace(
+pub fn read_submit(
     run: &Path,
     staged: &StagedSpool,
     forbid_record_json: bool,
-) -> Result<StagedReplace, StageError> {
+) -> Result<StagedSubmit, StageError> {
     assert!(
-        staged.kind == SpooledKind::ReplaceSubmit,
-        "read_replace only handles replace-submit spool requests"
+        staged.kind == SpooledKind::Submit,
+        "read_submit only handles submit spool requests"
     );
     let dir = open_dir_nofollow(&staged.staged_directory).map_err(StageError::Rejected)?;
     let bytes = read_staged_regular_at(&dir, &staged.staged_directory, REQUEST_FILE_NAME)
         .map_err(StageError::Rejected)?;
-    let request: ReplaceSubmitRequest = serde_json::from_slice(&bytes)
+    let request: SubmitRequest = serde_json::from_slice(&bytes)
         .map_err(|error| StageError::Rejected(format!("invalid submit request: {error}")))?;
     if request.files.is_empty() {
         return Err(StageError::Rejected(format!(
             "no file was named; use `{SUBMIT_COMMAND} [--replaces <n>]... <file>...`"
         )));
-    }
-    if request.replaces.is_empty() {
-        return Err(StageError::Rejected(
-            "replaces list must not be empty".to_owned(),
-        ));
     }
     let mut seen_replaces = HashSet::new();
     for &target in &request.replaces {
@@ -1302,7 +1082,7 @@ pub fn read_replace(
         forbid_record_json,
         "spool",
     )?;
-    Ok(StagedReplace {
+    Ok(StagedSubmit {
         staged: staged_publish,
         replaces: request.replaces,
     })

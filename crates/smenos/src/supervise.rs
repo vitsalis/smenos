@@ -1470,7 +1470,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         (started.agents, started.isolated, started.sandbox)
     else {
         return Err(format!(
-            "the last start event of {} lacks agents, isolated or sandbox, as a run started by an earlier swarm does; add them to that event as the run had them",
+            "the last start event of {} lacks agents, isolated or sandbox; add them to that event as the run had them",
             journal.display()
         ));
     };
@@ -1705,7 +1705,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                         agent,
                         leg,
                         leg_number,
-                        files: files_regular(&files_directory(run, Some(agent), number)),
+                        files: files_regular(&files_directory(run, Some(agent), number))?,
                     });
                 }
             }
@@ -3130,7 +3130,7 @@ impl Supervisor {
                 ),
                 None => "retracted by author before judging".to_owned(),
             };
-            let files = accepted.files.unwrap_or_default();
+            let files = accepted.files;
             let at = since_epoch().as_secs();
             let judged = Judged {
                 number: target_global,
@@ -3308,69 +3308,8 @@ impl Supervisor {
             let agent_index = staged_spool.agent as usize - 1;
             let current_leg = self.agents[agent_index].current_leg;
             match staged_spool.kind {
-                SpooledKind::RawSubmit => {
-                    let (Some(number), Some(leg_number)) = (
-                        self.submissions.checked_add(1),
-                        self.agents[agent_index].leg_submissions.checked_add(1),
-                    ) else {
-                        spool::cleanup_staged(&self.setup.run, &staged_spool);
-                        return Err("submission counter reached maximum value".to_owned());
-                    };
-                    let accepted = spool::accept(
-                        &self.setup.run,
-                        &staged_spool,
-                        number,
-                        current_leg,
-                        leg_number,
-                        forbid_record_json,
-                    )?;
-                    self.submissions = number;
-                    self.agents[agent_index].leg_submissions = leg_number;
-                    self.journal.event(json!({
-                        "event": EVENT_SUBMISSION,
-                        "number": accepted.number,
-                        "agent": accepted.agent,
-                        "leg": accepted.leg,
-                        "leg_number": accepted.leg_number,
-                    }))?;
-                    if accepted.files.is_ok() {
-                        while self.unstarted_queued_count(staged_spool.agent, current_leg)
-                            >= self.setup.config.max_pending_per_agent
-                        {
-                            let Some(oldest_leg_number) = self.oldest_unstarted_queued_leg_number(
-                                staged_spool.agent,
-                                current_leg,
-                            ) else {
-                                unreachable!(
-                                    "unstarted queued count is at least max_pending_per_agent >= 1"
-                                );
-                            };
-                            let outcome = self.try_retract(
-                                staged_spool.agent,
-                                current_leg,
-                                oldest_leg_number,
-                                Some((number, leg_number)),
-                            )?;
-                            let RetractOutcome::Retracted {
-                                leg_number: retracted_leg,
-                            } = outcome
-                            else {
-                                unreachable!("oldest unstarted queued submission is retractable");
-                            };
-                            self.deliver_to_agent_if_leg(
-                                staged_spool.agent,
-                                current_leg,
-                                &format!("retract-{retracted_leg}"),
-                                &format!(
-                                    "Submission {retracted_leg} was retracted before judging (replaced by submission {leg_number}).\n"
-                                ),
-                            )?;
-                        }
-                    }
-                    self.enqueue_accepted(accepted);
-                }
-                SpooledKind::ReplaceSubmit => {
-                    let staged = match spool::read_replace(
+                SpooledKind::Submit => {
+                    let staged = match spool::read_submit(
                         &self.setup.run,
                         &staged_spool,
                         forbid_record_json,
@@ -3416,37 +3355,84 @@ impl Supervisor {
                         };
                     self.submissions = number;
                     self.agents[agent_index].leg_submissions = leg_number;
-                    if let Err(error) = self.journal.event(json!({
+                    let mut sub_event = json!({
                         "event": EVENT_SUBMISSION,
                         "number": number,
                         "agent": staged_spool.agent,
                         "leg": current_leg,
                         "leg_number": leg_number,
-                        "replaces": staged.replaces,
-                    })) {
+                    });
+                    if !staged.replaces.is_empty() {
+                        sub_event["replaces"] = json!(staged.replaces);
+                    }
+                    if let Err(error) = self.journal.event(sub_event) {
                         spool::cleanup_staged(&self.setup.run, &staged_spool);
                         return Err(error);
+                    }
+                    let notes = if staged.replaces.is_empty() {
+                        Vec::new()
+                    } else {
+                        match self.apply_replaces(
+                            staged_spool.agent,
+                            current_leg,
+                            number,
+                            leg_number,
+                            &staged.replaces,
+                        ) {
+                            Ok(notes) => notes,
+                            Err(error) => {
+                                spool::cleanup_staged(&self.setup.run, &staged_spool);
+                                return Err(error);
+                            }
+                        }
+                    };
+                    while self.unstarted_queued_count(staged_spool.agent, current_leg)
+                        >= self.setup.config.max_pending_per_agent
+                    {
+                        let Some(oldest_leg_number) = self
+                            .oldest_unstarted_queued_leg_number(staged_spool.agent, current_leg)
+                        else {
+                            unreachable!(
+                                "unstarted queued count is at least max_pending_per_agent >= 1"
+                            );
+                        };
+                        let outcome = match self.try_retract(
+                            staged_spool.agent,
+                            current_leg,
+                            oldest_leg_number,
+                            Some((number, leg_number)),
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                spool::cleanup_staged(&self.setup.run, &staged_spool);
+                                return Err(error);
+                            }
+                        };
+                        let RetractOutcome::Retracted {
+                            leg_number: retracted_leg,
+                        } = outcome
+                        else {
+                            unreachable!("oldest unstarted queued submission is retractable");
+                        };
+                        if let Err(error) = self.deliver_to_agent_if_leg(
+                            staged_spool.agent,
+                            current_leg,
+                            &format!("retract-{retracted_leg}"),
+                            &format!(
+                                "Submission {retracted_leg} was retracted before judging (replaced by submission {leg_number}).\n"
+                            ),
+                        ) {
+                            spool::cleanup_staged(&self.setup.run, &staged_spool);
+                            return Err(error);
+                        }
                     }
                     self.enqueue_accepted(Accepted {
                         number,
                         agent: staged_spool.agent,
                         leg: current_leg,
                         leg_number,
-                        files: Ok(names),
+                        files: names,
                     });
-                    let notes = match self.apply_replaces(
-                        staged_spool.agent,
-                        current_leg,
-                        number,
-                        leg_number,
-                        &staged.replaces,
-                    ) {
-                        Ok(notes) => notes,
-                        Err(error) => {
-                            spool::cleanup_staged(&self.setup.run, &staged_spool);
-                            return Err(error);
-                        }
-                    };
                     spool::finish_staged(
                         &self.setup.run,
                         &staged_spool,
@@ -3699,7 +3685,7 @@ impl Supervisor {
                 .is_none_or(|active| active.number < number),
             "preflight failure during active recheck must belong to a later submission"
         );
-        let files = accepted.files.unwrap_or_default();
+        let files = accepted.files;
         let leg = accepted.leg;
         let leg_number = accepted.leg_number;
         let at = since_epoch().as_secs();
@@ -3735,53 +3721,6 @@ impl Supervisor {
         };
         self.results.push(judged);
         self.deliver_to_agent_if_leg(agent, leg, &format!("result-{leg_number}"), &text)
-    }
-
-    fn settle_unreadable_submission(
-        &mut self,
-        accepted: Accepted,
-        error: String,
-        recheck_enabled: bool,
-    ) -> Result<(), String> {
-        let notes = format!(
-            "the submission was not judged: {error}; send regular files with `{SUBMIT_COMMAND} <file>...`"
-        );
-        let judgment = Judgment {
-            verdict: Verdict::Invalid {
-                failure_reason: FailureReason::InvalidSubmission,
-                notes,
-            },
-            withdraws: Vec::new(),
-            spend_dollars: None,
-        };
-        if recheck_enabled {
-            let replaced = self.ready.insert(
-                accepted.number,
-                ReadySubmission {
-                    number: accepted.number,
-                    agent: accepted.agent,
-                    leg: accepted.leg,
-                    leg_number: accepted.leg_number,
-                    verdict: ReadyVerdict::Final {
-                        files: Vec::new(),
-                        judgment,
-                    },
-                },
-            );
-            assert!(
-                replaced.is_none(),
-                "submission {} entered ready buffer more than once",
-                accepted.number
-            );
-            self.drain_ready()
-        } else {
-            self.result_add(
-                accepted.number,
-                Some((accepted.agent, accepted.leg, accepted.leg_number)),
-                Vec::new(),
-                judgment,
-            )
-        }
     }
 
     fn judge_step(&mut self, mut dispatch: DispatchBudget<'_>) -> Result<Option<Reason>, String> {
@@ -3884,9 +3823,7 @@ impl Supervisor {
         }
         if recheck_enabled {
             for (accepted, snapshot_version, judgment, recheck_scratch) in finished {
-                let Ok(files) = accepted.files else {
-                    unreachable!("only a submission with files is judged");
-                };
+                let files = accepted.files;
                 let verdict = match recheck_scratch {
                     Some(scratch) => {
                         assert!(
@@ -3942,9 +3879,7 @@ impl Supervisor {
                     recheck_scratch.is_none(),
                     "recheck scratch is never kept without recheck"
                 );
-                let Ok(files) = accepted.files else {
-                    unreachable!("only a submission with files is judged");
-                };
+                let files = accepted.files;
                 let judgment = settled(
                     &self.results,
                     accepted.number,
@@ -4007,46 +3942,19 @@ impl Supervisor {
                 if let DispatchBudget::Capped(remaining) = &mut dispatch {
                     **remaining -= 1;
                 }
-                match accepted.files {
-                    Ok(files) => {
-                        let runtime = self.setup.judge_runtime();
-                        let preflighting = Preflighting::start(
-                            &self.setup.run,
-                            &self.setup.package,
-                            accepted.number,
-                            &files_directory(
-                                &self.setup.run,
-                                Some(accepted.agent),
-                                accepted.number,
-                            ),
-                            &files,
-                            &runtime,
-                        )?;
-                        self.preflighting.push(InFlightPreflight {
-                            accepted: Accepted {
-                                number: accepted.number,
-                                agent: accepted.agent,
-                                leg: accepted.leg,
-                                leg_number: accepted.leg_number,
-                                files: Ok(files),
-                            },
-                            preflighting,
-                        });
-                    }
-                    Err(error) => {
-                        self.settle_unreadable_submission(
-                            Accepted {
-                                number: accepted.number,
-                                agent: accepted.agent,
-                                leg: accepted.leg,
-                                leg_number: accepted.leg_number,
-                                files: Err(error.clone()),
-                            },
-                            error,
-                            recheck_enabled,
-                        )?;
-                    }
-                }
+                let runtime = self.setup.judge_runtime();
+                let preflighting = Preflighting::start(
+                    &self.setup.run,
+                    &self.setup.package,
+                    accepted.number,
+                    &files_directory(&self.setup.run, Some(accepted.agent), accepted.number),
+                    &accepted.files,
+                    &runtime,
+                )?;
+                self.preflighting.push(InFlightPreflight {
+                    accepted,
+                    preflighting,
+                });
             }
         } else {
             assert!(
@@ -4083,45 +3991,22 @@ impl Supervisor {
             if !preflight_enabled && let DispatchBudget::Capped(remaining) = &mut dispatch {
                 **remaining -= 1;
             }
-            match accepted.files {
-                Ok(files) => {
-                    let runtime = self.setup.judge_runtime();
-                    let snapshot_version = self.commit_version;
-                    let judging = Judging::start(
-                        &self.setup.run,
-                        &self.setup.package,
-                        accepted.number,
-                        &files_directory(&self.setup.run, Some(accepted.agent), accepted.number),
-                        &files,
-                        recheck_enabled,
-                        &runtime,
-                    )?;
-                    self.judging.push(InFlightJudging {
-                        accepted: Accepted {
-                            number: accepted.number,
-                            agent: accepted.agent,
-                            leg: accepted.leg,
-                            leg_number: accepted.leg_number,
-                            files: Ok(files),
-                        },
-                        judging,
-                        snapshot_version,
-                    });
-                }
-                Err(error) => {
-                    self.settle_unreadable_submission(
-                        Accepted {
-                            number: accepted.number,
-                            agent: accepted.agent,
-                            leg: accepted.leg,
-                            leg_number: accepted.leg_number,
-                            files: Err(error.clone()),
-                        },
-                        error,
-                        recheck_enabled,
-                    )?;
-                }
-            }
+            let runtime = self.setup.judge_runtime();
+            let snapshot_version = self.commit_version;
+            let judging = Judging::start(
+                &self.setup.run,
+                &self.setup.package,
+                accepted.number,
+                &files_directory(&self.setup.run, Some(accepted.agent), accepted.number),
+                &accepted.files,
+                recheck_enabled,
+                &runtime,
+            )?;
+            self.judging.push(InFlightJudging {
+                accepted,
+                judging,
+                snapshot_version,
+            });
         }
         Ok(None)
     }

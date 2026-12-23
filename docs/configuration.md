@@ -253,6 +253,9 @@ smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] \
 smenos agent run <session>
 ```
 
+- **`smenos init <run> --package <dir>`**: Scaffolds `<run>/config.json`
+  (defaulting `--provider` to `"openai-responses"` with `"gpt-5"`, `--agents 4`,
+  `--minutes 30`, and `--budget-dollars 25`).
 - **`smenos run <run>`**: Runs in the foreground until a terminal condition is
   reached and prints `smenos: the run ended: <reason>` (`time`, `budget`,
   `usage_limit`, `judge_usage_limit`, `interrupted`, `agents_ended`, or

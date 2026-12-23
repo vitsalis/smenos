@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_AUTHOR: &str = "package";
 pub const DEFAULT_STATUS_FINDINGS: usize = 12;
 const RESULT_EXTENSION: &str = "json";
-const SEVERITY_TAG_KEY: &str = "severity";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -437,22 +436,10 @@ pub fn format_tag_counts<'a>(findings: impl IntoIterator<Item = &'a Judged>) -> 
     if counts.is_empty() {
         return None;
     }
-    let mut ordered_keys: Vec<&str> = Vec::with_capacity(counts.len());
-    if counts.contains_key(SEVERITY_TAG_KEY) {
-        ordered_keys.push(SEVERITY_TAG_KEY);
-    }
-    for &key in counts.keys() {
-        if key != SEVERITY_TAG_KEY {
-            ordered_keys.push(key);
-        }
-    }
-    let parts: Vec<String> = ordered_keys
+    let parts: Vec<String> = counts
         .into_iter()
-        .map(|key| {
-            let mut entries: Vec<(&str, usize)> = counts[key]
-                .iter()
-                .map(|(&value, &count)| (value, count))
-                .collect();
+        .map(|(key, values)| {
+            let mut entries: Vec<(&str, usize)> = values.into_iter().collect();
             entries.sort_by_key(|&(value, count)| (Reverse(count), value));
             let formatted: Vec<String> = entries
                 .into_iter()
