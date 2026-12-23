@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 288" width="880" height="288" role="img" aria-label="Three objective baton modes: single-direction, pareto-frontier, and catalog">
+  <defs>
+    <pattern id="ob-grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#F4F4F5" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="286" fill="#FFFFFF"/>
+  <rect x="1" y="45" width="878" height="242" fill="url(#ob-grid)"/>
+  <rect x="1" y="1" width="878" height="286" fill="none" stroke="#111111" stroke-width="1.5"/>
+  <line x1="1" y1="44" x2="879" y2="44" stroke="#111111" stroke-width="1.2"/>
+
+  <rect x="16" y="11" width="64" height="22" rx="3" fill="#111111"/>
+  <text x="48" y="26" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.4" fill="#FFFFFF">smenos</text>
+  <line x1="92" y1="12" x2="92" y2="32" stroke="#D4D4D8" stroke-width="1"/>
+  <text x="104" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.5" fill="#111111">THREE VERIFIED OBJECTIVE BATONS</text>
+
+  <circle cx="628" cy="21" r="3.4" fill="#A1A1AA"/>
+  <text x="640" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#52525B">CANDIDATE</text>
+
+  <polygon points="730,21 737,14 744,21 737,28" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+  <text x="752" y="25" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="700" fill="#2563EB">ACTIVE BATON</text>
+
+  <rect x="24" y="64" width="264" height="200" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="40" y="78" width="28" height="18" rx="3" fill="#111111"/>
+  <text x="54" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">01</text>
+  <text x="76" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#111111">single-direction</text>
+  <text x="40" y="110" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#52525B">Single best score (record/)</text>
+
+  <line x1="48" y1="234" x2="264" y2="234" stroke="#A1A1AA" stroke-width="1.1"/>
+  <line x1="48" y1="132" x2="48" y2="234" stroke="#A1A1AA" stroke-width="1.1"/>
+  <path d="M 56 218 L 106 218 L 106 190 L 176 190 L 176 154 L 248 154 L 248 234 L 56 234 Z" fill="#EFF6FF"/>
+  <path d="M 56 218 L 106 218 L 106 190 L 176 190 L 176 154 L 248 154" fill="none" stroke="#2563EB" stroke-width="1.8"/>
+  <circle cx="80" cy="224" r="3" fill="#A1A1AA"/>
+  <circle cx="142" cy="204" r="3" fill="#A1A1AA"/>
+  <circle cx="212" cy="176" r="3" fill="#A1A1AA"/>
+  <polygon points="99,190 106,183 113,190 106,197" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <polygon points="169,154 176,147 183,154 176,161" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+  <polygon points="239,154 247,146 255,154 247,162" fill="#2563EB" stroke="#111111" stroke-width="1.1"/>
+
+  <rect x="308" y="64" width="264" height="200" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="324" y="78" width="28" height="18" rx="3" fill="#111111"/>
+  <text x="338" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">02</text>
+  <text x="360" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#111111">pareto-frontier</text>
+  <text x="324" y="110" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#52525B">Non-dominated tradeoffs (frontier/)</text>
+
+  <line x1="332" y1="234" x2="548" y2="234" stroke="#A1A1AA" stroke-width="1.1"/>
+  <line x1="332" y1="132" x2="332" y2="234" stroke="#A1A1AA" stroke-width="1.1"/>
+  <circle cx="364" cy="208" r="3" fill="#A1A1AA"/>
+  <circle cx="404" cy="216" r="3" fill="#A1A1AA"/>
+  <circle cx="436" cy="196" r="3" fill="#A1A1AA"/>
+  <circle cx="478" cy="212" r="3" fill="#A1A1AA"/>
+  <path d="M 358 144 L 404 152 L 462 174 L 522 214" fill="none" stroke="#2563EB" stroke-width="1.7" stroke-dasharray="4 3"/>
+  <polygon points="351,144 358,137 365,144 358,151" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+  <polygon points="397,152 404,145 411,152 404,159" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+  <polygon points="455,174 462,167 469,174 462,181" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+  <polygon points="515,214 522,207 529,214 522,221" fill="#2563EB" stroke="#111111" stroke-width="1"/>
+
+  <rect x="592" y="64" width="264" height="200" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.2"/>
+  <rect x="608" y="78" width="28" height="18" rx="3" fill="#111111"/>
+  <text x="622" y="91" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">03</text>
+  <text x="644" y="91" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700" fill="#111111">catalog</text>
+  <text x="608" y="110" font-family="system-ui, -apple-system, sans-serif" font-size="11" fill="#52525B">Distinct verified findings (catalog/)</text>
+
+  <rect x="608" y="128" width="232" height="34" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.1"/>
+  <polygon points="620,145 626,139 632,145 626,151" fill="#2563EB"/>
+  <text x="642" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="600" fill="#111111">lemma/bound-lower</text>
+
+  <rect x="608" y="170" width="232" height="34" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.1"/>
+  <polygon points="620,187 626,181 632,187 626,193" fill="#2563EB"/>
+  <text x="642" y="191" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="600" fill="#111111">vault/reentrancy-path</text>
+
+  <rect x="608" y="212" width="232" height="34" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.1"/>
+  <polygon points="620,229 626,223 632,229 626,235" fill="#2563EB"/>
+  <text x="642" y="233" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="600" fill="#111111">parser/heap-overflow</text>
+</svg>

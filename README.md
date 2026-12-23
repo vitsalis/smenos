@@ -8,15 +8,256 @@
   <a href="#quick-start">Quick start</a> · <a href="docs/configuration.md">Configuration</a> · <a href="docs/packages.md">Packages</a> · <a href="docs/security.md">Security</a>
 </p>
 
-`smenos` supervises a fleet of `bash`-only agents working in parallel on a
-formal problem package and an executable judge. Every turn, trace, submission,
-verdict, and baton update is stored as plain files in the run directory, with no
-background daemon, external database, or rigid tool middleware.
+smenos runs multi-hour agent swarms on verifiable research and engineering
+problems: optimizing algorithms and kernels, pushing Pareto performance
+frontiers, discovering mathematical bounds and proofs, and auditing codebases
+for security vulnerabilities. Agents from different model families work in
+parallel against a formal problem package and an executable judge, storing
+every turn, trace, submission, verdict, and baton update as plain files in the
+run directory with no background daemon or external database.
+
+The name comes from the Greek *σμῆνος* (a swarm of bees).
+
+<p align="center"><img src="assets/mixed-models.svg" alt="Multi-model swarm, verifiability gate, and compounding cross-pollination" width="100%"></p>
+
+## smenos is built around five ideas
+
+1. [Minimal `bash`-only agents and file-based durability][idea-1]
+2. [Artifact-mediated coordination and three objective batons][idea-2]
+3. [Clean-artifact `relay` legs and steering][idea-3]
+4. [The Judge as the verifiability and incentive boundary][idea-4]
+5. [Zero-secret Bubblewrap sandboxes and host auth proxy][idea-5]
+
+[idea-1]: #1-minimal-bash-only-agents-and-file-based-durability
+[idea-2]: #2-artifact-mediated-coordination-and-three-objective-batons
+[idea-3]: #3-clean-artifact-relay-legs-and-steering
+[idea-4]: #4-the-judge-as-the-verifiability-and-incentive-boundary
+[idea-5]: #5-zero-secret-bubblewrap-sandboxes-and-host-auth-proxy
+
+### 1. Minimal `bash`-only agents and file-based durability
+
+<p align="center"><img src="assets/worker-durability.svg" alt="Agent loop and append-only durable state" width="100%"></p>
+
+Inspired by Microsoft Research's
+[FreeHand](https://github.com/microsoft/FreeHand), each agent receives a
+~200-word runtime prompt and a single `bash` tool. Editing files, compiling
+code, running experiments, and submitting candidates all happen through
+standard shell commands in the agent's private workspace.
+
+Durable execution requires no external database: all state lives in crash-safe,
+append-only JSONL event logs and per-agent transcripts on disk. Interrupted or
+budget-capped runs replay deterministically and resume in place with
+`smenos continue` or settle queued evaluations with `smenos drain`.
+
+### 2. Artifact-mediated coordination and three objective batons
+
+<p align="center"><img src="assets/objective-batons.svg" alt="Three objective baton modes: single-direction, pareto-frontier, and catalog" width="100%"></p>
+
+Agents never share a mutable scratchpad or group chat. smenos omits a message
+board on purpose: in our runs on open-ended research tasks, especially
+Pareto-frontier problems, free-form agent discussion and unverified
+intermediate results tended to anchor peers prematurely rather than help (an
+empirical observation from a handful of workloads that merits deeper systematic
+research).
+
+Instead, each agent works in private and submits candidate files to the
+package's **Judge**. Accepted submissions advance one of three shared,
+read-only objective batons: `single-direction` (the best scalar score),
+`pareto-frontier` (non-dominated multi-metric tradeoffs), or `catalog`
+(distinct verified findings, with optional withdrawals to supersede or refute
+earlier entries). Baton metadata omits judge commentary so prose never anchors
+sibling agents.
+
+### 3. Clean-artifact `relay` legs and steering
+
+<p align="center"><img src="assets/relay-steering.svg" alt="Multi-hour relay waves with periodic steering and host Referee leg resets" width="100%"></p>
+
+In long runs, an agent can spend hours defending a dead-end approach as its
+context fills up. Enabling `relay` adds a host **Referee** alongside the Judge:
+while the **Judge** verifies candidate answers, the **Referee** monitors each
+agent's progress and resets any agent that stalls or reaches its per-leg spend
+cap, wiping its transcript and scratch workspace clean and seeding the next leg
+strictly from the latest verified baton files.
+
+A run works in autonomous multi-hour waves: let the swarm explore for 1 to 2
+hours, inspect accumulated results (via `smenos status`, or JSON output for a
+coding agent), **steer** the swarm by redirecting focus briefs, swapping
+models, or extending budget, and let the next wave run. A dedicated interactive
+steering TUI is planned if there is demand.
+
+### 4. The Judge as the verifiability and incentive boundary
+
+<p align="center"><img src="assets/judge-pipeline.svg" alt="The Judge verification pipeline supporting single or multiple evaluators and three behavioral levers" width="100%"></p>
+
+The **Judge** is the core design lever of a smenos package. Much like an
+environment grader in reinforcement learning, it defines verifiability, governs
+what every agent optimizes for, and guards against gaming or shortcut exploits.
+Agents have no visibility into the judge implementation or its private test
+assets. A Judge can run a single deterministic script or compose **multiple
+judges** (for example, deterministic code checks paired with a cross-family
+model panel), evaluated concurrently across parallel judge sandboxes. Further
+work is planned on this component to align it with grader design practices from
+the RL ecosystem.
+
+Three Judge choices directly shape swarm behavior (see
+[docs/packages.md](docs/packages.md)):
+
+- **Verifiability and anti-gaming**: independent invariants, held-out test
+  suites, or multi-model panels prevent agents from gaming proxy metrics or
+  hardcoding expected outputs.
+- **Cross-pollination granularity**: accepting verified intermediate lemmas,
+  tighter bounds, or counterexamples into a `catalog` drives dense
+  cross-pollination across agents, whereas accepting only complete end-to-end
+  solutions keeps the baton strict and sparse.
+- **Evaluation latency**: sub-second checks encourage tight submit-and-refine
+  loops; multi-minute simulations or model panels push agents toward deeper
+  local verification in their workspace and pair well with an optional fast
+  pre-check stage so malformed candidates fail immediately.
+
+| Judge design | Pipeline shape | Behavior incentivized |
+|---|---|---|
+| Exact numerical or formal verifier | Single deterministic judge (under 1s) | Rapid iterative search and optimization, with no gaming surface when invariants are complete. |
+| Held-out test harness | Fast pre-check (compile, schema, public bounds) + isolated test suite | Thorough local testing before submitting; blocks hardcoded shortcut solutions. |
+| Lemma and counterexample catalog | Deterministic check + model validity and novelty judge | Heavy cross-pollination: agents publish verified building blocks and refutations that peers recombine on subsequent turns. |
+| Multi-judge cross-family panel | Fast pre-check + multiple model judges + serial commit check | Open-ended proof or security auditing where code checks alone cannot establish validity, reducing single-model blind spots. |
+
+### 5. Zero-secret Bubblewrap sandboxes and host auth proxy
+
+<p align="center"><img src="assets/sandbox-proxy.svg" alt="Bubblewrap confinement and host credential proxy" width="100%"></p>
+
+By default, every agent and judge stage executes inside an isolated Bubblewrap
+sandbox with separate Linux user, process, mount, and network namespaces, a
+cleared environment, and per-sandbox memory caps. The package's judge directory
+and configuration are masked inside agent sandboxes after symlink and hardlink
+checks (see [docs/security.md](docs/security.md)).
+
+API keys and OAuth tokens stay on the host in permission-locked account files
+and never enter any sandbox. Agents and model-backed judges talk through local
+Unix sockets where the host supervisor pins the upstream provider URL and
+attaches credentials. Remote cloud microVM sandboxes are planned if there is
+demand to scale swarms beyond a single Linux host.
+
+## Run configuration
+
+<p align="center"><img src="assets/run-config.svg" alt="Three composable smenos run topologies: homogeneous sprint, mixed models and focus briefs, and relay with multi-judge panel" width="100%"></p>
+
+A run configuration can scale from a minimal single-model sprint to a
+multi-family relay swarm with dedicated judge accounts. A run configuration can
+customize (see [docs/configuration.md](docs/configuration.md)):
+
+- **Mixed model families**: combine Anthropic, OpenAI (API key or ChatGPT
+  OAuth), and OpenRouter agents in a single swarm (native Gemini and
+  Antigravity support is planned).
+- **Per-agent models and focus briefs**: pass a list under `agents` to mix
+  models, reasoning effort, pricing, and optional focus briefs that inject
+  domain context or a specific angle of attack without editing the package.
+- **Named accounts and quota isolation**: bind agents and judges to separate
+  saved accounts so a rate limit or exhausted subscription on one account
+  pauses only those agents while the rest of the swarm continues.
+- **Autonomous relay resets**: cap per-leg spend so the Referee resets stalled
+  agents to a clean workspace seeded only from the verified baton.
+- **Multi-judge model endpoints and concurrency**: expose multiple named model
+  sockets to the Judge sandbox on dedicated accounts, and scale parallel
+  evaluation slots.
+- **Resource and isolation guardrails**: configure per-agent memory limits,
+  shell command timeouts, optional host network access, or isolated mode
+  (hiding the shared baton for independent-baseline ablations).
+
+```jsonc
+{
+  // Global run target (relative to the run directory), wall-clock cap, and spend cap
+  "package": "../../my-problem",
+  "minutes": 120,
+  "budget_dollars": 80,
+  "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 },
+
+  // Define each agent slot across model families, named accounts, and focus briefs
+  "agents": [
+    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-5-5" },
+    {
+      "name": "opus-focus-a", "provider": "anthropic",
+      "model": "claude-opus-5-5", "account": "anthropic-2", "brief": "../../focus/lens-a.md"
+    },
+    {
+      "name": "astra-focus-b", "provider": "openai-responses",
+      "model": "gpt-6.3-astra", "brief": "../../focus/lens-b.md",
+      "prices": { "input": 8.0, "cached_input": 0.4, "output": 40.0 }
+    },
+    {
+      "name": "glm", "provider": "openrouter",
+      "model": "z-ai/glm-5", "prices": { "input": 0.5, "cached_input": 0.1, "output": 2.0 }
+    },
+    {
+      "name": "deepseek", "provider": "openrouter",
+      "model": "deepseek/deepseek-r1", "prices": { "input": 0.55, "cached_input": 0.14, "output": 2.19 }
+    }
+  ],
+
+  // Reset stalled legs at $6 and re-seed from the latest verified baton
+  "relay": { "leg_budget_dollars": 6.0 },
+
+  // Run up to 2 judgments in parallel with dedicated accounts for a multi-model judge
+  "judge_concurrency": 2,
+  "judge_proxy": {
+    "claude_judge": { "provider": "anthropic", "account": "anthropic-judge" },
+    "gpt_judge": { "provider": "openai-responses", "account": "openai-judge" }
+  }
+}
+```
+
+## The CLI
+
+<p align="center"><img src="assets/cli-workflow.svg" alt="The smenos CLI workflow from login and init to live status and steering" width="100%"></p>
+
+smenos ships as one self-contained binary covering accounts, scaffolding,
+live monitoring, steering, and crash-safe resumption:
+
+```sh
+# Manage named provider accounts (hidden prompt or piped stdin; zero keys in shell history)
+smenos auth login anthropic --account anthropic-2
+smenos auth list
+
+# Scaffold a starter package and a minimal 7-key run directory
+smenos init-package ./my-problem --objective catalog
+smenos init ./runs/run-1 --package ./my-problem --provider anthropic --model claude-opus-4-6
+
+# Monitor and steer a live run without stopping sibling agents
+smenos status ./runs/run-1
+smenos results ./runs/run-1
+smenos modify ./runs/run-1 2 --message "Focus on boundary cases" --brief ./focus/lens-a.md
+smenos replace ./runs/run-1 1 --provider anthropic --model claude-opus-5-5 --account anthropic-2
+smenos extend ./runs/run-1 --add-minutes 60 --budget-dollars 120
+smenos stop ./runs/run-1
+
+# Resume a stopped run in place or settle remaining queued submissions
+smenos continue ./runs/run-1
+smenos drain ./runs/run-1
+```
+
+Full reference: [Configuration & CLI](docs/configuration.md) ·
+[Packages & Judges](docs/packages.md) · [Sandbox & Security](docs/security.md).
 
 ## Quick start
 
-Check [Prerequisites](#prerequisites) (`bwrap` and `systemd-run --user` on
-Linux), install `smenos`, sign in once, scaffold a package and run, and launch:
+### Prerequisites
+
+smenos runs on Linux with standard shell tools, Bubblewrap, and user systemd
+scopes for enforcing per-agent and per-judge memory limits. On Ubuntu 24.04+,
+allow unprivileged user namespaces for Bubblewrap:
+
+```sh
+sudo apt-get update && sudo apt-get install --yes bubblewrap apparmor-profiles
+sudo tee /etc/apparmor.d/bwrap <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+profile bwrap /usr/bin/bwrap flags=(unconfined) { userns, }
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
+### Install and launch a run
+
+Install smenos, sign in once, scaffold a package and run, and launch:
 
 ```sh
 cargo install --git https://github.com/vitsalis/smenos --locked smenos
@@ -32,17 +273,16 @@ Inspect or stop the live run from another terminal:
 
 ```sh
 smenos status ./runs/run-1
-smenos status ./runs/run-1 --json
 smenos stop ./runs/run-1
 ```
 
-A minimal `<run>/config.json` requires seven keys; `sandbox` (`"bwrap"`),
-`account`, `api_base`, `reasoning_effort` (`"high"`), and session timeouts fill
-in automatically (see [docs/configuration.md](docs/configuration.md)):
+A minimal run configuration requires seven keys; sandboxing, saved accounts,
+upstream URLs, reasoning effort, and session timeouts fill in automatically
+(see [docs/configuration.md](docs/configuration.md)):
 
 ```json
 {
-  "package": "./my-problem",
+  "package": "../../my-problem",
   "agents": 4,
   "provider": "anthropic",
   "model": "claude-opus-4-6",
@@ -50,140 +290,6 @@ in automatically (see [docs/configuration.md](docs/configuration.md)):
   "budget_dollars": 25,
   "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 }
 }
-```
-
-## `smenos` is built around four ideas
-
-1. [Minimal `bash`-only workers and `.jsonl` durability][idea-1]
-2. [Zero-secret `bubblewrap` sandboxes and host auth proxy][idea-2]
-3. [Artifact-mediated coordination and three objective batons][idea-3]
-4. [Clean-artifact `relay` legs and steering][idea-4]
-
-[idea-1]: #1-minimal-bash-only-workers-and-jsonl-durability
-[idea-2]: #2-zero-secret-bubblewrap-sandboxes-and-host-auth-proxy
-[idea-3]: #3-artifact-mediated-coordination-and-three-objective-batons
-[idea-4]: #4-clean-artifact-relay-legs-and-steering
-
-### 1. Minimal `bash`-only workers and `.jsonl` durability
-
-<p align="center"><img src="assets/worker-durability.svg" alt="Worker loop and append-only jsonl durable state" width="100%"></p>
-
-Inspired by Microsoft Research's
-[FreeHand](https://github.com/microsoft/FreeHand) (an independent Rust
-implementation, not built on FreeHand's codebase), each worker receives a
-~200-word mechanics-only runtime prompt and a single `bash` tool (`bash -lc`).
-Editing files, compiling code, running experiments, and calling `submit`,
-`results`, or `retract` all run through standard shell commands in `work/`.
-
-Durable execution needs no external database: all state lives in crash-safe,
-append-only `.jsonl` logs (`journal.jsonl`, `traces/<n>.jsonl`, per-agent
-`journal.jsonl` and `transcript.json`) and sanitized `parts/<part>/` snapshots.
-Interrupted or budget-capped runs replay deterministically and resume in place
-with `smenos continue <run>` or finish unjudged queues with
-`smenos drain <run>`.
-
-### 2. Zero-secret `bubblewrap` sandboxes and host auth proxy
-
-<p align="center"><img src="assets/sandbox-proxy.svg" alt="Bubblewrap confinement and host credential proxy" width="100%"></p>
-
-Under `"sandbox": "bwrap"` (the default), agents and judge stages execute in
-separate Linux user, PID, mount, and `--unshare-net` namespaces with
-`--clearenv` and `systemd-run --user` memory limits. `/package/judge` and
-`/package/judge.json` are masked inside agent sandboxes after preflight
-symlink and hardlink checks (see [docs/security.md](docs/security.md)).
-
-API keys and OAuth tokens stay on the host in `0600` account files and never
-enter any sandbox. Workers talk to `/run/smenos-proxy.sock` (and judges to
-optional `/run/smenos-proxy/<name>.sock` endpoints), where the host supervisor
-pins the upstream URL (`/responses`, `/messages`, or `/chat/completions`) and
-injects credentials. Remote cloud microVM sandboxes are planned if there is
-demand to scale swarms beyond a single Linux host.
-
-### 3. Artifact-mediated coordination and three objective batons
-
-Agents never share a mutable scratchpad or group chat. Instead, each agent works
-in its own private directory and submits candidate files to the package's
-**Judge**, an isolated program you write that tests whether an answer is valid
-and scores or classifies it (see [docs/packages.md](docs/packages.md)).
-
-Accepted submissions advance one of three shared, read-only objective batons:
-`single-direction` (`record/`, best scalar score), `pareto-frontier`
-(`frontier/`, non-dominated multi-metric tradeoffs), or `catalog` (`catalog/`,
-distinct verified findings keyed by `dedup_key`, with optional `withdraws` to
-supersede or refute earlier entries). Baton metadata omits judge commentary so
-one judgment's prose never anchors sibling agents.
-
-### 4. Clean-artifact `relay` legs and steering
-
-<p align="center"><img src="assets/relay-steering.svg" alt="Parallel agents progressing with Judge updates, Referee leg resets, and Researcher steering" width="100%"></p>
-
-In long runs, an agent can spend hours defending a dead-end approach as its
-context fills up. Enabling `relay` adds a host **Referee** alongside the Judge:
-while the **Judge** verifies candidate answers, the **Referee** monitors each
-agent's progress and resets any slot that stalls or reaches its per-leg budget
-cap, wiping its workspace clean and seeding the next leg strictly from the
-latest verified baton files.
-
-A run works in autonomous multi-hour waves: let the swarm explore for 1 to 2
-hours, inspect accumulated results (`smenos status <run>`, or `--json` for
-your own coding agent), **steer** the swarm by redirecting roles, swapping
-models, or extending budget (`smenos modify`, `smenos replace`, `smenos extend`,
-`smenos continue`), and let the next wave run. A dedicated interactive steering
-TUI is planned if there is demand.
-
-## Models, multi-account sharding, and mixed-model roles
-
-| Provider (`provider`) | Sign in (`~/.config/smenos/accounts/<account>/auth.json`) | Upstream path |
-|---|---|---|
-| `"openai-responses"` (default) | `smenos auth login openai` (API key) or `smenos auth login openai --chatgpt --client-id <id>` (ChatGPT OAuth with locked auto-refresh) | `/responses` |
-| `"anthropic"` | `smenos auth login anthropic [--account <name>]` | `/messages` |
-| `"openrouter"` | `smenos auth login openrouter [--account <name>]` | `/chat/completions` |
-
-Log into multiple named accounts (`anthropic-2`, `anthropic-judge`) to shard
-rate limits (usage-limit responses quiesce only slots sharing that credential)
-and combine model families across worker `roles` and `judge_proxy`:
-
-```json
-{
-  "package": "./my-problem",
-  "agents": 4,
-  "minutes": 60,
-  "budget_dollars": 40,
-  "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 },
-  "roles": [
-    { "name": "claude-a", "count": 1, "provider": "anthropic", "account": "anthropic", "model": "claude-opus-4-6" },
-    { "name": "claude-b", "count": 1, "provider": "anthropic", "account": "anthropic-2", "model": "claude-opus-4-6" },
-    {
-      "name": "gpt", "count": 1, "provider": "openai-responses", "account": "openai",
-      "model": "gpt-5", "prices": { "input": 1.25, "cached_input": 0.125, "output": 10.0 }
-    },
-    {
-      "name": "r1", "count": 1, "provider": "openrouter", "account": "openrouter",
-      "model": "deepseek/deepseek-r1", "prices": { "input": 0.55, "cached_input": 0.14, "output": 2.19 }
-    }
-  ],
-  "relay": { "leg_budget_dollars": 4.0, "stretch_targets": true },
-  "judge_proxy": { "verifier": { "provider": "anthropic", "account": "anthropic-judge" } }
-}
-```
-
-Full reference: [Configuration & CLI](docs/configuration.md) ·
-[Packages & Judges](docs/packages.md) · [Sandbox & Security](docs/security.md).
-
-## Prerequisites
-
-`smenos` runs on Linux with `bash`, `sh`, `bubblewrap` (`bwrap`), and `systemd`
-(`systemd-run --user` for `memory_bytes` and `agent_memory_bytes`). On Ubuntu
-24.04+, allow unprivileged user namespaces for `/usr/bin/bwrap`:
-
-```sh
-sudo apt-get update && sudo apt-get install --yes bubblewrap apparmor-profiles
-sudo tee /etc/apparmor.d/bwrap <<'EOF'
-abi <abi/4.0>,
-include <tunables/global>
-profile bwrap /usr/bin/bwrap flags=(unconfined) { userns, }
-EOF
-sudo apparmor_parser -r /etc/apparmor.d/bwrap
 ```
 
 ## Development
