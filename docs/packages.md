@@ -202,8 +202,74 @@ worker's `work/` directory, scoped strictly to the current `(agent, leg)`:
   while one is already queued automatically retracts the earlier unstarted
   submission (`replaced_by`).
 - `results`: Prints settled judgments belonging to the current `(agent, leg)`,
-  including judge `notes` and `failure_reason`.
+  including judge `notes` and `failure_reason`. From the host, run
+  `smenos results <run> [--valid | --invalid | --id <n> | --json]` to inspect
+  all settled and pending submissions across agents, including full multi-line
+  `notes` and submitted files.
 
 Workers also receive `$SMENOS_RUN`, `$SMENOS_AGENT`, `PACKAGE`, and
 `$SMENOS_SESSION` (pointing to `agents/<n>/`); files dropped into
 `$SMENOS_SESSION/inbox` arrive as user messages before the next turn.
+
+## Testing a Judge Locally (`smenos test-judge`)
+
+Test `preflight` and `command` under the package's configured sandbox before
+starting a swarm:
+
+```sh
+smenos test-judge <package> [<submission-dir>] \
+  [--proxy <name>=<provider>[:<account>]] [--json]
+```
+
+- When `<submission-dir>` is omitted, `smenos test-judge` judges
+  `<package>/record/`.
+- Validates `problem.md`, `judge.json`, `judge/` symlink and hardlink rules,
+  and regular submission files (`record.json` is rejected on `single-direction`
+  packages).
+- Runs `preflight` (if configured, with no proxy sockets) and `command` inside
+  the configured sandbox (`"bwrap"` by default) using a temporary scratch
+  directory outside `/tmp` that is removed on exit.
+- Repeatable `--proxy <name>=<provider>[:<account>]` flags start temporary
+  host `judge_proxy` Unix sockets using signed-in accounts under
+  `~/.config/smenos/accounts/<account>/auth.json` (defaulting `<account>` from
+  `<provider>`).
+- Prints stage outcomes, scores, optional `spend_dollars`, and full untruncated
+  `notes` (or JSON with `--json`). Exits `0` when the submission settles as
+  `valid`, and `1` otherwise.
+
+### Calling `judge_proxy` Over Unix Sockets in Python
+
+The host proxy streams upstream responses using `Transfer-Encoding: chunked`.
+Avoid raw `socket.recv()` splitting on `\r\n\r\n`, which leaves chunk-length
+framing intact and triggers `JSONDecodeError`. Subclass
+`http.client.HTTPConnection` over `socket.AF_UNIX` instead:
+
+```python
+import http.client
+import json
+import os
+import socket
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=120):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
+conn.request(
+    "POST",
+    "/responses",
+    body=json.dumps({"model": "gpt-5.4", "input": "Score this submission."}),
+    headers={"Content-Type": "application/json"},
+)
+resp = conn.getresponse()
+data = json.loads(resp.read().decode("utf-8"))
+```

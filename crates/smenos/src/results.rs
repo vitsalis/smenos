@@ -1,5 +1,11 @@
-use crate::config::{Direction, Objective, RESULTS_DIRECTORY_NAME, file_read, file_write_atomic};
+use crate::config::{
+    Config, Direction, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package,
+    RESULTS_DIRECTORY_NAME, file_read, file_write_atomic, resolve_cli_path,
+};
+use crate::status::{self, collapse_single_line, format_measure, format_sub_cent_dollars};
+use crate::supervise::{EVENT_RESULT, EVENT_SUBMISSION};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,6 +13,7 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_AUTHOR: &str = "package";
 pub const DEFAULT_STATUS_FINDINGS: usize = 12;
 const RESULT_EXTENSION: &str = "json";
+const RESULTS_USAGE: &str = "smenos results <run> [--valid | --invalid | --id <n> | --json]";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -820,4 +827,560 @@ pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
         directories.push(entry.map_err(unreadable)?.path());
     }
     read(&directories)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultsFilter {
+    All,
+    Valid,
+    Invalid,
+    ById(u64),
+}
+
+enum HostEntryKind {
+    Settled(Judged),
+    Pending {
+        agent: u32,
+        leg: u64,
+        leg_number: u64,
+        at: u64,
+        judging: bool,
+    },
+}
+
+struct HostEntry {
+    id: u64,
+    kind: HostEntryKind,
+    files: Vec<String>,
+    spend_dollars: Option<f64>,
+    standing: Option<&'static str>,
+}
+
+impl HostEntry {
+    fn author(&self) -> String {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => author(judged.agent),
+            HostEntryKind::Pending { agent, .. } => agent.to_string(),
+        }
+    }
+
+    fn agent(&self) -> Option<u32> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.agent,
+            HostEntryKind::Pending { agent, .. } => Some(*agent),
+        }
+    }
+
+    fn leg(&self) -> Option<u64> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.leg,
+            HostEntryKind::Pending { leg, .. } => Some(*leg),
+        }
+    }
+
+    fn leg_number(&self) -> Option<u64> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.leg_number,
+            HostEntryKind::Pending { leg_number, .. } => Some(*leg_number),
+        }
+    }
+
+    fn at(&self) -> u64 {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.at,
+            HostEntryKind::Pending { at, .. } => *at,
+        }
+    }
+
+    fn status_label(&self) -> &'static str {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => match &judged.verdict {
+                Verdict::Valid { .. } => "valid",
+                Verdict::Invalid { failure_reason, .. } => failure_reason.as_str(),
+                Verdict::Withdrawn { .. } => "withdrawn",
+                Verdict::Retracted { .. } => "retracted",
+            },
+            HostEntryKind::Pending { judging: true, .. } => "judging",
+            HostEntryKind::Pending { judging: false, .. } => "pending",
+        }
+    }
+
+    fn verdict_label(&self) -> &'static str {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => match &judged.verdict {
+                Verdict::Valid { .. } => "valid",
+                Verdict::Invalid { .. } => "invalid",
+                Verdict::Withdrawn { .. } => "withdrawn",
+                Verdict::Retracted { .. } => "retracted",
+            },
+            HostEntryKind::Pending { judging: true, .. } => "judging",
+            HostEntryKind::Pending { judging: false, .. } => "pending",
+        }
+    }
+
+    fn failure_reason(&self) -> Option<&'static str> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.failure_reason().map(FailureReason::as_str),
+            HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn withdrawn_by(&self) -> Option<u64> {
+        match &self.kind {
+            HostEntryKind::Settled(Judged {
+                verdict: Verdict::Withdrawn { withdrawn_by, .. },
+                ..
+            }) => Some(*withdrawn_by),
+            _ => None,
+        }
+    }
+
+    fn replaced_by(&self) -> Option<u64> {
+        match &self.kind {
+            HostEntryKind::Settled(Judged {
+                verdict: Verdict::Retracted { replaced_by, .. },
+                ..
+            }) => *replaced_by,
+            _ => None,
+        }
+    }
+
+    fn score(&self) -> Option<&Score> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => match &judged.verdict {
+                Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => Some(score),
+                Verdict::Invalid { .. } | Verdict::Retracted { .. } => None,
+            },
+            HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn notes(&self) -> &str {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.notes(),
+            HostEntryKind::Pending { .. } => "",
+        }
+    }
+
+    fn is_valid_settled(&self) -> bool {
+        matches!(
+            &self.kind,
+            HostEntryKind::Settled(Judged {
+                verdict: Verdict::Valid { .. },
+                ..
+            })
+        )
+    }
+
+    fn is_invalid_settled(&self) -> bool {
+        matches!(
+            &self.kind,
+            HostEntryKind::Settled(Judged {
+                verdict: Verdict::Invalid { .. },
+                ..
+            })
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("id".to_owned(), json!(self.id));
+        obj.insert("author".to_owned(), json!(self.author()));
+        obj.insert("agent".to_owned(), json!(self.agent()));
+        obj.insert("leg".to_owned(), json!(self.leg()));
+        obj.insert("leg_number".to_owned(), json!(self.leg_number()));
+        obj.insert("at".to_owned(), json!(self.at()));
+        obj.insert("status".to_owned(), json!(self.status_label()));
+        obj.insert("verdict".to_owned(), json!(self.verdict_label()));
+        obj.insert("failure_reason".to_owned(), json!(self.failure_reason()));
+        obj.insert("withdrawn_by".to_owned(), json!(self.withdrawn_by()));
+        obj.insert("replaced_by".to_owned(), json!(self.replaced_by()));
+        match self.score() {
+            Some(Score::Measure { measure }) => {
+                obj.insert("measure".to_owned(), json!(measure));
+            }
+            Some(Score::Metrics { metrics }) => {
+                obj.insert("metrics".to_owned(), json!(metrics));
+            }
+            Some(Score::Finding { dedup_key, tags }) => {
+                obj.insert("dedup_key".to_owned(), json!(dedup_key));
+                obj.insert("tags".to_owned(), json!(tags));
+            }
+            None => {}
+        }
+        obj.insert("standing".to_owned(), json!(self.standing));
+        obj.insert("spend_dollars".to_owned(), json!(self.spend_dollars));
+        obj.insert("files".to_owned(), json!(self.files));
+        obj.insert("notes".to_owned(), json!(self.notes()));
+        Value::Object(obj)
+    }
+}
+
+fn read_submission_files_list(directory: &Path, fallback: &[String]) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        let mut names = fallback.to_vec();
+        names.sort();
+        return names;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}
+
+fn collapse_table_notes(notes: &str) -> String {
+    let single = collapse_single_line(notes).replace('\t', " ");
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        "-".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_submission_id(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("--id expects a submission number, got {raw:?}"))
+}
+
+pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
+    let run = resolve_cli_path(run_raw, "run directory")?;
+    let mut valid_flag = false;
+    let mut invalid_flag = false;
+    let mut id_flag: Option<u64> = None;
+    let mut json_mode = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        let arg = arguments[index].as_str();
+        if arg == "--valid" {
+            if valid_flag {
+                return Err("--valid was given more than once".to_owned());
+            }
+            valid_flag = true;
+            index += 1;
+        } else if arg == "--invalid" {
+            if invalid_flag {
+                return Err("--invalid was given more than once".to_owned());
+            }
+            invalid_flag = true;
+            index += 1;
+        } else if arg == "--json" {
+            if json_mode {
+                return Err("--json was given more than once".to_owned());
+            }
+            json_mode = true;
+            index += 1;
+        } else if arg == "--id" {
+            if id_flag.is_some() {
+                return Err("--id was given more than once".to_owned());
+            }
+            let Some(value) = arguments.get(index + 1) else {
+                return Err(format!(
+                    "--id requires a submission number; use `{RESULTS_USAGE}`"
+                ));
+            };
+            id_flag = Some(parse_submission_id(value)?);
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--id=") {
+            if id_flag.is_some() {
+                return Err("--id was given more than once".to_owned());
+            }
+            id_flag = Some(parse_submission_id(value)?);
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg:?}; use `{RESULTS_USAGE}`"));
+        } else {
+            return Err(format!(
+                "unexpected argument {arg:?}; use `{RESULTS_USAGE}`"
+            ));
+        }
+    }
+    if valid_flag && invalid_flag {
+        return Err("--valid and --invalid cannot be used together".to_owned());
+    }
+    if id_flag.is_some() && (valid_flag || invalid_flag) {
+        return Err("--id cannot be combined with --valid or --invalid".to_owned());
+    }
+    let filter = if let Some(id) = id_flag {
+        ResultsFilter::ById(id)
+    } else if valid_flag {
+        ResultsFilter::Valid
+    } else if invalid_flag {
+        ResultsFilter::Invalid
+    } else {
+        ResultsFilter::All
+    };
+
+    let config = Config::read(&run)?;
+    let package = Package::read(&config.package)?;
+    let (events, supervisor_alive, judged) = status::read_results_snapshot(&run)?;
+    check_objective(&judged, &package.judge.objective)?;
+    let is_live = matches!(status::part_last(&events), Some((_, None))) && supervisor_alive;
+    let journal_path = run.join(JOURNAL_FILE_NAME);
+    let mut spend_by_id: BTreeMap<u64, f64> = BTreeMap::new();
+    for event in &events {
+        if event.event == EVENT_RESULT
+            && let Some(dollars) = event.judge_spend_dollars
+        {
+            if !dollars.is_finite() || dollars < 0.0 {
+                return Err(format!(
+                    "{} has a result event with invalid judge_spend_dollars {dollars}",
+                    journal_path.display()
+                ));
+            }
+            if let Some(number) = event.number {
+                spend_by_id.insert(number, dollars);
+            }
+        }
+    }
+    let active_baton: HashSet<u64> = frontier(&judged, &package.judge.objective)
+        .into_iter()
+        .map(|result| result.number)
+        .collect();
+    let baton_label = match &package.judge.objective {
+        Objective::SingleDirection { .. } => "record",
+        Objective::ParetoFrontier { .. } => "frontier",
+        Objective::Catalog => "catalog",
+    };
+    let mut settled_ids: HashSet<u64> = HashSet::with_capacity(judged.len());
+    let mut entries: Vec<HostEntry> = Vec::with_capacity(judged.len());
+    for result in judged {
+        let id = result.number;
+        settled_ids.insert(id);
+        let dir = files_directory(&run, result.agent, id);
+        let files = read_submission_files_list(&dir, &result.files);
+        let spend_dollars = spend_by_id.get(&id).copied();
+        let standing = active_baton.contains(&id).then_some(baton_label);
+        entries.push(HostEntry {
+            id,
+            kind: HostEntryKind::Settled(result),
+            files,
+            spend_dollars,
+            standing,
+        });
+    }
+    let mut seen_submissions: HashSet<u64> = HashSet::new();
+    let judge_root = run.join(JUDGE_DIRECTORY_NAME);
+    for event in &events {
+        if event.event != EVENT_SUBMISSION {
+            continue;
+        }
+        let (Some(number), Some(agent)) = (event.number, event.agent) else {
+            return Err(format!(
+                "{} has a submission event without a number or an agent",
+                journal_path.display()
+            ));
+        };
+        if number == 0 {
+            return Err(format!(
+                "{} has a submission event with number 0; submission numbers start at 1",
+                journal_path.display()
+            ));
+        }
+        if !seen_submissions.insert(number) {
+            return Err(format!(
+                "{} has duplicate submission event for number {number}; remove the duplicate event",
+                journal_path.display()
+            ));
+        }
+        let (Some(leg), Some(leg_number)) = (event.leg, event.leg_number) else {
+            return Err(format!(
+                "{} has a submission event for number {number} without leg or leg_number",
+                journal_path.display()
+            ));
+        };
+        if leg == 0 || leg_number == 0 {
+            return Err(format!(
+                "{} has a submission event for number {number} with zero leg or leg_number; leg and leg_number start at 1",
+                journal_path.display()
+            ));
+        }
+        if settled_ids.contains(&number) {
+            continue;
+        }
+        let judging = is_live
+            && (judge_root.join(number.to_string()).exists()
+                || judge_root.join(format!("preflight-{number}")).exists());
+        let dir = files_directory(&run, Some(agent), number);
+        let files = read_submission_files_list(&dir, &[]);
+        entries.push(HostEntry {
+            id: number,
+            kind: HostEntryKind::Pending {
+                agent,
+                leg,
+                leg_number,
+                at: event.at,
+                judging,
+            },
+            files,
+            spend_dollars: None,
+            standing: None,
+        });
+    }
+    entries.sort_by_key(|entry| entry.id);
+
+    if let ResultsFilter::ById(target) = filter {
+        let Some(entry) = entries.iter().find(|entry| entry.id == target) else {
+            return Err(format!(
+                "submission {target} does not exist in {}",
+                run.display()
+            ));
+        };
+        if json_mode {
+            let Ok(rendered) = serde_json::to_string(&entry.to_json()) else {
+                unreachable!("result JSON object serializes");
+            };
+            println!("{rendered}");
+            return Ok(());
+        }
+        print_detail(entry);
+        return Ok(());
+    }
+
+    let filtered: Vec<&HostEntry> = entries
+        .iter()
+        .filter(|entry| match filter {
+            ResultsFilter::All => true,
+            ResultsFilter::Valid => entry.is_valid_settled(),
+            ResultsFilter::Invalid => entry.is_invalid_settled(),
+            ResultsFilter::ById(_) => unreachable!("ById handled above"),
+        })
+        .collect();
+
+    if json_mode {
+        let array: Vec<Value> = filtered.iter().map(|entry| entry.to_json()).collect();
+        let Ok(rendered) = serde_json::to_string(&Value::Array(array)) else {
+            unreachable!("results JSON array serializes");
+        };
+        println!("{rendered}");
+        return Ok(());
+    }
+
+    match &package.judge.objective {
+        Objective::SingleDirection { .. } => {
+            println!("id\tauthor\tstatus\tmeasure\tstanding\tnotes");
+            for entry in filtered {
+                let score = match entry.score() {
+                    Some(Score::Measure { measure }) => format_measure(*measure),
+                    Some(_) => unreachable!("single-direction entry has measure"),
+                    None => "-".to_owned(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{score}\t{}\t{}",
+                    entry.id,
+                    entry.author(),
+                    entry.status_label(),
+                    entry.standing.unwrap_or("-"),
+                    collapse_table_notes(entry.notes()),
+                );
+            }
+        }
+        Objective::ParetoFrontier { .. } => {
+            println!("id\tauthor\tstatus\tmetrics\tstanding\tnotes");
+            for entry in filtered {
+                let score = match entry.score() {
+                    Some(Score::Metrics { metrics }) => metrics
+                        .iter()
+                        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    Some(_) => unreachable!("pareto-frontier entry has metrics"),
+                    None => "-".to_owned(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{score}\t{}\t{}",
+                    entry.id,
+                    entry.author(),
+                    entry.status_label(),
+                    entry.standing.unwrap_or("-"),
+                    collapse_table_notes(entry.notes()),
+                );
+            }
+        }
+        Objective::Catalog => {
+            println!("id\tauthor\tstatus\tdedup_key\ttags\tstanding\tnotes");
+            for entry in filtered {
+                let (dedup_key, tags) = match entry.score() {
+                    Some(Score::Finding { dedup_key, tags }) => (
+                        dedup_key.as_str(),
+                        if tags.is_empty() {
+                            "-".to_owned()
+                        } else {
+                            format_tags(tags)
+                        },
+                    ),
+                    Some(_) => unreachable!("catalog entry has finding"),
+                    None => ("-", "-".to_owned()),
+                };
+                println!(
+                    "{}\t{}\t{}\t{dedup_key}\t{tags}\t{}\t{}",
+                    entry.id,
+                    entry.author(),
+                    entry.status_label(),
+                    entry.standing.unwrap_or("-"),
+                    collapse_table_notes(entry.notes()),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_detail(entry: &HostEntry) {
+    println!("id\t{}", entry.id);
+    println!("author\t{}", entry.author());
+    if let (Some(leg), Some(leg_number)) = (entry.leg(), entry.leg_number()) {
+        println!("leg\t{leg} (submission {leg_number})");
+    }
+    println!("status\t{}", entry.status_label());
+    println!("verdict\t{}", entry.verdict_label());
+    if let Some(reason) = entry.failure_reason() {
+        println!("failure_reason\t{reason}");
+    }
+    if let Some(withdrawn_by) = entry.withdrawn_by() {
+        println!("withdrawn_by\t{withdrawn_by}");
+    }
+    if let Some(replaced_by) = entry.replaced_by() {
+        println!("replaced_by\t{replaced_by}");
+    }
+    match entry.score() {
+        Some(Score::Measure { measure }) => {
+            println!("measure\t{}", format_measure(*measure));
+        }
+        Some(Score::Metrics { metrics }) => {
+            let formatted = metrics
+                .iter()
+                .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!("metrics\t{formatted}");
+        }
+        Some(Score::Finding { dedup_key, tags }) => {
+            println!("dedup_key\t{dedup_key}");
+            if !tags.is_empty() {
+                println!("tags\t{}", format_tags(tags));
+            }
+        }
+        None => {}
+    }
+    println!("standing\t{}", entry.standing.unwrap_or("-"));
+    if let Some(spend) = entry.spend_dollars {
+        println!("spend_dollars\t{}", format_sub_cent_dollars(spend));
+    }
+    if entry.files.is_empty() {
+        println!("files\t-");
+    } else {
+        println!("files\t{}", entry.files.join(", "));
+    }
+    let notes = entry.notes();
+    if notes.is_empty() {
+        println!("notes\t-");
+    } else {
+        println!("notes:");
+        println!("{notes}");
+    }
 }

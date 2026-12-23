@@ -385,6 +385,44 @@ impl Proxy {
         Ok(proxy)
     }
 
+    pub fn start_judge_only(
+        judge_proxy: &BTreeMap<String, JudgeProxy>,
+        judge_time_limit_seconds: u64,
+    ) -> Result<Self, String> {
+        assert!(
+            !judge_proxy.is_empty(),
+            "validated judge_proxy has at least one endpoint"
+        );
+        let directory = create_private_directory()?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut proxy = Self {
+            directory,
+            sockets: Vec::new(),
+            agent_upstreams: Vec::new(),
+            judge_sockets: BTreeMap::new(),
+            shutdown,
+            threads: Vec::new(),
+        };
+        for (name, endpoint) in judge_proxy {
+            assert!(
+                is_valid_judge_proxy_name(name),
+                "validated judge_proxy endpoint name: {name:?}"
+            );
+            let upstream = Arc::new(judge_upstream(endpoint, judge_time_limit_seconds)?);
+            let socket_path = proxy.spawn_listener(&format!("judge-{name}.sock"), upstream)?;
+            let replaced = proxy.judge_sockets.insert(name.clone(), socket_path);
+            assert!(
+                replaced.is_none(),
+                "judge_proxy endpoint names are distinct"
+            );
+        }
+        assert!(
+            !proxy.threads.is_empty(),
+            "started proxy has at least one listener"
+        );
+        Ok(proxy)
+    }
+
     fn spawn_listener(
         &mut self,
         file_name: &str,
