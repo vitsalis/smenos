@@ -41,6 +41,7 @@ pub struct Event {
     pub sandbox: Option<SandboxMode>,
     pub roles: Option<Vec<String>>,
     pub role: Option<String>,
+    pub model: Option<String>,
     pub agent_epochs: Option<Vec<AgentEpoch>>,
     pub new_epoch: Option<AgentEpoch>,
     pub agent_epoch: Option<AgentEpoch>,
@@ -67,6 +68,38 @@ const OUTPUT_EMPTY: &str = "none";
 const BASH_TIMEOUT_SECONDS_MAX_KEY: &str = "bash_timeout_seconds_max";
 const MODEL_CALL_SECONDS_MAX_KEY: &str = "model_call_seconds_max";
 
+#[derive(Clone, Default)]
+enum OutputDisplay {
+    #[default]
+    NotShown,
+    Empty,
+    Line(String),
+}
+
+impl OutputDisplay {
+    fn from_line(line: Option<&str>) -> Self {
+        match line {
+            Some(line) => OutputDisplay::Line(collapse_single_line(line)),
+            None => OutputDisplay::Empty,
+        }
+    }
+
+    fn human(&self) -> String {
+        match self {
+            OutputDisplay::NotShown => OUTPUT_NOT_SHOWN.to_owned(),
+            OutputDisplay::Empty => OUTPUT_EMPTY.to_owned(),
+            OutputDisplay::Line(line) => serde_json::Value::from(line.as_str()).to_string(),
+        }
+    }
+
+    fn json(&self) -> Option<&str> {
+        match self {
+            OutputDisplay::NotShown | OutputDisplay::Empty => None,
+            OutputDisplay::Line(line) => Some(line.as_str()),
+        }
+    }
+}
+
 #[derive(Default)]
 enum AgentState {
     #[default]
@@ -74,24 +107,25 @@ enum AgentState {
     NotStarted,
     PendingContinue {
         how: String,
-        output: String,
+        output: OutputDisplay,
     },
     PendingRestart {
         how: String,
-        output: String,
+        output: OutputDisplay,
     },
     Terminal {
         state: String,
-        output: String,
+        output: OutputDisplay,
     },
     Quiesced {
         reason: String,
-        output: String,
+        output: OutputDisplay,
     },
 }
 
 struct AgentRow {
     role: Option<String>,
+    model: String,
     leg: u64,
     leg_resets: u64,
     starts: u64,
@@ -101,10 +135,11 @@ struct AgentRow {
     state: AgentState,
 }
 
-impl Default for AgentRow {
-    fn default() -> Self {
+impl AgentRow {
+    fn new(model: String) -> Self {
         Self {
             role: None,
+            model,
             leg: 1,
             leg_resets: 0,
             starts: 0,
@@ -131,7 +166,7 @@ fn live_restart_suffix(window: u64, total: u64, restarts_max: u32) -> String {
     }
 }
 
-fn collapse_single_line(text: &str) -> String {
+pub(crate) fn collapse_single_line(text: &str) -> String {
     if !text.contains(['\n', '\r']) {
         return text.to_owned();
     }
@@ -142,7 +177,7 @@ fn collapse_single_line(text: &str) -> String {
         .join(" ")
 }
 
-fn format_measure(value: f64) -> String {
+pub(crate) fn format_measure(value: f64) -> String {
     let abs = value.abs();
     if abs != 0.0 && !(1e-4..1e9).contains(&abs) {
         let formatted = format!("{value:.6e}");
@@ -155,7 +190,7 @@ fn format_measure(value: f64) -> String {
     value.to_string()
 }
 
-fn format_sub_cent_dollars(amount: f64) -> String {
+pub(crate) fn format_sub_cent_dollars(amount: f64) -> String {
     if amount > 0.0 && amount < 0.01 {
         format!("${amount:.4}")
     } else {
@@ -358,6 +393,31 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
     ))
 }
 
+pub(crate) fn read_results_snapshot(run: &Path) -> Result<(Vec<Event>, bool, Vec<Judged>), String> {
+    let max_attempts = 32_usize;
+    for _ in 0..max_attempts {
+        let (mut raw_before, mut events) = read_events_raw(run)?;
+        let mut supervisor_alive = true;
+        if let Some((_, None)) = part_last(&events)
+            && let Some(shared_lock) = try_shared_lock(run)?
+        {
+            (raw_before, events) = read_events_raw(run)?;
+            drop(shared_lock);
+            supervisor_alive = false;
+        }
+        let judged = results::read_all(run)?;
+        let raw_after = read_complete_journal_text(run)?;
+        if raw_after == raw_before {
+            return Ok((events, supervisor_alive, judged));
+        }
+    }
+    Err(format!(
+        "{} kept changing across {max_attempts} concurrent reads; run `smenos results {}` again",
+        run.join(JOURNAL_FILE_NAME).display(),
+        run.display()
+    ))
+}
+
 pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let run = resolve_cli_path(run_raw, "run directory")?;
     let mut json_mode = false;
@@ -449,7 +509,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             .map_or(started.at, |event| event.at),
     };
     let window_secs = config.restart_window().as_secs_f64();
-    let mut rows: Vec<AgentRow> = (0..config.agents).map(|_| AgentRow::default()).collect();
+    let mut rows: Vec<AgentRow> = (1..=config.agents)
+        .map(|number| AgentRow::new(config.model_for_agent(number).to_owned()))
+        .collect();
     for event in &events {
         if event.event == EVENT_START {
             for (index, row) in rows.iter_mut().enumerate() {
@@ -466,6 +528,17 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 } else {
                     AgentState::Running
                 };
+            }
+            if let Some(epochs) = &event.agent_epochs {
+                for epoch in epochs {
+                    if let Some(row) = epoch
+                        .agent
+                        .checked_sub(1)
+                        .and_then(|index| rows.get_mut(index as usize))
+                    {
+                        row.model = epoch.model.clone();
+                    }
+                }
             }
         }
         if event.event == EVENT_AGENT_QUIESCED {
@@ -506,6 +579,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 if let Some(role) = &event.role {
                     row.role = Some(role.clone());
                 }
+                if let Some(epoch) = &event.new_epoch {
+                    row.model = epoch.model.clone();
+                }
                 row.leg = event.leg.unwrap_or(row.leg.saturating_add(1));
                 if event.live {
                     row.restarts = 0;
@@ -522,6 +598,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 if let Some(role) = &event.role {
                     row.role = Some(role.clone());
                 }
+                if let Some(model) = &event.model {
+                    row.model = model.clone();
+                } else if let Some(epoch) = &event.agent_epoch {
+                    row.model = epoch.model.clone();
+                }
                 if event.restarted == Some(true) {
                     row.restarts = 0;
                     row.restart_ats.clear();
@@ -535,7 +616,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             (EVENT_AGENT_FINISHED, _) => {
                 row.state = AgentState::Terminal {
                     state: EXIT_FINISHED.to_owned(),
-                    output: OUTPUT_NOT_SHOWN.to_owned(),
+                    output: OutputDisplay::NotShown,
                 };
             }
             (EVENT_AGENT_QUIESCED, _) => {
@@ -546,7 +627,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     AgentState::Terminal { output, .. } if event.triggered_by == Some(agent) => {
                         output.clone()
                     }
-                    _ => OUTPUT_NOT_SHOWN.to_owned(),
+                    _ => OutputDisplay::NotShown,
                 };
                 row.state = AgentState::Quiesced {
                     reason: reason.to_owned(),
@@ -569,8 +650,8 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     (None, None) => "no status".to_owned(),
                 };
                 let output = match then {
-                    EXIT_CONTINUE | EXIT_FINISHED => OUTPUT_NOT_SHOWN.to_owned(),
-                    _ => output_cell(event.output_last_line.as_deref()),
+                    EXIT_CONTINUE | EXIT_FINISHED => OutputDisplay::NotShown,
+                    _ => OutputDisplay::from_line(event.output_last_line.as_deref()),
                 };
                 row.state = match then {
                     EXIT_CONTINUE => AgentState::PendingContinue { how, output },
@@ -690,15 +771,16 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let mut withdrawn_count = 0;
     let mut invalid_count = 0;
     let mut retracted_count = 0;
+    let mut failure_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
     let header = match &package.judge.objective {
         Objective::SingleDirection { .. } => {
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput"
         }
         Objective::ParetoFrontier { .. } => {
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput"
         }
         Objective::Catalog => {
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput"
         }
     };
     let mut lines = vec![header.to_owned()];
@@ -713,34 +795,39 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             .filter(|result| result.agent == Some(number))
             .collect();
         submissions += own.len();
+        let mut own_valid = 0_usize;
         for result in &own {
             match result.verdict {
-                Verdict::Valid { .. } => valid_count += 1,
+                Verdict::Valid { .. } => {
+                    valid_count += 1;
+                    own_valid += 1;
+                }
                 Verdict::Withdrawn { .. } => withdrawn_count += 1,
-                Verdict::Invalid { .. } => invalid_count += 1,
+                Verdict::Invalid { failure_reason, .. } => {
+                    invalid_count += 1;
+                    *failure_reasons.entry(failure_reason.as_str()).or_insert(0) += 1;
+                }
                 Verdict::Retracted { .. } => retracted_count += 1,
             }
         }
         let role = row.role.as_deref().unwrap_or("-");
-        let (state, output) = match (&row.state, is_live) {
-            (AgentState::Terminal { state, output }, _) => (state.clone(), output.as_str()),
+        let (state, output_display) = match (&row.state, is_live) {
+            (AgentState::Terminal { state, output }, _) => (state.clone(), output),
             (AgentState::Quiesced { reason, output }, _) => {
-                (format!("quiesced ({reason})"), output.as_str())
+                (format!("quiesced ({reason})"), output)
             }
-            (AgentState::NotStarted, _) => ("stopped".to_owned(), OUTPUT_NOT_SHOWN),
+            (AgentState::NotStarted, _) => ("stopped".to_owned(), &OutputDisplay::NotShown),
             (AgentState::PendingContinue { how, output }, true) => {
-                (format!("starting after {how}"), output.as_str())
+                (format!("starting after {how}"), output)
             }
             (AgentState::PendingRestart { how, output }, true) => {
                 let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
                 let suffix = live_restart_suffix(window, row.restarts, config.restarts_max);
-                (format!("starting after {how}{suffix}"), output.as_str())
+                (format!("starting after {how}{suffix}"), output)
             }
-            (AgentState::PendingRestart { output, .. }, false) => {
-                ("stopped".to_owned(), output.as_str())
-            }
+            (AgentState::PendingRestart { output, .. }, false) => ("stopped".to_owned(), output),
             (AgentState::PendingContinue { .. } | AgentState::Running, false) => {
-                ("stopped".to_owned(), OUTPUT_NOT_SHOWN)
+                ("stopped".to_owned(), &OutputDisplay::NotShown)
             }
             (AgentState::Running, true) => {
                 let state = if row.restarts > 0 {
@@ -750,7 +837,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 } else {
                     "running".to_owned()
                 };
-                (state, OUTPUT_NOT_SHOWN)
+                (state, &OutputDisplay::NotShown)
             }
         };
         let idle_seconds_opt = if matches!((&row.state, is_live), (AgentState::Running, true)) {
@@ -777,43 +864,52 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 .rfind(|ev| ev.agent == Some(number))
                 .map(|ev| ev.event.clone())
         });
-        let standing = match &package.judge.objective {
+        let (standing, standing_json) = match &package.judge.objective {
             Objective::SingleDirection {
                 direction,
                 min_delta,
-            } => results::record(own.iter().copied(), *direction, *min_delta)
-                .and_then(|result| result.measure())
-                .map_or("-".to_owned(), format_measure),
+            } => {
+                let best = results::record(own.iter().copied(), *direction, *min_delta)
+                    .and_then(|result| result.measure());
+                (best.map_or("-".to_owned(), format_measure), json!(best))
+            }
             Objective::ParetoFrontier { .. } | Objective::Catalog => {
                 let count = global_frontier
                     .iter()
                     .filter(|result| result.agent == Some(number))
                     .count();
-                if count == 0 {
+                let label = if count == 0 {
                     "-".to_owned()
                 } else {
                     count.to_string()
-                }
+                };
+                (label, json!(count))
             }
         };
         if json_mode {
             json_agents.push(json!({
                 "id": number,
                 "role": row.role,
+                "model": row.model,
                 "state": state,
                 "leg": row.leg,
                 "calls": journal.tool_calls,
                 "spend_dollars": spend,
+                "submissions": own.len(),
+                "valid": own_valid,
+                "standing": standing_json,
                 "idle_seconds": idle_seconds_opt,
                 "restarts": row.restarts,
                 "last_event": last_event,
+                "output": output_display.json(),
             }));
         } else {
             lines.push(format!(
-                "{number}\t{role}\t{state}\t{}\t${spend:.2}\t{}\t{}\t{standing}\t{idle}\t{output}",
+                "{number}\t{role}\t{}\t{state}\t{}\t${spend:.2}\t{}\t{own_valid}\t{standing}\t{idle}\t{}",
+                row.model,
                 row.starts,
                 own.len(),
-                own.iter().filter(|result| result.is_valid()).count(),
+                output_display.human(),
             ));
         }
     }
@@ -822,18 +918,38 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         submissions,
         "settled agent submissions partition into valid, withdrawn, invalid and retracted"
     );
+    let part_num = started.part.unwrap_or_else(|| {
+        events
+            .iter()
+            .filter(|event| event.event == EVENT_START)
+            .count() as u64
+    });
+    let part_elapsed_seconds = until.saturating_sub(started.at);
+    let part_limit_seconds = effective_ends_at
+        .map(|ends_at| ends_at.saturating_sub(started.at))
+        .unwrap_or_else(|| (config.minutes * SECONDS_PER_MINUTE as f64).round() as u64);
+    let remaining_seconds = is_live.then(|| {
+        effective_ends_at.map_or_else(
+            || part_limit_seconds.saturating_sub(part_elapsed_seconds),
+            |ends_at| ends_at.saturating_sub(until),
+        )
+    });
+    let (active_secs, last_move_secs) = frontier_movement(&events, is_live.then_some(until));
     if json_mode {
-        let part_num = started.part.unwrap_or_else(|| {
-            events
-                .iter()
-                .filter(|event| event.event == EVENT_START)
-                .count() as u64
-        });
-        let (state_label, ended_reason) = match run_state {
-            RunState::Running => ("running", None),
-            RunState::Draining => ("draining", None),
-            RunState::Ended { reason, .. } => ("ended", Some(reason)),
-            RunState::Crashed => ("crashed", None),
+        let (state_label, ended_reason, last_error) = match run_state {
+            RunState::Running => ("running", None, None),
+            RunState::Draining => ("draining", None, None),
+            RunState::Ended {
+                reason,
+                output_last_line,
+            } => (
+                "ended",
+                Some(reason),
+                output_last_line
+                    .map(collapse_single_line)
+                    .filter(|line| !line.is_empty()),
+            ),
+            RunState::Crashed => ("crashed", None, None),
         };
         let objective_json = match &package.judge.objective {
             Objective::SingleDirection { direction, .. } => {
@@ -854,25 +970,65 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     "record": record_val,
                 })
             }
-            Objective::ParetoFrontier { .. } => json!({
-                "kind": "pareto-frontier",
-                "frontier_count": global_frontier.len(),
-            }),
-            Objective::Catalog => json!({
-                "kind": "catalog",
-                "catalog_count": global_frontier.len(),
-            }),
+            Objective::ParetoFrontier { .. } => {
+                let entries: Vec<Value> = global_frontier
+                    .iter()
+                    .map(|result| {
+                        let Some(metrics) = result.metrics() else {
+                            unreachable!("a frontier result has metrics");
+                        };
+                        json!({
+                            "id": result.number,
+                            "metrics": metrics,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "kind": "pareto-frontier",
+                    "frontier_count": entries.len(),
+                    "frontier": entries,
+                })
+            }
+            Objective::Catalog => {
+                let entries: Vec<Value> = global_frontier
+                    .iter()
+                    .map(|result| {
+                        let Some((dedup_key, tags)) = result.finding() else {
+                            unreachable!("a catalog result has a finding");
+                        };
+                        json!({
+                            "id": result.number,
+                            "dedup_key": dedup_key,
+                            "tags": tags,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "kind": "catalog",
+                    "catalog_count": entries.len(),
+                    "catalog": entries,
+                })
+            }
         };
         let mut root = Map::new();
         root.insert("state".to_owned(), json!(state_label));
         if let Some(reason) = ended_reason {
             root.insert("ended_reason".to_owned(), json!(reason));
         }
+        if let Some(error) = last_error {
+            root.insert("last_error".to_owned(), json!(error));
+        }
         root.insert("part".to_owned(), json!(part_num));
+        root.insert("elapsed_seconds".to_owned(), json!(part_elapsed_seconds));
         root.insert(
-            "elapsed_seconds".to_owned(),
-            json!(until.saturating_sub(started.at)),
+            "part_elapsed_seconds".to_owned(),
+            json!(part_elapsed_seconds),
         );
+        root.insert("total_elapsed_seconds".to_owned(), json!(active_secs));
+        root.insert("part_limit_seconds".to_owned(), json!(part_limit_seconds));
+        if let Some(remaining) = remaining_seconds {
+            root.insert("remaining_seconds".to_owned(), json!(remaining));
+        }
         root.insert("spend_dollars".to_owned(), json!(spend_total));
         root.insert("budget_dollars".to_owned(), json!(effective_budget));
         root.insert("referee_spend_dollars".to_owned(), json!(referee_spend));
@@ -885,11 +1041,13 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             "submissions".to_owned(),
             json!({
                 "total": submissions + pending,
+                "settled": submissions,
+                "pending": pending,
                 "valid": valid_count,
                 "invalid": invalid_count,
-                "pending": pending,
                 "withdrawn": withdrawn_count,
                 "retracted": retracted_count,
+                "failure_reasons": failure_reasons,
             }),
         );
         root.insert("agents".to_owned(), Value::Array(json_agents));
@@ -910,11 +1068,20 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         RunState::Crashed => "crashed".to_owned(),
     };
     println!("run\t{state}");
-    println!(
-        "time\t{:.1} / {:.1} min",
-        until.saturating_sub(started.at) as f64 / SECONDS_PER_MINUTE as f64,
-        effective_minutes
-    );
+    if part_num > 1 {
+        println!(
+            "time\tpart {part_num} · {:.1} / {:.1} min (total {:.1} min)",
+            part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
+            effective_minutes,
+            active_secs as f64 / SECONDS_PER_MINUTE as f64,
+        );
+    } else {
+        println!(
+            "time\t{:.1} / {:.1} min",
+            part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
+            effective_minutes
+        );
+    }
     println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
     if let Some(judge_spend) = judge_spend_total {
         println!("judge_spend\t{}", format_sub_cent_dollars(judge_spend));
@@ -1050,7 +1217,6 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             }
         }
     }
-    let (active_secs, last_move_secs) = frontier_movement(&events, is_live.then_some(until));
     let last_move = match last_move_secs {
         Some(moved) => format!(
             "{}m ago",

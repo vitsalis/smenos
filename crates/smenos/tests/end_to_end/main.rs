@@ -506,8 +506,8 @@ exit 1"#]);
     );
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t3\t3\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t3\t3\t-\tnone\n"
         ),
         "{status}"
     );
@@ -540,7 +540,9 @@ exit 1"#])
         "{status}"
     );
     assert!(
-        status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t2\t9\t"),
+        status.contains(
+            "\n1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t2\t9\t"
+        ),
         "{status}"
     );
 }
@@ -698,7 +700,9 @@ exit 1"#]);
         "{status}"
     );
     assert!(
-        status.contains("\n1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t6\t3\t6\t"),
+        status.contains(
+            "\n1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t6\t3\t6\t"
+        ),
         "{status}"
     );
 }
@@ -1359,11 +1363,11 @@ fn each_agent_gets_its_role_in_task_journal_and_status() {
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\texplorer\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\texplorer\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\tbuilder\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             4\texplorer\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             3\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             4\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -1610,8 +1614,8 @@ fn a_reply_inside_the_bound_is_not_continued_and_the_agent_stays_finished() {
     assert!(status.starts_with("run\trunning\n"), "{status}");
     assert!(
         status.ends_with(
-            "1\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             2\t-\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"
+            "1\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             2\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"
         ),
         "{status}"
     );
@@ -1632,8 +1636,8 @@ fn a_reply_inside_the_bound_is_not_continued_and_the_agent_stays_finished() {
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             2\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             2\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{status}"
     );
@@ -1666,9 +1670,9 @@ fn the_run_ends_when_every_agent_is_finished_or_failed_and_one_finished() {
     );
     assert!(
         status.ends_with(
-            "1\t-\tfinished\t1\t$0.00\t1\t1\t4\t-\t-\n\
-             2\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             3\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\t\"broken\"\n"
+            "1\t-\tmodel-under-test\tfinished\t1\t$0.00\t1\t1\t4\t-\t-\n\
+             2\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             3\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\t\"broken\"\n"
         ),
         "{status}"
     );
@@ -1723,7 +1727,9 @@ fn an_agent_that_fails_is_restarted_up_to_the_bound() {
     );
     let status = swarm.status();
     assert!(
-        status.ends_with("1\t-\tended: exit 5 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"),
+        status.ends_with(
+            "1\t-\tmodel-under-test\tended: exit 5 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"
+        ),
         "{status}"
     );
 }
@@ -1746,7 +1752,7 @@ exit 1"#]);
     assert!(status.starts_with("run\tended: agents_ended\n"), "{status}");
     assert!(
         status.ends_with(
-            "1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\t\"agent: the\\tconfiguration is \\\"wrong\\\"\"\n"
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\t\"agent: the\\tconfiguration is \\\"wrong\\\"\"\n"
         ),
         "{status}"
     );
@@ -1772,7 +1778,7 @@ exit 1"#])
     assert_eq!(read(&swarm.run.join("agents/1/output")), "first\nthird");
     let status = swarm.status();
     assert!(
-        status.ends_with("1\t-\tended: exit 1 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\t\"third\"\n"),
+        status.ends_with("1\t-\tmodel-under-test\tended: exit 1 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\t\"third\"\n"),
         "{status}"
     );
 }
@@ -1789,8 +1795,8 @@ fn an_agent_that_fails_without_a_word_is_shown_as_such() {
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -1812,8 +1818,8 @@ fn a_usage_limit_stops_the_whole_run() {
     );
     assert!(
         status.ends_with(
-            "1\t-\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\t-\tmodel-under-test\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{status}"
     );
@@ -1844,8 +1850,8 @@ fn a_usage_limit_ends_the_run_with_what_the_agent_said() {
     );
     assert!(
         status.ends_with(&format!(
-            "1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             2\t-\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t{}\n",
+            "1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             2\t-\tmodel-under-test\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t{}\n",
             json!(line)
         )),
         "{status}"
@@ -1895,7 +1901,7 @@ fn the_time_limit_stops_the_run() {
     assert!(
         swarm
             .status()
-            .ends_with("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n")
+            .ends_with("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n")
     );
     let task = read(&swarm.run.join("agents/1/task.md"));
     assert!(task.contains(END_FACT), "{task}");
@@ -2387,7 +2393,9 @@ esac"#])
     assert!(status.starts_with("run\tended: agents_ended\n"), "{status}");
     assert!(status.contains("\nsubmissions\t3\n"), "{status}");
     assert!(
-        status.ends_with("1\t-\tended: exit 1 after 0 restarts\t2\t$0.00\t3\t3\t3\t-\tnone\n"),
+        status.ends_with(
+            "1\t-\tmodel-two\tended: exit 1 after 0 restarts\t2\t$0.00\t3\t3\t3\t-\tnone\n"
+        ),
         "{status}"
     );
 }
@@ -2618,9 +2626,9 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\tscout\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\tbuilder\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -2656,9 +2664,9 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let pre_continue_status = swarm.status();
     assert!(
         pre_continue_status.ends_with(
-            "1\tscout\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\tbuilder\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\t-\tstopped\t0\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
+             3\t-\tmodel-under-test\tstopped\t0\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{pre_continue_status}"
     );
@@ -2679,9 +2687,9 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\tscout\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\tbuilder\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\tscout\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
+             3\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -2728,9 +2736,9 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\tscout\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\tcritic\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\tscout\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\tcritic\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n\
+             3\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -2754,9 +2762,9 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\t-\tended: exit 1 after 0 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
+             3\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -2800,8 +2808,8 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let status = no_roles.status();
     assert!(
         status.ends_with(
-            "1\tscout\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\tbuilder\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\tscout\tmodel-under-test\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t2\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -2838,7 +2846,7 @@ idle"#]);
     let status = swarm.status();
     assert!(status.starts_with("run\trunning\n"), "{status}");
     assert!(
-        status.ends_with("1\t-\trunning\t2\t$0.00\t0\t0\t-\t0m\t-\n"),
+        status.ends_with("1\t-\tmodel-under-test\trunning\t2\t$0.00\t0\t0\t-\t0m\t-\n"),
         "{status}"
     );
     for (name, arguments, refusal) in [
@@ -2858,7 +2866,7 @@ idle"#]);
     let status = swarm.status();
     assert!(status.starts_with("run\tended: interrupted\n"), "{status}");
     assert!(
-        status.ends_with("1\t-\tstopped\t2\t$0.00\t0\t0\t-\t-\t-\n"),
+        status.ends_with("1\t-\tmodel-under-test\tstopped\t2\t$0.00\t0\t0\t-\t-\t-\n"),
         "{status}"
     );
 }
@@ -2900,7 +2908,7 @@ exit 1"#]);
     let crashed = swarm.status();
     assert!(crashed.starts_with("run\tcrashed\n"), "{crashed}");
     assert!(
-        crashed.ends_with("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        crashed.ends_with("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{crashed}"
     );
     assert!(swarm.run.join("judge/1").exists());
@@ -2989,11 +2997,9 @@ fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sharing_or_san
             json!([3, 1])
         ]
     );
-    assert!(
-        swarm
-            .status()
-            .ends_with("3\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n")
-    );
+    assert!(swarm.status().ends_with(
+        "3\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+    ));
 }
 
 #[test]
@@ -3045,7 +3051,7 @@ exit 1"#
     assert!(status.starts_with("run\tended: budget\n"), "{status}");
     assert!(status.contains("\nspend\t$1.00 / $1.00\n"), "{status}");
     assert!(
-        status.ends_with("1\t-\tstopped\t2\t$1.00\t1\t1\t5\t-\t-\n"),
+        status.ends_with("1\t-\tmodel-under-test\tstopped\t2\t$1.00\t1\t1\t5\t-\t-\n"),
         "{status}"
     );
     let swarm = swarm.with("budget_dollars", json!(2.0));
@@ -3072,7 +3078,9 @@ exit 1"#
     let status = swarm.status();
     assert!(status.contains("\nspend\t$1.50 / $2.00\n"), "{status}");
     assert!(
-        status.ends_with("1\t-\tended: exit 1 after 0 restarts\t3\t$1.50\t2\t2\t5\t-\tnone\n"),
+        status.ends_with(
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$1.50\t2\t2\t5\t-\tnone\n"
+        ),
         "{status}"
     );
     swarm.replace(1);
@@ -3104,8 +3112,8 @@ fn every_part_has_its_own_restarts_and_starts_a_finished_agent_again() {
     let status = swarm.status();
     assert!(
         status.ends_with(
-            "1\t-\tended: exit 5 after 1 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\t-\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\t-\tmodel-under-test\tended: exit 5 after 1 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n\
+             2\t-\tmodel-under-test\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{status}"
     );
@@ -3417,7 +3425,7 @@ exit 1"#]);
         "{status}"
     );
     assert!(
-        status.ends_with("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        status.ends_with("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{status}"
     );
     std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear the judge limit");
@@ -4151,9 +4159,9 @@ exit 1"#,
     );
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
-             1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t3\t2\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t3\t3\t1\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
+             1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t3\t2\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t3\t3\t1\t-\tnone\n"
         ),
         "{status}"
     );
@@ -4273,9 +4281,9 @@ exit 1"#,
     );
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
-             1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t1\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t2\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
+             1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t1\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t2\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -4374,9 +4382,9 @@ exit 1"#,
     );
     assert!(
         status_p1.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
-             1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t1\t1\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
+             1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t1\t1\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t-\t-\tnone\n"
         ),
         "{status_p1}"
     );
@@ -4438,9 +4446,9 @@ exit 1"#,
     );
     assert!(
         status_p3.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
-             1\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t1\t1\t-\tnone\n\
-             2\t-\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t2\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput\n\
+             1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t1\t1\t-\tnone\n\
+             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t3\t$0.00\t3\t2\t-\t-\tnone\n"
         ),
         "{status_p3}"
     );
@@ -4655,11 +4663,11 @@ exit 1"#
     assert!(status.contains("\nspend\t$2.00 / $5.00\n"), "{status}");
     assert!(
         status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\texplorer\tended: exit 1 after 0 restarts\t1\t$1.00\t0\t0\t-\t-\tnone\n\
-             2\tbuilder\tended: exit 1 after 0 restarts\t1\t$0.50\t0\t0\t-\t-\tnone\n\
-             3\tverifier\tended: exit 1 after 0 restarts\t1\t$0.50\t0\t0\t-\t-\tnone\n\
-             4\texplorer\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\texplorer\tmodel-explorer\tended: exit 1 after 0 restarts\t1\t$1.00\t0\t0\t-\t-\tnone\n\
+             2\tbuilder\tmodel-builder\tended: exit 1 after 0 restarts\t1\t$0.50\t0\t0\t-\t-\tnone\n\
+             3\tverifier\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.50\t0\t0\t-\t-\tnone\n\
+             4\texplorer\tmodel-local\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -4671,7 +4679,8 @@ exit 1"#
         "{status_after_replace}"
     );
     assert!(
-        status_after_replace.contains("\n1\texplorer\tended: exit 1 after 0 restarts\t1\t$1.00\t"),
+        status_after_replace
+            .contains("\n1\texplorer\tmodel-explorer\tended: exit 1 after 0 restarts\t1\t$1.00\t"),
         "{status_after_replace}"
     );
 
@@ -4727,7 +4736,7 @@ exit 1"#
         "{final_status}"
     );
     assert!(
-        final_status.contains("\n1\texplorer\tstopped\t2\t$2.00\t"),
+        final_status.contains("\n1\texplorer\tmodel-explorer-v2\tstopped\t2\t$2.00\t"),
         "{final_status}"
     );
     assert!(
@@ -5659,7 +5668,7 @@ esac
     assert_eq!(finished_events[0]["agent"], 1);
     let finish_status = finish_while_waiting.status();
     assert!(
-        finish_status.ends_with("1\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        finish_status.ends_with("1\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{finish_status}"
     );
 
@@ -5683,7 +5692,7 @@ esac
         "{time_status}"
     );
     assert!(
-        time_status.ends_with("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        time_status.ends_with("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{time_status}"
     );
 }
@@ -5716,9 +5725,9 @@ idle
     let live_status = swarm.status();
     assert!(
         live_status.contains(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             2\t-\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             2\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"
         ),
         "{live_status}"
     );
@@ -5730,9 +5739,9 @@ idle
     let ended_status = swarm.status();
     assert!(
         ended_status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\t-\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             2\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             2\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{ended_status}"
     );
@@ -5817,10 +5826,10 @@ idle
     let stalled_status = stalled.status();
     assert!(
         stalled_status.ends_with(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\t-\trunning\t1\t$0.00\t0\t0\t-\t5m (stalled)\t-\n\
-             2\t-\trunning\t1\t$0.00\t0\t0\t-\t2m\t-\n\
-             3\t-\trunning\t1\t$0.00\t0\t0\t-\t4m (stalled)\t-\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
+             1\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t5m (stalled)\t-\n\
+             2\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t2m\t-\n\
+             3\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t4m (stalled)\t-\n"
         ),
         "{stalled_status}"
     );
@@ -5845,11 +5854,11 @@ idle
     let continued_status = stalled.status();
     drop(_stalled_lock);
     assert!(
-        continued_status.contains("\n1\t-\trunning\t2\t$0.00\t0\t0\t-\t0m\t-\n"),
+        continued_status.contains("\n1\t-\tmodel-under-test\trunning\t2\t$0.00\t0\t0\t-\t0m\t-\n"),
         "continued agent with fresh agent_start must not falsely stall on prior part journal: {continued_status}"
     );
     assert!(
-        continued_status.contains("\n2\t-\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"),
+        continued_status.contains("\n2\t-\tmodel-under-test\trunning\t1\t$0.00\t0\t0\t-\t0m\t-\n"),
         "continued agent before agent_start must floor idle at part start rather than leaking prior part journal: {continued_status}"
     );
 }
@@ -6175,16 +6184,20 @@ exit 1"#,
     );
     assert!(
         status.contains(
-            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput\n"
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput\n"
         ),
         "{status}"
     );
     assert!(
-        status.contains("1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t2\t2\t-\t"),
+        status.contains(
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t4\t2\t2\t-\t"
+        ),
         "{status}"
     );
     assert!(
-        status.contains("2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t3\t0\t-\t-\t"),
+        status.contains(
+            "2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t3\t0\t-\t-\t"
+        ),
         "{status}"
     );
     assert!(status.contains("last_move\t0m ago\n"), "{status}");
@@ -6305,11 +6318,15 @@ exit 1"#,
     );
     assert!(!status.contains("finding\tresult 2,"), "{status}");
     assert!(
-        status.contains("1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t1\t-\t"),
+        status.contains(
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t1\t1\t1\t-\t"
+        ),
         "{status}"
     );
     assert!(
-        status.contains("2\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t1\t-\t-\t"),
+        status.contains(
+            "2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t2\t1\t-\t-\t"
+        ),
         "{status}"
     );
 }
@@ -8622,7 +8639,7 @@ exit 1"#])
         now_secs >= last_restart_at + 3
             && swarm
                 .status()
-                .contains("1\t-\trunning (0/2 restarts, 2 total)\t3\t$0.00\t0\t0\t-\t0m\t-\n")
+                .contains("1\t-\tmodel-under-test\trunning (0/2 restarts, 2 total)\t3\t$0.00\t0\t0\t-\t0m\t-\n")
     });
 
     std::fs::write(swarm.root.join("release-3"), "").expect("release start 3");
@@ -8653,7 +8670,7 @@ exit 1"#])
     let ended_status = swarm.status();
     assert!(
         ended_status.ends_with(
-            "1\t-\tended: exit 1 after 2 restarts in window (4 total)\t5\t$0.00\t0\t0\t-\t-\tnone\n"
+            "1\t-\tmodel-under-test\tended: exit 1 after 2 restarts in window (4 total)\t5\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{ended_status}"
     );
@@ -8677,7 +8694,9 @@ exit 5"#])
     wait_for("start 2 ready", || rapid.root.join("start2-ready").exists());
     let live_status = rapid.status();
     assert!(
-        live_status.ends_with("1\t-\trunning (1/2 restarts)\t2\t$0.00\t0\t0\t-\t0m\t-\n"),
+        live_status.ends_with(
+            "1\t-\tmodel-under-test\trunning (1/2 restarts)\t2\t$0.00\t0\t0\t-\t0m\t-\n"
+        ),
         "{live_status}"
     );
     assert_eq!(inbox_names(&rapid, 1), Vec::<String>::new());
@@ -8720,8 +8739,9 @@ exit 5"#])
     );
     let rapid_status = rapid.status();
     assert!(
-        rapid_status
-            .ends_with("1\t-\tended: exit 5 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"),
+        rapid_status.ends_with(
+            "1\t-\tmodel-under-test\tended: exit 5 after 2 restarts\t3\t$0.00\t0\t0\t-\t-\tnone\n"
+        ),
         "{rapid_status}"
     );
 
@@ -8768,8 +8788,9 @@ esac"#])
     );
     let reset_status = reset.status();
     assert!(
-        reset_status
-            .ends_with("1\t-\tended: exit 1 after 5 restarts\t7\t$0.00\t0\t0\t-\t-\tnone\n"),
+        reset_status.ends_with(
+            "1\t-\tmodel-under-test\tended: exit 1 after 5 restarts\t7\t$0.00\t0\t0\t-\t-\tnone\n"
+        ),
         "{reset_status}"
     );
 }
@@ -8793,7 +8814,7 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
     let live_status = swarm.status();
     assert!(
         live_status.contains(
-            "1\t-\tstarting after exit 1 (1/2 restarts)\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"
+            "1\t-\tmodel-under-test\tstarting after exit 1 (1/2 restarts)\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"
         ),
         "{live_status}"
     );
@@ -8827,7 +8848,7 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
     );
     let ended_status = swarm.status();
     assert!(
-        ended_status.contains("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"),
+        ended_status.contains("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"),
         "{ended_status}"
     );
 }
@@ -8846,7 +8867,9 @@ fn restart_window_preserves_zero_restarts_continue_and_usage_limit() {
     assert!(zero_exits[0].get("wait_seconds").is_none());
     let zero_status = zero.status();
     assert!(
-        zero_status.ends_with("1\t-\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"),
+        zero_status.ends_with(
+            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
+        ),
         "{zero_status}"
     );
 
@@ -10946,7 +10969,7 @@ exit 1"#])
         "{status_two_pending}"
     );
     assert!(
-        status_two_pending.contains("\n1\t-\trunning\t1\t$0.00\t1\t1\t5\t"),
+        status_two_pending.contains("\n1\t-\tmodel-under-test\trunning\t1\t$0.00\t1\t1\t5\t"),
         "{status_two_pending}"
     );
 
@@ -11266,7 +11289,7 @@ fn fresh_transcript_rejection_fails_fast_without_burning_restarts_and_recovers_o
     let status = swarm.status();
     assert!(status.starts_with("run\tended: agents_ended\n"), "{status}");
     assert!(
-        status.contains("1\t-\tended: rejected\t1\t$0.00\t0\t0\t-\t-\t"),
+        status.contains("1\t-\tbad-model\tended: rejected\t1\t$0.00\t0\t0\t-\t-\t"),
         "{status}"
     );
     assert!(status.contains("unknown model: bad-model"), "{status}");
@@ -11281,7 +11304,7 @@ fn fresh_transcript_rejection_fails_fast_without_burning_restarts_and_recovers_o
         "{continued_status}"
     );
     assert!(
-        continued_status.ends_with("1\t-\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n"),
+        continued_status.ends_with("1\t-\tgood-model\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n"),
         "{continued_status}"
     );
 }
@@ -11340,11 +11363,11 @@ fn fresh_transcript_rejection_isolates_failing_agent_and_handles_mid_run_restart
     assert_eq!(read(&swarm.run.join("agents/2/result.md")), "Agent 2 done.");
     let status = swarm.status();
     assert!(
-        status.contains("1\tbroken\tended: rejected\t1\t$0.00\t0\t0\t-\t-\t"),
+        status.contains("1\tbroken\tbad-role-model\tended: rejected\t1\t$0.00\t0\t0\t-\t-\t"),
         "{status}"
     );
     assert!(
-        status.contains("2\thealthy\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        status.contains("2\thealthy\tgood-role-model\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{status}"
     );
 
@@ -11725,7 +11748,7 @@ idle"#,
         "{status_draining}"
     );
     assert!(
-        status_draining.contains("\n1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        status_draining.contains("\n1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
         "{status_draining}"
     );
 
@@ -12685,7 +12708,7 @@ exec sleep 100000
         "{live_status}"
     );
     assert!(
-        live_status.ends_with("1\t-\trunning\t1\t$1.00\t0\t0\t-\t0m\t-\n"),
+        live_status.ends_with("1\t-\tmodel-under-test\trunning\t1\t$1.00\t0\t0\t-\t0m\t-\n"),
         "{live_status}"
     );
 
@@ -12712,7 +12735,7 @@ exec sleep 100000
         "{crashed_status}"
     );
     assert!(
-        crashed_status.ends_with("1\t-\tstopped\t1\t$1.00\t0\t0\t-\t-\t-\n"),
+        crashed_status.ends_with("1\t-\tmodel-under-test\tstopped\t1\t$1.00\t0\t0\t-\t-\t-\n"),
         "{crashed_status}"
     );
 
@@ -12816,7 +12839,7 @@ exec sleep 100000
         "{crashed_drain}"
     );
     assert!(
-        crashed_drain.ends_with("1\t-\tstopped\t1\t$1.00\t0\t0\t-\t-\t-\n"),
+        crashed_drain.ends_with("1\t-\tmodel-under-test\tstopped\t1\t$1.00\t0\t0\t-\t-\t-\n"),
         "{crashed_drain}"
     );
 
@@ -15474,7 +15497,7 @@ esac"#])
         "{status_after_part2}"
     );
     assert!(
-        status_after_part2.contains("\n1\t-\tstopped\t2\t$6.00\t"),
+        status_after_part2.contains("\n1\t-\tmodel-v2\tstopped\t2\t$6.00\t"),
         "{status_after_part2}"
     );
 
@@ -15540,7 +15563,7 @@ fi"#])
         "{status_part2}"
     );
     assert!(
-        status_part2.contains("\n1\t-\tended: exit 1 after 0 restarts\t2\t$7.50\t"),
+        status_part2.contains("\n1\t-\tmodel-b\tended: exit 1 after 0 restarts\t2\t$7.50\t"),
         "{status_part2}"
     );
 
@@ -16020,8 +16043,8 @@ fn usage_limit_single_provider_ends_run_immediately() {
     assert!(!status.contains("\nquiesced\t"), "{status}");
     assert!(
         status.ends_with(
-            "1\tworker\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t\"provider A exhausted\"\n\
-             2\tworker\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\tworker\tmodel-under-test\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t\"provider A exhausted\"\n\
+             2\tworker\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{status}"
     );
@@ -16181,14 +16204,14 @@ exit 0"#,
     );
     assert!(
         live_status.contains(
-            "1\tprov-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"provider A quota exceeded\"\n\
-             2\tprov-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             3\tprov-a-alias\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n"
+            "1\tprov-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"provider A quota exceeded\"\n\
+             2\tprov-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             3\tprov-a-alias\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n"
         ),
         "{live_status}"
     );
     assert!(
-        live_status.contains("\n4\tprov-b\trunning\t1\t"),
+        live_status.contains("\n4\tprov-b\tclaude-under-test\trunning\t1\t"),
         "{live_status}"
     );
 
@@ -16218,10 +16241,10 @@ exit 0"#,
     );
     assert!(
         final_status.ends_with(
-            "1\tprov-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"provider A quota exceeded\"\n\
-             2\tprov-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             3\tprov-a-alias\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             4\tprov-b\tfinished\t1\t$0.00\t1\t1\t7\t-\t-\n"
+            "1\tprov-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"provider A quota exceeded\"\n\
+             2\tprov-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             3\tprov-a-alias\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             4\tprov-b\tclaude-under-test\tfinished\t1\t$0.00\t1\t1\t7\t-\t-\n"
         ),
         "{final_status}"
     );
@@ -16280,10 +16303,10 @@ exit 0"#,
     );
     assert!(
         continued_status.ends_with(
-            "1\tprov-a\tfinished\t2\t$0.00\t1\t1\t3\t-\t-\n\
-             2\tprov-a\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n\
-             3\tprov-a-alias\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n\
-             4\tprov-b\tfinished\t2\t$0.00\t1\t1\t7\t-\t-\n"
+            "1\tprov-a\tmodel-under-test\tfinished\t2\t$0.00\t1\t1\t3\t-\t-\n\
+             2\tprov-a\tmodel-under-test\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n\
+             3\tprov-a-alias\tmodel-under-test\tfinished\t2\t$0.00\t0\t0\t-\t-\t-\n\
+             4\tprov-b\tclaude-under-test\tfinished\t2\t$0.00\t1\t1\t7\t-\t-\n"
         ),
         "{continued_status}"
     );
@@ -16348,7 +16371,7 @@ exit 3"#,
         "{live_status}"
     );
     assert!(
-        live_status.contains("\n3\tacct-b\trunning\t1\t"),
+        live_status.contains("\n3\tacct-b\tmodel-under-test\trunning\t1\t"),
         "{live_status}"
     );
 
@@ -16378,9 +16401,9 @@ exit 3"#,
     );
     assert!(
         final_status.ends_with(
-            "1\tacct-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"quota A exhausted\"\n\
-             2\tacct-a\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             3\tacct-b\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t\"quota B exhausted\"\n"
+            "1\tacct-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t\"quota A exhausted\"\n\
+             2\tacct-a\tmodel-under-test\tquiesced (usage_limit)\t1\t$0.00\t0\t0\t-\t-\t-\n\
+             3\tacct-b\tmodel-under-test\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t\"quota B exhausted\"\n"
         ),
         "{final_status}"
     );
@@ -16463,7 +16486,7 @@ exit 0"#,
         "{live_status}"
     );
     assert!(
-        live_status.contains("\n3\tnative-solo\trunning\t1\t"),
+        live_status.contains("\n3\tnative-solo\tmodel-under-test\trunning\t1\t"),
         "{live_status}"
     );
 
@@ -18490,11 +18513,11 @@ idle
 
     let status_live = swarm.status();
     assert!(
-        status_live.contains("\n1\tpivoted\trunning\t2\t$2.50\t"),
+        status_live.contains("\n1\tpivoted\tgpt-live-new\trunning\t2\t$2.50\t"),
         "{status_live}"
     );
     assert!(
-        status_live.contains("\n2\tworker\trunning\t1\t$0.00\t"),
+        status_live.contains("\n2\tworker\tmodel-under-test\trunning\t1\t$0.00\t"),
         "{status_live}"
     );
     assert!(
@@ -18703,7 +18726,7 @@ idle
         swarm.root.join("a2-ready").exists()
             && swarm
                 .status()
-                .contains("\n1\talpha\tended: exit 1 after 1 restarts\t")
+                .contains("\n1\talpha\tmodel-under-test\tended: exit 1 after 1 restarts\t")
     });
     let a2_pid = read(&swarm.root.join("a2-pid"));
 
@@ -18779,7 +18802,10 @@ idle
         String::from_utf8_lossy(&revive.stderr)
     );
     wait_for("agent 1 revived and running", || {
-        swarm.root.join("a1-revived").exists() && swarm.status().contains("\n1\talpha\trunning\t")
+        swarm.root.join("a1-revived").exists()
+            && swarm
+                .status()
+                .contains("\n1\talpha\tmodel-under-test\trunning\t")
     });
     assert_eq!(read(&swarm.root.join("a2-pid")), a2_pid);
 
@@ -18860,7 +18886,11 @@ idle
             .is_file()
     );
     assert_eq!(read(&swarm.work(2, "a2_pid")), a2_pid);
-    assert!(swarm.status().contains("\n2\t-\trunning\t"));
+    assert!(
+        swarm
+            .status()
+            .contains("\n2\t-\tmodel-under-test\trunning\t")
+    );
 
     let host_inbox_dir = swarm.root.join("host_inbox_sentinel");
     std::fs::create_dir_all(&host_inbox_dir).expect("host inbox dir");
@@ -18893,7 +18923,11 @@ idle
             .is_none()
     );
     assert_eq!(read(&swarm.work(2, "a2_pid")), a2_pid);
-    assert!(swarm.status().contains("\n2\t-\trunning\t"));
+    assert!(
+        swarm
+            .status()
+            .contains("\n2\t-\tmodel-under-test\trunning\t")
+    );
 
     std::fs::remove_dir(swarm.run.join("agents/1/task.md")).expect("remove task dir");
     let inbox_symlink_res = swarm
@@ -20409,7 +20443,7 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
         "{}",
         String::from_utf8_lossy(&results_extra.stderr)
     );
-    for removed_subcmd in ["submit", "retract", "results"] {
+    for removed_subcmd in ["submit", "retract"] {
         let top_out = swarm_command()
             .arg(removed_subcmd)
             .output()
@@ -20418,8 +20452,17 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
         let top_err = String::from_utf8_lossy(&top_out.stderr);
         assert!(!top_err.contains("smenos submit"), "{top_err}");
         assert!(!top_err.contains("smenos retract"), "{top_err}");
-        assert!(!top_err.contains("smenos results"), "{top_err}");
     }
+    let bare_results = swarm_command()
+        .arg("results")
+        .output()
+        .expect("run bare smenos results");
+    assert_eq!(bare_results.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bare_results.stderr).contains("smenos results <run>"),
+        "{}",
+        String::from_utf8_lossy(&bare_results.stderr)
+    );
 }
 
 #[test]
@@ -22393,7 +22436,9 @@ idle
         "{task2_cleared}"
     );
     assert!(
-        swarm.status().contains("\n2\tconstructor\trunning\t2\t"),
+        swarm
+            .status()
+            .contains("\n2\tconstructor\tmodel-under-test\trunning\t2\t"),
         "{}",
         swarm.status()
     );
@@ -22421,7 +22466,10 @@ idle
         String::from_utf8_lossy(&rep_alone.stderr)
     );
     wait_for("replaced agent 1 ready on leg 2", || {
-        swarm.work(1, "ready").exists() && swarm.status().contains("\n1\tbreaker\trunning\t2\t")
+        swarm.work(1, "ready").exists()
+            && swarm
+                .status()
+                .contains("\n1\tbreaker\tmodel-under-test\trunning\t2\t")
     });
     let task1_replaced = read(&swarm.run.join("agents/1/task.md"));
     assert!(!task1_replaced.contains("## Brief"), "{task1_replaced}");
@@ -25514,6 +25562,13 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         &["status", "-h"],
         &["status", "--help"],
         &["status", "./run", "--help"],
+        &["results", "-h"],
+        &["results", "--help"],
+        &["results", "./run", "--help"],
+        &["results", "./run", "--id", "1", "--help"],
+        &["test-judge", "-h"],
+        &["test-judge", "--help"],
+        &["test-judge", "./pkg", "--help"],
         &["stop", "-h"],
         &["stop", "--help"],
         &["extend", "-h"],
@@ -25556,6 +25611,8 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         &["continue", "--bogus"],
         &["drain", "--bogus"],
         &["status", "--bogus"],
+        &["results", "--bogus"],
+        &["test-judge", "--bogus"],
         &["stop", "--bogus"],
         &["extend", "--bogus"],
         &["modify", "--bogus"],
@@ -26064,7 +26121,9 @@ fn fast_fail_401_404_single_line_errors_stop_preserves_output_and_status_formatt
     let _ = finished(child);
     let stopped_status = pending_swarm.status();
     assert!(
-        stopped_status.contains("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"fatal-crash-reason\"\n"),
+        stopped_status.contains(
+            "1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"fatal-crash-reason\"\n"
+        ),
         "stopped PendingRestart agent must preserve its last failure message: {stopped_status}"
     );
 
@@ -26116,4 +26175,998 @@ exit 1
         !fmt_status.contains("17976931348623157"),
         "must not print 309-digit expanded float: {fmt_status}"
     );
+}
+
+#[test]
+fn host_results_command_filters_detail_json_live_pending_and_objectives() {
+    let swarm = Swarm::new(&[r#"
+printf 'valid-10\n' > answer
+printf 'meta\n' > notes.txt
+n1=$(submit answer notes.txt) || exit 2
+await judged "$n1"
+
+printf 'reject-me\n' > answer
+n2=$(submit answer) || exit 2
+await judged "$n2"
+
+printf 'preflight-boom\n' > answer
+n3=$(submit answer) || exit 2
+await judged "$n3"
+
+printf 'judge-boom\n' > answer
+n4=$(submit answer) || exit 2
+await judged "$n4"
+
+printf 'withdraw-1\n' > answer
+n5=$(submit answer) || exit 2
+await judged "$n5"
+
+printf 'hold-live\n' > answer
+n6=$(submit answer) || exit 2
+await test -e "$PACKAGE/started-hold-live"
+
+printf 'queued-1\n' > answer
+n7=$(submit answer) || exit 2
+await test -e "$PACKAGE/preflight-queued-1-done"
+await test ! -e "$SMENOS_RUN/judge/preflight-7"
+
+printf 'queued-2\n' > answer
+n8=$(submit answer) || exit 2
+await test -e "$PACKAGE/preflight-queued-2-done"
+await test ! -e "$SMENOS_RUN/judge/preflight-8"
+
+touch ready_live
+await judged "$n8"
+results > agent_results.txt
+exit 1
+"#])
+    .starting_record("baseline")
+    .judge_json(json!({
+        "sandbox": "none",
+        "preflight": {
+            "command": r#"v=$(cat answer)
+if [ "$v" = "preflight-boom" ]; then
+  printf 'Traceback (most recent call last):\n  File "preflight.py", line 12\nValueError: bad schema\n' >&2
+  exit 1
+fi
+if [ "$v" = "queued-1" ] || [ "$v" = "queued-2" ]; then
+  touch "$PACKAGE/preflight-$v-done"
+fi
+exit 0"#,
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+        "command": r#"v=$(cat answer)
+case "$v" in
+  baseline) echo '{"valid":true,"measure":20,"notes":"baseline seed"}' ;;
+  valid-10) echo '{"valid":true,"measure":10,"notes":"solid candidate","spend_dollars":0.0125}' ;;
+  reject-me) printf '%s\n' '{"valid":false,"notes":"failed check\nsecond detail line","spend_dollars":0.005}' ;;
+  judge-boom) echo "fatal judge crash" >&2; exit 7 ;;
+  withdraw-1) echo '{"valid":true,"measure":8,"notes":"supersedes 1","withdraws":[1],"spend_dollars":0.02}' ;;
+  hold-live)
+    touch "$PACKAGE/started-hold-live"
+    until [ -e "$PACKAGE/open-hold-live" ]; do sleep 0.02; done
+    echo '{"valid":true,"measure":5,"notes":"new record"}'
+    ;;
+  queued-2) echo '{"valid":true,"measure":6,"notes":"after hold"}' ;;
+  *) echo '{"valid":false,"notes":"unexpected"}' ;;
+esac"#,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": 60,
+        "memory_bytes": 67108864,
+    }));
+
+    let child = swarm.spawn();
+    wait_for("live judging and pending submissions ready", || {
+        swarm.work(1, "ready_live").exists()
+            && swarm.run.join("results/1/7.json").exists()
+            && !swarm.run.join("judge/preflight-8").exists()
+    });
+
+    let live_out = swarm.command("results").output().expect("live results");
+    assert!(
+        live_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    let live_text = String::from_utf8(live_out.stdout).expect("utf8");
+    assert!(
+        live_text.starts_with("id\tauthor\tstatus\tmeasure\tstanding\tnotes\n"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n0\tpackage\tvalid\t20\t-\tbaseline seed\n"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n1\t1\twithdrawn\t10\t-\tsolid candidate\n"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n2\t1\trejected\t-\t-\tfailed check second detail line\n"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n3\t1\tpreflight\t-\t-")
+            && live_text.contains("ValueError: bad schema"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n4\t1\tjudge_error\t-\t-") && live_text.contains("fatal judge crash"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n5\t1\tvalid\t8\trecord\tsupersedes 1\n"),
+        "{live_text}"
+    );
+    assert!(
+        live_text.contains("\n6\t1\tjudging\t-\t-\t-\n"),
+        "in-flight submission 6 should show judging: {live_text}"
+    );
+    assert!(
+        live_text.contains("\n7\t1\tretracted\t-\t-\t"),
+        "auto-replaced submission 7 should show retracted: {live_text}"
+    );
+    assert!(
+        live_text.contains("\n8\t1\tpending\t-\t-\t-\n"),
+        "queued submission 8 should show pending: {live_text}"
+    );
+
+    let live_json_out = swarm
+        .command("results")
+        .arg("--json")
+        .output()
+        .expect("live results --json");
+    assert!(live_json_out.status.success());
+    let live_rows: Vec<Value> =
+        serde_json::from_slice(&live_json_out.stdout).expect("parse live results json");
+    assert_eq!(live_rows.len(), 9, "{live_rows:?}");
+    assert_eq!(live_rows[6]["id"], 6);
+    assert_eq!(live_rows[6]["status"], "judging");
+    assert_eq!(live_rows[8]["id"], 8);
+    assert_eq!(live_rows[8]["status"], "pending");
+
+    std::fs::write(swarm.package.join("open-hold-live"), "").expect("release hold");
+    let finished_out = finished(child);
+    assert!(
+        finished_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished_out.stderr)
+    );
+
+    let valid_out = swarm
+        .command("results")
+        .arg("--valid")
+        .output()
+        .expect("results --valid");
+    assert!(valid_out.status.success());
+    let valid_text = String::from_utf8(valid_out.stdout).expect("utf8");
+    let valid_lines: Vec<&str> = valid_text.lines().collect();
+    assert_eq!(valid_lines.len(), 5, "{valid_text}");
+    assert!(valid_text.contains("\n6\t1\tvalid\t5\trecord\tnew record\n"));
+    assert!(!valid_text.contains("\trejected\t"));
+    assert!(!valid_text.contains("\twithdrawn\t"));
+
+    let invalid_out = swarm
+        .command("results")
+        .arg("--invalid")
+        .output()
+        .expect("results --invalid");
+    assert!(invalid_out.status.success());
+    let invalid_text = String::from_utf8(invalid_out.stdout).expect("utf8");
+    let invalid_lines: Vec<&str> = invalid_text.lines().collect();
+    assert_eq!(invalid_lines.len(), 4, "{invalid_text}");
+    assert!(invalid_text.contains("\n2\t1\trejected\t"));
+    assert!(invalid_text.contains("\n3\t1\tpreflight\t"));
+    assert!(invalid_text.contains("\n4\t1\tjudge_error\t"));
+
+    let conflict = swarm
+        .command("results")
+        .args(["--valid", "--invalid"])
+        .output()
+        .expect("results --valid --invalid");
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("--valid"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let id3_out = swarm
+        .command("results")
+        .args(["--id", "3"])
+        .output()
+        .expect("results --id 3");
+    assert!(
+        id3_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&id3_out.stderr)
+    );
+    let id3_text = String::from_utf8(id3_out.stdout).expect("utf8");
+    assert!(id3_text.contains("id\t3\n"), "{id3_text}");
+    assert!(id3_text.contains("author\t1\n"), "{id3_text}");
+    assert!(
+        id3_text.contains("failure_reason\tpreflight\n"),
+        "{id3_text}"
+    );
+    assert!(id3_text.contains("files\tanswer\n"), "{id3_text}");
+    assert!(
+        id3_text.contains("Traceback (most recent call last):\n  File \"preflight.py\", line 12\nValueError: bad schema"),
+        "expected full multi-line traceback in --id output: {id3_text}"
+    );
+
+    let id1_json_out = swarm
+        .command("results")
+        .args(["--id", "1", "--json"])
+        .output()
+        .expect("results --id 1 --json");
+    assert!(id1_json_out.status.success());
+    let id1_json: Value = serde_json::from_slice(&id1_json_out.stdout).expect("parse id1 json");
+    assert_eq!(id1_json["id"], 1);
+    assert_eq!(id1_json["author"], "1");
+    assert_eq!(id1_json["status"], "withdrawn");
+    assert_eq!(id1_json["withdrawn_by"], 5);
+    assert_eq!(id1_json["measure"], 10.0);
+    assert_eq!(id1_json["spend_dollars"], 0.0125);
+    assert_eq!(id1_json["files"], json!(["answer", "notes.txt"]));
+
+    let id7_json_out = swarm
+        .command("results")
+        .args(["--id", "7", "--json"])
+        .output()
+        .expect("results --id 7 --json");
+    assert!(id7_json_out.status.success());
+    let id7_json: Value = serde_json::from_slice(&id7_json_out.stdout).expect("parse id7 json");
+    assert_eq!(id7_json["status"], "retracted");
+    assert_eq!(id7_json["replaced_by"], 8);
+
+    let id2_json_out = swarm
+        .command("results")
+        .args(["--id", "2", "--json"])
+        .output()
+        .expect("results --id 2 --json");
+    assert!(id2_json_out.status.success());
+    let id2_json: Value = serde_json::from_slice(&id2_json_out.stdout).expect("parse id2 json");
+    assert_eq!(id2_json["failure_reason"], "rejected");
+    assert_eq!(id2_json["notes"], "failed check\nsecond detail line");
+    assert_eq!(id2_json["spend_dollars"], 0.005);
+
+    let missing_out = swarm
+        .command("results")
+        .args(["--id", "999"])
+        .output()
+        .expect("results --id 999");
+    assert_eq!(missing_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr).contains("999"),
+        "{}",
+        String::from_utf8_lossy(&missing_out.stderr)
+    );
+
+    let agent_results = read(&swarm.work(1, "agent_results.txt"));
+    assert!(
+        agent_results.starts_with("number\tverdict\tmeasure\trecord\tnotes\n"),
+        "agent bin/results must keep its existing format: {agent_results}"
+    );
+
+    let frontier_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"valid":true,"metrics":{"acc":0.9,"lat":20.0},"notes":"fast"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_metrics(json!({"acc": "higher", "lat": "lower"}));
+    frontier_swarm.ended("agents_ended");
+    let frontier_out = frontier_swarm
+        .command("results")
+        .output()
+        .expect("frontier results");
+    assert!(frontier_out.status.success());
+    let frontier_text = String::from_utf8(frontier_out.stdout).expect("utf8");
+    assert!(
+        frontier_text.starts_with("id\tauthor\tstatus\tmetrics\tstanding\tnotes\n"),
+        "{frontier_text}"
+    );
+    assert!(
+        frontier_text.contains("\n1\t1\tvalid\tacc=0.9 lat=20\tfrontier\tfast\n"),
+        "{frontier_text}"
+    );
+
+    let catalog_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"valid":true,"dedup_key":"bug/xss","tags":{"sev":"high"},"notes":"found xss"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_collection();
+    catalog_swarm.ended("agents_ended");
+    let catalog_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("catalog results");
+    assert!(catalog_out.status.success());
+    let catalog_text = String::from_utf8(catalog_out.stdout).expect("utf8");
+    assert!(
+        catalog_text.starts_with("id\tauthor\tstatus\tdedup_key\ttags\tstanding\tnotes\n"),
+        "{catalog_text}"
+    );
+    assert!(
+        catalog_text.contains("\n1\t1\tvalid\tbug/xss\tsev=high\tcatalog\tfound xss\n"),
+        "{catalog_text}"
+    );
+
+    let journal_path = catalog_swarm.run.join("journal.jsonl");
+    let orig_journal = read(&journal_path);
+
+    let bad_spend_journal = orig_journal.replace(
+        r#""event":"result","#,
+        r#""event":"result","judge_spend_dollars":-0.5,"#,
+    );
+    std::fs::write(&journal_path, &bad_spend_journal).expect("write negative judge_spend");
+    let bad_spend_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("results negative judge_spend");
+    assert_eq!(bad_spend_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_spend_out.stderr).contains("judge_spend_dollars"),
+        "{}",
+        String::from_utf8_lossy(&bad_spend_out.stderr)
+    );
+
+    let zero_sub_journal = format!(
+        "{orig_journal}{}\n",
+        json!({"event": "submission", "at": 1, "agent": 1, "leg": 1, "leg_number": 1, "number": 0})
+    );
+    std::fs::write(&journal_path, &zero_sub_journal).expect("write zero submission");
+    let zero_sub_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("results number 0");
+    assert_eq!(zero_sub_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&zero_sub_out.stderr).contains("number 0"),
+        "{}",
+        String::from_utf8_lossy(&zero_sub_out.stderr)
+    );
+
+    let dup_sub_journal = format!(
+        "{orig_journal}{}\n",
+        json!({"event": "submission", "at": 1, "agent": 1, "leg": 1, "leg_number": 1, "number": 1})
+    );
+    std::fs::write(&journal_path, &dup_sub_journal).expect("write dup submission");
+    let dup_sub_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("results duplicate submission");
+    assert_eq!(dup_sub_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&dup_sub_out.stderr).contains("duplicate submission"),
+        "{}",
+        String::from_utf8_lossy(&dup_sub_out.stderr)
+    );
+
+    let zero_leg_journal = format!(
+        "{orig_journal}{}\n",
+        json!({"event": "submission", "at": 1, "agent": 1, "leg": 0, "leg_number": 1, "number": 2})
+    );
+    std::fs::write(&journal_path, &zero_leg_journal).expect("write zero leg");
+    let zero_leg_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("results zero leg");
+    assert_eq!(zero_leg_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&zero_leg_out.stderr).contains("zero leg"),
+        "{}",
+        String::from_utf8_lossy(&zero_leg_out.stderr)
+    );
+
+    let missing_agent_journal = format!(
+        "{orig_journal}{}\n",
+        json!({"event": "submission", "at": 1, "number": 2})
+    );
+    std::fs::write(&journal_path, &missing_agent_journal).expect("write missing agent");
+    let missing_agent_out = catalog_swarm
+        .command("results")
+        .output()
+        .expect("results missing agent");
+    assert_eq!(missing_agent_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&missing_agent_out.stderr).contains("without a number or an agent"),
+        "{}",
+        String::from_utf8_lossy(&missing_agent_out.stderr)
+    );
+    std::fs::write(&journal_path, &orig_journal).expect("restore journal");
+}
+
+#[test]
+fn enriched_status_telemetry_multipart_batons_failures_and_agent_models() {
+    let swarm = Swarm::new(&[r#"
+printf 'ok\n' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+printf 'rej\n' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+printf 'pre\n' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+printf 'err\n' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+echo "agent crash detail" >&2
+exit 1
+"#])
+    .with("model", json!("model-alpha"))
+    .judge_json(json!({
+        "sandbox": "none",
+        "preflight": {
+            "command": r#"if [ "$(cat answer)" = "pre" ]; then echo "bad preflight" >&2; exit 1; fi"#,
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+        "command": r#"case "$(cat answer)" in
+  ok) echo '{"valid":true,"measure":4.5,"notes":"good"}' ;;
+  rej) echo '{"valid":false,"notes":"nope"}' ;;
+  err) echo "judge exploded" >&2; exit 7 ;;
+  *) echo '{"valid":true,"measure":3.0,"notes":"better"}' ;;
+esac"#,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": 60,
+        "memory_bytes": 67108864,
+    }));
+    swarm.ended("agents_ended");
+
+    let mut journal_lines: Vec<Value> = swarm.events();
+    let start_at = journal_lines[0]["at"].as_u64().expect("start at");
+    let shifted_part1_end = start_at + 120;
+    for ev in &mut journal_lines {
+        if ev["event"] == "end" {
+            ev["at"] = json!(shifted_part1_end);
+        }
+    }
+    let part2_start = shifted_part1_end + 300;
+    journal_lines.push(json!({
+        "event": "start",
+        "at": part2_start,
+        "part": 2,
+        "ends_at": part2_start + 1800,
+        "budget_dollars": BUDGET_DOLLARS,
+        "agents": 1,
+        "isolated": false,
+        "sandbox": "none",
+        "agent_epochs": [{
+            "agent": 1,
+            "model": "model-beta",
+            "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+        }],
+    }));
+    journal_lines.push(json!({
+        "event": "agent_start",
+        "at": part2_start + 1,
+        "agent": 1,
+        "leg": 1,
+    }));
+    journal_lines.push(json!({
+        "event": "agent_exit",
+        "at": part2_start + 24,
+        "agent": 1,
+        "exit": 3,
+        "then": "usage_limit",
+        "output_last_line": "quota reached on beta",
+    }));
+    journal_lines.push(json!({
+        "event": "end",
+        "at": part2_start + 24,
+        "reason": "usage_limit",
+        "spend_dollars": 0.0,
+        "output_last_line": "quota reached on beta",
+    }));
+    let rewritten = journal_lines
+        .iter()
+        .map(|ev| format!("{ev}\n"))
+        .collect::<String>();
+    std::fs::write(swarm.run.join("journal.jsonl"), rewritten).expect("write multipart journal");
+
+    let human = swarm.status();
+    assert!(
+        human.contains("\ntime\tpart 2 · 0.4 / 30.0 min (total 2.4 min)\n"),
+        "expected part 2 cumulative time line: {human}"
+    );
+    assert!(
+        human.contains(
+            "agent\trole\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n"
+        ),
+        "expected model column in status header: {human}"
+    );
+    assert!(
+        human.contains("\n1\t-\tmodel-beta\tended: usage limit\t"),
+        "expected updated model in agent row: {human}"
+    );
+
+    let json_out = swarm
+        .command("status")
+        .arg("--json")
+        .output()
+        .expect("status --json");
+    assert!(json_out.status.success());
+    let val: Value = serde_json::from_slice(&json_out.stdout).expect("parse status json");
+    assert_eq!(val["part"], 2);
+    assert_eq!(val["part_elapsed_seconds"], 24);
+    assert_eq!(val["total_elapsed_seconds"], 144);
+    assert_eq!(val["part_limit_seconds"], 1800);
+    assert!(val.get("remaining_seconds").is_none());
+    assert_eq!(val["last_error"], "quota reached on beta");
+    assert_eq!(val["submissions"]["settled"], 4);
+    assert_eq!(val["submissions"]["pending"], 0);
+    assert_eq!(val["submissions"]["valid"], 1);
+    assert_eq!(val["submissions"]["invalid"], 3);
+    assert_eq!(val["submissions"]["withdrawn"], 0);
+    assert_eq!(val["submissions"]["retracted"], 0);
+    assert_eq!(
+        val["submissions"]["failure_reasons"],
+        json!({"rejected": 1, "preflight": 1, "judge_error": 1})
+    );
+    assert_eq!(val["agents"][0]["model"], "model-beta");
+    assert_eq!(val["agents"][0]["submissions"], 4);
+    assert_eq!(val["agents"][0]["valid"], 1);
+    assert_eq!(val["agents"][0]["standing"], 4.5);
+    assert_eq!(val["agents"][0]["output"], "quota reached on beta");
+
+    let frontier_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"valid":true,"metrics":{"acc":0.8,"lat":10.0},"notes":"p1"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+printf '%s\n' '{"valid":true,"metrics":{"acc":0.95,"lat":30.0},"notes":"p2"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+idle
+"#])
+    .judge_metrics(json!({"acc": "higher", "lat": "lower"}));
+    let child = frontier_swarm.spawn();
+    wait_for("both frontier results settled", || {
+        frontier_swarm.run.join("results/1/2.json").exists()
+    });
+    let live_frontier_out = frontier_swarm
+        .command("status")
+        .arg("--json")
+        .output()
+        .expect("live frontier status --json");
+    assert!(live_frontier_out.status.success());
+    let live_frontier: Value =
+        serde_json::from_slice(&live_frontier_out.stdout).expect("parse live frontier json");
+    assert!(live_frontier["remaining_seconds"].is_u64());
+    assert_eq!(live_frontier["objective"]["frontier_count"], 2);
+    assert_eq!(
+        live_frontier["objective"]["frontier"],
+        json!([
+            {"id": 1, "metrics": {"acc": 0.8, "lat": 10.0}},
+            {"id": 2, "metrics": {"acc": 0.95, "lat": 30.0}},
+        ])
+    );
+    assert_eq!(live_frontier["agents"][0]["standing"], 2);
+    assert!(live_frontier["agents"][0]["output"].is_null());
+    signal(&child, "TERM");
+    let _ = finished(child);
+
+    let catalog_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"valid":true,"dedup_key":"finding/a","tags":{"sev":"high"},"notes":"a"}' > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_collection();
+    catalog_swarm.ended("agents_ended");
+    let cat_out = catalog_swarm
+        .command("status")
+        .arg("--json")
+        .output()
+        .expect("catalog status --json");
+    assert!(cat_out.status.success());
+    let cat_val: Value = serde_json::from_slice(&cat_out.stdout).expect("parse catalog json");
+    assert_eq!(cat_val["objective"]["catalog_count"], 1);
+    assert_eq!(
+        cat_val["objective"]["catalog"],
+        json!([{"id": 1, "dedup_key": "finding/a", "tags": {"sev": "high"}}])
+    );
+    assert_eq!(cat_val["agents"][0]["standing"], 1);
+}
+
+#[test]
+fn test_judge_command_bwrap_preflight_proxy_and_chunked_unix_http() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("tests dir")
+        .join(format!(
+            "test-judge-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let pkg = root.join("pkg");
+    let cfg_dir = root.join("cfg");
+    std::fs::create_dir_all(pkg.join("judge")).expect("mkdir judge");
+    std::fs::create_dir_all(pkg.join("record")).expect("mkdir record");
+    std::fs::create_dir_all(cfg_dir.join("accounts/judge-acct")).expect("mkdir account");
+    std::fs::write(
+        cfg_dir.join("accounts/judge-acct/auth.json"),
+        json!({"provider": "openai-responses", "api_key": "sk-judge-test"}).to_string(),
+    )
+    .expect("write auth");
+    std::fs::write(pkg.join("problem.md"), "Test package.\n").expect("write problem");
+    std::fs::write(pkg.join("record/answer"), "42\n").expect("write baseline");
+    std::fs::write(
+        pkg.join("judge.json"),
+        json!({
+            "sandbox": "bwrap",
+            "preflight": {
+                "command": r#"python3 - <<'PY'
+import os, sys
+if os.environ.get("SMENOS_PROXY_SOCKET") or os.environ.get("SMENOS_PROXY_SOCKETS"):
+    print("proxy leaked into preflight", file=sys.stderr)
+    sys.exit(2)
+val = open("answer").read().strip()
+if val == "bad-pre":
+    print("line1\nline2 preflight failed", file=sys.stderr)
+    sys.exit(1)
+PY"#,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
+            "command": r#"python3 - <<'PY'
+import http.client, json, os, socket
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+val = open("answer").read().strip()
+if val == "reject":
+    print(json.dumps({"valid": False, "notes": "rejected value\ndetail line", "spend_dollars": 0.003}))
+elif val == "crash":
+    raise RuntimeError("judge boom")
+elif val == "probe-proxy":
+    sock = os.environ["SMENOS_PROXY_SOCKET"]
+    conn = UnixHTTPConnection(sock)
+    conn.request("GET", "/wrong-path")
+    resp = conn.getresponse()
+    body = resp.read().decode("utf-8", "replace")
+    ok = (sock == "/run/smenos-proxy/default.sock") and (resp.status in (403, 404, 405))
+    print(json.dumps({"valid": ok, "measure": float(resp.status), "notes": f"proxy status={resp.status} body={body}", "spend_dollars": 0.001}))
+else:
+    print(json.dumps({"valid": True, "measure": float(val), "notes": f"scored {val}", "spend_dollars": 0.0025}))
+PY"#,
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "time_limit_seconds": 30,
+            "memory_bytes": 134217728,
+        })
+        .to_string(),
+    )
+    .expect("write judge.json");
+
+    let base_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args(["test-judge", pkg.to_str().expect("utf8")])
+        .output()
+        .expect("test-judge default record");
+    assert_eq!(
+        base_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    let base_stdout = String::from_utf8(base_out.stdout).expect("utf8");
+    assert!(base_stdout.contains("preflight\tok\n"), "{base_stdout}");
+    assert!(base_stdout.contains("judge\tvalid\n"), "{base_stdout}");
+    assert!(base_stdout.contains("measure\t42\n"), "{base_stdout}");
+    assert!(base_stdout.contains("scored 42"), "{base_stdout}");
+
+    let sub_reject = root.join("sub-reject");
+    std::fs::create_dir_all(&sub_reject).expect("mkdir sub-reject");
+    std::fs::write(sub_reject.join("answer"), "reject\n").expect("write reject");
+    let rej_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_reject.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("test-judge reject --json");
+    assert_eq!(rej_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&rej_out.stderr), "");
+    let rej_json: Value = serde_json::from_slice(&rej_out.stdout).expect("parse reject json");
+    assert_eq!(rej_json["preflight"], "ok");
+    assert_eq!(rej_json["judge"], "invalid");
+    assert_eq!(rej_json["valid"], false);
+    assert_eq!(rej_json["failure_reason"], "rejected");
+    assert_eq!(rej_json["spend_dollars"], 0.003);
+    assert_eq!(rej_json["notes"], "rejected value\ndetail line");
+
+    let sub_pre = root.join("sub-pre");
+    std::fs::create_dir_all(&sub_pre).expect("mkdir sub-pre");
+    std::fs::write(sub_pre.join("answer"), "bad-pre\n").expect("write bad-pre");
+    let pre_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_pre.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("test-judge preflight fail --json");
+    assert_eq!(pre_out.status.code(), Some(1));
+    let pre_json: Value = serde_json::from_slice(&pre_out.stdout).expect("parse pre json");
+    assert_eq!(pre_json["preflight"], "failed");
+    assert_eq!(pre_json["judge"], "skipped");
+    assert_eq!(pre_json["valid"], false);
+    assert_eq!(pre_json["failure_reason"], "preflight");
+    assert!(
+        pre_json["notes"]
+            .as_str()
+            .unwrap_or("")
+            .contains("line1\nline2 preflight failed"),
+        "{pre_json}"
+    );
+
+    let sub_proxy = root.join("sub-proxy");
+    std::fs::create_dir_all(&sub_proxy).expect("mkdir sub-proxy");
+    std::fs::write(sub_proxy.join("answer"), "probe-proxy\n").expect("write probe-proxy");
+    let proxy_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_proxy.to_str().expect("utf8"),
+            "--proxy",
+            "default=openai:judge-acct",
+            "--json",
+        ])
+        .output()
+        .expect("test-judge --proxy");
+    assert_eq!(
+        proxy_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&proxy_out.stdout),
+        String::from_utf8_lossy(&proxy_out.stderr)
+    );
+    let proxy_json: Value = serde_json::from_slice(&proxy_out.stdout).expect("parse proxy json");
+    assert_eq!(proxy_json["preflight"], "ok");
+    assert_eq!(proxy_json["valid"], true);
+    assert_eq!(proxy_json["spend_dollars"], 0.001);
+
+    let bad_acct_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_proxy.to_str().expect("utf8"),
+            "--proxy",
+            "default=openai:missing-acct",
+        ])
+        .output()
+        .expect("test-judge missing acct");
+    assert_eq!(bad_acct_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_acct_out.stderr).contains("missing-acct"),
+        "{}",
+        String::from_utf8_lossy(&bad_acct_out.stderr)
+    );
+
+    let collide_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_proxy.to_str().expect("utf8"),
+            "--proxy",
+            "foo-bar=openai",
+            "--proxy",
+            "foo_bar=anthropic",
+        ])
+        .output()
+        .expect("test-judge colliding proxy env");
+    assert_eq!(collide_out.status.code(), Some(1));
+    let collide_err = String::from_utf8_lossy(&collide_out.stderr);
+    assert!(
+        collide_err.contains("SMENOS_PROXY_SOCKET_FOO_BAR"),
+        "{collide_err}"
+    );
+
+    let pkg_none = root.join("pkg-none");
+    std::fs::create_dir_all(pkg_none.join("record")).expect("mkdir pkg-none record");
+    std::fs::write(pkg_none.join("problem.md"), "No sandbox package.\n").expect("write problem");
+    std::fs::write(pkg_none.join("record/answer"), "1\n").expect("write record");
+    std::fs::write(
+        pkg_none.join("judge.json"),
+        json!({
+            "sandbox": "none",
+            "command": r#"echo '{"valid":true,"measure":1,"notes":"ok"}'"#,
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "time_limit_seconds": 30,
+            "memory_bytes": 134217728,
+        })
+        .to_string(),
+    )
+    .expect("write pkg-none judge.json");
+    let none_proxy_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg_none.to_str().expect("utf8"),
+            "--proxy",
+            "default=openai:missing-acct",
+        ])
+        .output()
+        .expect("test-judge sandbox none --proxy");
+    assert_eq!(none_proxy_out.status.code(), Some(1));
+    let none_proxy_err = String::from_utf8_lossy(&none_proxy_out.stderr);
+    assert!(
+        none_proxy_err.contains("bwrap") && !none_proxy_err.contains("auth login"),
+        "{none_proxy_err}"
+    );
+
+    let forbidden_tmp_cache = PathBuf::from(format!(
+        "/tmp/smenos-test-judge-no-create-{}",
+        std::process::id()
+    ));
+    let forbidden_pkg_cache = pkg.join(".cache");
+    let _ = std::fs::remove_dir_all(&forbidden_tmp_cache);
+    let _ = std::fs::remove_dir_all(&forbidden_pkg_cache);
+    let scratch_guard_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("XDG_CACHE_HOME", &forbidden_tmp_cache)
+        .env("HOME", &pkg)
+        .args(["test-judge", pkg.to_str().expect("utf8")])
+        .output()
+        .expect("test-judge forbidden scratch base");
+    assert_eq!(
+        scratch_guard_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&scratch_guard_out.stdout),
+        String::from_utf8_lossy(&scratch_guard_out.stderr)
+    );
+    assert!(
+        !forbidden_tmp_cache.exists(),
+        "must not create rejected XDG_CACHE_HOME under /tmp"
+    );
+    assert!(
+        !forbidden_pkg_cache.exists(),
+        "must not create rejected HOME/.cache inside package"
+    );
+
+    let sub_reserved = root.join("sub-reserved");
+    std::fs::create_dir_all(&sub_reserved).expect("mkdir sub-reserved");
+    std::fs::write(sub_reserved.join("record.json"), "{}\n").expect("write record.json");
+    let res_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub_reserved.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("test-judge reserved record.json");
+    assert_eq!(res_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&res_out.stderr).contains("record.json"),
+        "{}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked upstream");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0_usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = trimmed.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = val.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_length > 0 {
+                let mut discard = vec![0_u8; content_length];
+                let _ = reader.read_exact(&mut discard);
+            }
+            let part1 = r#"{"score":99.5,"#;
+            let part2 = r#""note":"chunked-ok"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                part1.len(),
+                part1,
+                part2.len(),
+                part2
+            );
+            let mut writer = stream;
+            let _ = writer.write_all(resp.as_bytes());
+            let _ = writer.flush();
+        }
+    });
+
+    let chunked_swarm = Swarm::new(&[r#"
+echo ok > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .with(
+        "judge_proxy",
+        json!({
+            "default": {
+                "provider": "openai-responses",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "auth_file": cfg_dir.join("accounts/judge-acct/auth.json"),
+            }
+        }),
+    )
+    .judge_json(json!({
+        "sandbox": "bwrap",
+        "command": r#"python3 - <<'PY'
+import http.client, json, os, socket
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
+conn.request(
+    "POST",
+    "/responses",
+    body=json.dumps({"model": "gpt-5.4", "input": "score"}),
+    headers={"Content-Type": "application/json"},
+)
+resp = conn.getresponse()
+data = json.loads(resp.read().decode("utf-8"))
+print(json.dumps({"valid": True, "measure": data["score"], "notes": data["note"]}))
+PY"#,
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 134217728,
+    }));
+    chunked_swarm.ended("agents_ended");
+    let r1 = chunked_swarm.result("1", 1);
+    assert_eq!(r1["verdict"], "valid", "{r1}");
+    assert_eq!(r1["measure"], 99.5, "{r1}");
+    assert_eq!(r1["notes"], "chunked-ok", "{r1}");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

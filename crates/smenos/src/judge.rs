@@ -1,21 +1,32 @@
+use crate::auth::{
+    default_account_for_provider, login_command_hint, resolve_account_auth_file,
+    validate_account_name,
+};
 use crate::config::{
     COMMIT_DELTA_VARIABLE, DEFAULT_JUDGE_PROXY_ENDPOINT, JUDGE_DIRECTORY_NAME, JUDGMENT_VARIABLE,
-    Objective, PACKAGE_VARIABLE, PREFLIGHT_VARIABLE, PROXY_SOCKET_VARIABLE, PROXY_SOCKETS_VARIABLE,
-    Package, RESULTS_DIRECTORY_NAME, RESULTS_VARIABLE, RUN_VARIABLE, SUBMISSION_VARIABLE,
-    SandboxMode, directory_create, file_read, files_copy, judge_proxy_env_var, scrub_proxy_env,
+    JudgeProxy, Objective, PACKAGE_VARIABLE, PREFLIGHT_VARIABLE, PROXY_SOCKET_PREFIX,
+    PROXY_SOCKET_VARIABLE, PROXY_SOCKETS_VARIABLE, Package, Provider, RECORD_FILE_NAME,
+    RESULTS_DIRECTORY_NAME, RESULTS_VARIABLE, RUN_VARIABLE, SUBMISSION_VARIABLE, SandboxMode,
+    directory_create, file_read, files_copy, files_regular, is_valid_judge_proxy_name,
+    judge_proxy_env_suffix, judge_proxy_env_var, resolve_cli_path, scrub_proxy_env,
 };
-use crate::fs_safe::remove_dir_all_safe;
-use crate::proxy::judge_proxy_socket_inside;
-use crate::results::{FailureReason, Score, Verdict};
-use crate::sandbox::{Access, Bind, Bwrap, Confinement, MemoryLimit, PACKAGE_INSIDE};
+use crate::fs_safe::{remove_dir_all_safe, validate_filename};
+use crate::proxy::{JUDGE_PROXY_DIR_INSIDE, Proxy, judge_proxy_socket_inside};
+use crate::results::{FailureReason, Score, Verdict, format_tags};
+use crate::sandbox::{
+    Access, Bind, Bwrap, Confinement, MemoryLimit, OomPolicy, PACKAGE_INSIDE,
+    is_bwrap_reserved_path, package_binds_for_agent, resolve_via_existing_ancestor,
+};
+use crate::status::{format_measure, format_sub_cent_dollars};
+use agent::auth::validate_auth_file_for_provider;
 use agent::kill_process_group as group_kill;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{File, Permissions};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{DirBuilder, File, Permissions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
@@ -23,6 +34,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const POLL_PAUSE: Duration = Duration::from_millis(20);
+const TEST_JUDGE_USAGE: &str = "smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]";
+const TEST_JUDGE_SCRATCH_PREFIX: &str = "smenos-test-judge";
+const TEST_JUDGE_DIR_MODE: u32 = 0o700;
+static TEST_JUDGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 const WORK_DIRECTORY_NAME: &str = "work";
 const TMP_DIRECTORY_NAME: &str = "tmp";
 const HOME_DIRECTORY_NAME: &str = "home";
@@ -36,9 +51,18 @@ const PREFLIGHT_SCRIPT_NAME: &str = "preflight.sh";
 const JUDGE_SCRIPT_NAME: &str = "judge.sh";
 const RECHECK_SCRIPT_NAME: &str = "recheck.sh";
 const SANDBOX_STAGE_SCRIPT: &str = "/run/smenos-stage.sh";
+const RECHECK_DIR_INSIDE: &str = "/run/smenos-recheck";
 const RECHECK_JUDGMENT_INSIDE: &str = "/run/smenos-recheck/judgment.json";
 const RECHECK_DELTA_INSIDE: &str = "/run/smenos-recheck/delta.json";
 const RESULTS_INSIDE: &str = "/results";
+const JUDGE_BWRAP_RESERVED_PATHS: [&str; 6] = [
+    RESULTS_INSIDE,
+    JUDGE_PROXY_DIR_INSIDE,
+    SANDBOX_STAGE_SCRIPT,
+    RECHECK_DIR_INSIDE,
+    "/dev",
+    "/proc",
+];
 const STDOUT_FILE_NAME: &str = "stdout";
 const STDERR_FILE_NAME: &str = "stderr";
 const PREFLIGHT_STDOUT_FILE_NAME: &str = "preflight.stdout";
@@ -1452,6 +1476,571 @@ impl Preflighting {
                 return Ok(outcome);
             }
             std::thread::sleep(POLL_PAUSE);
+        }
+    }
+}
+
+struct ScratchGuard {
+    path: PathBuf,
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = remove_dir_all_safe(&self.path);
+    }
+}
+
+fn parse_provider_cli(raw: &str) -> Result<Provider, String> {
+    match raw {
+        "openai" | "openai-responses" => Ok(Provider::OpenAiResponses),
+        "anthropic" => Ok(Provider::Anthropic),
+        "openrouter" => Ok(Provider::OpenRouter),
+        other => Err(format!(
+            "unknown provider {other:?} in --proxy; expected openai, openai-responses, anthropic or openrouter"
+        )),
+    }
+}
+
+fn parse_proxy_spec(raw: &str) -> Result<(String, Provider, String), String> {
+    let Some((name, target)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid --proxy value {raw:?}; use <name>=<provider>[:<account>]"
+        ));
+    };
+    if !is_valid_judge_proxy_name(name) {
+        return Err(format!(
+            "invalid --proxy endpoint name {name:?}; start with [a-z0-9] and use only [a-z0-9_-] up to 64 characters"
+        ));
+    }
+    let (provider_raw, account) = match target.split_once(':') {
+        Some((prov, acct)) => {
+            validate_account_name(acct)?;
+            (prov, Some(acct.to_owned()))
+        }
+        None => (target, None),
+    };
+    let provider = parse_provider_cli(provider_raw)?;
+    let account = account.unwrap_or_else(|| default_account_for_provider(provider).to_owned());
+    Ok((name.to_owned(), provider, account))
+}
+
+fn is_forbidden_bwrap_scratch(path: &Path, package_dir: &Path, bwrap: &Bwrap) -> bool {
+    is_bwrap_reserved_path(path)
+        || bwrap.overlaps_system(path)
+        || path.starts_with(package_dir)
+        || JUDGE_BWRAP_RESERVED_PATHS.iter().any(|reserved| {
+            let reserved = Path::new(reserved);
+            path.starts_with(reserved) || reserved.starts_with(path)
+        })
+}
+
+fn try_create_scratch_under(
+    base: &Path,
+    package_dir: &Path,
+    bwrap: Option<&Bwrap>,
+    create_base: bool,
+) -> Option<ScratchGuard> {
+    if let Some(bwrap) = bwrap {
+        let resolved_base = resolve_via_existing_ancestor(base);
+        if is_forbidden_bwrap_scratch(&resolved_base, package_dir, bwrap) {
+            return None;
+        }
+    }
+    if create_base {
+        let parent = base.parent()?;
+        if !parent.is_dir() {
+            return None;
+        }
+        let _ = std::fs::create_dir_all(base);
+    }
+    if !base.is_dir() {
+        return None;
+    }
+    let canonical_base = base.canonicalize().ok()?;
+    if let Some(bwrap) = bwrap
+        && is_forbidden_bwrap_scratch(&canonical_base, package_dir, bwrap)
+    {
+        return None;
+    }
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEST_JUDGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = canonical_base.join(format!("{TEST_JUDGE_SCRATCH_PREFIX}-{pid}-{seq}"));
+        match DirBuilder::new()
+            .mode(TEST_JUDGE_DIR_MODE)
+            .create(&candidate)
+        {
+            Ok(()) => {
+                let resolved = resolve_via_existing_ancestor(&candidate);
+                if let Some(bwrap) = bwrap
+                    && is_forbidden_bwrap_scratch(&resolved, package_dir, bwrap)
+                {
+                    let _ = remove_dir_all_safe(&candidate);
+                    return None;
+                }
+                if directory_create(&resolved.join(RESULTS_DIRECTORY_NAME)).is_err() {
+                    let _ = remove_dir_all_safe(&resolved);
+                    return None;
+                }
+                return Some(ScratchGuard { path: resolved });
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn create_test_judge_scratch(
+    package_dir: &Path,
+    bwrap: Option<&Bwrap>,
+) -> Result<ScratchGuard, String> {
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
+        candidates.push((PathBuf::from(runtime), false));
+    }
+    if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+        candidates.push((PathBuf::from(cache), true));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        candidates.push((PathBuf::from(home).join(".cache"), true));
+    }
+    if let Some(parent) = package_dir.parent() {
+        candidates.push((parent.to_path_buf(), false));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push((cwd, false));
+    }
+    if bwrap.is_none() {
+        candidates.push((std::env::temp_dir(), false));
+    }
+    for (base, create_base) in candidates {
+        if let Some(guard) = try_create_scratch_under(&base, package_dir, bwrap, create_base) {
+            return Ok(guard);
+        }
+    }
+    Err(
+        "cannot create a temporary scratch directory outside /tmp for the \"bwrap\" judge sandbox; set XDG_RUNTIME_DIR or XDG_CACHE_HOME to a writable directory outside /tmp"
+            .to_owned(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum PreflightStageResult {
+    NotConfigured,
+    Ok,
+    Failed,
+}
+
+impl PreflightStageResult {
+    fn json(self) -> Value {
+        match self {
+            PreflightStageResult::NotConfigured => Value::Null,
+            PreflightStageResult::Ok => json!("ok"),
+            PreflightStageResult::Failed => json!("failed"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_test_judge_output(
+    json_mode: bool,
+    package_dir: &Path,
+    submission_dir: &Path,
+    files: &[String],
+    preflight: PreflightStageResult,
+    judge_stage: &str,
+    verdict: Option<&Verdict>,
+    withdraws: &[u64],
+    spend_dollars: Option<f64>,
+    extra_notes: Option<&str>,
+) {
+    let valid = matches!(verdict, Some(Verdict::Valid { .. }));
+    let failure_reason = match verdict {
+        Some(Verdict::Invalid { failure_reason, .. }) => Some(failure_reason.as_str()),
+        _ => None,
+    };
+    let notes = match verdict {
+        Some(Verdict::Valid { notes, .. })
+        | Some(Verdict::Invalid { notes, .. })
+        | Some(Verdict::Withdrawn { notes, .. })
+        | Some(Verdict::Retracted { notes, .. }) => notes.as_str(),
+        None => extra_notes.unwrap_or(""),
+    };
+    if json_mode {
+        let mut root = Map::new();
+        root.insert(
+            "package".to_owned(),
+            json!(package_dir.display().to_string()),
+        );
+        root.insert(
+            "submission_dir".to_owned(),
+            json!(submission_dir.display().to_string()),
+        );
+        root.insert("files".to_owned(), json!(files));
+        root.insert("preflight".to_owned(), preflight.json());
+        root.insert("judge".to_owned(), json!(judge_stage));
+        root.insert("valid".to_owned(), json!(valid));
+        root.insert("failure_reason".to_owned(), json!(failure_reason));
+        if let Some(Verdict::Valid { score, .. }) = verdict {
+            match score {
+                Score::Measure { measure } => {
+                    root.insert("measure".to_owned(), json!(measure));
+                }
+                Score::Metrics { metrics } => {
+                    root.insert("metrics".to_owned(), json!(metrics));
+                }
+                Score::Finding { dedup_key, tags } => {
+                    root.insert("dedup_key".to_owned(), json!(dedup_key));
+                    root.insert("tags".to_owned(), json!(tags));
+                }
+            }
+        }
+        root.insert("withdraws".to_owned(), json!(withdraws));
+        root.insert("spend_dollars".to_owned(), json!(spend_dollars));
+        root.insert("notes".to_owned(), json!(notes));
+        let Ok(rendered) = serde_json::to_string(&Value::Object(root)) else {
+            unreachable!("test-judge JSON object serializes");
+        };
+        println!("{rendered}");
+        return;
+    }
+    match preflight {
+        PreflightStageResult::NotConfigured => {}
+        PreflightStageResult::Ok => println!("preflight\tok"),
+        PreflightStageResult::Failed => println!("preflight\tfailed"),
+    }
+    match failure_reason {
+        Some(reason) => println!("judge\t{judge_stage} ({reason})"),
+        None => println!("judge\t{judge_stage}"),
+    }
+    if let Some(Verdict::Valid { score, .. }) = verdict {
+        match score {
+            Score::Measure { measure } => {
+                println!("measure\t{}", format_measure(*measure));
+            }
+            Score::Metrics { metrics } => {
+                let formatted = metrics
+                    .iter()
+                    .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                println!("metrics\t{formatted}");
+            }
+            Score::Finding { dedup_key, tags } => {
+                println!("dedup_key\t{dedup_key}");
+                if !tags.is_empty() {
+                    println!("tags\t{}", format_tags(tags));
+                }
+            }
+        }
+    }
+    if !withdraws.is_empty() {
+        let list = withdraws
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("withdraws\t{list}");
+    }
+    if let Some(spend) = spend_dollars {
+        println!("spend_dollars\t{}", format_sub_cent_dollars(spend));
+    }
+    if !notes.is_empty() {
+        println!("notes:");
+        println!("{notes}");
+    }
+}
+
+pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, String> {
+    let package_path = resolve_cli_path(package_raw, "package directory")?;
+    let mut submission_raw: Option<String> = None;
+    let mut proxy_specs: Vec<String> = Vec::new();
+    let mut json_mode = false;
+    let mut index = 0;
+    while index < arguments.len() {
+        let arg = arguments[index].as_str();
+        if arg == "--json" {
+            if json_mode {
+                return Err("--json was given more than once".to_owned());
+            }
+            json_mode = true;
+            index += 1;
+        } else if arg == "--proxy" {
+            let Some(value) = arguments.get(index + 1) else {
+                return Err(format!(
+                    "--proxy requires <name>=<provider>[:<account>]; use `{TEST_JUDGE_USAGE}`"
+                ));
+            };
+            proxy_specs.push(value.clone());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--proxy=") {
+            proxy_specs.push(value.to_owned());
+            index += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag {arg:?}; use `{TEST_JUDGE_USAGE}`"));
+        } else if submission_raw.is_none() {
+            submission_raw = Some(arg.to_owned());
+            index += 1;
+        } else {
+            return Err(format!(
+                "unexpected argument {arg:?}; use `{TEST_JUDGE_USAGE}`"
+            ));
+        }
+    }
+
+    let package = Package::read(&package_path)?;
+    let _ = package_binds_for_agent(&package.directory)?;
+
+    let submission_dir = match submission_raw {
+        Some(raw) => {
+            let resolved = resolve_cli_path(&raw, "submission directory")?;
+            let meta = std::fs::metadata(&resolved).map_err(|error| {
+                format!(
+                    "cannot use submission directory {}: {error}",
+                    resolved.display()
+                )
+            })?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "submission path {} is not a directory",
+                    resolved.display()
+                ));
+            }
+            resolved
+        }
+        None => {
+            let record_dir = package.record_directory();
+            if !record_dir.exists() {
+                return Err(format!(
+                    "no submission directory was given and {} does not exist; pass <submission-dir>: `{TEST_JUDGE_USAGE}`",
+                    record_dir.display()
+                ));
+            }
+            let meta = std::fs::metadata(&record_dir)
+                .map_err(|error| format!("cannot use {}: {error}", record_dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("{} is not a directory", record_dir.display()));
+            }
+            record_dir
+        }
+    };
+    let files = files_regular(&submission_dir)?;
+    for name in &files {
+        validate_filename(name)?;
+    }
+    if matches!(package.judge.objective, Objective::SingleDirection { .. })
+        && files.iter().any(|name| name == RECORD_FILE_NAME)
+    {
+        return Err(format!(
+            "{} cannot contain {RECORD_FILE_NAME} on a single-direction package because {RECORD_FILE_NAME} is reserved for record metadata; rename that file",
+            submission_dir.display()
+        ));
+    }
+
+    if !proxy_specs.is_empty() && package.judge.sandbox != SandboxMode::Bwrap {
+        return Err(
+            "--proxy requires judge sandbox \"bwrap\" in judge.json; set sandbox to \"bwrap\" or omit --proxy"
+                .to_owned(),
+        );
+    }
+
+    let mut parsed_proxies: Vec<(String, Provider, String)> = Vec::with_capacity(proxy_specs.len());
+    let mut env_suffixes: BTreeMap<String, String> = BTreeMap::new();
+    for spec in &proxy_specs {
+        let (name, provider, account) = parse_proxy_spec(spec)?;
+        if parsed_proxies.iter().any(|(seen, _, _)| seen == &name) {
+            return Err(format!(
+                "--proxy endpoint {name:?} was given more than once"
+            ));
+        }
+        let suffix = judge_proxy_env_suffix(&name);
+        if let Some(previous) = env_suffixes.insert(suffix.clone(), name.clone()) {
+            return Err(format!(
+                "--proxy endpoints \"{previous}\" and \"{name}\" both map to {PROXY_SOCKET_PREFIX}{suffix}; rename one so their environment variables are distinct"
+            ));
+        }
+        parsed_proxies.push((name, provider, account));
+    }
+
+    let mut judge_proxies: BTreeMap<String, JudgeProxy> = BTreeMap::new();
+    for (name, provider, account) in parsed_proxies {
+        let auth_file = resolve_account_auth_file(&account)?;
+        if !auth_file.exists() {
+            return Err(format!(
+                "account {account:?} for --proxy {name} is not signed in ({}); run `{}`",
+                auth_file.display(),
+                login_command_hint(provider, &account)
+            ));
+        }
+        validate_auth_file_for_provider(&auth_file, provider).map_err(|error| {
+            format!(
+                "account {account:?} for --proxy {name} failed validation: {error}; run `{}`",
+                login_command_hint(provider, &account)
+            )
+        })?;
+        judge_proxies.insert(
+            name,
+            JudgeProxy {
+                provider,
+                api_base: provider.default_api_base().to_owned(),
+                auth_base: None,
+                auth_account: Some(account),
+                auth_file,
+                timeout_seconds: None,
+            },
+        );
+    }
+
+    let bwrap = if package.judge.needs_bwrap() {
+        Some(Bwrap::find()?)
+    } else {
+        None
+    };
+    let judge_memory =
+        MemoryLimit::probe(package.judge.memory_bytes, "memory_bytes", OomPolicy::Kill)?;
+    let preflight_memory = match &package.judge.preflight {
+        Some(preflight) => Some(MemoryLimit::probe(
+            preflight.memory_bytes,
+            "preflight.memory_bytes",
+            OomPolicy::Kill,
+        )?),
+        None => None,
+    };
+
+    let scratch = create_test_judge_scratch(&package.directory, bwrap.as_ref())?;
+    let proxy = if !judge_proxies.is_empty() {
+        Some(Proxy::start_judge_only(
+            &judge_proxies,
+            package.judge.time_limit_seconds,
+        )?)
+    } else {
+        None
+    };
+    let runtime = JudgeRuntime {
+        bwrap: bwrap.as_ref(),
+        judge_proxy_sockets: proxy.as_ref().map(Proxy::judge_sockets),
+        judge_memory: &judge_memory,
+        preflight_memory: preflight_memory.as_ref(),
+        recheck_memory: None,
+    };
+
+    let preflight_result = if package.judge.preflight.is_some() {
+        match Preflighting::start(
+            &scratch.path,
+            &package,
+            0,
+            &submission_dir,
+            &files,
+            &runtime,
+        )?
+        .wait(&runtime)?
+        {
+            PreflightOutcome::Passed => PreflightStageResult::Ok,
+            PreflightOutcome::Rejected(judgment) => {
+                emit_test_judge_output(
+                    json_mode,
+                    &package.directory,
+                    &submission_dir,
+                    &files,
+                    PreflightStageResult::Failed,
+                    "skipped",
+                    Some(&judgment.verdict),
+                    &judgment.withdraws,
+                    judgment.spend_dollars,
+                    None,
+                );
+                return Ok(false);
+            }
+        }
+    } else {
+        PreflightStageResult::NotConfigured
+    };
+
+    let outcome = Judging::start(
+        &scratch.path,
+        &package,
+        0,
+        &submission_dir,
+        &files,
+        false,
+        &runtime,
+    )?
+    .wait(&runtime)?;
+    match outcome {
+        Outcome::Judged(judgment) => {
+            let valid = matches!(judgment.verdict, Verdict::Valid { .. });
+            let stage = if valid { "valid" } else { "invalid" };
+            emit_test_judge_output(
+                json_mode,
+                &package.directory,
+                &submission_dir,
+                &files,
+                preflight_result,
+                stage,
+                Some(&judgment.verdict),
+                &judgment.withdraws,
+                judgment.spend_dollars,
+                None,
+            );
+            Ok(valid)
+        }
+        Outcome::UsageLimit(line) => {
+            emit_test_judge_output(
+                json_mode,
+                &package.directory,
+                &submission_dir,
+                &files,
+                preflight_result,
+                "usage_limit",
+                None,
+                &[],
+                None,
+                line.as_deref(),
+            );
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_bwrap_scratch_blocks_judge_mounts_and_allows_xdg_runtime_user_dir() {
+        let Ok(bwrap) = Bwrap::find() else {
+            return;
+        };
+        let package_dir = Path::new("/var/tmp/smenos-unit-pkg");
+        for blocked in [
+            "/tmp",
+            "/tmp/sub",
+            "/results",
+            "/results/sub",
+            "/run/smenos-proxy",
+            "/run/smenos-proxy/sub",
+            "/run/smenos-stage.sh",
+            "/run/smenos-recheck",
+            "/run/smenos-recheck/sub",
+            "/run",
+            "/dev",
+            "/dev/shm",
+            "/proc",
+            "/proc/self",
+            "/var/tmp/smenos-unit-pkg",
+            "/var/tmp/smenos-unit-pkg/cache",
+        ] {
+            assert!(
+                is_forbidden_bwrap_scratch(Path::new(blocked), package_dir, &bwrap),
+                "expected {blocked} to be forbidden"
+            );
+        }
+        for allowed in ["/run/user/1000", "/var/tmp", "/home/example/.cache"] {
+            assert!(
+                !is_forbidden_bwrap_scratch(Path::new(allowed), package_dir, &bwrap),
+                "expected {allowed} to be allowed"
+            );
         }
     }
 }

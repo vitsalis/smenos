@@ -93,7 +93,33 @@ and host-authenticated model endpoints via `judge_proxy` in `config.json`:
    `$SMENOS_PROXY_SOCKETS`, and `$SMENOS_PROXY_SOCKET` when a single endpoint
    or `"default"` is configured) so credentials never enter `bwrap`. Report
    optional `"spend_dollars"` on verdict JSON lines so `smenos status` tracks
-   `judge_spend` separately from worker `budget_dollars`.
+   `judge_spend` separately from worker `budget_dollars`. The host proxy
+   streams responses with `Transfer-Encoding: chunked`, so use a chunked-safe
+   HTTP client over `AF_UNIX` rather than raw socket splitting:
+
+   ```python
+   import http.client, json, os, socket
+
+   class UnixHTTPConnection(http.client.HTTPConnection):
+       def __init__(self, socket_path, timeout=120):
+           super().__init__("localhost", timeout=timeout)
+           self._socket_path = socket_path
+
+       def connect(self):
+           sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+           sock.settimeout(self.timeout)
+           sock.connect(self._socket_path)
+           self.sock = sock
+
+   conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
+   conn.request(
+       "POST",
+       "/responses",
+       body=json.dumps({"model": "gpt-5.4", "input": "Score submission."}),
+       headers={"Content-Type": "application/json"},
+   )
+   data = json.loads(conn.getresponse().read().decode("utf-8"))
+   ```
 3. **Serial commit-lane `recheck`**: Required whenever `judge_concurrency > 1`
    with `"mount_results": true`. Dirty `valid` verdicts run `recheck.command`
    serially in arrival order with read-only `$SMENOS_JUDGMENT` (`spend_dollars`
@@ -138,7 +164,11 @@ supervised by the host Two-Gate Referee:
   `provider` on a role requires `model` while `api_base`, `account`, and
   `"anthropic"` `max_output_tokens` (`32768`) default from the role's provider
   unless explicitly set.
-- **Verification before scaling**: Smoke-test 1 agent on every new package,
-  provider, and `judge_proxy` endpoint, inspect `smenos status <run> --json`
-  after a short pilot part, and scale or steer with `smenos continue`,
-  `smenos extend`, `smenos modify`, or `smenos replace`.
+- **Verification before scaling**: Validate `preflight` and `command` inside
+  `bwrap` first with `smenos test-judge <package> [<submission-dir>]` (adding
+  `--proxy <name>=<provider>[:<account>]` and `--json` as needed; omitting
+  `<submission-dir>` tests `<package>/record/`). Then smoke-test 1 agent on
+  every new package, provider, and `judge_proxy` endpoint, inspect
+  `smenos status <run> --json` and `smenos results <run>` after a short pilot
+  part, and scale or steer with `smenos continue`, `smenos extend`,
+  `smenos modify`, or `smenos replace`.
