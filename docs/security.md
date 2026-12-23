@@ -15,9 +15,9 @@ curated `PATH` containing only directories visible inside those system mounts.
 
 | Boundary | Worker Agent (`"sandbox": "bwrap"`) | Judge `preflight` (`"bwrap"`) | Judge `command` & `recheck` (`"bwrap"`) |
 |---|---|---|---|
-| **Writable mounts (`rw`)** | `agents/<n>/`, `.submit/<n>/`, private `/tmp` | Private `/tmp`, private `HOME` (submission workdir is `ro`) | Fresh submission copy (`work/`), private `/tmp`, private `HOME` |
-| **Read-only mounts (`ro`)** | System dirs, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true` or on `single-direction` with `relay`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SWARM_JUDGMENT` & `$SWARM_COMMIT_DELTA` (`0400`) |
-| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/results/`, `<run>/parts/`, sibling `agents/` & `.submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
+| **Writable mounts (`rw`)** | `agents/<n>/`, `submit/<n>/`, private `/tmp` | Private `/tmp`, private `HOME` (submission workdir is `ro`) | Fresh submission copy (`work/`), private `/tmp`, private `HOME` |
+| **Read-only mounts (`ro`)** | System dirs, `bin/`, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true` or on `single-direction` with `relay`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SMENOS_JUDGMENT` & `$SMENOS_COMMIT_DELTA` (`0400`) |
+| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/submit-work/`, `<run>/results/`, `<run>/parts/`, sibling `agents/` & `submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
 | **Network namespace** | `--unshare-net` by default (loopback only); host network only if `allow_host_network: true` | Always `--unshare-net` | Always `--unshare-net` |
 | **Memory enforcement** | Optional `agent_memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | Required `preflight.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) | Required `memory_bytes` / `recheck.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) |
 | **Model proxy sockets** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account/auth_file)` | None (`judge_proxy` never mounted in `preflight`) | Optional `/run/smenos-proxy/<name>.sock` (`ro`) for configured `judge_proxy` endpoints |
@@ -42,9 +42,12 @@ refuses the run if any bypass condition exists:
 
 ## Submission Spool and Untrusted Cleanup Hardening
 
-Each worker sees only its own `.submit/<agent>/` directory. On the host, the
-supervisor reads staged submissions and inbox files through directory file
-descriptors opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+Each worker sees only its own `<run>/submit/<agent>/` directory. Before
+inspecting any spooled request, the host supervisor moves the completed request
+directory into the unmounted `<run>/submit-work/` staging workspace so the
+worker cannot mutate files during verification. On the host, the supervisor
+reads staged submissions and inbox files through directory file descriptors
+opened with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
 (`/proc/self/fd/<fd>/<name>`), rejecting symlinks (`ELOOP`), non-regular files,
 files with `nlink != 1`, and names containing `/`, `..`, or control characters.
 When resetting legs or replacing slots, untrusted `agents/<n>/` trees are

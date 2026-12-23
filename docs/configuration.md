@@ -132,7 +132,7 @@ to `agents`:
 ## Judge Proxy Endpoints
 
 `judge_proxy` maps endpoint names (`1..=64` characters matching
-`[a-z0-9][a-z0-9_-]*`, with distinct uppercased `SWARM_PROXY_SOCKET_<NAME>`
+`[a-z0-9][a-z0-9_-]*`, with distinct uppercased `SMENOS_PROXY_SOCKET_<NAME>`
 names) to host-authenticated upstream endpoints mounted read-only at
 `/run/smenos-proxy/<name>.sock` inside `"bwrap"` judge `command` and `recheck`
 stages (never inside `preflight` or workers):
@@ -146,9 +146,9 @@ stages (never inside `preflight` or workers):
 | `auth_base` | `"https://auth.openai.com"` | OAuth refresh URL (`"openai-responses"` only). |
 | `timeout_seconds` | `judge.time_limit_seconds` | Per-request upstream timeout in seconds (`> 0`). |
 
-Inside `command` and `recheck`, `smenos` exports `SWARM_PROXY_SOCKET_<UPPER>`
-(hyphens converted to `_`), `SWARM_PROXY_SOCKETS` (JSON map `{ "<name>":
-"/run/smenos-proxy/<name>.sock" }`), and `SWARM_PROXY_SOCKET` (set when
+Inside `command` and `recheck`, `smenos` exports `SMENOS_PROXY_SOCKET_<UPPER>`
+(hyphens converted to `_`), `SMENOS_PROXY_SOCKETS` (JSON map `{ "<name>":
+"/run/smenos-proxy/<name>.sock" }`), and `SMENOS_PROXY_SOCKET` (set when
 `judge_proxy` defines a single endpoint or one named `"default"`).
 
 ## Relay Loop and Two-Gate Referee
@@ -207,9 +207,12 @@ Relay execution enforces three mechanisms:
 | `config.json` | Active run configuration (hidden from `"bwrap"` sandboxes). |
 | `control.sock` | Host Unix socket for live `status`, `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes). |
 | `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `submission`, `result`, `record`, `frontier`, `catalog`, `leg_reset`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
+| `bin/` | Helper command symlinks (`submit`, `retract`, `results`) mounted read-only and placed first on every worker's `PATH`. |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
 | `agents/<n>/` | Current leg's session (`config.json`, `prompt.md`, `task.md`, `journal.jsonl`, `transcript.json`, `inbox/`, `work/`). |
-| `results/<id>/` | Immutable copy of submission `<id>`'s files and judgment metadata (`0` is `<package>/record/`). |
+| `submit/<n>/` | Per-worker spool directory for `submit`, `retract`, and `results` requests (mounted read-write only in slot `<n>`). |
+| `submit-work/` | Host-only staging workspace where spooled requests are moved and verified out of worker reach (hidden from `"bwrap"` sandboxes). |
+| `results/<author>/<id>/` | Immutable copy of submission `<id>`'s files, paired with judgment metadata at `results/<author>/<id>.json` (`<author>` is `"package"` for `result 0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
 | `record/` \| `frontier/` \| `catalog/` | Active objective baton directory matching `judge.json`. |
 | `parts/<part>/` | Sanitized snapshot of `config.json` (with `auth_file` and `auth_base` stripped) and `package` metadata for each `run`, `continue`, or `drain` part. |
 
@@ -272,7 +275,7 @@ smenos agent run <session>
   `smenos drain`. Update `config.json` on disk before a later `smenos continue`.
 - **`smenos modify <run> <agent>`**: Keeps slot `<agent>`'s `work/`, session,
   and transcript in place, updates `task.md` (`--brief <file>` or `--no-brief`)
-  and session config, delivers `--message` to `$AGENT_SESSION/inbox`, and
+  and session config, delivers `--message` to `$SMENOS_SESSION/inbox`, and
   restarts only that process when `--restart`, `--model`, `--reasoning-effort`,
   or `--prices` requires it.
 - **`smenos replace <run> <agent>`**: Stops slot `<agent>` (or prepares a

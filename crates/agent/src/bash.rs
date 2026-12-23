@@ -36,7 +36,7 @@ pub fn run(
         .arg("-lc")
         .arg(command)
         .current_dir(workdir)
-        .env("AGENT_SESSION", session)
+        .env("SMENOS_SESSION", session)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(sink.try_clone().map_err(output_error)?)

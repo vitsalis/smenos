@@ -33,7 +33,7 @@ make ci                          # everything CI runs
 ## Tests
 
 Prefer end-to-end tests (`crates/agent/tests/end_to_end/` against a scripted
-model API and `crates/swarm/tests/end_to_end/` against scripted agents). Write
+model API and `crates/smenos/tests/end_to_end/` against scripted agents). Write
 a unit test only for behaviour no end-to-end test can reach. Write the failing
 test first; never skip, delete or loosen a test to make a change pass; a flaky
 test is a bug. Tests use no network and wait for a condition, never for a fixed
