@@ -2,13 +2,13 @@ use crate::auth::validate_account_name;
 use crate::config::{
     CONFIG_FILE_NAME, Config, JUDGE_DIRECTORY_NAME, JUDGE_FILE_NAME, PROBLEM_FILE_NAME, Prices,
     Provider, directory_create, duration_fits_instant, file_write_atomic, prices_check,
-    resolve_cli_path,
+    relative_path_between, resolve_cli_path,
 };
 use crate::sandbox::{is_bwrap_reserved_path, resolve_via_existing_ancestor};
 use serde_json::{Map, Value, json};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 const INIT_PACKAGE_USAGE: &str =
@@ -143,42 +143,6 @@ fn check_bwrap_scaffold_dir(path: &Path, label: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn relative_path_between(from_dir: &Path, to_path: &Path) -> Option<PathBuf> {
-    let from_parts: Vec<_> = from_dir
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part),
-            _ => None,
-        })
-        .collect();
-    let to_parts: Vec<_> = to_path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part),
-            _ => None,
-        })
-        .collect();
-    let common = from_parts
-        .iter()
-        .zip(&to_parts)
-        .take_while(|(left, right)| left == right)
-        .count();
-    if common == 0 {
-        return None;
-    }
-    let mut relative = PathBuf::new();
-    for _ in common..from_parts.len() {
-        relative.push("..");
-    }
-    for part in &to_parts[common..] {
-        relative.push(part);
-    }
-    if relative.as_os_str().is_empty() {
-        return None;
-    }
-    Some(relative)
 }
 
 pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {

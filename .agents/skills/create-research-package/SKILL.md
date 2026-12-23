@@ -12,7 +12,7 @@ Use this skill when authoring a problem package (`problem.md`, `judge.json`,
 `smenos init-package <dir>` (`--objective single-direction`,
 `pareto-frontier`, or `catalog`).
 
-## 1. Separate Problem Contract (`problem.md`) from Worker Roles
+## 1. Separate Problem Contract (`problem.md`) from Agent Briefs
 
 Keep `problem.md` to the formal problem contract:
 
@@ -28,13 +28,11 @@ Keep behavioral prose minimal:
 - Clean-artifact `relay` leg resets and read-only objective baton directories
   (`record/`, `frontier/`, `catalog/`) coordinate agents through verified
   artifacts rather than shared scratchpads.
-- Omit `operating_principle` unless the package requires a short,
-  domain-neutral rigor invariant. Avoid algorithm examples in
-  `operating_principle` or role briefs so exploration does not anchor on the
-  first approach named.
-- Use brief-less worker `roles` slots to vary `provider`, `account`, `model`,
+- Avoid algorithm examples in `problem.md` or agent briefs so exploration does
+  not anchor on the first approach named.
+- Use brief-less `agents` entries to vary `provider`, `account`, `model`,
   `reasoning_effort`, and `prices` across model families, adding a `brief` only
-  when a package requires functional role asymmetry.
+  when a package benefits from a specific angle of attack or domain context.
 
 ## 2. Choose a Tagged `judge.json` Objective and Bound Every Axis
 
@@ -138,7 +136,7 @@ and host-authenticated model endpoints via `judge_proxy` in `config.json`:
 - `smenos run` judges `<package>/record/` as `result 0` before launching any
   agent.
 
-## 5. Configure `config.json`, `relay`, and Mixed-Model `roles`
+## 5. Configure `config.json`, `relay`, and Mixed-Model `agents`
 
 Initialize a run with `smenos init <run> --package <dir>` and optionally enable
 `relay` in `config.json` to divide each agent's run into clean-workspace legs
@@ -147,10 +145,7 @@ supervised by the host Two-Gate Referee:
 | Key of `relay` | Default | Meaning |
 |---|---|---|
 | `leg_budget_dollars` | required | Maximum worker spend per leg (`> 0`); reaching it resets the leg (`"leg_budget"`). |
-| `plateau_threshold` | `80` | Minimum `plateau_score` (`1..=100`) required for a Two-Gate `"RESET"` verdict to reset the leg. |
-| `min_tool_calls` | `8` | Minimum `bash` tool calls (`>= 1`) in the current leg before qualitative referee checks run. |
 | `referee_interval_seconds` | `720` | Wall-clock interval (`>= 1`) between periodic referee checks when new tool calls have occurred. |
-| `referee_reasoning_effort` | `"medium"` | Reasoning effort used for stateless host referee calls. |
 
 - **Sizing and confinement**: Keep `"sandbox": "bwrap"` (default) and set
   `"agent_memory_bytes": 2147483648`. On slow LLM-judged packages, size
@@ -159,10 +154,10 @@ supervised by the host Two-Gate Referee:
 - **Credential isolation**: Manage named accounts with
   `smenos auth login <openai|anthropic|openrouter> [--account <name>]`
   (`~/.config/smenos/accounts/<account>/auth.json`, mode `0600` inside a `0700`
-  directory) and shard worker roles and `judge_proxy` endpoints onto distinct
-  `account` names (`account` and `auth_file` are mutually exclusive). Switching
-  `provider` on a role requires `model` while `api_base`, `account`, and
-  `"anthropic"` `max_output_tokens` (`32768`) default from the role's provider
+  directory) and shard worker `agents` entries and `judge_proxy` endpoints onto
+  distinct `account` names. Switching `provider` on an `agents` entry requires
+  `model` while `api_base`, `account`, `"anthropic"` `max_output_tokens`
+  (`32768`), and `context_window_tokens` default from that entry's `provider`
   unless explicitly set.
 - **Verification before scaling**: Validate `preflight` and `command` inside
   `bwrap` first with `smenos test-judge <package> [<submission-dir>]` (adding

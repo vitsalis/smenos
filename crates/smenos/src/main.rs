@@ -47,12 +47,12 @@ const CONTINUE_USAGE: &str = "smenos continue <run>";
 const DRAIN_USAGE: &str = "smenos drain <run> [--max-submissions <n>]";
 const STOP_USAGE: &str = "smenos stop <run>";
 const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
-const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
-const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
+const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
+const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
 const STATUS_USAGE: &str = "smenos status <run> [--json]";
 const RESULTS_USAGE: &str = "smenos results <run> [--valid | --invalid | --id <n> | --json]";
 const TEST_JUDGE_USAGE: &str = "smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]";
-const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos results <run> [--valid | --invalid | --id <n> | --json]\n       smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]\n       smenos agent run <session>\n       smenos --help | -h\n       smenos --version | -V";
+const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos results <run> [--valid | --invalid | --id <n> | --json]\n       smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]\n       smenos agent run <session>\n       smenos --help | -h\n       smenos --version | -V";
 
 fn is_help_flag(arg: &str) -> bool {
     arg == "-h" || arg == "--help"
@@ -311,8 +311,9 @@ fn main() -> ExitCode {
             if has_help_flag(
                 arguments,
                 &[
+                    "--name",
                     "--brief",
-                    "--role",
+                    "--provider",
                     "--model",
                     "--reasoning-effort",
                     "--prices",
@@ -342,8 +343,8 @@ fn main() -> ExitCode {
             if has_help_flag(
                 arguments,
                 &[
+                    "--name",
                     "--brief",
-                    "--role",
                     "--model",
                     "--reasoning-effort",
                     "--prices",

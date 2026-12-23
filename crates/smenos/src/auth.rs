@@ -120,12 +120,13 @@ pub fn config_root() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".config").join("smenos"))
 }
 
+pub fn accounts_root() -> Result<PathBuf, String> {
+    Ok(config_root()?.join(ACCOUNTS_DIR_NAME))
+}
+
 pub fn resolve_account_auth_file(account: &str) -> Result<PathBuf, String> {
     validate_account_name(account)?;
-    Ok(config_root()?
-        .join(ACCOUNTS_DIR_NAME)
-        .join(account)
-        .join(AUTH_FILE_NAME))
+    Ok(accounts_root()?.join(account).join(AUTH_FILE_NAME))
 }
 
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
@@ -549,13 +550,17 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
         .map_err(|_| wrong_message.clone())?;
     let (access_token, refresh_token, expires_at) =
         parse_oauth_token_response(&body, &wrong_message)?;
-    Ok(json!({
+    let mut payload = json!({
         "provider": Provider::OpenAiResponses.as_str(),
         "access_token": access_token,
         "refresh_token": refresh_token,
         "client_id": client_id,
         "expires_at": expires_at,
-    }))
+    });
+    if trimmed_base != OPENAI_AUTH_BASE_DEFAULT {
+        payload["auth_base"] = json!(trimmed_base);
+    }
+    Ok(payload)
 }
 
 pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
@@ -730,10 +735,15 @@ fn classify_account_file(auth_path: &Path, now: u64) -> (&'static str, &'static 
             .get("client_id")
             .and_then(Value::as_str)
             .is_some_and(|val| !val.is_empty());
+        let auth_base_ok = match fields.get("auth_base") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(raw)) => validate_base_url(raw).is_ok(),
+            Some(_) => false,
+        };
         let Some(expires_at) = fields.get("expires_at").and_then(Value::as_u64) else {
             return (provider_label, "oauth", "invalid");
         };
-        if !access_ok || !refresh_ok || !client_ok {
+        if !access_ok || !refresh_ok || !client_ok || !auth_base_ok {
             return (provider_label, "oauth", "invalid");
         }
         let status = if expires_at <= now {

@@ -31,7 +31,6 @@ pub struct ModelEndpoint {
     pub model: String,
     pub reasoning_effort: String,
     pub api_base: String,
-    pub auth_base: Option<String>,
     pub auth_file: PathBuf,
     pub max_output_tokens: Option<u64>,
     pub timeout: Duration,
@@ -807,14 +806,8 @@ pub fn call_model(
 ) -> Result<(String, TokenCounts), RefereeError> {
     let global_timeout = duration_fits_instant(endpoint.timeout).then_some(endpoint.timeout);
     let http = build_http_agent(global_timeout);
-    let token = resolve_token(
-        &http,
-        endpoint.provider,
-        endpoint.auth_base.as_deref(),
-        &endpoint.auth_file,
-        None,
-    )
-    .map_err(|_| RefereeError::Transient)?;
+    let token = resolve_token(&http, endpoint.provider, None, &endpoint.auth_file, None)
+        .map_err(|_| RefereeError::Transient)?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
     let max_output_tokens = match (endpoint.provider, endpoint.max_output_tokens) {
         (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),

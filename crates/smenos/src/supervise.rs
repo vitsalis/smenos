@@ -1,13 +1,19 @@
-use crate::auth::{login_command_hint, resolve_account_auth_file, validate_account_name};
+use crate::auth::{
+    accounts_root, default_account_for_provider, home_dir, login_command_hint,
+    resolve_account_auth_file, validate_account_name,
+};
 use crate::config::{
     AGENT_VARIABLE, AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, CATALOG_DIRECTORY_NAME,
-    CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config, Direction,
-    FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
-    NativeRunner, Objective, PACKAGE_VARIABLE, Package, Prices, Provider, RECORD_DIRECTORY_NAME,
-    RECORD_FILE_NAME, RESULTS_COMMAND, RUN_VARIABLE, RoleSlot, SUBMIT_COMMAND,
-    SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE, clean_absolute_path,
-    directory_create, file_read, files_copy, files_regular, prices_check, resolve_cli_path,
-    scrub_proxy_env, text_read, validate_role_name,
+    CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config,
+    DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, DEFAULT_CONTINUE_MINUTES_MIN,
+    DEFAULT_CONTINUE_WAIT_SECONDS, Direction, FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME,
+    JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, NativeRunner, Objective, PACKAGE_VARIABLE, Package,
+    Prices, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, RELAY_MIN_TOOL_CALLS,
+    RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RESULTS_COMMAND, RUN_VARIABLE,
+    SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE,
+    TEST_CONTINUE_WAIT_SECONDS_VARIABLE, clean_absolute_path, default_context_window_tokens,
+    directory_create, file_read, files_copy, files_regular, prices_check, relative_package_hint,
+    resolve_cli_path, scrub_proxy_env, text_read, validate_agent_name,
 };
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, is_atomic_write_temp_name,
@@ -69,7 +75,6 @@ pub const EVENT_RUN_EXTENDED: &str = "run_extended";
 pub const EVENT_AGENT_START: &str = "agent_start";
 pub const EVENT_AGENT_FINISHED: &str = "agent_finished";
 pub const EVENT_AGENT_QUIESCED: &str = "agent_quiesced";
-const EVENT_END_WARNING: &str = "end_warning";
 pub const EVENT_SUBMISSION: &str = "submission";
 pub const EVENT_RESULT: &str = "result";
 pub const EVENT_RETRACTED: &str = "retracted";
@@ -126,10 +131,17 @@ const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
 const UNSEEDED_SESSION_LEG: u64 = 0;
 const DEFAULT_AGENT_PROMPT: &str = include_str!("../../agent/prompt.md");
 const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
-const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
-const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
+const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
+const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
 const DRAIN_USAGE: &str = "smenos drain <run> [--max-submissions <n>]";
 const STOP_USAGE: &str = "smenos stop <run>";
+
+fn continue_wait_seconds() -> u64 {
+    std::env::var(TEST_CONTINUE_WAIT_SECONDS_VARIABLE)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CONTINUE_WAIT_SECONDS)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -144,7 +156,7 @@ struct Prior {
     ended: bool,
     start_count: u64,
     agents: u32,
-    effective_roles: Option<Vec<String>>,
+    effective_names: Vec<Option<String>>,
     events: Vec<status::Event>,
     last_event_at: Option<u64>,
     starts: Vec<u64>,
@@ -363,14 +375,6 @@ struct Journal {
     file: File,
 }
 
-#[derive(Clone, Default)]
-struct SlotOverride {
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    prices: Option<Prices>,
-    auth_file: Option<PathBuf>,
-}
-
 enum AgentLaunch {
     BuiltIn,
     Custom(PathBuf),
@@ -381,10 +385,9 @@ struct Setup {
     config: Config,
     package: Package,
     prompt: Option<String>,
-    operating_principle: Option<String>,
-    slot_roles: Option<Vec<RoleSlot>>,
-    slot_overrides: Vec<SlotOverride>,
-    auth_dirs: Vec<PathBuf>,
+    brief_texts: BTreeMap<PathBuf, String>,
+    brief_overrides: BTreeMap<u32, Option<String>>,
+    accounts_dir: Option<PathBuf>,
     bwrap: Option<Bwrap>,
     proxy: Option<Proxy>,
     memory: Option<MemoryLimit>,
@@ -404,41 +407,32 @@ impl Setup {
         }
     }
 
-    fn effective_role(&self, agent: u32) -> Option<(&str, Option<&str>)> {
-        self.slot_roles.as_ref().map(|roles| {
-            let slot = &roles[agent as usize - 1];
-            (slot.name.as_str(), slot.brief.as_deref())
-        })
+    fn effective_brief(&self, agent: u32) -> Option<&str> {
+        if let Some(override_text) = self.brief_overrides.get(&agent) {
+            return override_text.as_deref();
+        }
+        self.config
+            .slot(agent)
+            .brief
+            .as_ref()
+            .and_then(|path| self.brief_texts.get(path))
+            .map(String::as_str)
     }
 
     fn effective_runner(&self, agent: u32) -> NativeRunner<'_> {
-        let slot = &self.slot_overrides[agent as usize - 1];
-        let mut native = self.config.runner_for_agent(agent);
-        if let Some(model) = slot.model.as_deref() {
-            native.model = model;
-        }
-        if let Some(effort) = slot.reasoning_effort.as_deref() {
-            native.reasoning_effort = effort;
-        }
-        if let Some(auth_file) = slot.auth_file.as_deref() {
-            native.auth_file = auth_file;
-        }
-        native
+        self.config.runner_for_agent(agent)
     }
 
     fn effective_model(&self, agent: u32) -> &str {
-        self.effective_runner(agent).model
+        self.config.model_for_agent(agent)
     }
 
     fn effective_reasoning_effort(&self, agent: u32) -> &str {
-        self.effective_runner(agent).reasoning_effort
+        self.config.runner_for_agent(agent).reasoning_effort
     }
 
     fn effective_prices(&self, agent: u32) -> &Prices {
-        self.slot_overrides[agent as usize - 1]
-            .prices
-            .as_ref()
-            .unwrap_or_else(|| self.config.prices_for_agent(agent))
+        self.config.prices_for_agent(agent)
     }
 
     fn judge_runtime(&self) -> JudgeRuntime<'_> {
@@ -465,7 +459,7 @@ impl BriefUpdate {
     fn from_wire(brief: Option<PathBuf>, no_brief: bool) -> Result<Option<Self>, String> {
         match (brief, no_brief) {
             (Some(_), true) => Err(
-                "cannot combine --brief and --no-brief; pass --brief <file> to set a role brief or --no-brief to clear it"
+                "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
                     .to_owned(),
             ),
             (Some(path), false) => Ok(Some(Self::Set(path))),
@@ -484,19 +478,29 @@ impl BriefUpdate {
 }
 
 enum ResolvedBriefUpdate {
-    Set(String),
+    Set { path: PathBuf, text: String },
     Clear,
+}
+
+struct ResolvedAuthUpdate {
+    provider: Provider,
+    account: String,
+    api_base: String,
+    max_output_tokens: Option<u64>,
+    context_window_tokens: u64,
+    auth_file: PathBuf,
+    switched_provider: bool,
 }
 
 struct LiveAgentUpdate {
     agent: u32,
-    role: Option<String>,
+    name: Option<String>,
     brief: Option<BriefUpdate>,
+    provider: Option<Provider>,
     model: Option<String>,
     reasoning_effort: Option<String>,
     prices: Option<Prices>,
     account: Option<String>,
-    auth_file: Option<PathBuf>,
     message: Option<String>,
 }
 
@@ -515,11 +519,13 @@ enum ControlRequest {
     Replace {
         agent: u32,
         #[serde(default)]
-        role: Option<String>,
+        name: Option<String>,
         #[serde(default)]
         brief: Option<PathBuf>,
         #[serde(default)]
         no_brief: bool,
+        #[serde(default)]
+        provider: Option<Provider>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
@@ -529,14 +535,12 @@ enum ControlRequest {
         #[serde(default)]
         account: Option<String>,
         #[serde(default)]
-        auth_file: Option<PathBuf>,
-        #[serde(default)]
         message: Option<String>,
     },
     Modify {
         agent: u32,
         #[serde(default)]
-        role: Option<String>,
+        name: Option<String>,
         #[serde(default)]
         brief: Option<PathBuf>,
         #[serde(default)]
@@ -567,13 +571,14 @@ enum ControlReply {
     },
     AgentReplaced {
         agent: u32,
-        role: Option<String>,
+        name: Option<String>,
+        provider: Provider,
         model: String,
         prices: Prices,
     },
     AgentModified {
         agent: u32,
-        role: Option<String>,
+        name: Option<String>,
         model: String,
         prices: Prices,
         task_changed: bool,
@@ -839,7 +844,6 @@ struct Supervisor {
     part_start_at: u64,
     deadline: Instant,
     ends_at: Duration,
-    end_warned: bool,
     phase: Phase,
     interrupted: Arc<AtomicBool>,
     control: Option<ControlSocket>,
@@ -1201,94 +1205,40 @@ fn session_provider(session: &Path) -> Result<Option<Provider>, String> {
     Ok(Some(provider))
 }
 
-fn canonicalize_auth_file(
-    auth_file: &Path,
-    run: &Path,
-    package: &Path,
-    bwrap: Option<&Bwrap>,
-) -> Result<PathBuf, String> {
+fn canonicalize_account_auth_file(auth_file: &Path, account: &str) -> Result<PathBuf, String> {
     if auth_file.as_os_str().as_encoded_bytes().ends_with(b"/") || auth_file.is_dir() {
         return Err(format!(
-            "auth_file {} names a directory; give a login file inside a directory of its own",
-            auth_file.display()
-        ));
-    }
-    if auth_file
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(format!(
-            "auth_file {} contains '..'; give a clean absolute path",
+            "account {account:?} login path {} is a directory; remove it and sign in again",
             auth_file.display()
         ));
     }
     let (Some(parent), Some(file_name)) = (auth_file.parent(), auth_file.file_name()) else {
         return Err(format!(
-            "auth_file {} is not in an existing directory; give the agent's login file",
+            "account {account:?} has no login file at {}",
             auth_file.display()
         ));
     };
-    if !parent.is_dir() {
-        return Err(format!(
-            "auth_file {} is not in an existing directory; give the agent's login file",
-            auth_file.display()
-        ));
-    }
     let auth_dir = parent.canonicalize().map_err(|error| {
         format!(
-            "cannot resolve the directory of auth_file {}: {error}",
+            "cannot resolve login directory for account {account:?} ({}): {error}",
             auth_file.display()
         )
     })?;
-    if let Some(bwrap) = bwrap {
-        if auth_dir == Path::new("/") {
-            return Err(format!(
-                "auth_file {} is directly in /; place it in a directory of its own",
+    if let Ok(metadata) = std::fs::symlink_metadata(auth_file)
+        && metadata.file_type().is_symlink()
+    {
+        let target = auth_file.canonicalize().map_err(|error| {
+            format!(
+                "account {account:?} login file {} is a broken symlink ({error}); sign in again",
                 auth_file.display()
-            ));
-        }
-        if auth_dir.starts_with(PACKAGE_INSIDE) {
+            )
+        })?;
+        if !target.starts_with(&auth_dir) {
             return Err(format!(
-                "auth_file {} is inside {PACKAGE_INSIDE}, which bwrap mounts for the problem package; move it to a private host directory",
-                auth_file.display()
-            ));
-        }
-        if bwrap.is_system_or_tmp(&auth_dir) {
-            return Err(format!(
-                "auth_file {} is inside /tmp or a sandbox-mounted system directory; move it to a private host directory",
-                auth_file.display()
-            ));
-        }
-        if run.starts_with(&auth_dir) || auth_dir.starts_with(run) {
-            return Err(format!(
-                "auth_file {} overlaps the run directory {}; place it in a directory of its own",
+                "account {account:?} login file {} is a symlink outside its directory {}; replace it with a regular login file",
                 auth_file.display(),
-                run.display()
+                auth_dir.display()
             ));
-        }
-        if package.starts_with(&auth_dir) || auth_dir.starts_with(package) {
-            return Err(format!(
-                "auth_file {} overlaps the package directory {}; place it in a directory of its own",
-                auth_file.display(),
-                package.display()
-            ));
-        }
-        if let Ok(metadata) = std::fs::symlink_metadata(auth_file)
-            && metadata.file_type().is_symlink()
-        {
-            let target = auth_file.canonicalize().map_err(|error| {
-                format!(
-                    "auth_file {} is a broken symlink ({error}); give the real path inside its own directory",
-                    auth_file.display()
-                )
-            })?;
-            if !target.starts_with(&auth_dir) {
-                return Err(format!(
-                    "auth_file {} is a symlink outside its directory {}; give the real path inside its own directory",
-                    auth_file.display(),
-                    auth_dir.display()
-                ));
-            }
         }
     }
     Ok(auth_dir.join(file_name))
@@ -1296,6 +1246,10 @@ fn canonicalize_auth_file(
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
+}
+
+fn normalize_event_role_name(raw: &str) -> Option<String> {
+    (raw != "-").then(|| raw.to_owned())
 }
 
 fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
@@ -1339,23 +1293,27 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         && roles.len() != agents as usize
     {
         return Err(format!(
-            "the last start event of {} has {} roles for {agents} agents; fix that event to list one role per agent",
+            "the last start event of {} has {} roles for {agents} agents; fix that event to list one name per agent",
             journal.display(),
             roles.len()
         ));
     }
-    let mut effective_roles = started.roles.clone();
-    if let Some(start_index) = events.iter().rposition(|event| event.event == EVENT_START)
-        && let Some(roles) = effective_roles.as_mut()
-    {
+    let mut effective_names: Vec<Option<String>> = match &started.roles {
+        Some(roles) => roles
+            .iter()
+            .map(|name| normalize_event_role_name(name))
+            .collect(),
+        None => vec![None; agents as usize],
+    };
+    if let Some(start_index) = events.iter().rposition(|event| event.event == EVENT_START) {
         for event in &events[start_index + 1..] {
             if (event.event == EVENT_AGENT_REPLACED || event.event == EVENT_AGENT_MODIFIED)
                 && let (Some(agent), Some(role)) = (event.agent, &event.role)
                 && let Some(slot) = agent
                     .checked_sub(1)
-                    .and_then(|index| roles.get_mut(index as usize))
+                    .and_then(|index| effective_names.get_mut(index as usize))
             {
-                *slot = role.clone();
+                *slot = normalize_event_role_name(role);
             }
         }
     }
@@ -1402,7 +1360,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         }
     }
     if !is_drain {
-        let current_roles = config.role_names();
         for number in 1..=agents {
             let expected_leg = current_legs[number as usize - 1];
             if !session_directory(run, number).is_dir()
@@ -1410,30 +1367,26 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
             {
                 continue;
             }
-            let old_role = effective_roles
-                .as_ref()
-                .and_then(|roles| roles.get(number as usize - 1))
-                .map(String::as_str);
-            let new_role = current_roles
-                .as_ref()
-                .and_then(|roles| roles.get(number as usize - 1))
-                .map(String::as_str);
-            match (old_role, new_role) {
+            let old_name = effective_names
+                .get(number as usize - 1)
+                .and_then(Option::as_deref);
+            let new_name = config.slot_name(number);
+            match (old_name, new_name) {
                 (Some(old), Some(new)) if old != new => {
                     return Err(format!(
-                        "agent {number} ran as role \"{old}\" and is now \"{new}\"; append new agents at the end of roles, or run `smenos replace {} {number}` first",
+                        "agent {number} ran as \"{old}\" and is now \"{new}\"; keep its name in agents, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
                 (Some(old), None) => {
                     return Err(format!(
-                        "agent {number} ran as role \"{old}\" and now has no role; keep its role in roles, or run `smenos replace {} {number}` first",
+                        "agent {number} ran as \"{old}\" and now has no name; keep its name in agents, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
                 (None, Some(new)) => {
                     return Err(format!(
-                        "agent {number} ran without a role and is now \"{new}\"; omit roles, or run `smenos replace {} {number}` first",
+                        "agent {number} ran without a name and is now \"{new}\"; omit its name, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
@@ -1572,7 +1525,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         ended,
         start_count,
         agents,
-        effective_roles,
+        effective_names,
         events,
         last_event_at,
         starts,
@@ -1615,8 +1568,7 @@ impl Setup {
     fn task(&self, agent: u32, hints: &LegTaskHints) -> String {
         let config = &self.config;
         let run = &self.run;
-        let operating_principle = self.operating_principle.as_deref();
-        let role = self.effective_role(agent);
+        let brief = self.effective_brief(agent);
         let submit_fact = format!(
             "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
         );
@@ -1647,23 +1599,14 @@ impl Setup {
             results_fact,
             end_fact,
         ];
-        if config.end_warning_minutes > 0.0 {
-            facts.push(format!(
-                "- A message arrives in your inbox when {} min of the run are left.",
-                config.end_warning_minutes
-            ));
-        }
-        facts.push(if config.continue_minutes_min >= config.minutes {
+        facts.push(if DEFAULT_CONTINUE_MINUTES_MIN >= config.minutes {
             "- A reply without a tool call ends your work: no message tells you to continue."
                 .to_owned()
-        } else if config.continue_minutes_min > 0.0 {
+        } else {
             format!(
                 "- A reply without a tool call does not end your work: a message then tells you to continue, until the last {} min of the run.",
-                config.continue_minutes_min
+                DEFAULT_CONTINUE_MINUTES_MIN
             )
-        } else {
-            "- A reply without a tool call does not end your work: a message then tells you to continue."
-                .to_owned()
         });
         if config.sandbox == SandboxMode::Bwrap {
             facts.push(
@@ -1714,12 +1657,7 @@ impl Setup {
             self.package.problem.trim_end(),
             facts.join("\n")
         );
-        if let Some(principle) = operating_principle {
-            task.push_str("\n## Operating principle\n\n");
-            task.push_str(principle.trim());
-            task.push('\n');
-        }
-        if let Some((_, Some(brief))) = role {
+        if let Some(brief) = brief {
             task.push_str("\n## Brief\n\n");
             task.push_str(brief.trim());
             task.push('\n');
@@ -1979,24 +1917,6 @@ fn inbox_deliver(agent: &mut Agent, kind: &str, text: &str) -> Result<(), String
     Ok(())
 }
 
-fn continue_notice(config: &Config, default: &str) -> String {
-    match config.continue_message_text() {
-        Some(message) => message,
-        None => default.to_owned(),
-    }
-}
-
-fn continue_notice_with_prefix(config: &Config, prefix: &str) -> String {
-    assert!(
-        prefix.ends_with('\n'),
-        "continue notice prefix ends with newline"
-    );
-    match config.continue_message_text() {
-        Some(message) => format!("{prefix}{message}"),
-        None => prefix.to_owned(),
-    }
-}
-
 fn stop_running_agent(
     memory: Option<&MemoryLimit>,
     number: u32,
@@ -2133,7 +2053,7 @@ impl Supervisor {
                 then
             }
         };
-        let wait_base = self.setup.config.continue_wait_seconds;
+        let wait_base = continue_wait_seconds();
         let turn_tool_calls = self.agents[index]
             .journal
             .tool_calls
@@ -2260,8 +2180,7 @@ impl Supervisor {
                 if let Some(after) = wait_after {
                     self.agents[index].life = Life::WaitingContinue { after };
                 } else {
-                    let text = continue_notice(&self.setup.config, INBOX_CONTINUE_IMMEDIATE);
-                    inbox_put_to(&self.agents[index], EXIT_CONTINUE, &text)?;
+                    inbox_put_to(&self.agents[index], EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE)?;
                     self.agents[index].leg_resumed = true;
                     self.agent_start(index)?;
                 }
@@ -2412,14 +2331,11 @@ impl Supervisor {
                             }
                         } else {
                             let text = if self.agents[index].continue_streak > 0 {
-                                continue_notice_with_prefix(
-                                    &self.setup.config,
-                                    INBOX_CONTINUES_BACKOFF,
-                                )
+                                INBOX_CONTINUES_BACKOFF
                             } else {
-                                continue_notice(&self.setup.config, INBOX_CONTINUES)
+                                INBOX_CONTINUES
                             };
-                            inbox_put_to(&self.agents[index], EXIT_CONTINUE, &text)?;
+                            inbox_put_to(&self.agents[index], EXIT_CONTINUE, text)?;
                             self.agents[index].leg_resumed = true;
                             self.agent_start(index)?;
                         }
@@ -3670,29 +3586,6 @@ impl Supervisor {
         }
     }
 
-    fn end_warn(&mut self) -> Result<(), String> {
-        let warning = self.setup.config.end_warning();
-        if self.end_warned || warning.is_zero() {
-            return Ok(());
-        }
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left > warning {
-            return Ok(());
-        }
-        self.end_warned = true;
-        let minutes_left = left.as_secs().div_ceil(SECONDS_PER_MINUTE).max(1);
-        let text = format!("The run ends in {minutes_left} min.\n");
-        for agent in &mut self.agents {
-            if agent.is_active() {
-                inbox_deliver(agent, EVENT_END_WARNING, &text)?;
-            }
-        }
-        self.journal.event(json!({
-            "event": EVENT_END_WARNING,
-            "minutes_left": minutes_left,
-        }))
-    }
-
     fn apply_extend(
         &mut self,
         add_minutes: Option<f64>,
@@ -3780,24 +3673,17 @@ impl Supervisor {
         self.ends_at = new_ends_at;
         self.budget_dollars = new_budget;
         self.judge_concurrency = new_judge_concurrency;
+        if budget_dollars.is_some() || judge_concurrency.is_some() {
+            self.setup.config.budget_dollars = new_budget;
+            self.setup.config.judge_concurrency = new_judge_concurrency;
+            self.setup.config.write_to_run(&self.setup.run)?;
+        }
         let now = Instant::now();
         let remaining = match self.phase {
             Phase::Running => self.deadline.saturating_duration_since(now),
             Phase::DrainingJudges => Duration::ZERO,
             Phase::Ending => unreachable!("extend rejected while ending"),
         };
-        let warning = self.setup.config.end_warning();
-        if add_minutes.is_some() && self.end_warned && !warning.is_zero() && remaining > warning {
-            self.end_warned = false;
-            let minutes_left = remaining.as_secs().div_ceil(SECONDS_PER_MINUTE).max(1);
-            let text =
-                format!("The run was extended: {minutes_left} min remain; continue normal work.\n");
-            for agent in &mut self.agents {
-                if agent.is_active() {
-                    inbox_deliver(agent, EVENT_RUN_EXTENDED, &text)?;
-                }
-            }
-        }
         let part_minutes = self.ends_at.as_secs().saturating_sub(self.part_start_at) as f64
             / SECONDS_PER_MINUTE as f64;
         let remaining_minutes = remaining.as_secs_f64() / SECONDS_PER_MINUTE as f64;
@@ -3830,12 +3716,18 @@ impl Supervisor {
                 path.display()
             )
         })?;
-        for auth_dir in &self.setup.auth_dirs {
-            if paths_overlap(path, auth_dir) || paths_overlap(&canonical, auth_dir) {
+        if let Some(accounts_dir) = &self.setup.accounts_dir {
+            let accounts_canonical = accounts_dir
+                .canonicalize()
+                .unwrap_or_else(|_| accounts_dir.clone());
+            if paths_overlap(path, accounts_dir)
+                || paths_overlap(&canonical, accounts_dir)
+                || paths_overlap(&canonical, &accounts_canonical)
+            {
                 return Err(format!(
-                    "brief {} overlaps a protected credential directory {}; place role briefs outside credential directories",
+                    "brief {} overlaps the protected accounts directory {}; place briefs outside credential directories",
                     path.display(),
-                    auth_dir.display()
+                    accounts_dir.display()
                 ));
             }
         }
@@ -3848,7 +3740,7 @@ impl Supervisor {
         })?;
         if text.trim().is_empty() {
             return Err(format!(
-                "brief {} is blank; write the role brief in it",
+                "brief {} is blank; write the brief in it",
                 path.display()
             ));
         }
@@ -3858,7 +3750,7 @@ impl Supervisor {
     fn validate_live_agent_update(
         &self,
         update: &LiveAgentUpdate,
-    ) -> Result<(Option<ResolvedBriefUpdate>, Option<PathBuf>), String> {
+    ) -> Result<(Option<ResolvedBriefUpdate>, Option<ResolvedAuthUpdate>), String> {
         if self.phase != Phase::Running || Instant::now() >= self.deadline {
             return Err(format!(
                 "run {} is already ending or draining; wait for it to finish, edit {} and run `smenos continue` instead",
@@ -3872,39 +3764,20 @@ impl Supervisor {
                 update.agent, self.setup.config.agents
             ));
         }
-        if let Some(name) = update.role.as_deref() {
-            if self.setup.slot_roles.is_none() {
-                return Err(
-                    "this run has no roles configured; omit --role or configure roles before `smenos continue`"
-                        .to_owned(),
-                );
-            }
+        if let Some(name) = update.name.as_deref() {
             if name.len() > LIVE_FIELD_BYTES_MAX {
                 return Err(format!(
-                    "--role exceeds {LIVE_FIELD_BYTES_MAX} bytes; give a shorter role name"
+                    "--name exceeds {LIVE_FIELD_BYTES_MAX} bytes; give a shorter agent name"
                 ));
             }
-            validate_role_name(name)?;
+            validate_agent_name(name)?;
         }
         let brief_update = match &update.brief {
-            Some(BriefUpdate::Set(path)) => {
-                if self.setup.slot_roles.is_none() {
-                    return Err(
-                        "this run has no roles configured; omit --brief or configure roles before `smenos continue`"
-                            .to_owned(),
-                    );
-                }
-                Some(ResolvedBriefUpdate::Set(self.validate_live_brief(path)?))
-            }
-            Some(BriefUpdate::Clear) => {
-                if self.setup.slot_roles.is_none() {
-                    return Err(
-                        "this run has no roles configured; omit --no-brief or configure roles before `smenos continue`"
-                            .to_owned(),
-                    );
-                }
-                Some(ResolvedBriefUpdate::Clear)
-            }
+            Some(BriefUpdate::Set(path)) => Some(ResolvedBriefUpdate::Set {
+                path: path.clone(),
+                text: self.validate_live_brief(path)?,
+            }),
+            Some(BriefUpdate::Clear) => Some(ResolvedBriefUpdate::Clear),
             None => None,
         };
         if let Some(model) = update.model.as_deref() {
@@ -3932,35 +3805,75 @@ impl Supervisor {
         if let Some(prices) = update.prices.as_ref() {
             prices_check(prices, None)?;
         }
-        let resolved_auth = match (&update.auth_file, &update.account) {
-            (None, None) => None,
-            (provided_path, account_opt) => {
-                if let Some(account) = account_opt {
+        let current = self.setup.config.slot(update.agent);
+        let target_provider = update.provider.unwrap_or(current.provider);
+        let switched_provider = target_provider != current.provider;
+        if switched_provider && update.model.is_none() {
+            return Err(format!(
+                "switching provider from \"{}\" to \"{}\" requires --model <model>",
+                current.provider.as_str(),
+                target_provider.as_str()
+            ));
+        }
+        let resolved_auth = if switched_provider || update.account.is_some() {
+            let top_provider = self.setup.config.provider.unwrap_or_default();
+            let matches_top_provider = target_provider == top_provider;
+            let top_account = self
+                .setup
+                .config
+                .account
+                .as_deref()
+                .unwrap_or_else(|| default_account_for_provider(top_provider));
+            let account = match update.account.as_deref() {
+                Some(account) => {
                     validate_account_name(account)?;
+                    account.to_owned()
                 }
-                let candidate = match provided_path {
-                    Some(path) => path.clone(),
-                    None => {
-                        let Some(account) = account_opt.as_deref() else {
-                            unreachable!("matched Some account or auth_file");
-                        };
-                        resolve_account_auth_file(account)?
-                    }
-                };
-                let provider = self.setup.effective_runner(update.agent).provider;
-                let agent_bwrap = (self.setup.config.sandbox == SandboxMode::Bwrap)
-                    .then_some(self.setup.bwrap.as_ref())
-                    .flatten();
-                let canonical = validate_and_canonicalize_auth_file(
-                    &candidate,
-                    account_opt.as_deref(),
-                    provider,
-                    &self.setup.run,
-                    &self.setup.package.directory,
-                    agent_bwrap,
-                )?;
-                Some(canonical)
-            }
+                None if matches_top_provider => top_account.to_owned(),
+                None => default_account_for_provider(target_provider).to_owned(),
+            };
+            let auth_file = resolve_account_auth_file(&account)?;
+            let canonical =
+                validate_and_canonicalize_account_auth(&auth_file, &account, target_provider)?;
+            let api_base = if switched_provider {
+                if matches_top_provider {
+                    self.setup.config.api_base.clone()
+                } else {
+                    target_provider.default_api_base().to_owned()
+                }
+            } else {
+                current.api_base.clone()
+            };
+            let max_output_tokens = if switched_provider {
+                if matches_top_provider {
+                    self.setup.config.max_output_tokens
+                } else if target_provider == Provider::Anthropic {
+                    Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+                } else {
+                    None
+                }
+            } else {
+                current.max_output_tokens
+            };
+            let context_window_tokens = if switched_provider {
+                self.setup
+                    .config
+                    .context_window_tokens_override
+                    .unwrap_or_else(|| default_context_window_tokens(target_provider))
+            } else {
+                current.context_window_tokens
+            };
+            Some(ResolvedAuthUpdate {
+                provider: target_provider,
+                account,
+                api_base,
+                max_output_tokens,
+                context_window_tokens,
+                auth_file: canonical,
+                switched_provider,
+            })
+        } else {
+            None
         };
         if let Some(message) = update.message.as_deref()
             && message.trim().is_empty()
@@ -3970,68 +3883,77 @@ impl Supervisor {
         Ok((brief_update, resolved_auth))
     }
 
-    fn apply_slot_overrides(
+    fn apply_slot_updates(
         &mut self,
         update: LiveAgentUpdate,
         brief_update: Option<ResolvedBriefUpdate>,
-        resolved_auth: Option<PathBuf>,
-    ) {
+        resolved_auth: Option<ResolvedAuthUpdate>,
+    ) -> Result<(), String> {
         let agent = update.agent;
         let index = agent as usize - 1;
-        if let Some(roles) = &mut self.setup.slot_roles {
-            if let Some(name) = update.role {
-                roles[index].name = name;
-            }
-            match brief_update {
-                Some(ResolvedBriefUpdate::Set(brief)) => {
-                    roles[index].brief = Some(brief);
-                }
-                Some(ResolvedBriefUpdate::Clear) => {
-                    roles[index].brief = None;
-                }
-                None => {}
-            }
-        } else {
-            assert!(
-                update.role.is_none() && brief_update.is_none(),
-                "role and brief updates require configured slot_roles"
-            );
-        }
-        if let Some(canonical_auth) = resolved_auth {
-            if let Some(parent) = canonical_auth.parent() {
-                self.setup.auth_dirs.push(parent.to_path_buf());
-            }
-            if let Ok(real) = canonical_auth.canonicalize()
-                && let Some(parent) = real.parent()
-            {
-                self.setup.auth_dirs.push(parent.to_path_buf());
-            }
+        if let Some(auth) = resolved_auth {
             if let Some(proxy) = &self.setup.proxy
                 && self.setup.config.sandbox == SandboxMode::Bwrap
             {
-                proxy.update_agent_auth_file(agent, canonical_auth.clone());
+                proxy.update_agent_upstream(
+                    agent,
+                    auth.provider,
+                    &auth.api_base,
+                    auth.auth_file.clone(),
+                )?;
             }
-            self.setup.slot_overrides[index].auth_file = Some(canonical_auth.clone());
-            let provider = self.setup.effective_runner(agent).provider;
+            let top_provider = self.setup.config.provider.unwrap_or_default();
+            let top_configured_provider = self.setup.config.provider;
+            let slot = self.setup.config.slot_mut(agent);
+            slot.provider = auth.provider;
+            if auth.switched_provider {
+                slot.configured_provider = if auth.provider == top_provider {
+                    top_configured_provider
+                } else {
+                    Some(auth.provider)
+                };
+            }
+            slot.account = auth.account;
+            slot.api_base = auth.api_base;
+            slot.max_output_tokens = auth.max_output_tokens;
+            slot.context_window_tokens = auth.context_window_tokens;
+            slot.auth_file = auth.auth_file.clone();
             self.agents[index].credential = Some(CredentialIdentity {
-                provider,
-                auth_file: resolve_auth_file_identity(&canonical_auth),
+                provider: auth.provider,
+                auth_file: resolve_auth_file_identity(&auth.auth_file),
             });
         }
-        let slot = &mut self.setup.slot_overrides[index];
+        let slot = self.setup.config.slot_mut(agent);
+        if let Some(name) = update.name {
+            slot.name = Some(name);
+        }
+        match brief_update {
+            Some(ResolvedBriefUpdate::Set { path, text }) => {
+                slot.brief = Some(path);
+                slot.brief_raw = None;
+                self.setup.brief_overrides.insert(agent, Some(text));
+            }
+            Some(ResolvedBriefUpdate::Clear) => {
+                slot.brief = None;
+                slot.brief_raw = None;
+                self.setup.brief_overrides.insert(agent, None);
+            }
+            None => {}
+        }
         if let Some(model) = update.model {
-            slot.model = Some(model);
+            slot.model = model;
         }
         if let Some(effort) = update.reasoning_effort {
-            slot.reasoning_effort = Some(effort);
+            slot.reasoning_effort = effort;
         }
         if let Some(prices) = update.prices {
-            slot.prices = Some(prices);
+            slot.prices = prices;
         }
+        Ok(())
     }
 
     fn apply_replace(&mut self, mut update: LiveAgentUpdate) -> Result<ControlReply, String> {
-        let (brief_text, resolved_auth) = match self.validate_live_agent_update(&update) {
+        let (brief_update, resolved_auth) = match self.validate_live_agent_update(&update) {
             Ok(validated) => validated,
             Err(error) => return Ok(ControlReply::Error { error }),
         };
@@ -4065,13 +3987,14 @@ impl Supervisor {
         };
         let session = session_directory(&self.setup.run, agent);
         write_session_leg(&self.setup.run, agent, old_leg)?;
-        self.apply_slot_overrides(update, brief_text, resolved_auth);
+        if let Err(error) = self.apply_slot_updates(update, brief_update, resolved_auth) {
+            return Ok(ControlReply::Error { error });
+        }
+        self.setup.config.write_to_run(&self.setup.run)?;
+        let new_provider = self.setup.effective_runner(agent).provider;
         let new_model = self.setup.effective_model(agent).to_owned();
         let new_prices = self.setup.effective_prices(agent).clone();
-        let new_role = self
-            .setup
-            .effective_role(agent)
-            .map(|(name, _)| name.to_owned());
+        let new_name = self.setup.config.slot_name(agent).map(str::to_owned);
         let new_epoch = AgentEpoch {
             agent,
             model: new_model.clone(),
@@ -4120,24 +4043,13 @@ impl Supervisor {
             "new_epoch": new_epoch,
             "trace_offset": trace_offset,
         });
-        if let Some(role) = &new_role {
-            event["role"] = json!(role);
+        if let Some(name) = &new_name {
+            event["role"] = json!(name);
         }
         self.journal.event(event)?;
         retire_session_directory(&self.setup.run, agent)?;
         write_session_leg_unseeded(&self.setup.run, agent)?;
         let mut initial_notice = String::new();
-        if self.end_warned {
-            let minutes_left = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .div_ceil(SECONDS_PER_MINUTE)
-                .max(1);
-            initial_notice.push_str(&format!(
-                "{minutes_left} min remain in this part; keep your work concise.\n"
-            ));
-        }
         if let Some(message) = message {
             initial_notice.push_str(&message);
             if !initial_notice.ends_with('\n') {
@@ -4193,7 +4105,8 @@ impl Supervisor {
         }
         Ok(ControlReply::AgentReplaced {
             agent,
-            role: new_role,
+            name: new_name,
+            provider: new_provider,
             model: new_model,
             prices: new_prices,
         })
@@ -4204,7 +4117,7 @@ impl Supervisor {
         mut update: LiveAgentUpdate,
         restart: bool,
     ) -> Result<ControlReply, String> {
-        if update.role.is_none()
+        if update.name.is_none()
             && update.brief.is_none()
             && update.model.is_none()
             && update.reasoning_effort.is_none()
@@ -4214,17 +4127,17 @@ impl Supervisor {
         {
             return Ok(ControlReply::Error {
                 error: format!(
-                    "give at least one of --brief, --no-brief, --role, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
+                    "give at least one of --name, --brief, --no-brief, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
                 ),
             });
         }
-        let (brief_text, resolved_auth) = match self.validate_live_agent_update(&update) {
+        let (brief_update, resolved_auth) = match self.validate_live_agent_update(&update) {
             Ok(validated) => validated,
             Err(error) => return Ok(ControlReply::Error { error }),
         };
         assert!(
             resolved_auth.is_none(),
-            "modify never overrides account auth_file"
+            "modify never overrides provider or account"
         );
         let agent = update.agent;
         let message = update.message.take();
@@ -4254,12 +4167,8 @@ impl Supervisor {
                 ),
             });
         }
-        let saved_role = self
-            .setup
-            .slot_roles
-            .as_ref()
-            .map(|roles| roles[index].clone());
-        let saved_override = self.setup.slot_overrides[index].clone();
+        let saved_slot = self.setup.config.slot(agent).clone();
+        let saved_brief_override = self.setup.brief_overrides.get(&agent).cloned();
         let saved_waiting_cap_reset = if need_restart {
             self.agents[index].in_flight_referee = None;
             let waiting = match std::mem::replace(&mut self.agents[index].life, Life::Ended) {
@@ -4275,17 +4184,22 @@ impl Supervisor {
         } else {
             None
         };
-        self.apply_slot_overrides(update, brief_text, None);
+        self.apply_slot_updates(update, brief_update, None)?;
         let task_changed = match self
             .setup
             .session_refresh_with_hints(agent, &self.agents[index].task_hints)
         {
             Ok(changed) => changed,
             Err(error) => {
-                if let (Some(roles), Some(previous)) = (&mut self.setup.slot_roles, saved_role) {
-                    roles[index] = previous;
+                *self.setup.config.slot_mut(agent) = saved_slot;
+                match saved_brief_override {
+                    Some(value) => {
+                        self.setup.brief_overrides.insert(agent, value);
+                    }
+                    None => {
+                        self.setup.brief_overrides.remove(&agent);
+                    }
                 }
-                self.setup.slot_overrides[index] = saved_override;
                 if let Some((reason, notice)) = saved_waiting_cap_reset {
                     self.agents[index].life = Life::WaitingCapReset { reason, notice };
                 }
@@ -4294,22 +4208,8 @@ impl Supervisor {
         };
         let new_model = self.setup.effective_model(agent).to_owned();
         let new_prices = self.setup.effective_prices(agent).clone();
-        let new_role = self
-            .setup
-            .effective_role(agent)
-            .map(|(name, _)| name.to_owned());
+        let new_name = self.setup.config.slot_name(agent).map(str::to_owned);
         let mut notice = String::new();
-        if !was_active && need_restart && self.end_warned {
-            let minutes_left = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .div_ceil(SECONDS_PER_MINUTE)
-                .max(1);
-            notice.push_str(&format!(
-                "{minutes_left} min remain in this part; keep your work concise.\n"
-            ));
-        }
         let post_reset_message = message.clone();
         if task_changed {
             notice.push_str(INBOX_MODIFIED_TASK_CHANGED);
@@ -4323,10 +4223,15 @@ impl Supervisor {
         if !notice.is_empty()
             && let Err(error) = inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &notice)
         {
-            if let (Some(roles), Some(previous)) = (&mut self.setup.slot_roles, saved_role) {
-                roles[index] = previous;
+            *self.setup.config.slot_mut(agent) = saved_slot;
+            match saved_brief_override {
+                Some(value) => {
+                    self.setup.brief_overrides.insert(agent, value);
+                }
+                None => {
+                    self.setup.brief_overrides.remove(&agent);
+                }
             }
-            self.setup.slot_overrides[index] = saved_override;
             let _ = self
                 .setup
                 .session_refresh_with_hints(agent, &self.agents[index].task_hints);
@@ -4335,6 +4240,7 @@ impl Supervisor {
             }
             return Ok(ControlReply::Error { error });
         }
+        self.setup.config.write_to_run(&self.setup.run)?;
         let new_epoch = if model_changed || prices_changed {
             let epoch = AgentEpoch {
                 agent,
@@ -4354,8 +4260,8 @@ impl Supervisor {
             "task_changed": task_changed,
             "restarted": need_restart,
         });
-        if let Some(role) = &new_role {
-            event["role"] = json!(role);
+        if let Some(name) = &new_name {
+            event["role"] = json!(name);
         }
         if let Some(epoch) = &new_epoch {
             event["agent_epoch"] = json!(epoch);
@@ -4424,7 +4330,7 @@ impl Supervisor {
         }
         Ok(ControlReply::AgentModified {
             agent,
-            role: new_role,
+            name: new_name,
             model: new_model,
             prices: new_prices,
             task_changed,
@@ -4482,32 +4388,32 @@ impl Supervisor {
             } => self.apply_extend(add_minutes, budget_dollars, judge_concurrency)?,
             ControlRequest::Replace {
                 agent,
-                role,
+                name,
                 brief,
                 no_brief,
+                provider,
                 model,
                 reasoning_effort,
                 prices,
                 account,
-                auth_file,
                 message,
             } => match BriefUpdate::from_wire(brief, no_brief) {
                 Ok(brief) => self.apply_replace(LiveAgentUpdate {
                     agent,
-                    role,
+                    name,
                     brief,
+                    provider,
                     model,
                     reasoning_effort,
                     prices,
                     account,
-                    auth_file,
                     message,
                 })?,
                 Err(error) => ControlReply::Error { error },
             },
             ControlRequest::Modify {
                 agent,
-                role,
+                name,
                 brief,
                 no_brief,
                 model,
@@ -4519,13 +4425,13 @@ impl Supervisor {
                 Ok(brief) => self.apply_modify(
                     LiveAgentUpdate {
                         agent,
-                        role,
+                        name,
                         brief,
+                        provider: None,
                         model,
                         reasoning_effort,
                         prices,
                         account: None,
-                        auth_file: None,
                         message,
                     },
                     restart,
@@ -4567,14 +4473,11 @@ impl Supervisor {
 
     fn model_endpoint_for_referee(&self, agent: u32) -> ModelEndpoint {
         let native = self.setup.effective_runner(agent);
-        let effort = self
-            .setup
-            .config
-            .relay
-            .as_ref()
-            .map_or(native.reasoning_effort, |relay| {
-                relay.referee_reasoning_effort.as_str()
-            });
+        let effort = if self.setup.config.relay.is_some() {
+            RELAY_REFEREE_REASONING_EFFORT
+        } else {
+            native.reasoning_effort
+        };
         let timeout_secs = self
             .setup
             .config
@@ -4588,7 +4491,6 @@ impl Supervisor {
             model: native.model.to_owned(),
             reasoning_effort: effort.to_owned(),
             api_base: native.api_base.to_owned(),
-            auth_base: native.auth_base.map(str::to_owned),
             auth_file: native.auth_file.to_path_buf(),
             max_output_tokens: native.max_output_tokens,
             timeout: Duration::from_secs(timeout_secs),
@@ -4648,9 +4550,8 @@ impl Supervisor {
         if reached_budget_cap(leg_dollars, leg_budget_dollars) {
             return Ok(Some(LegResetReason::LegBudget));
         }
-        if let Some(window) = self.setup.config.context_window_tokens()
-            && self.agents[index].journal.peak_context_tokens() >= window
-        {
+        let window = self.setup.config.context_window_for_agent(number);
+        if self.agents[index].journal.peak_context_tokens() >= window {
             return Ok(Some(LegResetReason::ContextWindow));
         }
         Ok(None)
@@ -4697,12 +4598,12 @@ impl Supervisor {
     }
 
     fn can_trigger_referee(&self, index: usize) -> bool {
-        let Some(relay) = &self.setup.config.relay else {
+        if self.setup.config.relay.is_none() {
             return false;
-        };
+        }
         let agent = &self.agents[index];
         agent.in_flight_referee.is_none()
-            && agent.journal.tool_calls >= relay.min_tool_calls
+            && agent.journal.tool_calls >= RELAY_MIN_TOOL_CALLS
             && !self.has_unsettled_submission(agent.number, agent.current_leg)
     }
 
@@ -4778,13 +4679,13 @@ impl Supervisor {
         }
         if now < self.deadline {
             let text = if self.agents[index].continue_streak > 0 {
-                continue_notice_with_prefix(&self.setup.config, INBOX_CONTINUES_BACKOFF)
+                INBOX_CONTINUES_BACKOFF
             } else if after.is_some() {
-                continue_notice(&self.setup.config, INBOX_CONTINUES)
+                INBOX_CONTINUES
             } else {
-                continue_notice(&self.setup.config, INBOX_CONTINUE_IMMEDIATE)
+                INBOX_CONTINUE_IMMEDIATE
             };
-            inbox_put_to(&self.agents[index], EXIT_CONTINUE, &text)?;
+            inbox_put_to(&self.agents[index], EXIT_CONTINUE, text)?;
             self.agents[index].leg_resumed = true;
             self.agent_start(index)?;
         }
@@ -5005,17 +4906,6 @@ impl Supervisor {
             .session_refresh_with_hints(agent, &self.agents[index].task_hints)?;
         write_session_leg(&self.setup.run, agent, new_leg)?;
         self.agents[index].has_session = true;
-        if self.end_warned {
-            let minutes_left = self
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .div_ceil(SECONDS_PER_MINUTE)
-                .max(1);
-            let warning =
-                format!("{minutes_left} min remain in this part; keep your work concise.\n");
-            inbox_put_to(&self.agents[index], EVENT_END_WARNING, &warning)?;
-        }
         if let Some(notice) = initial_modify_notice {
             inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
         }
@@ -5070,7 +4960,7 @@ impl Supervisor {
                         }
                         self.spool_accept()?;
                         let should_reset = verdict.decision == RefereeDecision::Reset
-                            && verdict.plateau_score >= relay.plateau_threshold
+                            && verdict.plateau_score >= RELAY_PLATEAU_THRESHOLD
                             && !self.has_unsettled_submission(number, inflight.leg);
                         if should_reset {
                             self.reset_agent_leg(
@@ -5183,7 +5073,6 @@ impl Supervisor {
             if Instant::now() >= self.deadline {
                 return Ok(Reason::Time);
             }
-            self.end_warn()?;
             self.spool_accept()?;
             if let Some(reason) = self.judge_step(DispatchBudget::Unlimited)? {
                 return Ok(reason);
@@ -5815,13 +5704,19 @@ fn normalize_cli_path(raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("--brief is blank; give a readable UTF-8 brief file".to_owned());
     }
-    let path = PathBuf::from(raw);
-    let joined = if path.is_absolute() {
-        path
+    let joined = if raw == "~" {
+        home_dir()?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir()?.join(rest)
     } else {
-        std::env::current_dir()
-            .map_err(|error| format!("cannot read working directory: {error}"))?
-            .join(path)
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot read working directory: {error}"))?
+                .join(path)
+        }
     };
     let mut normalized = PathBuf::new();
     for component in joined.components() {
@@ -5836,9 +5731,21 @@ fn normalize_cli_path(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+fn parse_provider_flag(raw: &str) -> Result<Provider, String> {
+    match raw {
+        "openai" | "openai-responses" => Ok(Provider::OpenAiResponses),
+        "anthropic" => Ok(Provider::Anthropic),
+        "openrouter" => Ok(Provider::OpenRouter),
+        _ => Err(format!(
+            "unknown --provider {raw:?}; use openai-responses, anthropic or openrouter"
+        )),
+    }
+}
+
 struct AgentUpdateFlags {
-    role: Option<String>,
+    name: Option<String>,
     brief: Option<BriefUpdate>,
+    provider: Option<Provider>,
     model: Option<String>,
     reasoning_effort: Option<String>,
     prices: Option<Prices>,
@@ -5849,8 +5756,9 @@ struct AgentUpdateFlags {
 
 impl AgentUpdateFlags {
     fn is_empty(&self) -> bool {
-        self.role.is_none()
+        self.name.is_none()
             && self.brief.is_none()
+            && self.provider.is_none()
             && self.model.is_none()
             && self.reasoning_effort.is_none()
             && self.prices.is_none()
@@ -5863,11 +5771,12 @@ impl AgentUpdateFlags {
 fn parse_agent_update_flags(
     arguments: &[String],
     allow_restart: bool,
-    allow_account: bool,
+    allow_account_and_provider: bool,
     usage: &str,
 ) -> Result<AgentUpdateFlags, String> {
-    let mut role: Option<String> = None;
+    let mut name: Option<String> = None;
     let mut brief: Option<BriefUpdate> = None;
+    let mut provider: Option<Provider> = None;
     let mut model: Option<String> = None;
     let mut reasoning_effort: Option<String> = None;
     let mut prices: Option<Prices> = None;
@@ -5882,12 +5791,12 @@ fn parse_agent_update_flags(
             return Err(format!("unexpected argument {arg:?}; use `{usage}`"));
         };
         match flag {
-            "--role" => {
+            "--name" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if role.is_some() {
-                    return Err("--role was given more than once".to_owned());
+                if name.is_some() {
+                    return Err("--name was given more than once".to_owned());
                 }
-                role = Some(raw.to_owned());
+                name = Some(raw.to_owned());
             }
             "--brief" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
@@ -5897,7 +5806,7 @@ fn parse_agent_update_flags(
                     }
                     Some(BriefUpdate::Clear) => {
                         return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a role brief or --no-brief to clear it"
+                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
                                 .to_owned(),
                         );
                     }
@@ -5916,7 +5825,7 @@ fn parse_agent_update_flags(
                     }
                     Some(BriefUpdate::Set(_)) => {
                         return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a role brief or --no-brief to clear it"
+                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
                                 .to_owned(),
                         );
                     }
@@ -5924,6 +5833,13 @@ fn parse_agent_update_flags(
                         brief = Some(BriefUpdate::Clear);
                     }
                 }
+            }
+            "--provider" if allow_account_and_provider => {
+                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
+                if provider.is_some() {
+                    return Err("--provider was given more than once".to_owned());
+                }
+                provider = Some(parse_provider_flag(raw)?);
             }
             "--model" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
@@ -5946,7 +5862,7 @@ fn parse_agent_update_flags(
                 }
                 prices = Some(parse_prices_flag(raw)?);
             }
-            "--account" if allow_account => {
+            "--account" if allow_account_and_provider => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
                 if account.is_some() {
                     return Err("--account was given more than once".to_owned());
@@ -5976,8 +5892,9 @@ fn parse_agent_update_flags(
         }
     }
     Ok(AgentUpdateFlags {
-        role,
+        name,
         brief,
+        provider,
         model,
         reasoning_effort,
         prices,
@@ -6088,7 +6005,7 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
             judge_concurrency,
         } => {
             println!(
-                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}; applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
+                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}"
             );
             Ok(())
         }
@@ -6102,7 +6019,7 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
     let flags = parse_agent_update_flags(arguments, true, false, MODIFY_USAGE)?;
     if flags.is_empty() {
         return Err(format!(
-            "give at least one of --brief, --no-brief, --role, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
+            "give at least one of --name, --brief, --no-brief, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
         ));
     }
     let model_without_prices = flags.model.is_some() && flags.prices.is_none();
@@ -6110,7 +6027,7 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
     let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
     let request = ControlRequest::Modify {
         agent: number,
-        role: flags.role,
+        name: flags.name,
         brief,
         no_brief,
         model: flags.model,
@@ -6122,13 +6039,13 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
     match control_send(&run, &request)? {
         ControlReply::AgentModified {
             agent,
-            role,
+            name,
             model,
             prices,
             task_changed,
             restarted,
         } => {
-            let role_label = role.as_deref().unwrap_or("-");
+            let name_label = name.as_deref().unwrap_or("-");
             let action = if restarted {
                 "restarted in place"
             } else {
@@ -6136,14 +6053,14 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
             };
             let price_note = if model_without_prices {
                 format!(
-                    "; kept prices ({},{},{}) — pass --prices to reprice",
+                    "; kept prices ({},{},{}) - pass --prices to reprice",
                     prices.input, prices.cached_input, prices.output
                 )
             } else {
                 String::new()
             };
             println!(
-                "smenos: agent {agent} {action} (role {role_label}, model {model}, task_changed {task_changed}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
+                "smenos: agent {agent} {action} (name {name_label}, model {model}, task_changed {task_changed}{price_note})"
             );
             Ok(())
         }
@@ -6205,12 +6122,18 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
     let fallback_prices = if number >= 1 && number <= config.agents {
         config.prices_for_agent(number)
     } else {
-        &config.prices
+        config
+            .prices
+            .as_ref()
+            .unwrap_or(&config.groups[0].slot.prices)
     };
     let fallback_model = if number >= 1 && number <= config.agents {
         config.model_for_agent(number)
     } else {
-        &config.model
+        config
+            .model
+            .as_deref()
+            .unwrap_or(&config.groups[0].slot.model)
     };
     let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
     agent_journal.read()?;
@@ -6263,42 +6186,40 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
         Err(TryLockError::WouldBlock) => {
             let is_offline_eligible = flags.is_empty();
             let model_without_prices = flags.model.is_some() && flags.prices.is_none();
-            let auth_file = match flags.account.as_deref() {
-                Some(account) => Some(resolve_account_auth_file(account)?),
-                None => None,
-            };
             let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
             let request = ControlRequest::Replace {
                 agent: number,
-                role: flags.role,
+                name: flags.name,
                 brief,
                 no_brief,
+                provider: flags.provider,
                 model: flags.model,
                 reasoning_effort: flags.reasoning_effort,
                 prices: flags.prices,
                 account: flags.account,
-                auth_file,
                 message: flags.message,
             };
             match control_send_raw(&run, &request) {
                 Ok(ControlReply::AgentReplaced {
                     agent,
-                    role,
+                    name,
+                    provider,
                     model,
                     prices,
                 }) => {
                     drop(lock_file);
-                    let role_label = role.as_deref().unwrap_or("-");
+                    let name_label = name.as_deref().unwrap_or("-");
                     let price_note = if model_without_prices {
                         format!(
-                            "; kept prices ({},{},{}) — pass --prices to reprice",
+                            "; kept prices ({},{},{}) - pass --prices to reprice",
                             prices.input, prices.cached_input, prices.output
                         )
                     } else {
                         String::new()
                     };
                     println!(
-                        "smenos: replaced agent {agent} live (role {role_label}, model {model}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
+                        "smenos: replaced agent {agent} live (name {name_label}, provider {}, model {model}{price_note})",
+                        provider.as_str()
                     );
                     Ok(())
                 }
@@ -6318,30 +6239,21 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
     }
 }
 
-fn validate_and_canonicalize_auth_file(
+fn validate_and_canonicalize_account_auth(
     auth_file: &Path,
-    account: Option<&str>,
+    account: &str,
     provider: Provider,
-    run: &Path,
-    package: &Path,
-    bwrap: Option<&Bwrap>,
 ) -> Result<PathBuf, String> {
-    if let Some(account) = account
-        && std::fs::symlink_metadata(auth_file).is_err()
-    {
+    if std::fs::symlink_metadata(auth_file).is_err() {
         return Err(format!(
-            "account {account:?} has no login file at {}; run `{}` or set auth_file in {CONFIG_FILE_NAME}",
+            "account {account:?} has no login file at {}; run `{}`",
             auth_file.display(),
             login_command_hint(provider, account)
         ));
     }
-    let canonical = canonicalize_auth_file(auth_file, run, package, bwrap)?;
-    agent::auth::validate_auth_file_for_provider(&canonical, provider).map_err(|error| {
-        match account {
-            Some(account) => format!("account {account:?}: {error}"),
-            None => error,
-        }
-    })?;
+    let canonical = canonicalize_account_auth_file(auth_file, account)?;
+    agent::auth::validate_auth_file_for_provider(&canonical, provider)
+        .map_err(|error| format!("account {account:?}: {error}"))?;
     Ok(canonical)
 }
 
@@ -6374,10 +6286,11 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             next
         }
     };
-    let package = Package::read(&config.package)?;
+    let package = Package::read_for_run(&config.package, &config.package_raw, &run)?;
     if paths_overlap(&run, &package.directory) {
+        let hint = relative_package_hint(&config.package_raw, &run);
         return Err(format!(
-            "the run directory {} and the package directory {} overlap; place the run directory outside the package directory",
+            "the run directory {} and the package directory {} overlap; place the run directory outside the package directory{hint}",
             run.display(),
             package.directory.display()
         ));
@@ -6386,23 +6299,17 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     if let Some(prior) = &prior {
         results::check_objective(&prior.results, &package.judge.objective)?;
     }
-    let operating_principle = if is_drain {
-        None
+    let brief_texts = if is_drain {
+        BTreeMap::new()
     } else {
-        config.operating_principle_read()?
+        config.briefs_read()?
     };
-    let roles = if is_drain { None } else { config.roles_read()? };
     let (prompt, launch) = if !is_drain {
-        let prompt = match &config.agent_prompt {
-            Some(path) => text_read(path)?,
-            None => {
-                assert!(
-                    !DEFAULT_AGENT_PROMPT.trim().is_empty(),
-                    "built-in agent prompt must not be empty"
-                );
-                DEFAULT_AGENT_PROMPT.to_owned()
-            }
-        };
+        assert!(
+            !DEFAULT_AGENT_PROMPT.trim().is_empty(),
+            "built-in agent prompt must not be empty"
+        );
+        let prompt = DEFAULT_AGENT_PROMPT.to_owned();
         let launch =
             match std::env::var_os(TEST_AGENT_PROGRAM_VARIABLE).filter(|value| !value.is_empty()) {
                 Some(raw) => {
@@ -6465,51 +6372,15 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         }
         package_binds_for_agent(&package.directory)?;
     }
-    let mut auth_dirs: Vec<PathBuf> = Vec::new();
-    let push_auth_dirs = |dirs: &mut Vec<PathBuf>, auth_path: &Path| {
-        if let Some(parent) = auth_path.parent() {
-            dirs.push(parent.to_path_buf());
-        }
-        if let Ok(resolved) = auth_path.canonicalize()
-            && let Some(parent) = resolved.parent()
-        {
-            dirs.push(parent.to_path_buf());
-        }
-    };
-    let top_provider = config.provider.unwrap_or_default();
+    let accounts_dir = accounts_root().ok();
     if !is_drain {
-        let top_needed_by_any_slot = match &config.roles {
-            None => true,
-            Some(roles) => roles.iter().any(|role| role.auth_file.is_none()),
-        };
-        if top_needed_by_any_slot || config.auth_account.is_none() {
-            let canonical = validate_and_canonicalize_auth_file(
-                &config.auth_file,
-                config.auth_account.as_deref(),
-                top_provider,
-                &run,
-                &package.directory,
-                agent_bwrap,
+        for group in &mut config.groups {
+            let canonical = validate_and_canonicalize_account_auth(
+                &group.slot.auth_file,
+                &group.slot.account,
+                group.slot.provider,
             )?;
-            push_auth_dirs(&mut auth_dirs, &canonical);
-            config.auth_file = canonical;
-        }
-        if let Some(roles) = &mut config.roles {
-            for role in roles {
-                let role_provider = role.provider.unwrap_or(top_provider);
-                if let Some(auth_file) = &role.auth_file {
-                    let canonical = validate_and_canonicalize_auth_file(
-                        auth_file,
-                        role.auth_account.as_deref(),
-                        role_provider,
-                        &run,
-                        &package.directory,
-                        agent_bwrap,
-                    )?;
-                    push_auth_dirs(&mut auth_dirs, &canonical);
-                    role.auth_file = Some(canonical);
-                }
-            }
+            group.slot.auth_file = canonical;
         }
     }
     if let Some(judge_proxy) = &mut config.judge_proxy {
@@ -6519,40 +6390,45 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         );
         assert!(bwrap.is_some(), "judge_proxy requires bwrap to be probed");
         for (name, endpoint) in judge_proxy.iter_mut() {
-            let canonical = validate_and_canonicalize_auth_file(
+            let canonical = validate_and_canonicalize_account_auth(
                 &endpoint.auth_file,
-                endpoint.auth_account.as_deref(),
+                &endpoint.auth_account,
                 endpoint.provider,
-                &run,
-                &package.directory,
-                bwrap.as_ref(),
             )
             .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
-            push_auth_dirs(&mut auth_dirs, &canonical);
             endpoint.auth_file = canonical;
         }
     }
-    if !is_drain && let Some(roles) = &config.roles {
-        for role in roles {
-            if let Some(brief) = &role.brief {
+    if !is_drain && let Some(accounts_dir) = &accounts_dir {
+        let accounts_canonical = accounts_dir
+            .canonicalize()
+            .unwrap_or_else(|_| accounts_dir.clone());
+        let mut first_agent: u32 = 1;
+        for group in &config.groups {
+            let slot = &group.slot;
+            if let Some(brief) = &slot.brief {
+                let label = match &slot.name {
+                    Some(name) => format!("agent \"{name}\""),
+                    None => format!("agent {first_agent}"),
+                };
                 let canonical = brief.canonicalize().map_err(|error| {
                     format!(
-                        "cannot resolve brief {} of role \"{}\": {error}",
-                        brief.display(),
-                        role.name
+                        "cannot resolve brief {} of {label}: {error}",
+                        brief.display()
                     )
                 })?;
-                for auth_dir in &auth_dirs {
-                    if paths_overlap(brief, auth_dir) || paths_overlap(&canonical, auth_dir) {
-                        return Err(format!(
-                            "brief {} of role \"{}\" overlaps a protected credential directory {}; place role briefs outside credential directories",
-                            brief.display(),
-                            role.name,
-                            auth_dir.display()
-                        ));
-                    }
+                if paths_overlap(brief, accounts_dir)
+                    || paths_overlap(&canonical, accounts_dir)
+                    || paths_overlap(&canonical, &accounts_canonical)
+                {
+                    return Err(format!(
+                        "brief {} of {label} overlaps the protected accounts directory {}; place briefs outside credential directories",
+                        brief.display(),
+                        accounts_dir.display()
+                    ));
                 }
             }
+            first_agent = first_agent.saturating_add(group.count);
         }
     }
     let executable = std::env::current_exe()
@@ -6754,10 +6630,9 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         config,
         package,
         prompt,
-        operating_principle,
-        slot_roles: roles,
-        slot_overrides: vec![SlotOverride::default(); agents.len()],
-        auth_dirs,
+        brief_texts,
+        brief_overrides: BTreeMap::new(),
+        accounts_dir,
         bwrap,
         proxy,
         memory,
@@ -6851,13 +6726,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 None
             } else if setup.session_refresh_with_hints(agent.number, &agent.task_hints)? {
                 write_session_leg(&setup.run, agent.number, agent.current_leg)?;
-                Some(continue_notice_with_prefix(
-                    &setup.config,
-                    INBOX_CONTINUES_TASK_CHANGED,
-                ))
+                Some(INBOX_CONTINUES_TASK_CHANGED.to_owned())
             } else {
                 write_session_leg(&setup.run, agent.number, agent.current_leg)?;
-                Some(continue_notice(&setup.config, INBOX_CONTINUES))
+                Some(INBOX_CONTINUES.to_owned())
             };
             setup.command(agent.number, None)?;
             notices.push(notice);
@@ -6923,7 +6795,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         part_start_at,
         deadline,
         ends_at,
-        end_warned: false,
         phase,
         interrupted: Supervisor::spawn_interrupt_watcher(),
         control: Some(control),
@@ -6962,9 +6833,19 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         "agent_epochs": start_epochs,
     });
     let start_roles = if is_drain {
-        prior
-            .as_ref()
-            .and_then(|prior| prior.effective_roles.clone())
+        prior.as_ref().and_then(|prior| {
+            if prior.effective_names.iter().all(Option::is_none) {
+                None
+            } else {
+                Some(
+                    prior
+                        .effective_names
+                        .iter()
+                        .map(|name| name.as_deref().unwrap_or("-").to_owned())
+                        .collect::<Vec<_>>(),
+                )
+            }
+        })
     } else {
         supervisor.setup.config.role_names()
     };
