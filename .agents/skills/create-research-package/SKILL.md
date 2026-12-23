@@ -7,7 +7,10 @@ description: Create a smenos research package, tagged judge, and relay config.
 
 Use this skill when authoring a problem package (`problem.md`, `judge.json`,
 `judge/`, optional `record/`) and a run configuration (`config.json`) for
-`smenos`.
+`smenos` (see `README.md`, `docs/packages.md`, `docs/configuration.md`, and
+`docs/security.md`). You can scaffold a starter layout with
+`smenos init-package <dir>` (`--objective single-direction`,
+`pareto-frontier`, or `catalog`).
 
 ## 1. Separate Problem Contract (`problem.md`) from Worker Roles
 
@@ -29,7 +32,7 @@ Keep behavioral prose minimal:
   domain-neutral rigor invariant. Avoid algorithm examples in
   `operating_principle` or role briefs so exploration does not anchor on the
   first approach named.
-- Use brief-less worker `roles` slots to vary `provider`, `model`,
+- Use brief-less worker `roles` slots to vary `provider`, `account`, `model`,
   `reasoning_effort`, and `prices` across model families, adding a `brief` only
   when a package requires functional role asymmetry.
 
@@ -89,7 +92,7 @@ and host-authenticated model endpoints via `judge_proxy` in `config.json`:
    over `/run/smenos-proxy/<name>.sock` (`$SWARM_PROXY_SOCKET_<UPPER_NAME>`,
    `$SWARM_PROXY_SOCKETS`, and `$SWARM_PROXY_SOCKET` when a single endpoint or
    `"default"` is configured) so credentials never enter `bwrap`. Report
-   optional `"spend_dollars"` on verdict JSON lines so `swarm status` tracks
+   optional `"spend_dollars"` on verdict JSON lines so `smenos status` tracks
    `judge_spend` separately from worker `budget_dollars`.
 3. **Serial commit-lane `recheck`**: Required whenever `judge_concurrency > 1`
    with `"mount_results": true`. Dirty `valid` or `"scientific"` `invalid`
@@ -99,20 +102,21 @@ and host-authenticated model endpoints via `judge_proxy` in `config.json`:
 4. **Usage-limit exit status `3`**: Exit with exact status `3` only on
    confirmed model quota or usage-limit responses so the submission stays
    pending (`judge_usage_limit`), and settle remaining pending queues later
-   with `swarm drain <run>`.
+   with `smenos drain <run>`.
 
 ## 4. Seed the Starting Baseline (`record/`)
 
 - Place an optional starting baseline in `<package>/record/` using regular
   files only (at least one file; `"record.json"` is reserved on
   `single-direction` packages).
-- `swarm run` judges `<package>/record/` as `result 0` before launching any
+- `smenos run` judges `<package>/record/` as `result 0` before launching any
   agent.
 
 ## 5. Configure `config.json`, `relay`, and Mixed-Model `roles`
 
-Enable `relay` in `config.json` to divide each agent's run into clean-workspace
-legs supervised by the host Two-Gate Referee:
+Initialize a run with `smenos init <run> --package <dir>` and optionally enable
+`relay` in `config.json` to divide each agent's run into clean-workspace legs
+supervised by the host Two-Gate Referee:
 
 | Key of `relay` | Default | Meaning |
 |---|---|---|
@@ -125,15 +129,20 @@ legs supervised by the host Two-Gate Referee:
 | `stretch_targets` | `false` | `single-direction` only: injects a rotated `tight`/`medium`/`bold` numeric target into `task.md` on leg 2+ once a valid record exists. |
 | `hint_first_leg` | `false` | Requires `"stretch_targets": true`: also injects a stretch target on leg 1 when `<package>/record/` seeds a valid record. |
 
-- **Sizing and confinement**: Set `"sandbox": "bwrap"`,
-  `"agent_memory_bytes": 2147483648`, and `"max_pending_per_agent": 1`. On slow
-  LLM-judged packages, size `leg_budget_dollars` above twice the worker spend
-  accumulated during one judge turnaround so legs stay alive to repair
+- **Sizing and confinement**: Keep `"sandbox": "bwrap"` (default), set
+  `"agent_memory_bytes": 2147483648`, and keep `"max_pending_per_agent": 1`. On
+  slow LLM-judged packages, size `leg_budget_dollars` above twice the worker
+  spend accumulated during one judge turnaround so legs stay alive to repair
   `"scientific"` rejections.
-- **Credential isolation**: Store each provider's `0600` `auth_file` in its own
-  `0700` directory (`~/.config/smenos/<provider>/auth.json`), outside `/tmp`,
-  `<run>`, and `<package>`. Switching `provider` on a role requires `model`,
-  `api_base`, `auth_file`, and (for `"anthropic"`) `max_output_tokens`.
+- **Credential isolation**: Manage named accounts with
+  `smenos auth login <openai|anthropic|openrouter> [--account <name>]`
+  (`~/.config/smenos/accounts/<account>/auth.json`, mode `0600` inside a `0700`
+  directory) and shard worker roles and `judge_proxy` endpoints onto distinct
+  `account` names (`account` and `auth_file` are mutually exclusive). Switching
+  `provider` on a role requires `model` while `api_base`, `account`, and
+  `"anthropic"` `max_output_tokens` (`32768`) default from the role's provider
+  unless explicitly set.
 - **Verification before scaling**: Smoke-test 1 agent on every new package,
-  provider, and `judge_proxy` endpoint, inspect `swarm status` after a short
-  pilot part, and scale with `swarm continue` or `swarm extend`.
+  provider, and `judge_proxy` endpoint, inspect `smenos status <run> --json`
+  after a short pilot part, and scale or steer with `smenos continue`,
+  `smenos extend`, `smenos modify`, or `smenos replace`.

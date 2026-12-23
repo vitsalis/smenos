@@ -1,17 +1,18 @@
 # Agent instructions
 
-smenos runs a multi-agent research swarm on one machine: a researcher writes a
-problem package and a run configuration, `swarm` starts `bash`-only agents on
-it, each in its own sandbox, the agents submit files to the package's judge,
-which updates the active objective baton (`record/`, `frontier/` or
-`catalog/`), and the researcher follows the run in its run directory and with
-`swarm status`. `README.md` explains how it behaves and how to run it; the code
-is the reference for everything else.
+smenos runs a multi-agent research swarm on one Linux machine: a researcher
+writes a problem package and a run configuration, `smenos run` starts
+`bash`-only agents on it, each in its own sandbox, the agents submit files to
+the package's judge, which updates the active objective baton (`record/`,
+`frontier/` or `catalog/`), and the researcher follows and steers the run in
+its run directory and with `smenos status`. `README.md` and `docs/`
+(`docs/configuration.md`, `docs/packages.md`, `docs/security.md`) explain how
+it behaves and how to run it; the code is the reference for everything else.
 
 ## Commands
 
 ```
-cargo build --release --locked   # the agent and swarm binaries
+cargo build --release --locked   # builds target/release/smenos
 make check                       # before pushing: policy, fmt, clippy
 make ci                          # everything CI runs
 ```
@@ -56,6 +57,9 @@ time.
 ## Running smenos
 
 - Give each run its own run directory.
-- Never print, log or copy any `auth_file` sign-in file.
-- Stop only the processes you started, by pid (`kill -TERM <pid>` on
-  `swarm run`). Never stop processes by name or pattern.
+- Sign in with `smenos auth login` (`account` in `config.json`) or an explicit
+  `auth_file`. Never print, log or copy any account `auth.json` or `auth_file`
+  sign-in file.
+- Stop live runs cleanly with `smenos stop <run>` or by signaling only the
+  `smenos run` process you started by pid (`kill -TERM <pid>`). Never stop
+  processes by name or pattern.
