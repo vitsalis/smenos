@@ -1,4 +1,6 @@
+use crate::auth::{AuthError, classify_transport_error};
 use crate::session::{Config, Provider, Session};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -14,6 +16,26 @@ pub enum Target<'a> {
     Proxy { base_url: &'a str },
 }
 
+pub struct ToolSpec<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub schema: Value,
+}
+
+pub struct Request<'a> {
+    pub provider: Provider,
+    pub api_base: &'a str,
+    pub model: &'a str,
+    pub reasoning_effort: &'a str,
+    pub max_output_tokens: Option<u64>,
+    pub timeout: Option<Duration>,
+    pub system_prompt: &'a str,
+    pub items: &'a [Value],
+    pub tool: Option<ToolSpec<'a>>,
+    pub session_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
@@ -46,6 +68,16 @@ pub enum Failure {
     Fatal(String),
 }
 
+impl From<AuthError> for Failure {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Connection(reason) => Failure::Connection(reason),
+            AuthError::Retry(reason) => Failure::Retry(reason),
+            AuthError::Fatal(reason) => Failure::Fatal(reason),
+        }
+    }
+}
+
 fn usage_limit(received: &str, holders: &[&Value]) -> Failure {
     let message = holders
         .iter()
@@ -55,25 +87,18 @@ fn usage_limit(received: &str, holders: &[&Value]) -> Failure {
 }
 
 pub fn transport_failure(what: &str, error: ureq::Error) -> Failure {
-    let reason = format!("{what}: {error}");
-    match error {
-        ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
-            Failure::Connection(reason)
-        }
-        ureq::Error::ConnectProxyFailed(ref detail)
-            if detail.starts_with("proxy server responded 502/")
-                || detail == "proxy server did not respond" =>
-        {
-            Failure::Connection(reason)
-        }
-        ureq::Error::ConnectProxyFailed(ref detail)
-            if detail.starts_with("proxy server responded 403/")
-                || detail.starts_with("proxy server responded 400/") =>
-        {
-            Failure::Fatal(reason)
-        }
-        _ => Failure::Retry(reason),
-    }
+    Failure::from(classify_transport_error(what, error))
+}
+
+fn is_json_non_sse(response: &ureq::http::Response<ureq::Body>) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("application/json") && !lower.contains("text/event-stream")
+        })
 }
 
 fn bash_description(config: &Config) -> String {
@@ -95,27 +120,30 @@ fn bash_schema() -> Value {
     })
 }
 
-fn openai_request_body(session: &Session) -> Value {
-    let config = &session.config;
+fn openai_request_body(request: &Request<'_>) -> Value {
     let mut body = json!({
-        "model": config.model,
-        "instructions": session.prompt,
-        "input": session.items(),
-        "tools": [{
-            "type": "function",
-            "name": "bash",
-            "description": bash_description(config),
-            "parameters": bash_schema(),
-            "strict": false,
-        }],
-        "reasoning": { "effort": config.reasoning_effort },
+        "model": request.model,
+        "instructions": request.system_prompt,
+        "input": request.items,
+        "reasoning": { "effort": request.reasoning_effort },
         "store": false,
         "stream": true,
-        "include": ["reasoning.encrypted_content"],
-        "parallel_tool_calls": false,
-        "prompt_cache_key": session.session_id(),
     });
-    if let Some(max_output_tokens) = config.max_output_tokens {
+    if let Some(tool) = &request.tool {
+        body["tools"] = json!([{
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.schema,
+            "strict": false,
+        }]);
+        body["include"] = json!(["reasoning.encrypted_content"]);
+        body["parallel_tool_calls"] = json!(false);
+    }
+    if let Some(session_id) = request.session_id {
+        body["prompt_cache_key"] = json!(session_id);
+    }
+    if let Some(max_output_tokens) = request.max_output_tokens {
         body["max_output_tokens"] = json!(max_output_tokens);
     }
     body
@@ -152,67 +180,69 @@ fn anthropic_messages(items: &[Value]) -> Vec<Value> {
     messages
 }
 
-fn anthropic_request_body(session: &Session) -> Value {
-    let config = &session.config;
-    let Some(max_tokens) = config.max_output_tokens else {
+fn anthropic_request_body(request: &Request<'_>) -> Value {
+    let Some(max_tokens) = request.max_output_tokens else {
         unreachable!("max_output_tokens was validated for anthropic");
     };
     let mut body = json!({
-        "model": config.model,
+        "model": request.model,
         "max_tokens": max_tokens,
-        "messages": anthropic_messages(session.items()),
-        "tools": [{
-            "name": "bash",
-            "description": bash_description(config),
-            "input_schema": bash_schema(),
-        }],
-        "tool_choice": {
-            "type": "auto",
-            "disable_parallel_tool_use": true,
-        },
+        "messages": anthropic_messages(request.items),
         "cache_control": { "type": "ephemeral" },
         "stream": true,
     });
-    if !session.prompt.is_empty() {
-        body["system"] = json!([{ "type": "text", "text": session.prompt }]);
+    if let Some(tool) = &request.tool {
+        body["tools"] = json!([{
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.schema,
+        }]);
+        body["tool_choice"] = json!({
+            "type": "auto",
+            "disable_parallel_tool_use": true,
+        });
     }
-    if matches!(config.reasoning_effort.as_str(), "none" | "off") {
+    if !request.system_prompt.is_empty() {
+        body["system"] = json!([{ "type": "text", "text": request.system_prompt }]);
+    }
+    if matches!(request.reasoning_effort, "none" | "off") {
         body["thinking"] = json!({ "type": "disabled" });
     } else {
         body["thinking"] = json!({ "type": "adaptive" });
-        body["output_config"] = json!({ "effort": config.reasoning_effort });
+        body["output_config"] = json!({ "effort": request.reasoning_effort });
     }
     body
 }
 
-fn openrouter_request_body(session: &Session) -> Value {
-    let config = &session.config;
-    let mut messages = Vec::with_capacity(session.items().len() + 1);
-    if !session.prompt.is_empty() {
-        messages.push(json!({ "role": "system", "content": session.prompt }));
+fn openrouter_request_body(request: &Request<'_>) -> Value {
+    let mut messages = Vec::with_capacity(request.items.len() + 1);
+    if !request.system_prompt.is_empty() {
+        messages.push(json!({ "role": "system", "content": request.system_prompt }));
     }
-    messages.extend(session.items().iter().cloned());
-    let reasoning_effort = match config.reasoning_effort.as_str() {
+    messages.extend(request.items.iter().cloned());
+    let reasoning_effort = match request.reasoning_effort {
         "none" | "off" => "none",
         effort => effort,
     };
     let mut body = json!({
-        "model": config.model,
+        "model": request.model,
         "messages": messages,
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": "bash",
-                "description": bash_description(config),
-                "parameters": bash_schema(),
-            },
-        }],
-        "parallel_tool_calls": false,
         "reasoning": { "effort": reasoning_effort },
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    if let Some(max_output_tokens) = config.max_output_tokens {
+    if let Some(tool) = &request.tool {
+        body["tools"] = json!([{
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.schema,
+            },
+        }]);
+        body["parallel_tool_calls"] = json!(false);
+    }
+    if let Some(max_output_tokens) = request.max_output_tokens {
         body["max_tokens"] = json!(max_output_tokens);
     }
     body
@@ -253,12 +283,41 @@ fn proxy_error_failure(kind: Option<&str>, status: u16, body: &str) -> Option<Fa
     }
 }
 
-pub fn call(http: &ureq::Agent, session: &Session, target: Target<'_>) -> Result<Reply, Failure> {
-    match session.config.provider {
-        Provider::OpenAiResponses => call_openai(http, session, &target),
-        Provider::Anthropic => call_anthropic(http, session, &target),
-        Provider::OpenRouter => call_openrouter(http, session, &target),
+pub fn call_request(
+    http: &ureq::Agent,
+    request: &Request<'_>,
+    target: Target<'_>,
+) -> Result<Reply, Failure> {
+    match request.provider {
+        Provider::OpenAiResponses => call_openai(http, request, &target),
+        Provider::Anthropic => call_anthropic(http, request, &target),
+        Provider::OpenRouter => call_openrouter(http, request, &target),
     }
+}
+
+pub(crate) fn call(
+    http: &ureq::Agent,
+    session: &Session,
+    target: Target<'_>,
+) -> Result<Reply, Failure> {
+    let description = bash_description(&session.config);
+    let request = Request {
+        provider: session.config.provider,
+        api_base: &session.config.api_base,
+        model: &session.config.model,
+        reasoning_effort: &session.config.reasoning_effort,
+        max_output_tokens: session.config.max_output_tokens,
+        timeout: Some(Duration::from_secs(session.config.model_call_seconds_max)),
+        system_prompt: &session.prompt,
+        items: session.items(),
+        tool: Some(ToolSpec {
+            name: "bash",
+            description: &description,
+            schema: bash_schema(),
+        }),
+        session_id: Some(session.session_id()),
+    };
+    call_request(http, &request, target)
 }
 
 fn openai_trim_items(items: &mut Vec<Value>) {
@@ -275,28 +334,75 @@ fn openai_trim_items(items: &mut Vec<Value>) {
     }
 }
 
+fn openai_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|error| Failure::Retry(format!("the reply was not JSON: {error}")))?;
+    if body.contains(USAGE_LIMIT_CODE) {
+        return Err(usage_limit(body, &[&parsed]));
+    }
+    let mut items = Vec::new();
+    if let Some(output) = parsed["output"].as_array() {
+        for raw_item in output {
+            let mut item = raw_item.clone();
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("id");
+            }
+            items.push(item);
+        }
+    }
+    if items.is_empty()
+        && let Some(text) = parsed["output_text"].as_str()
+        && !text.is_empty()
+    {
+        items.push(json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": text }],
+        }));
+    }
+    let incomplete =
+        (parsed["status"] == "incomplete").then(|| parsed["incomplete_details"].clone());
+    if incomplete.is_some() {
+        items.retain(|item| item["status"] != "incomplete");
+    }
+    openai_trim_items(&mut items);
+    Ok(Reply {
+        items,
+        usage: openai_usage(&parsed["usage"])?,
+        seconds: started.elapsed().as_secs_f64(),
+        incomplete,
+    })
+}
+
+fn build_post(
+    http: &ureq::Agent,
+    url: &str,
+    timeout: Option<Duration>,
+) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    match timeout {
+        Some(limit) => http.post(url).config().timeout_global(Some(limit)).build(),
+        None => http.post(url),
+    }
+}
+
 fn call_openai(
     http: &ureq::Agent,
-    session: &Session,
+    request: &Request<'_>,
     target: &Target<'_>,
 ) -> Result<Reply, Failure> {
-    let url = request_url(target, &session.config.api_base, "/responses");
+    let url = request_url(target, request.api_base, "/responses");
     let started = Instant::now();
-    let mut request = http
-        .post(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(
-            session.config.model_call_seconds_max,
-        )))
-        .build()
-        .header("session_id", session.session_id())
+    let mut http_request = build_post(http, &url, request.timeout)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream");
-    if let Target::Direct { token } = target {
-        request = request.header("Authorization", format!("Bearer {token}"));
+    if let Some(session_id) = request.session_id {
+        http_request = http_request.header("session_id", session_id);
     }
-    let response = request
-        .send(openai_request_body(session).to_string())
+    if let Target::Direct { token } = target {
+        http_request = http_request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = http_request
+        .send(openai_request_body(request).to_string())
         .map_err(|error| transport_failure(&format!("the request to {url} failed"), error))?;
     let status = response.status().as_u16();
     if status != 200 {
@@ -319,7 +425,15 @@ fn call_openai(
             Failure::Fatal(format!("the model API answered {status}: {body}"))
         });
     }
+    if is_json_non_sse(&response) {
+        let body = response
+            .into_body()
+            .read_to_string()
+            .map_err(|error| transport_failure("the reply body broke", error))?;
+        return openai_json_reply(&body, started);
+    }
     let mut items = Vec::new();
+    let mut delta_text = String::new();
     let mut data = String::new();
     for line in BufReader::new(response.into_body().into_reader()).lines() {
         let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
@@ -333,6 +447,11 @@ fn call_openai(
         let event: Value = serde_json::from_str(&data)
             .map_err(|error| Failure::Retry(format!("a stream event was not JSON: {error}")))?;
         match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str() {
+                    delta_text.push_str(delta);
+                }
+            }
             Some("response.output_item.done") => {
                 let mut item = event["item"].clone();
                 if let Some(fields) = item.as_object_mut() {
@@ -341,6 +460,24 @@ fn call_openai(
                 items.push(item);
             }
             Some("response.completed") => {
+                if items.is_empty()
+                    && let Some(resp_items) = event["response"]["output"].as_array()
+                {
+                    for raw_item in resp_items {
+                        let mut item = raw_item.clone();
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("id");
+                        }
+                        items.push(item);
+                    }
+                }
+                if items.is_empty() && !delta_text.is_empty() {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": delta_text }],
+                    }));
+                }
                 openai_trim_items(&mut items);
                 return Ok(Reply {
                     items,
@@ -350,6 +487,17 @@ fn call_openai(
                 });
             }
             Some("response.incomplete") => {
+                if items.is_empty()
+                    && let Some(resp_items) = event["response"]["output"].as_array()
+                {
+                    for raw_item in resp_items {
+                        let mut item = raw_item.clone();
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("id");
+                        }
+                        items.push(item);
+                    }
+                }
                 items.retain(|item| item["status"] != "incomplete");
                 openai_trim_items(&mut items);
                 return Ok(Reply {
@@ -441,28 +589,60 @@ fn append_string_field(block: &mut Value, field: &str, delta: &str) {
     }
 }
 
+fn anthropic_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|error| Failure::Retry(format!("the reply was not JSON: {error}")))?;
+    if parsed["type"] == "error" {
+        let kind = parsed["error"]["type"].as_str();
+        return Err(
+            if kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind)) {
+                Failure::Rejected(body.to_owned())
+            } else if matches!(kind, Some("authentication_error" | "permission_error")) {
+                Failure::Fatal(format!("the model API reported {body}"))
+            } else {
+                Failure::Retry(format!("the model API reported {body}"))
+            },
+        );
+    }
+    let incomplete = match parsed["stop_reason"].as_str() {
+        Some(reason @ ("max_tokens" | "model_context_window_exceeded" | "pause_turn")) => {
+            Some(json!({ "reason": reason }))
+        }
+        _ => None,
+    };
+    let mut usage = AnthropicUsage::default();
+    usage.update(&parsed["usage"]);
+    let usage = usage.finish()?;
+    let items = match parsed["content"].as_array() {
+        Some(blocks) if !blocks.is_empty() => {
+            vec![json!({ "role": "assistant", "content": blocks })]
+        }
+        _ => Vec::new(),
+    };
+    Ok(Reply {
+        items,
+        usage,
+        seconds: started.elapsed().as_secs_f64(),
+        incomplete,
+    })
+}
+
 fn call_anthropic(
     http: &ureq::Agent,
-    session: &Session,
+    request: &Request<'_>,
     target: &Target<'_>,
 ) -> Result<Reply, Failure> {
-    let url = request_url(target, &session.config.api_base, "/messages");
+    let url = request_url(target, request.api_base, "/messages");
     let started = Instant::now();
-    let mut request = http
-        .post(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(
-            session.config.model_call_seconds_max,
-        )))
-        .build()
+    let mut http_request = build_post(http, &url, request.timeout)
         .header("anthropic-version", ANTHROPIC_VERSION)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream");
     if let Target::Direct { token } = target {
-        request = request.header("x-api-key", *token);
+        http_request = http_request.header("x-api-key", *token);
     }
-    let response = request
-        .send(anthropic_request_body(session).to_string())
+    let response = http_request
+        .send(anthropic_request_body(request).to_string())
         .map_err(|error| transport_failure(&format!("the request to {url} failed"), error))?;
     let status = response.status().as_u16();
     if status != 200 {
@@ -484,6 +664,13 @@ fn call_anthropic(
         } else {
             Failure::Fatal(format!("the model API answered {status}: {body}"))
         });
+    }
+    if is_json_non_sse(&response) {
+        let body = response
+            .into_body()
+            .read_to_string()
+            .map_err(|error| transport_failure("the reply body broke", error))?;
+        return anthropic_json_reply(&body, started);
     }
     let mut blocks: BTreeMap<usize, AnthropicBlock> = BTreeMap::new();
     let mut usage = AnthropicUsage::default();
@@ -885,27 +1072,62 @@ impl OpenRouterStream {
     }
 }
 
+fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|error| Failure::Retry(format!("the reply was not JSON: {error}")))?;
+    if parsed.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(openrouter_stream_error(body, &parsed));
+    }
+    let usage = openrouter_usage(&parsed["usage"])?;
+    let choice = parsed["choices"]
+        .as_array()
+        .and_then(|choices| choices.first())
+        .ok_or_else(|| Failure::Retry("the reply carried no choices".to_owned()))?;
+    let incomplete = match choice["finish_reason"].as_str() {
+        Some(reason @ ("length" | "content_filter")) => Some(json!({ "reason": reason })),
+        _ => None,
+    };
+    let items = if let Some(object) = choice["message"].as_object() {
+        let mut assistant = Value::Object(object.clone());
+        if assistant.get("role").and_then(Value::as_str).is_none() {
+            assistant["role"] = Value::String("assistant".to_owned());
+        }
+        let has_calls =
+            !tool_calls(Provider::OpenRouter, std::slice::from_ref(&assistant)).is_empty();
+        let has_text = !reply_text(Provider::OpenRouter, std::slice::from_ref(&assistant))
+            .trim()
+            .is_empty();
+        if has_calls || has_text {
+            vec![assistant]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(Reply {
+        items,
+        usage,
+        seconds: started.elapsed().as_secs_f64(),
+        incomplete,
+    })
+}
+
 fn call_openrouter(
     http: &ureq::Agent,
-    session: &Session,
+    request: &Request<'_>,
     target: &Target<'_>,
 ) -> Result<Reply, Failure> {
-    let url = request_url(target, &session.config.api_base, "/chat/completions");
+    let url = request_url(target, request.api_base, "/chat/completions");
     let started = Instant::now();
-    let mut request = http
-        .post(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(
-            session.config.model_call_seconds_max,
-        )))
-        .build()
+    let mut http_request = build_post(http, &url, request.timeout)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream");
     if let Target::Direct { token } = target {
-        request = request.header("Authorization", format!("Bearer {token}"));
+        http_request = http_request.header("Authorization", format!("Bearer {token}"));
     }
-    let response = request
-        .send(openrouter_request_body(session).to_string())
+    let response = http_request
+        .send(openrouter_request_body(request).to_string())
         .map_err(|error| transport_failure(&format!("the request to {url} failed"), error))?;
     let status = response.status().as_u16();
     if status != 200 {
@@ -927,6 +1149,13 @@ fn call_openrouter(
         } else {
             Failure::Fatal(format!("the model API answered {status}: {body}"))
         });
+    }
+    if is_json_non_sse(&response) {
+        let body = response
+            .into_body()
+            .read_to_string()
+            .map_err(|error| transport_failure("the reply body broke", error))?;
+        return openrouter_json_reply(&body, started);
     }
     let mut state = OpenRouterStream::default();
     let mut data = String::new();
@@ -1055,9 +1284,13 @@ fn openai_usage(usage: &Value) -> Result<Usage, Failure> {
             .as_u64()
             .ok_or_else(|| Failure::Fatal(format!("the reply carried the usage {usage}")))
     };
+    let cached_input_tokens = match &usage["input_tokens_details"]["cached_tokens"] {
+        Value::Null => 0,
+        value => read(value)?,
+    };
     let usage = Usage {
         input_tokens: read(&usage["input_tokens"])?,
-        cached_input_tokens: read(&usage["input_tokens_details"]["cached_tokens"])?,
+        cached_input_tokens,
         output_tokens: read(&usage["output_tokens"])?,
     };
     if usage.cached_input_tokens > usage.input_tokens {

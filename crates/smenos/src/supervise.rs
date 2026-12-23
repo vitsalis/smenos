@@ -5,9 +5,9 @@ use crate::config::{
     FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
     NativeRunner, Objective, PACKAGE_VARIABLE, Package, Prices, Provider, RECORD_DIRECTORY_NAME,
     RECORD_FILE_NAME, RESULTS_COMMAND, RETRACT_COMMAND, RUN_VARIABLE, RoleSlot, SUBMIT_COMMAND,
-    SUBMIT_DIRECTORY_NAME, SandboxMode, clean_absolute_path, directory_create, file_read,
-    files_copy, files_regular, prices_check, resolve_cli_path, scrub_proxy_env, text_read,
-    validate_role_name,
+    SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE, clean_absolute_path,
+    directory_create, file_read, files_copy, files_regular, prices_check, resolve_cli_path,
+    scrub_proxy_env, text_read, validate_role_name,
 };
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, is_atomic_write_temp_name,
@@ -19,7 +19,7 @@ use crate::fs_safe::{
 use crate::judge::{
     CommitDelta, JudgeRuntime, Judging, JudgingOutcome, Judgment, Outcome, POLL_PAUSE,
     PreflightOutcome, Preflighting, RecheckScratch, Rechecking, WithdrawnDelta,
-    combine_recheck_spend, duplicate_finding, group_kill, withdraws_wrong,
+    combine_recheck_spend, duplicate_finding, withdraws_wrong,
 };
 use crate::proxy::{PROXY_SOCKET_INSIDE, Proxy};
 use crate::referee::{
@@ -39,6 +39,7 @@ use crate::spend::{
 };
 use crate::spool::{self, Accepted, SpoolReply, SpooledKind, StageError};
 use crate::status;
+use agent::kill_process_group as group_kill;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -7218,15 +7219,20 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 DEFAULT_AGENT_PROMPT.to_owned()
             }
         };
-        let launch = match &config.agent_program {
-            Some(path) => {
-                let canonical = path.canonicalize().map_err(|error| {
-                    format!("cannot use agent_program {}: {error}", path.display())
-                })?;
-                AgentLaunch::Custom(canonical)
-            }
-            None => AgentLaunch::BuiltIn,
-        };
+        let launch =
+            match std::env::var_os(TEST_AGENT_PROGRAM_VARIABLE).filter(|value| !value.is_empty()) {
+                Some(raw) => {
+                    let path = PathBuf::from(raw);
+                    let canonical = path.canonicalize().map_err(|error| {
+                        format!(
+                            "cannot use {TEST_AGENT_PROGRAM_VARIABLE} {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                    AgentLaunch::Custom(canonical)
+                }
+                None => AgentLaunch::BuiltIn,
+            };
         (Some(prompt), Some(launch))
     } else {
         (None, None)
@@ -7269,7 +7275,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             && program.starts_with(PACKAGE_INSIDE)
         {
             return Err(format!(
-                "agent_program {} is inside {PACKAGE_INSIDE}, which bwrap mounts for the problem package; move agent_program outside {PACKAGE_INSIDE}, or set sandbox to \"none\"",
+                "{TEST_AGENT_PROGRAM_VARIABLE} {} is inside {PACKAGE_INSIDE}, which bwrap mounts for the problem package; move {TEST_AGENT_PROGRAM_VARIABLE} outside {PACKAGE_INSIDE}, or set sandbox to \"none\"",
                 program.display()
             ));
         }

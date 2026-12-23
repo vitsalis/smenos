@@ -1,3 +1,4 @@
+use crate::auth::OPENAI_AUTH_BASE_DEFAULT;
 use crate::model::{Reply, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,7 +23,6 @@ const OUTPUT_FILE_NAME: &str = "state/output";
 const KEPT_OUTPUTS_DIRECTORY_NAME: &str = "outputs";
 const KEPT_TRANSCRIPTS_DIRECTORY_NAME: &str = "transcripts";
 const PRIVATE_MODE: u32 = 0o600;
-const OPENAI_AUTH_BASE_DEFAULT: &str = "https://auth.openai.com";
 const ROLLBACK_OUTPUT_STUB: &str = "[agent] the model API rejected the request after this command; its output was omitted from the transcript. Files are untouched; inspect selectively or take a different step.";
 const NEUTRAL_RESET_NOTE: &str =
     "[agent] The transcript was started again from the task. Files are untouched.";
@@ -46,6 +46,118 @@ impl Provider {
             Provider::OpenRouter => "openrouter",
         }
     }
+
+    pub fn default_api_base(self) -> &'static str {
+        match self {
+            Provider::OpenAiResponses => "https://api.openai.com/v1",
+            Provider::Anthropic => "https://api.anthropic.com/v1",
+            Provider::OpenRouter => "https://openrouter.ai/api/v1",
+        }
+    }
+
+    pub fn endpoint_path(self) -> &'static str {
+        match self {
+            Provider::OpenAiResponses => "/responses",
+            Provider::Anthropic => "/messages",
+            Provider::OpenRouter => "/chat/completions",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    Reply,
+    UsageLimit,
+    Rejected,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectAction {
+    Rollback,
+    Reset,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum JournalEvent {
+    Model {
+        #[serde(default)]
+        turn: u64,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default)]
+        seconds: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incomplete: Option<Value>,
+    },
+    Tool {
+        command: String,
+        #[serde(default)]
+        exit: Option<i32>,
+        #[serde(default)]
+        killed: bool,
+        #[serde(default)]
+        seconds: f64,
+    },
+    Retry {
+        retry: u64,
+        reason: String,
+    },
+    Overflow {
+        context_tokens: u64,
+        turn: u64,
+        kept: String,
+    },
+    Rejected {
+        action: RejectAction,
+        turn: u64,
+        kept: String,
+        error: String,
+    },
+    End {
+        reason: EndReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+impl JournalEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JournalEvent::Model { .. } => "model",
+            JournalEvent::Tool { .. } => "tool",
+            JournalEvent::Retry { .. } => "retry",
+            JournalEvent::Overflow { .. } => "overflow",
+            JournalEvent::Rejected { .. } => "rejected",
+            JournalEvent::End { .. } => "end",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JournalRecord {
+    #[serde(flatten)]
+    pub event: JournalEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceTurn {
+    pub turn: u64,
+    pub at: u64,
+    pub afresh: bool,
+    pub input: Vec<Value>,
+    pub output: Vec<Value>,
+    pub usage: Usage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Value>,
 }
 
 pub enum Stop {
@@ -187,7 +299,7 @@ pub fn tool_output_message(provider: Provider, call_id: &str, output: &str) -> V
 
 pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
+    temporary.push(format!(".tmp-{}", std::process::id()));
     let temporary = PathBuf::from(temporary);
     match std::fs::remove_file(&temporary) {
         Ok(()) => {}
@@ -204,7 +316,11 @@ pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
             file.sync_all()
         })
         .and_then(|()| std::fs::rename(&temporary, path));
-    written.map_err(|error| format!("cannot write {}: {error}", path.display()))
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn unix_seconds() -> u64 {
@@ -628,10 +744,17 @@ impl Session {
         file_write_atomic(&self.directory.join(name), bytes).map_err(Stop::Failed)
     }
 
-    pub fn journal(&mut self, mut event: Value) -> Result<(), Stop> {
-        event["at"] = json!(unix_seconds());
+    pub fn journal(&mut self, event: JournalEvent) -> Result<(), Stop> {
+        let record = JournalRecord {
+            event,
+            at: Some(unix_seconds()),
+        };
+        let Ok(mut line) = serde_json::to_vec(&record) else {
+            unreachable!("journal record serializes");
+        };
+        line.push(b'\n');
         self.journal
-            .write_all(format!("{event}\n").as_bytes())
+            .write_all(&line)
             .map_err(|error| Stop::Failed(format!("cannot write {JOURNAL_FILE_NAME}: {error}")))
     }
 
@@ -809,25 +932,23 @@ impl Session {
             .as_ref()
             .filter(|traced| input.starts_with(traced))
             .map_or(0, Vec::len);
-        let mut line = json!({
-            "turn": self.state.turns,
-            "at": unix_seconds(),
-            "afresh": continued == 0,
-            "input": input[continued..],
-            "output": reply.items,
-            "usage": {
-                "input_tokens": reply.usage.input_tokens,
-                "cached_input_tokens": reply.usage.cached_input_tokens,
-                "output_tokens": reply.usage.output_tokens,
-            },
-        });
-        if let Some(details) = &reply.incomplete {
-            line["incomplete"] = details.clone();
-        }
+        let turn = TraceTurn {
+            turn: self.state.turns,
+            at: unix_seconds(),
+            afresh: continued == 0,
+            input: input[continued..].to_vec(),
+            output: reply.items.clone(),
+            usage: reply.usage,
+            incomplete: reply.incomplete.clone(),
+        };
+        let Ok(mut line) = serde_json::to_vec(&turn) else {
+            unreachable!("trace turn serializes");
+        };
+        line.push(b'\n');
         self.traced = Some(input);
         let mut output = std::io::stdout().lock();
         output
-            .write_all(format!("{line}\n").as_bytes())
+            .write_all(&line)
             .and_then(|()| output.flush())
             .map_err(|error| {
                 Stop::Failed(format!(
@@ -843,18 +964,14 @@ impl Session {
         self.state.input_tokens += reply.usage.input_tokens;
         self.state.cached_input_tokens += reply.usage.cached_input_tokens;
         self.state.output_tokens += reply.usage.output_tokens;
-        let mut event = json!({
-            "event": "model",
-            "turn": self.state.turns,
-            "input_tokens": reply.usage.input_tokens,
-            "cached_input_tokens": reply.usage.cached_input_tokens,
-            "output_tokens": reply.usage.output_tokens,
-            "seconds": reply.seconds,
-        });
-        if let Some(details) = &reply.incomplete {
-            event["incomplete"] = details.clone();
-        }
-        self.journal(event)?;
+        self.journal(JournalEvent::Model {
+            turn: self.state.turns,
+            input_tokens: reply.usage.input_tokens,
+            cached_input_tokens: reply.usage.cached_input_tokens,
+            output_tokens: reply.usage.output_tokens,
+            seconds: reply.seconds,
+            incomplete: reply.incomplete.clone(),
+        })?;
         let window = self.config.context_window_tokens;
         if matches!(self.state.phase, TranscriptPhase::Fresh) && reply.usage.input_tokens > window {
             self.save().map_err(Stop::Failed)?;
@@ -880,7 +997,11 @@ impl Session {
                     path.display()
                 )
             },
-            json!({ "event": "overflow", "context_tokens": context }),
+            |turn, kept| JournalEvent::Overflow {
+                context_tokens: context,
+                turn,
+                kept,
+            },
         )
     }
 
@@ -942,13 +1063,12 @@ impl Session {
                     "has_tool_output reported a tool output to stub"
                 );
                 self.state.phase = TranscriptPhase::RolledBack;
-                self.journal(json!({
-                    "event": "rejected",
-                    "action": "rollback",
-                    "turn": self.state.turns,
-                    "kept": kept,
-                    "error": error,
-                }))?;
+                self.journal(JournalEvent::Rejected {
+                    action: RejectAction::Rollback,
+                    turn: self.state.turns,
+                    kept,
+                    error: error.to_owned(),
+                })?;
                 return self.save().map_err(Stop::Failed);
             }
         }
@@ -957,16 +1077,22 @@ impl Session {
 
     pub fn reset_after_rejection(&mut self, error: &str) -> Result<(), Stop> {
         assert!(!self.is_fresh(), "a fresh transcript has nothing to drop");
+        let error = error.to_owned();
         self.start_again(
             |_| NEUTRAL_RESET_NOTE.to_owned(),
-            json!({ "event": "rejected", "action": "reset", "error": error }),
+            |turn, kept| JournalEvent::Rejected {
+                action: RejectAction::Reset,
+                turn,
+                kept,
+                error,
+            },
         )
     }
 
     fn start_again(
         &mut self,
         note: impl FnOnce(&Path) -> String,
-        mut event: Value,
+        event: impl FnOnce(u64, String) -> JournalEvent,
     ) -> Result<(), Stop> {
         let task = text_read(&self.directory.join(TASK_FILE_NAME)).map_err(Stop::Failed)?;
         let kept = self.keep_transcript()?;
@@ -977,9 +1103,7 @@ impl Session {
             user_message(provider, &note(&path)),
         ];
         self.state.phase = TranscriptPhase::Fresh;
-        event["turn"] = json!(self.state.turns);
-        event["kept"] = json!(kept);
-        self.journal(event)?;
+        self.journal(event(self.state.turns, kept))?;
         self.save().map_err(Stop::Failed)
     }
 }

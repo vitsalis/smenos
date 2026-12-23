@@ -34,7 +34,7 @@ const EXTEND_COMMAND: &str = "extend";
 const REPLACE_COMMAND: &str = "replace";
 const MODIFY_COMMAND: &str = "modify";
 const STATUS_COMMAND: &str = "status";
-const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos agent run <session>\n       smenos submit [--replaces <n>]... <file>...\n       smenos retract <n>\n       smenos results";
+const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos agent run <session>";
 
 fn run(part: &str, directory: &str, extra: &[String]) -> Result<(), String> {
     let resolved = resolve_cli_path(directory, "run directory")?;
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
                 return agent::run_session_cli(&resolved);
             }
             _ => {
-                eprintln!("usage: agent run <session>");
+                eprintln!("usage: smenos agent run <session>");
                 return ExitCode::from(EXIT_USAGE);
             }
         },
@@ -104,9 +104,6 @@ fn main() -> ExitCode {
         (_, [command, directory, arguments @ ..]) if command == INIT_COMMAND => {
             scaffold::init_run(directory, arguments)
         }
-        (_, [command, arguments @ ..]) if command == SUBMIT_COMMAND => spool::submit(arguments),
-        (_, [command, arguments @ ..]) if command == RETRACT_COMMAND => spool::retract(arguments),
-        (_, [command, arguments @ ..]) if command == RESULTS_COMMAND => spool::results(arguments),
         (_, [command, directory]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
             run(command, directory, &[])
         }

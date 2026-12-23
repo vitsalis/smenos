@@ -8,6 +8,7 @@ use crate::fs_safe::remove_dir_all_safe;
 use crate::proxy::judge_proxy_socket_inside;
 use crate::results::{FailureReason, Score, Verdict};
 use crate::sandbox::{Access, Bind, Bwrap, Confinement, MemoryLimit, PACKAGE_INSIDE};
+use agent::kill_process_group as group_kill;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -231,29 +232,6 @@ pub struct Rechecking {
     unit: String,
     time_limit_seconds: u64,
     deadline: Option<Instant>,
-}
-
-pub fn group_kill(group: u32) -> Result<(), String> {
-    assert!(group > 1, "a child process has pid above 1");
-    let mut command = Command::new("bash");
-    command
-        .env_clear()
-        .args([
-            "-c",
-            r#"builtin kill -KILL -- -"$1" "$1""#,
-            "_",
-            &group.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(path) = std::env::var_os("PATH") {
-        command.env("PATH", path);
-    }
-    command
-        .status()
-        .map(|_| ())
-        .map_err(|error| format!("cannot kill process group: {error}"))
 }
 
 fn invalid(failure_reason: FailureReason, notes: String) -> Judgment {

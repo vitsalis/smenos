@@ -51,7 +51,7 @@ pub fn run(
     let (waited, killed) = match receiver.recv_timeout(timeout) {
         Ok(waited) => (waited, false),
         Err(RecvTimeoutError::Timeout) => {
-            kill_group(group)?;
+            kill_process_group(group)?;
             let Ok(waited) = receiver.recv() else {
                 unreachable!("the waiting thread always sends");
             };
@@ -85,7 +85,7 @@ pub fn run(
     })
 }
 
-fn kill_group(group: u32) -> Result<(), String> {
+pub fn kill_process_group(group: u32) -> Result<(), String> {
     assert!(group > 1, "a child process has pid above 1");
     let mut command = Command::new("bash");
     command

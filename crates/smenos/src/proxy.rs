@@ -3,26 +3,23 @@ use crate::config::{
     is_valid_judge_proxy_name,
 };
 use crate::fs_safe::proc_fd_child_path;
-use serde_json::{Map, Value, json};
+use agent::auth::{AuthError, OPENAI_AUTH_BASE_DEFAULT, classify_transport_error, resolve_token};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, Shutdown};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub const PROXY_SOCKET_INSIDE: &str = "/run/smenos-proxy.sock";
 pub const JUDGE_PROXY_DIR_INSIDE: &str = "/run/smenos-proxy";
-const OPENAI_AUTH_BASE_DEFAULT: &str = "https://auth.openai.com";
-const OPENAI_REFRESH_RESOURCE: &str = "https://api.openai.com/v1";
-const REFRESH_WITHIN_SECONDS: u64 = 300;
-const PRIVATE_FILE_MODE: u32 = 0o600;
 const PROXY_DIR_PREFIX: &str = "smenos-proxy";
 const SOCKET_DIR_MODE: u32 = 0o700;
 const SOCKET_FILE_MODE: u32 = 0o600;
@@ -168,10 +165,6 @@ fn is_valid_header_value(value: &str) -> bool {
         .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
-fn is_valid_bearer_token(value: &str) -> bool {
-    !value.is_empty() && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-}
-
 fn parse_port(raw: &str) -> Result<u16, String> {
     if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("invalid port {raw:?}"));
@@ -249,19 +242,11 @@ pub fn validate_base_url(raw: &str) -> Result<(), String> {
     validate_authority(authority, Some(default_port))
 }
 
-fn provider_endpoint_path(provider: Provider) -> &'static str {
-    match provider {
-        Provider::OpenAiResponses => "/responses",
-        Provider::Anthropic => "/messages",
-        Provider::OpenRouter => "/chat/completions",
-    }
-}
-
 fn agent_upstream(config: &Config, native: &NativeRunner<'_>) -> Result<AgentUpstream, String> {
     let provider = native.provider;
     let api_base = native.api_base;
     validate_base_url(api_base)?;
-    let expected_path = provider_endpoint_path(provider);
+    let expected_path = provider.endpoint_path();
     let upstream_url = format!("{}{expected_path}", api_base.trim_end_matches('/'));
     let auth_base = native
         .auth_base
@@ -293,7 +278,7 @@ fn judge_upstream(
     let provider = judge_proxy.provider;
     let api_base = &judge_proxy.api_base;
     validate_base_url(api_base)?;
-    let expected_path = provider_endpoint_path(provider);
+    let expected_path = provider.endpoint_path();
     let upstream_url = format!("{}{expected_path}", api_base.trim_end_matches('/'));
     let auth_base = judge_proxy
         .auth_base
@@ -884,281 +869,17 @@ fn read_request_body(
     }
 }
 
-pub(crate) enum AuthError {
-    Connection(String),
-    Retry(String),
-    Fatal(String),
-}
-
-struct OpenAiLogin {
-    fields: Map<String, Value>,
-    access_token: String,
-    refresh_token: String,
-    client_id: String,
-    expires_at: u64,
-}
-
-enum OpenAiCredential {
-    ApiKey(String),
-    OAuth(OpenAiLogin),
-}
-
-fn unix_seconds() -> u64 {
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        unreachable!("the clock is after 1970");
-    };
-    since.as_secs()
-}
-
-fn private_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".tmp");
-    let temporary = PathBuf::from(temporary);
-    match std::fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot remove {}: {error}", temporary.display())),
-    }
-    let written = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(PRIVATE_FILE_MODE)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path));
-    written.map_err(|error| format!("cannot write {}: {error}", path.display()))
-}
-
-fn validate_static_token_fields(
-    path: &Path,
-    fields: &Map<String, Value>,
-    key: &str,
-) -> Result<String, String> {
-    let wrong = |what: &str| {
-        format!(
-            "the login file {} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)",
-            path.display()
-        )
-    };
-    let token = fields
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| is_valid_bearer_token(value))
-        .map(str::to_owned)
-        .ok_or_else(|| wrong(&format!("has no valid non-empty string {key}")))?;
-    match fields.get("expires_at") {
-        None | Some(Value::Null) => {}
-        Some(value) => {
-            let expires_at = value
-                .as_u64()
-                .ok_or_else(|| wrong("has a non-integer expires_at"))?;
-            if expires_at <= unix_seconds() {
-                return Err(format!(
-                    "the login in {} has expired; sign in again",
-                    path.display()
-                ));
-            }
-        }
-    }
-    Ok(token)
-}
-
-fn static_token_read(path: &Path, key: &str) -> Result<String, String> {
-    let wrong = |what: &str| {
-        format!(
-            "the login file {} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)",
-            path.display()
-        )
-    };
-    let bytes = std::fs::read(path).map_err(|error| wrong(&format!("cannot be read: {error}")))?;
-    let fields: Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|_| wrong("is not a JSON object"))?;
-    validate_static_token_fields(path, &fields, key)
-}
-
-fn openai_credential_read(path: &Path) -> Result<OpenAiCredential, String> {
-    let wrong = |what: &str| {
-        format!(
-            "the login file {} {what}; it must be a JSON object with api_key or with access_token, refresh_token, client_id and expires_at (unix seconds)",
-            path.display()
-        )
-    };
-    let bytes = std::fs::read(path).map_err(|error| wrong(&format!("cannot be read: {error}")))?;
-    let fields: Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|_| wrong("is not a JSON object"))?;
-    let has_api_key = fields.contains_key("api_key");
-    let has_oauth = fields.contains_key("access_token")
-        || fields.contains_key("refresh_token")
-        || fields.contains_key("client_id");
-    if has_api_key && has_oauth {
-        return Err(format!(
-            "the login file {} mixes api_key with OAuth fields (access_token, refresh_token, client_id); keep only api_key or only OAuth credentials",
-            path.display()
-        ));
-    }
-    if has_api_key {
-        return validate_static_token_fields(path, &fields, "api_key")
-            .map(OpenAiCredential::ApiKey);
-    }
-    let text = |name: &str| {
-        fields
-            .get(name)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| wrong(&format!("has no string {name}")))
-    };
-    let access_token = text("access_token")?;
-    if !is_valid_bearer_token(&access_token) {
-        return Err(wrong("has no valid non-empty string access_token"));
-    }
-    Ok(OpenAiCredential::OAuth(OpenAiLogin {
-        access_token,
-        refresh_token: text("refresh_token")?,
-        client_id: text("client_id")?,
-        expires_at: fields
-            .get("expires_at")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| wrong("has no integer expires_at"))?,
-        fields,
-    }))
-}
-
-fn fresh(login: &OpenAiLogin) -> bool {
-    login.expires_at > unix_seconds().saturating_add(REFRESH_WITHIN_SECONDS)
-}
-
-fn classify_ureq_error(what: &str, error: ureq::Error) -> AuthError {
-    let reason = format!("{what}: {error}");
-    match error {
-        ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
-            AuthError::Connection(reason)
-        }
-        _ => AuthError::Retry(reason),
-    }
-}
-
-fn refresh_openai(
-    http: &ureq::Agent,
-    auth_base: &str,
-    auth_file: &Path,
-    mut login: OpenAiLogin,
-) -> Result<String, AuthError> {
-    let url = format!(
-        "{}/api/accounts/oauth/token",
-        auth_base.trim_end_matches('/')
-    );
-    let response = http
-        .post(&url)
-        .send_form([
-            ("grant_type", "refresh_token"),
-            ("client_id", login.client_id.as_str()),
-            ("refresh_token", login.refresh_token.as_str()),
-            ("resource", OPENAI_REFRESH_RESOURCE),
-        ])
-        .map_err(|error| {
-            classify_ureq_error(&format!("the login refresh at {url} failed"), error)
-        })?;
-    let status = response.status().as_u16();
-    if status == 429 || status >= 500 {
-        return Err(AuthError::Retry(format!(
-            "the login refresh at {url} answered {status}"
-        )));
-    }
-    if status != 200 {
-        return Err(AuthError::Fatal(format!(
-            "the login refresh at {url} was refused with status {status}; log in again"
-        )));
-    }
-    let wrong = || {
-        AuthError::Fatal(format!(
-            "the login refresh at {url} did not answer with access_token, refresh_token and expires_in"
-        ))
-    };
-    let body = response.into_body().read_to_string().map_err(|_| wrong())?;
-    let answer: Value = serde_json::from_str(&body).map_err(|_| wrong())?;
-    let (Some(access_token), Some(refresh_token), Some(expires_in)) = (
-        answer["access_token"]
-            .as_str()
-            .filter(|value| is_valid_bearer_token(value)),
-        answer["refresh_token"]
-            .as_str()
-            .filter(|value| !value.is_empty()),
-        answer["expires_in"].as_u64().filter(|value| *value > 0),
-    ) else {
-        return Err(wrong());
-    };
-    let expires_at = unix_seconds().checked_add(expires_in).ok_or_else(wrong)?;
-    login
-        .fields
-        .insert("access_token".to_owned(), json!(access_token));
-    login
-        .fields
-        .insert("refresh_token".to_owned(), json!(refresh_token));
-    login
-        .fields
-        .insert("expires_at".to_owned(), json!(expires_at));
-    let Ok(bytes) = serde_json::to_vec(&login.fields) else {
-        unreachable!("a JSON object serializes");
-    };
-    private_write_atomic(auth_file, &bytes).map_err(AuthError::Fatal)?;
-    Ok(access_token.to_owned())
-}
-
-pub(crate) fn resolve_host_auth_token(
-    http: &ureq::Agent,
-    provider: Provider,
-    auth_base: Option<&str>,
-    auth_file: &Path,
-) -> Result<String, AuthError> {
-    match provider {
-        Provider::Anthropic | Provider::OpenRouter => {
-            return static_token_read(auth_file, "api_key").map_err(AuthError::Fatal);
-        }
-        Provider::OpenAiResponses => {}
-    }
-    match openai_credential_read(auth_file).map_err(AuthError::Fatal)? {
-        OpenAiCredential::ApiKey(key) => return Ok(key),
-        OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
-        OpenAiCredential::OAuth(_) => {}
-    }
-    let mut lock_path = auth_file.as_os_str().to_owned();
-    lock_path.push(".lock");
-    let lock_path = PathBuf::from(lock_path);
-    let lock = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&lock_path)
-        .and_then(|lock| {
-            lock.lock()?;
-            Ok(lock)
-        })
-        .map_err(|error| {
-            AuthError::Fatal(format!("cannot lock {}: {error}", lock_path.display()))
-        })?;
-    let login = match openai_credential_read(auth_file).map_err(AuthError::Fatal)? {
-        OpenAiCredential::ApiKey(key) => return Ok(key),
-        OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
-        OpenAiCredential::OAuth(login) => login,
-    };
-    let resolved_auth_base = auth_base.unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
-    let refreshed = refresh_openai(http, resolved_auth_base, auth_file, login)?;
-    drop(lock);
-    Ok(refreshed)
-}
-
 fn host_auth_token(http: &ureq::Agent, upstream: &AgentUpstream) -> Result<String, AuthError> {
     let auth_file = match upstream.auth_file.read() {
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
-    resolve_host_auth_token(
+    resolve_token(
         http,
         upstream.provider,
         Some(&upstream.auth_base),
         &auth_file,
+        None,
     )
 }
 
@@ -1346,7 +1067,7 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
     let response = match request.send(&body[..]) {
         Ok(response) => response,
         Err(error) => {
-            match classify_ureq_error(
+            match classify_transport_error(
                 &format!("the request to {} failed", upstream.upstream_url),
                 error,
             ) {

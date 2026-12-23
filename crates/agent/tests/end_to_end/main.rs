@@ -34,6 +34,52 @@ const WAITING_COMMAND: &str = "echo $$ > started; until [ -e release ]; do sleep
 
 static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
 
+fn smenos_binary() -> &'static Path {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            let test_exe = std::env::current_exe().expect("current test executable");
+            let profile_dir = test_exe
+                .ancestors()
+                .find(|dir| {
+                    matches!(
+                        dir.file_name().and_then(|name| name.to_str()),
+                        Some("debug" | "release")
+                    )
+                })
+                .expect("target profile directory");
+            let target_dir = profile_dir.parent().expect("target directory");
+            let binary = profile_dir.join("smenos");
+            if let Some(cargo) = std::env::var_os("CARGO") {
+                let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(Path::parent)
+                    .expect("workspace root");
+                let mut build = Command::new(cargo);
+                build
+                    .current_dir(workspace_root)
+                    .env("CARGO_TARGET_DIR", target_dir)
+                    .args([
+                        "build", "--quiet", "--locked", "-p", "smenos", "--bin", "smenos",
+                    ]);
+                if profile_dir.file_name() == Some(std::ffi::OsStr::new("release")) {
+                    build.arg("--release");
+                }
+                let status = build
+                    .status()
+                    .expect("build smenos binary for agent end-to-end tests");
+                assert!(status.success(), "cargo build -p smenos failed");
+            }
+            assert!(
+                binary.is_file(),
+                "smenos binary missing at {}",
+                binary.display()
+            );
+            binary
+        })
+        .as_path()
+}
+
 struct Run {
     root: PathBuf,
     session: PathBuf,
@@ -205,8 +251,9 @@ impl Run {
     }
 
     fn agent(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent"));
+        let mut command = Command::new(smenos_binary());
         command
+            .arg("agent")
             .arg("run")
             .arg(&self.session)
             .env_clear()
@@ -432,9 +479,10 @@ fn bwrap_agent(run: &Run) -> Command {
             "--proc",
             "/proc",
             "--",
-            env!("CARGO_BIN_EXE_agent"),
-            "run",
         ])
+        .arg(smenos_binary())
+        .arg("agent")
+        .arg("run")
         .arg(&run.session)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").expect("a PATH"))
@@ -4621,9 +4669,9 @@ fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
     let proxy = TestUnixProxy::start(target, "bwrap-host-token");
     run.use_proxy_socket(json!("/run/smenos-proxy.sock"));
 
-    let agent_bin = Path::new(env!("CARGO_BIN_EXE_agent"))
+    let agent_bin = smenos_binary()
         .canonicalize()
-        .expect("canonical agent bin");
+        .expect("canonical smenos bin");
     let root_canon = run.root.canonicalize().expect("canonical root");
     let session_canon = run.session.canonicalize().expect("canonical session");
     let workdir_canon = run.workdir.canonicalize().expect("canonical workdir");
@@ -4665,6 +4713,7 @@ fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
         .arg(root_canon.join("home"))
         .arg("--")
         .arg(&agent_bin)
+        .arg("agent")
         .arg("run")
         .arg(&session_canon);
     let output = cmd.output().expect("run bwrap agent");
@@ -5764,7 +5813,10 @@ fn openai_static_api_key_runs_without_refresh_and_rejects_expired_or_mixed_login
         json!({ "api_key": "sk-proj-lib-key", "expires_at": unix_seconds() + 3600 }).to_string(),
     )
     .expect("write static openai api_key with future expiry");
-    agent::run_session(&lib_run.session).expect("run_session succeeds");
+    assert_eq!(
+        agent::run_session_cli(&lib_run.session),
+        std::process::ExitCode::SUCCESS
+    );
     assert_eq!(lib_run.result(), "Library run_session ok.");
 
     let expired_run = Run::start(vec![]);

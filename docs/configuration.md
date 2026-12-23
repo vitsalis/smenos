@@ -22,11 +22,11 @@ defaults to `"openai-responses"`):
 }
 ```
 
-Path fields in `config.json` (`package`, `auth_file`, `agent_program`,
-`agent_prompt`, `operating_principle`, and `roles[*].brief`) accept absolute
-paths, `~/` home-relative paths, and relative paths such as `"./my-problem"`.
-Any unknown key, invalid value, failed host preflight check, or malformed
-package refuses the run before any agent starts.
+Path fields in `config.json` (`package`, `auth_file`, `agent_prompt`,
+`operating_principle`, and `roles[*].brief`) accept absolute paths, `~/`
+home-relative paths, and relative paths such as `"./my-problem"`. Any unknown
+key, invalid value, failed host preflight check, or malformed package refuses
+the run before any agent starts.
 
 ### Top-Level `config.json` Keys
 
@@ -47,7 +47,6 @@ package refuses the run before any agent starts.
 | `api_base` | from `provider` | Model API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, or `https://openrouter.ai/api/v1`). Overridable per role. |
 | `auth_base` | `"https://auth.openai.com"` | `"openai-responses"` only: OAuth token-refresh base URL. Refused on other providers. Overridable per role. |
 | `max_output_tokens` | `32768` on `"anthropic"`, unset otherwise | Positive output-token cap. Required above zero for `"anthropic"` (defaults to `32768` when omitted); optional on `"openai-responses"` and `"openrouter"`. Overridable per role. |
-| `agent_program` | current `smenos` binary | Executable started for each worker slot in `agents/<n>/work/` with `stdin` closed. |
 | `agent_prompt` | built-in `prompt.md` | Optional path overriding the built-in ~200-word mechanics-only system prompt (`crates/agent/prompt.md`). |
 | `judge_concurrency` | `1` | Parallel `command` judgment limit (`>= 1`). Values above `1` require `recheck` in `judge.json` whenever `judge.json` sets `"mount_results": true`. |
 | `max_pending_per_agent` | `1` | Maximum unstarted queued submissions (`preflight_pending` or `pending`, `>= 1`) one `(agent, leg)` may hold at once; submitting at the cap retracts that leg's oldest unstarted submission with `replaced_by`. |

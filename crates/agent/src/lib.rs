@@ -1,12 +1,17 @@
-mod auth;
+pub mod auth;
 mod bash;
-mod model;
+pub mod model;
 mod proxy;
 mod session;
 
+pub use bash::kill_process_group;
 use model::{Failure, Target, ToolArguments, ToolCall};
 use serde::Deserialize;
 use serde_json::json;
+pub use session::{
+    EndReason, JournalEvent, JournalRecord, Provider, RejectAction, TraceTurn, file_write_atomic,
+    tool_output_message, unix_seconds, user_message,
+};
 use session::{Session, Stop};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -32,18 +37,30 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 fn execute_session(directory: &Path) -> Result<(), Stop> {
     let mut session = Session::open(directory)?;
     let outcome = run(&mut session);
-    let reason = match &outcome {
-        Ok(()) => json!({ "event": "end", "reason": "reply" }),
-        Err(Stop::UsageLimit(message)) => {
-            json!({ "event": "end", "reason": "usage_limit", "message": message })
-        }
-        Err(Stop::Rejected(error)) => {
-            json!({ "event": "end", "reason": "rejected", "error": error })
-        }
+    let end_event = match &outcome {
+        Ok(()) => JournalEvent::End {
+            reason: EndReason::Reply,
+            message: None,
+            error: None,
+        },
+        Err(Stop::UsageLimit(message)) => JournalEvent::End {
+            reason: EndReason::UsageLimit,
+            message: Some(message.clone()),
+            error: None,
+        },
+        Err(Stop::Rejected(error)) => JournalEvent::End {
+            reason: EndReason::Rejected,
+            message: None,
+            error: Some(error.clone()),
+        },
         Err(Stop::Locked) => unreachable!("the session lock is taken before the run starts"),
-        Err(Stop::Failed(error)) => json!({ "event": "end", "reason": "failed", "error": error }),
+        Err(Stop::Failed(error)) => JournalEvent::End {
+            reason: EndReason::Failed,
+            message: None,
+            error: Some(error.clone()),
+        },
     };
-    let journaled = session.journal(reason);
+    let journaled = session.journal(end_event);
     outcome.and(journaled)
 }
 
@@ -67,10 +84,6 @@ fn stop_report(stop: &Stop) -> ExitCode {
         Stop::Locked => ExitCode::from(EXIT_LOCKED),
         Stop::Rejected(_) | Stop::Failed(_) => ExitCode::from(EXIT_FAILED),
     }
-}
-
-pub fn run_session(directory: &Path) -> Result<(), String> {
-    execute_session(directory).map_err(|stop| stop_message(&stop))
 }
 
 pub fn run_session_cli(directory: &Path) -> ExitCode {
@@ -206,7 +219,10 @@ fn model_call(
             }
         };
         tries += 1;
-        session.journal(json!({ "event": "retry", "retry": tries, "reason": reason }))?;
+        session.journal(JournalEvent::Retry {
+            retry: tries,
+            reason,
+        })?;
         std::thread::sleep(Duration::from_secs(session.config.retry_wait_seconds));
     }
 }
@@ -253,12 +269,11 @@ fn tool_call(session: &mut Session, call: &ToolCall, index: usize) -> Result<Str
         &session.kept_output_path(index),
     )
     .map_err(Stop::Failed)?;
-    session.journal(json!({
-        "event": "tool",
-        "command": arguments.command,
-        "exit": outcome.exit,
-        "killed": outcome.killed,
-        "seconds": outcome.seconds,
-    }))?;
+    session.journal(JournalEvent::Tool {
+        command: arguments.command,
+        exit: outcome.exit,
+        killed: outcome.killed,
+        seconds: outcome.seconds,
+    })?;
     Ok(outcome.text)
 }

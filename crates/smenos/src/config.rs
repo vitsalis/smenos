@@ -39,6 +39,7 @@ pub const PROXY_SOCKET_PREFIX: &str = "SMENOS_PROXY_SOCKET_";
 pub const DEFAULT_JUDGE_PROXY_ENDPOINT: &str = "default";
 pub const JUDGMENT_VARIABLE: &str = "SMENOS_JUDGMENT";
 pub const COMMIT_DELTA_VARIABLE: &str = "SMENOS_COMMIT_DELTA";
+pub const TEST_AGENT_PROGRAM_VARIABLE: &str = "SMENOS_TEST_AGENT_PROGRAM";
 const JUDGE_PROXY_NAME_MAX_LEN: usize = 64;
 pub const PROBLEM_FILE_NAME: &str = "problem.md";
 pub const JUDGE_FILE_NAME: &str = "judge.json";
@@ -87,34 +88,7 @@ const AGENT_PASSTHROUGH_KEYS: [&str; 8] = [
     "refusals_max",
 ];
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub enum Provider {
-    #[default]
-    #[serde(rename = "openai-responses")]
-    OpenAiResponses,
-    #[serde(rename = "anthropic")]
-    Anthropic,
-    #[serde(rename = "openrouter")]
-    OpenRouter,
-}
-
-impl Provider {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Provider::OpenAiResponses => "openai-responses",
-            Provider::Anthropic => "anthropic",
-            Provider::OpenRouter => "openrouter",
-        }
-    }
-
-    pub fn default_api_base(self) -> &'static str {
-        match self {
-            Provider::OpenAiResponses => "https://api.openai.com/v1",
-            Provider::Anthropic => "https://api.anthropic.com/v1",
-            Provider::OpenRouter => "https://openrouter.ai/api/v1",
-        }
-    }
-}
+pub use agent::Provider;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -344,8 +318,6 @@ struct RawConfig {
     #[serde(default)]
     isolated: bool,
     #[serde(default)]
-    agent_program: Option<PathBuf>,
-    #[serde(default)]
     agent_prompt: Option<PathBuf>,
     #[serde(default)]
     account: Option<String>,
@@ -404,7 +376,6 @@ pub struct Config {
     pub minutes: f64,
     pub budget_dollars: f64,
     pub isolated: bool,
-    pub agent_program: Option<PathBuf>,
     pub agent_prompt: Option<PathBuf>,
     pub auth_account: Option<String>,
     pub auth_file: PathBuf,
@@ -779,7 +750,8 @@ pub fn judge_proxy_env_var(name: &str) -> String {
 pub fn scrub_proxy_env(command: &mut std::process::Command) {
     command
         .env_remove(PROXY_SOCKET_VARIABLE)
-        .env_remove(PROXY_SOCKETS_VARIABLE);
+        .env_remove(PROXY_SOCKETS_VARIABLE)
+        .env_remove(TEST_AGENT_PROGRAM_VARIABLE);
     for (key, _) in std::env::vars_os() {
         if key
             .as_encoded_bytes()
@@ -945,10 +917,6 @@ impl Config {
         let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
         let restarts_max = raw.restarts_max.unwrap_or(DEFAULT_RESTARTS_MAX);
         let judge_concurrency = raw.judge_concurrency.unwrap_or(DEFAULT_JUDGE_CONCURRENCY);
-        let agent_program = match raw.agent_program {
-            Some(path) => Some(resolve_config_path(&path, run, "agent_program")?),
-            None => None,
-        };
         let agent_prompt = match raw.agent_prompt {
             Some(path) => Some(resolve_config_path(&path, run, "agent_prompt")?),
             None => None,
@@ -1122,7 +1090,6 @@ impl Config {
             minutes: raw.minutes,
             budget_dollars: raw.budget_dollars,
             isolated: raw.isolated,
-            agent_program,
             agent_prompt,
             auth_account,
             auth_file,
@@ -1263,9 +1230,6 @@ impl Config {
                     self.agents
                 ));
             }
-        }
-        if let Some(path) = &self.agent_program {
-            absolute(path, "agent_program")?;
         }
         if let Some(path) = &self.agent_prompt {
             absolute(path, "agent_prompt")?;
