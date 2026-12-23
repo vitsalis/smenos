@@ -45,7 +45,7 @@ Scaffold a starter package with `smenos init-package <dir>` (passing
 | Key of `judge.json` | Default | Meaning |
 |---|---|---|
 | `command` | required | Non-empty shell command executed with `/bin/sh` (`"bwrap"`) or `sh` (`"none"`) in a fresh writable copy of one submission's files. |
-| `sandbox` | `"none"` | `"bwrap"` runs stages inside `bubblewrap` (`--unshare-pid`, `--unshare-net`, `--clearenv`); `"none"` runs stages with host user access (`smenos init-package` defaults to `"bwrap"`). |
+| `sandbox` | `"bwrap"` | `"bwrap"` runs stages inside `bubblewrap` (`--unshare-pid`, `--unshare-net`, `--clearenv`); `"none"` runs stages with host user access. |
 | `mount_results` | `false` | Requires `"sandbox": "bwrap"`. Mounts `<run>/results` read-only at `/results` (`$SMENOS_RESULTS=/results`, holding `<author>/<id>/` files and `<author>/<id>.json` metadata where `<author>` is `"package"` or `"1".."<agents>"`). Requires `recheck` whenever `judge_concurrency > 1`. |
 | `preflight` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` fast deterministic check run outside `judge_concurrency`. |
 | `recheck` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` serial commit-lane check run when concurrent commits land during `command`. |
@@ -202,7 +202,8 @@ worker's `work/` directory, scoped strictly to the current `(agent, leg)`:
   If the leg already holds `max_pending_per_agent` unstarted queued submissions,
   the oldest unstarted submission is automatically retracted (`replaced_by`).
 - `submit --replaces <n> <file>...`: Stages files and atomically retracts
-  unstarted queued submission `<n>` from the same `(agent, leg)` once accepted.
+  unstarted queued submission `<n>` from the same `(agent, leg)` once accepted,
+  while enforcing `max_pending_per_agent` on any remaining unstarted queue.
 - `retract <n>`: Retracts unstarted queued submission `<n>` from the current
   `(agent, leg)` before `command` starts (`retracted`).
 - `results`: Prints settled judgments and active queue entries belonging to the

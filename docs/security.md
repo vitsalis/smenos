@@ -1,9 +1,9 @@
 # Sandboxing and Credential Isolation
 
-`smenos` defaults to `"sandbox": "bwrap"` in `config.json` (and in packages
-created by `smenos init-package`), isolating untrusted worker commands and
-sandboxed judge stages with Linux namespaces (`bubblewrap`), `systemd` user
-scopes, and a host-side Unix-socket authentication proxy.
+`smenos` defaults to `"sandbox": "bwrap"` in both `config.json` and
+`judge.json`, isolating untrusted worker commands and judge stages with Linux
+namespaces (`bubblewrap`), `systemd` user scopes, and a host-side Unix-socket
+authentication proxy.
 
 ## Namespace and Filesystem Confinement
 

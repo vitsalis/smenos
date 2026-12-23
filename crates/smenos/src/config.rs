@@ -458,7 +458,7 @@ pub struct Recheck {
 }
 
 fn default_judge_sandbox() -> SandboxMode {
-    SandboxMode::None
+    SandboxMode::Bwrap
 }
 
 #[derive(Deserialize)]
