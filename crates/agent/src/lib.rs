@@ -34,6 +34,17 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+fn collapse_single_line(text: &str) -> String {
+    if !text.contains(['\n', '\r']) {
+        return text.trim().to_owned();
+    }
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn execute_session(directory: &Path) -> Result<(), Stop> {
     let mut session = Session::open(directory)?;
     let outcome = run(&mut session);
@@ -42,22 +53,32 @@ fn execute_session(directory: &Path) -> Result<(), Stop> {
             reason: EndReason::Reply,
             message: None,
             error: None,
+            fatal: false,
         },
         Err(Stop::UsageLimit(message)) => JournalEvent::End {
             reason: EndReason::UsageLimit,
             message: Some(message.clone()),
             error: None,
+            fatal: false,
         },
         Err(Stop::Rejected(error)) => JournalEvent::End {
             reason: EndReason::Rejected,
             message: None,
-            error: Some(error.clone()),
+            error: Some(collapse_single_line(error)),
+            fatal: false,
         },
         Err(Stop::Locked) => unreachable!("the session lock is taken before the run starts"),
         Err(Stop::Failed(error)) => JournalEvent::End {
             reason: EndReason::Failed,
             message: None,
-            error: Some(error.clone()),
+            error: Some(collapse_single_line(error)),
+            fatal: false,
+        },
+        Err(Stop::Fatal(error)) => JournalEvent::End {
+            reason: EndReason::Failed,
+            message: None,
+            error: Some(collapse_single_line(error)),
+            fatal: true,
         },
     };
     let journaled = session.journal(end_event);
@@ -73,7 +94,9 @@ fn stop_message(stop: &Stop) -> String {
             )
         }
         Stop::Locked => "another process runs this session".to_owned(),
-        Stop::Rejected(error) | Stop::Failed(error) => error.clone(),
+        Stop::Rejected(error) | Stop::Failed(error) | Stop::Fatal(error) => {
+            collapse_single_line(error)
+        }
     }
 }
 
@@ -82,7 +105,7 @@ fn stop_report(stop: &Stop) -> ExitCode {
     match stop {
         Stop::UsageLimit(_) => ExitCode::from(EXIT_USAGE_LIMIT),
         Stop::Locked => ExitCode::from(EXIT_LOCKED),
-        Stop::Rejected(_) | Stop::Failed(_) => ExitCode::from(EXIT_FAILED),
+        Stop::Rejected(_) | Stop::Failed(_) | Stop::Fatal(_) => ExitCode::from(EXIT_FAILED),
     }
 }
 
@@ -187,7 +210,7 @@ fn model_call(
         };
         let reason = match failure {
             Failure::UsageLimit(message) => return Err(Stop::UsageLimit(message)),
-            Failure::Fatal(error) => return Err(Stop::Failed(error)),
+            Failure::Fatal(error) => return Err(Stop::Fatal(error)),
             Failure::Rejected(error) => {
                 if session.is_fresh() {
                     return Err(Stop::Rejected(format!(

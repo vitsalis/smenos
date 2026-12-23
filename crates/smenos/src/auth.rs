@@ -768,8 +768,20 @@ pub fn list() -> Result<(), String> {
                 }
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            eprintln!(
+                "smenos: no accounts configured; run `smenos auth login <openai|anthropic|openrouter>` to sign in"
+            );
+            return Ok(());
+        }
         Err(error) => return Err(format!("cannot read {}: {error}", accounts_dir.display())),
+    }
+
+    if discovered.is_empty() {
+        eprintln!(
+            "smenos: no accounts configured; run `smenos auth login <openai|anthropic|openrouter>` to sign in"
+        );
+        return Ok(());
     }
 
     let now = unix_seconds();

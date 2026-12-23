@@ -120,7 +120,11 @@ impl Swarm {
         }
         std::fs::write(package.join("problem.md"), PROBLEM).expect("write the problem");
         std::fs::write(root.join("prompt.md"), PROMPT).expect("write the prompt");
-        std::fs::write(root.join("auth/auth.json"), "{}").expect("write the login");
+        std::fs::write(
+            root.join("auth/auth.json"),
+            r#"{"api_key":"sk-test-default"}"#,
+        )
+        .expect("write the login");
         let mut script = SCRIPT_HEAD.to_owned();
         for (index, body) in agents.iter().enumerate() {
             script.push_str(&format!("{})\n{body}\n;;\n", index + 1));
@@ -347,6 +351,23 @@ impl Swarm {
         assert_eq!(self.end()["reason"], reason);
     }
 
+    fn ended_failed(&self, reason: &str) {
+        let output = self.finish();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("smenos: the run ended: {reason}\n"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("all agents failed with 0 tool calls"),
+            "{stderr}"
+        );
+        assert_eq!(self.end()["reason"], reason);
+    }
+
     fn refused(&self) -> String {
         let output = self.finish();
         assert_eq!(output.status.code(), Some(1));
@@ -555,7 +576,7 @@ fn a_starting_record_the_judge_rejects_refuses_the_run() {
     );
     assert!(!swarm.run.join("journal.jsonl").exists());
     std::fs::write(swarm.package.join("record/answer"), "9\n").expect("fix the record");
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 }
 
 #[test]
@@ -954,7 +975,7 @@ await test -e "$SMENOS_RUN/submit/1/by-hand.reply"
 cat "$SMENOS_RUN/submit/1/by-hand.reply" > by-hand-reply
 rm -f "$SMENOS_RUN/submit/1/by-hand.reply"
 exit 1"#]);
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "none")),
         "smenos: no file was named; use `submit <file>...`\n"
@@ -1335,7 +1356,7 @@ fn each_agent_gets_its_role_in_task_journal_and_status() {
             { "name": "explorer", "count": 1, "brief": explorer_two },
         ]),
     );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     for (agent, role, own, other) in [
         (1, "explorer", "Try primes first.", "Try squares first."),
         (2, "explorer", "Try primes first.", "Try powers of two."),
@@ -1456,7 +1477,7 @@ fn operating_principle_is_included_in_every_agents_task_before_brief() {
         b"\n  Verify every claim before submitting.\nKeep notes concise.\n\n",
     );
     let swarm = swarm.with("operating_principle", json!(principle));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     for agent in [1, 2] {
         let task = read(&swarm.run.join(format!("agents/{agent}/task.md")));
         assert!(!task.contains("You are agent"), "{task}");
@@ -1485,7 +1506,7 @@ fn operating_principle_is_included_in_every_agents_task_before_brief() {
             { "name": "builder", "count": 1, "brief": brief_two },
         ]),
     );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     for (agent, role, own, other) in [
         (1, "explorer", "Try primes first.", "Try squares first."),
         (2, "builder", "Try squares first.", "Try primes first."),
@@ -1695,7 +1716,7 @@ fn a_failure_inside_the_bound_is_still_restarted() {
     let swarm = Swarm::new(&["echo start >> starts; exit 5"])
         .with("continue_minutes_min", json!(1.5))
         .with("restarts_max", json!(1));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(
         exits(&swarm),
         [json!([1, 5, "restart"]), json!([1, 5, "ended"])]
@@ -1722,7 +1743,7 @@ fn with_the_bound_at_zero_a_reply_is_continued_until_the_end() {
 #[test]
 fn an_agent_that_fails_is_restarted_up_to_the_bound() {
     let swarm = Swarm::new(&["echo start >> starts; exit 5"]).with("restarts_max", json!(2));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(read(&swarm.work(1, "starts")), "start\nstart\nstart\n");
     let then: Vec<Value> = swarm
         .events_named("agent_exit")
@@ -1750,7 +1771,7 @@ fn an_agent_that_fails_leaves_its_last_line_in_the_journal_and_the_status() {
 echo earlier
 printf 'agent: the\tconfiguration is "wrong"\n\n  \n' >&2
 exit 1"#]);
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let exits = swarm.events_named("agent_exit");
     assert_eq!(exits.len(), 1);
     assert_eq!(
@@ -1778,7 +1799,7 @@ case "$(wc -l < starts)" in
 esac
 exit 1"#])
     .with("restarts_max", json!(2));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let lines: Vec<Value> = swarm
         .events_named("agent_exit")
         .iter()
@@ -1796,7 +1817,7 @@ exit 1"#])
 #[test]
 fn an_agent_that_fails_without_a_word_is_shown_as_such() {
     let swarm = Swarm::new(&["exit 1", "echo; exit 1"]);
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let exits = swarm.events_named("agent_exit");
     assert_eq!(exits.len(), 2);
     for exit in &exits {
@@ -1922,7 +1943,7 @@ fn an_end_warning_arrives_once_when_the_threshold_is_reached_and_not_before() {
     let swarm = Swarm::new(&["ls \"$session/inbox\" > inbox; exit 1"])
         .with("minutes", json!(1.0))
         .with("end_warning_minutes", json!(0.5));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert!(swarm.events_named("end_warning").is_empty());
     assert_eq!(read(&swarm.work(1, "inbox")), "");
     let task = read(&swarm.run.join("agents/1/task.md"));
@@ -2012,7 +2033,7 @@ rm "$session"/inbox/*-end_warning.md
 exit 1"#])
     .with("minutes", json!(1.5))
     .with("end_warning_minutes", json!(1.499));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(read(&swarm.work(1, "warning")), "The run ends in 2 min.\n");
     let warnings = swarm.events_named("end_warning");
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -2304,7 +2325,7 @@ cat "$SMENOS_RUN/traces/1.jsonl" > trace 2>&1
 (echo forged >> "$SMENOS_RUN/traces/1.jsonl") 2>/dev/null && touch forged
 exit 1"#])
     .with("sandbox", json!("bwrap"));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(
         read(&swarm.run.join("traces/1.jsonl")),
         "{\"traced\":true}\n"
@@ -2417,7 +2438,7 @@ fn a_continued_run_refreshes_task_md_for_kept_sessions() {
         "roles",
         json!([{ "name": "scout", "count": 1, "brief": brief_one }]),
     );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let first = read(&swarm.run.join("agents/1/task.md"));
     assert!(first.starts_with(PROBLEM), "{first}");
     assert!(!first.contains("You are agent"), "{first}");
@@ -2534,7 +2555,7 @@ exit 1"#;
             { "name": "builder", "count": 1, "brief": &brief_two },
         ]),
     );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert!(!swarm.work(1, "continues-1").exists());
     assert!(!swarm.work(2, "continues-1").exists());
 
@@ -2627,7 +2648,7 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
             { "name": "builder", "count": 1, "brief": &builder_brief },
         ]),
     );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(
         swarm.events_named("start")[0]["roles"],
         json!(["scout", "builder"])
@@ -2781,7 +2802,7 @@ fn a_continued_run_protects_kept_sessions_against_role_changes_until_replaced() 
     let no_roles = Swarm::new(&["exit 1", "exit 1"]);
     let scout = no_roles.brief("scout.md", b"Explore.\n");
     let builder = no_roles.brief("builder.md", b"Build.\n");
-    no_roles.ended("agents_ended");
+    no_roles.ended_failed("agents_ended");
     assert!(no_roles.events_named("start")[0].get("roles").is_none());
 
     let no_roles = no_roles.with(
@@ -2849,7 +2870,7 @@ idle"#]);
         );
     }
     assert!(!swarm.run.join("journal.jsonl").exists());
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let child = swarm.start("continue");
     wait_for("the second start", || swarm.work(1, "second").exists());
     let status = swarm.status();
@@ -2949,7 +2970,7 @@ fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sharing_or_san
     let mut swarm = Swarm::new(&["exit 1", "exit 1", "exit 1"])
         .with("agents", json!(2))
         .with("isolated", json!(false));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let events = swarm.events().len();
     for (key, value, refusal) in [
         (
@@ -3136,7 +3157,7 @@ ls "$SMENOS_RUN" > seen
 exit 1"#])
     .with("sandbox", json!("bwrap"))
     .with("isolated", json!(true));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     swarm.replace(1);
     assert!(!swarm.run.join("agents/1").exists());
     assert!(!swarm.run.join("replaced").exists());
@@ -3503,7 +3524,7 @@ fn a_judge_usage_limit_on_the_starting_record_refuses_the_run() {
     assert!(!swarm.run.join("journal.jsonl").exists());
 
     std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear the judge limit");
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(swarm.result("package", 0), valid(0, Value::Null, 9.0));
 }
 
@@ -3730,8 +3751,9 @@ exit 1"#])
             .spawn()
             .expect("start swarm"),
     );
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -4329,7 +4351,7 @@ ls "$SMENOS_RUN" > seen
 exit 1"#])
     .judge_metrics(json!({ "a": "lower" }))
     .with("sandbox", json!("bwrap"));
-    folder.ended("agents_ended");
+    folder.ended_failed("agents_ended");
     assert!(!folder.run.join("record").exists());
     assert_eq!(
         read(&folder.work(1, "seen")),
@@ -4594,7 +4616,7 @@ fn role_overrides_validation_refuses_invalid_values() {
             "brief": ok_brief,
         }]),
     );
-    ok_swarm.ended("agents_ended");
+    ok_swarm.ended_failed("agents_ended");
 }
 
 #[test]
@@ -5170,7 +5192,7 @@ case "$(wc -l < starts)" in
 esac"#])
     .judge_metrics(json!({ "work": "lower", "gap": "higher" }));
 
-    frontier_run.ended("agents_ended");
+    frontier_run.ended_failed("agents_ended");
     let nl_status_1 = frontier_run.status();
     assert!(
         nl_status_1.contains("\nfrontier\tnone\nlast_move\tnone\n"),
@@ -5219,7 +5241,7 @@ esac"#])
 
     let swarm = Swarm::new(&["exit 1"]).starting_record("10\n");
 
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5287,6 +5309,7 @@ fn role_provider_overrides_are_validated() {
     let claude_dir = base.root.join("claude-auth");
     std::fs::create_dir_all(&claude_dir).expect("create claude auth dir");
     let claude_auth = claude_dir.join("claude.json");
+    std::fs::write(&claude_auth, r#"{"api_key":"sk-ant-role-test"}"#).expect("write claude auth");
 
     let missing_model = Swarm::new(&["exit 1", "exit 1"]).with(
         "roles",
@@ -5323,7 +5346,7 @@ fn role_provider_overrides_are_validated() {
             },
         ]),
     );
-    defaulted_api_and_tokens.ended("agents_ended");
+    defaulted_api_and_tokens.ended_failed("agents_ended");
     let defaulted_role_cfg: Value = serde_json::from_str(&read(
         &defaulted_api_and_tokens.run.join("agents/2/config.json"),
     ))
@@ -5365,7 +5388,7 @@ fn role_provider_overrides_are_validated() {
     );
 
     let top_anthropic_default_max = Swarm::new(&["exit 1"]).with("provider", json!("anthropic"));
-    top_anthropic_default_max.ended("agents_ended");
+    top_anthropic_default_max.ended_failed("agents_ended");
     let top_anth_cfg: Value = serde_json::from_str(&read(
         &top_anthropic_default_max.run.join("agents/1/config.json"),
     ))
@@ -5485,8 +5508,11 @@ exit 1"#,
     let b2 = swarm.root.join("b2.md");
     std::fs::write(&b1, "OpenAI builder.\n").expect("b1");
     std::fs::write(&b2, "Claude breaker.\n").expect("b2");
-    std::fs::write(swarm.root.join("auth/auth.json"), r#"{"secret":"openai"}"#)
-        .expect("write openai auth");
+    std::fs::write(
+        swarm.root.join("auth/auth.json"),
+        r#"{"api_key":"secret-openai"}"#,
+    )
+    .expect("write openai auth");
     let claude_dir = swarm.root.join("claude-auth");
     std::fs::create_dir_all(&claude_dir).expect("create claude dir");
     let claude_auth = claude_dir.join("claude.json");
@@ -5514,7 +5540,7 @@ exit 1"#,
             ]),
         );
 
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     assert!(!swarm.work(1, "leak").exists());
     assert!(!swarm.work(2, "leak").exists());
@@ -5549,7 +5575,7 @@ fn continue_refuses_changing_a_kept_agents_provider_until_replaced() {
     std::fs::write(&claude_auth, r#"{"api_key":"sk-ant-api03-secret"}"#)
         .expect("write claude auth");
 
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     let swarm = swarm
         .with("provider", json!("anthropic"))
@@ -5774,7 +5800,7 @@ idle
     let stalled = Swarm::new(&["exit 1", "exit 1", "exit 1"])
         .with("bash_timeout_seconds_max", json!(60))
         .with("model_call_seconds_max", json!(120));
-    stalled.ended("agents_ended");
+    stalled.ended_failed("agents_ended");
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6566,8 +6592,11 @@ exit 1"#,
     std::fs::write(&b1, "OpenAI builder.\n").expect("b1");
     std::fs::write(&b2, "Claude breaker.\n").expect("b2");
     std::fs::write(&b3, "OpenRouter explorer.\n").expect("b3");
-    std::fs::write(swarm.root.join("auth/auth.json"), r#"{"secret":"openai"}"#)
-        .expect("write openai auth");
+    std::fs::write(
+        swarm.root.join("auth/auth.json"),
+        r#"{"api_key":"secret-openai"}"#,
+    )
+    .expect("write openai auth");
     let claude_dir = swarm.root.join("claude-auth");
     std::fs::create_dir_all(&claude_dir).expect("create claude dir");
     let claude_auth = claude_dir.join("claude.json");
@@ -6611,7 +6640,7 @@ exit 1"#,
             ]),
         );
 
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     assert!(!swarm.work(1, "leak").exists());
     assert!(!swarm.work(2, "leak").exists());
@@ -6633,7 +6662,7 @@ exit 1"#,
     std::fs::create_dir_all(&cont_or_dir).expect("create dir");
     let cont_or_auth = cont_or_dir.join("openrouter.json");
     std::fs::write(&cont_or_auth, r#"{"api_key":"sk-or-v1-secret"}"#).expect("write auth");
-    cont.ended("agents_ended");
+    cont.ended_failed("agents_ended");
 
     let cont = cont
         .with("provider", json!("openrouter"))
@@ -6978,7 +7007,7 @@ exit 1
             "auth_base",
             json!(format!("http://127.0.0.1:{}", auth.port)),
         );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     let cfg: Value =
         serde_json::from_str(&read(&swarm.run.join("agents/1/config.json"))).expect("agent config");
@@ -7189,7 +7218,7 @@ exit 1
                 }
             ]),
         );
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
 
     let p1: Value =
         serde_json::from_str(&read(&swarm.work(1, "probe.json"))).expect("agent 1 probe");
@@ -7278,7 +7307,7 @@ fn malformed_api_base_or_auth_base_or_proxy_socket_in_config_is_refused() {
     let ipv6_valid = Swarm::new(&["exit 1"])
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!("http://[::1]:8080/v1"));
-    ipv6_valid.ended("agents_ended");
+    ipv6_valid.ended_failed("agents_ended");
 }
 
 #[test]
@@ -7419,7 +7448,11 @@ exit 1
 
     let agent3_script = r#"
 python3 - <<'PY'
-import json, socket
+import json, os, socket, time
+
+open("ready3", "w").close()
+while not os.path.exists("go3"):
+    time.sleep(0.02)
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5.0)
@@ -7464,11 +7497,7 @@ exit 1
     let bad_or_dir = swarm.root.join("bad-or-auth");
     std::fs::create_dir_all(&bad_or_dir).expect("create bad or dir");
     let bad_or_auth = bad_or_dir.join("openrouter.json");
-    std::fs::write(
-        &bad_or_auth,
-        r#"{"api_key":"secret-token-with space","expires_at":1}"#,
-    )
-    .expect("write bad or auth");
+    std::fs::write(&bad_or_auth, r#"{"api_key":"sk-or-initial"}"#).expect("write initial or auth");
     let brief1 = swarm.brief("brief1.md", b"Role 1.\n");
     let brief2 = swarm.brief("brief2.md", b"Role 2.\n");
     let brief3 = swarm.brief("brief3.md", b"Role 3.\n");
@@ -7509,7 +7538,19 @@ exit 1
                 }
             ]),
         );
-    swarm.ended("agents_ended");
+    let child = swarm.spawn();
+    wait_for("agent 3 ready before corrupting openrouter auth", || {
+        swarm.work(3, "ready3").exists()
+    });
+    std::fs::write(
+        &bad_or_auth,
+        r#"{"api_key":"secret-token-with space","expires_at":1}"#,
+    )
+    .expect("corrupt bad or auth");
+    std::fs::write(swarm.work(3, "go3"), "").expect("release agent 3");
+    let out = finished(child);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(swarm.end()["reason"], "agents_ended");
 
     let r1: Value = serde_json::from_str(&read(&swarm.work(1, "report1.json"))).expect("report1");
     assert_eq!(r1["bad_header_name"], "HTTP/1.1 400 Bad Request", "{r1}");
@@ -8626,7 +8667,7 @@ exit 1"##]);
 #[test]
 fn continue_session_probe_rejects_non_regular_or_non_object_session_files() {
     let swarm = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     let native_cfg_path = swarm.run.join("agents/1/config.json");
     let saved_cfg = read(&native_cfg_path);
 
@@ -8688,8 +8729,9 @@ exit 1"#])
 
     std::fs::write(swarm.root.join("release-3"), "").expect("release start 3");
     let output = finished(child);
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -8745,8 +8787,9 @@ exit 5"#])
     let before_second_crash = Instant::now();
     std::fs::write(rapid.root.join("release-2"), "").expect("release start 2");
     let output = finished(child);
-    assert!(
-        output.status.success(),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -8886,7 +8929,7 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
     );
     let ended_status = swarm.status();
     assert!(
-        ended_status.contains("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"),
+        ended_status.contains("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"),
         "{ended_status}"
     );
 }
@@ -8897,7 +8940,7 @@ fn restart_window_preserves_zero_restarts_continue_and_usage_limit() {
         .with("restarts_max", json!(0))
         .with("restart_window_minutes", json!(1.0))
         .with("continue_wait_seconds", json!(60));
-    zero.ended("agents_ended");
+    zero.ended_failed("agents_ended");
     let zero_exits = zero.events_named("agent_exit");
     assert_eq!(zero_exits.len(), 1);
     assert_eq!(zero_exits[0]["then"], "ended");
@@ -10249,7 +10292,7 @@ fn native_allow_host_network_config_validation() {
             "allow_host_network": false,
         }]),
     );
-    none_explicit_false.ended("agents_ended");
+    none_explicit_false.ended_failed("agents_ended");
     let cfg: Value =
         serde_json::from_str(&read(&none_explicit_false.run.join("agents/1/config.json")))
             .expect("agent config");
@@ -11299,7 +11342,7 @@ fn fresh_transcript_rejection_fails_fast_without_burning_restarts_and_recovers_o
         .with("continue_minutes_min", json!(999.0));
     write_valid_openai_auth(&swarm);
 
-    swarm.ended("agents_ended");
+    swarm.ended_failed("agents_ended");
     assert_eq!(seen.lock().expect("lock seen").len(), 1);
     assert_eq!(swarm.events_named("agent_start").len(), 1);
     let exits = swarm.events_named("agent_exit");
@@ -11517,7 +11560,7 @@ esac"#])
     .with("continue_wait_seconds", json!(0))
     .with("continue_minutes_min", json!(999.0));
 
-    stale.ended("agents_ended");
+    stale.ended_failed("agents_ended");
     assert_eq!(stale.events_named("agent_start").len(), 1);
     assert_eq!(stale.events_named("agent_exit")[0]["then"], "rejected");
 
@@ -11585,7 +11628,7 @@ exit 1"#])
     .with("restarts_max", json!(5))
     .with("continue_wait_seconds", json!(60));
 
-    pre_read.ended("agents_ended");
+    pre_read.ended_failed("agents_ended");
     assert_eq!(pre_read.events_named("agent_start").len(), 1);
     let pre_read_exits = pre_read.events_named("agent_exit");
     assert_eq!(pre_read_exits.len(), 1);
@@ -11600,7 +11643,7 @@ exit 1"#])
     .with("restarts_max", json!(0))
     .with("continue_wait_seconds", json!(0));
 
-    unterminated.ended("agents_ended");
+    unterminated.ended_failed("agents_ended");
     assert_eq!(unterminated.events_named("agent_exit")[0]["then"], "ended");
 
     let state_dir = unterminated.run.join("agents/1/state");
@@ -17293,7 +17336,7 @@ idle"#])
     );
 
     let dual_overflow = Swarm::new(&["exit 1", "exit 1"]);
-    dual_overflow.ended("agents_ended");
+    dual_overflow.ended_failed("agents_ended");
     let mut journal_text = read(&dual_overflow.run.join("journal.jsonl"));
     journal_text.push_str(&format!(
         "{}\n{}\n",
@@ -17328,7 +17371,7 @@ idle"#])
     }
 
     let prompt_drain_swarm = Swarm::new(&["exit 1"]);
-    prompt_drain_swarm.ended("agents_ended");
+    prompt_drain_swarm.ended_failed("agents_ended");
     let secret_prompt = prompt_drain_swarm.root.join("secret-prompt.txt");
     std::fs::write(&secret_prompt, "PROMPT-SYMLINK-SECRET\n").expect("write secret prompt");
     let prompt_path = prompt_drain_swarm.root.join("prompt.md");
@@ -17375,7 +17418,7 @@ idle"#])
     );
 
     let replace_zero = Swarm::new(&["exit 1"]);
-    replace_zero.ended("agents_ended");
+    replace_zero.ended_failed("agents_ended");
     std::fs::create_dir_all(replace_zero.run.join("agents/0")).expect("create agents/0");
     let replace_zero_out = replace_zero
         .command("replace")
@@ -17402,7 +17445,7 @@ fn usage_limit_single_provider_ends_run_immediately() {
     let auth_a_dir = swarm.root.join("auth-single-a");
     std::fs::create_dir_all(&auth_a_dir).expect("create auth-single-a");
     let auth_a = auth_a_dir.join("secret-single-cred.json");
-    std::fs::write(&auth_a, "{}").expect("write auth-a");
+    std::fs::write(&auth_a, r#"{"api_key":"sk-single-a"}"#).expect("write auth-a");
     let swarm = swarm
         .with("restarts_max", json!(2))
         .with("auth_file", json!(&auth_a))
@@ -17494,10 +17537,11 @@ exit 0"#,
     let auth_a_alias = auth_a_dir.join("cred-a-alias.json");
     let auth_b = auth_b_dir.join("cred-b.json");
     let auth_a_fresh = auth_a_fresh_dir.join("cred-a-fresh.json");
-    std::fs::write(&auth_a, "{}").expect("write auth-a");
+    std::fs::write(&auth_a, r#"{"api_key":"sk-cohort-a"}"#).expect("write auth-a");
     std::os::unix::fs::symlink(&auth_a, &auth_a_alias).expect("symlink auth-a-alias");
-    std::fs::write(&auth_b, "{}").expect("write auth-b");
-    std::fs::write(&auth_a_fresh, "{}").expect("write auth-a-fresh");
+    std::fs::write(&auth_b, r#"{"api_key":"sk-cohort-b"}"#).expect("write auth-b");
+    std::fs::write(&auth_a_fresh, r#"{"api_key":"sk-cohort-a-fresh"}"#)
+        .expect("write auth-a-fresh");
 
     let swarm = swarm
         .with("restarts_max", json!(2))
@@ -17720,8 +17764,8 @@ exit 3"#,
     std::fs::create_dir_all(&auth_b_dir).expect("create auth-second-b");
     let auth_a = auth_a_dir.join("a.json");
     let auth_b = auth_b_dir.join("b.json");
-    std::fs::write(&auth_a, "{}").expect("write a.json");
-    std::fs::write(&auth_b, "{}").expect("write b.json");
+    std::fs::write(&auth_a, r#"{"api_key":"sk-second-a"}"#).expect("write a.json");
+    std::fs::write(&auth_b, r#"{"api_key":"sk-second-b"}"#).expect("write b.json");
 
     let swarm = swarm
         .with("continue_minutes_min", json!(0.0))
@@ -17832,8 +17876,8 @@ exit 0"#,
     std::fs::create_dir_all(&solo_auth_dir).expect("create solo_auth_dir");
     let auth_file = auth_dir.join("mixed-cred.json");
     let solo_auth_file = solo_auth_dir.join("solo-cred.json");
-    std::fs::write(&auth_file, "{}").expect("write auth_file");
-    std::fs::write(&solo_auth_file, "{}").expect("write solo_auth_file");
+    std::fs::write(&auth_file, r#"{"api_key":"sk-multi-a"}"#).expect("write auth_file");
+    std::fs::write(&solo_auth_file, r#"{"api_key":"sk-multi-b"}"#).expect("write solo_auth_file");
 
     let swarm = swarm
         .with("agents", json!(3))
@@ -19777,8 +19821,9 @@ exit 1
         .with("auth_file", json!(&auth_file))
         .with("model_call_seconds_max", json!(u64::MAX));
     let out = swarm.finish();
-    assert!(
-        out.status.success(),
+    assert_eq!(
+        out.status.code(),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -20477,7 +20522,7 @@ fn swarm_live_brief_rejects_symlinked_auth_dir_and_bad_paths() {
     let real_auth_dir = base.root.join("real-auth-dir");
     std::fs::create_dir_all(&real_auth_dir).expect("real auth dir");
     let real_auth = real_auth_dir.join("auth.json");
-    std::fs::write(&real_auth, r#"{"access_token":"tok"}"#).expect("write real auth");
+    std::fs::write(&real_auth, r#"{"api_key":"sk-real-auth"}"#).expect("write real auth");
     let secret_sibling = real_auth_dir.join("sibling.md");
     std::fs::write(&secret_sibling, "secret sibling\n").expect("write sibling");
 
@@ -20723,7 +20768,7 @@ idle
     });
 
     let norole = Swarm::new(&["exit 1"]).with("minutes", json!(2.0));
-    norole.ended("agents_ended");
+    norole.ended_failed("agents_ended");
     let norole_brief = norole.brief("added.md", b"added role\n");
     let mut norole_cfg: Value =
         serde_json::from_str(&read(&norole.run.join("config.json"))).expect("norole cfg");
@@ -21285,7 +21330,7 @@ fn config_rejects_sharing_ledger_and_ledger_seed_before_starting_any_agent() {
     }
 
     let valid_swarm = Swarm::new(&["exit 1"]);
-    valid_swarm.ended("agents_ended");
+    valid_swarm.ended_failed("agents_ended");
     let agent1_cfg: Value =
         serde_json::from_str(&read(&valid_swarm.run.join("agents/1/config.json")))
             .expect("agent 1 config");
@@ -21963,7 +22008,7 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
     }
 
     let ok = Swarm::new(&["exit 1"]).judge_json(valid_judge);
-    ok.ended("agents_ended");
+    ok.ended_failed("agents_ended");
     let start_events = ok.events_named("start");
     assert_eq!(start_events.len(), 1);
     assert_eq!(start_events[0]["isolated"], false);
@@ -24305,7 +24350,7 @@ exit 1
 "#])
     .starting_record("50\n")
     .with("sandbox", json!("bwrap"));
-    non_relay.ended("agents_ended");
+    non_relay.ended_failed("agents_ended");
     assert_eq!(
         read(&non_relay.run.join("agents/1/home/seen_run")),
         "agents\nbin\nrecord\nsubmit\n"
@@ -24325,7 +24370,7 @@ exit 1
     .with("sandbox", json!("bwrap"))
     .with("isolated", json!(true))
     .with("relay", json!({ "leg_budget_dollars": 10.0 }));
-    isolated_relay.ended("agents_ended");
+    isolated_relay.ended_failed("agents_ended");
     assert_eq!(
         read(&isolated_relay.run.join("agents/1/home/iso_answer")),
         "50\n"
@@ -27498,10 +27543,7 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     let default_cfg: Value =
         serde_json::from_str(&read(&root.join("run-default/config.json"))).expect("default config");
     assert_eq!(default_cfg.as_object().expect("obj").len(), 7);
-    assert_eq!(
-        default_cfg["package"],
-        root.join("pkg-single").display().to_string()
-    );
+    assert_eq!(default_cfg["package"], "../pkg-single");
     assert_eq!(default_cfg["provider"], "openai-responses");
     assert_eq!(default_cfg["model"], "gpt-5");
     assert_eq!(default_cfg["agents"], 4);
@@ -27853,22 +27895,7 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
         "{missing_err}"
     );
 
-    let mixed_swarm = Swarm::new(&[r#"python3 -c '
-import json, socket
-sock_path = json.load(open("../config.json"))["proxy_socket"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(sock_path)
-s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-chunks = []
-while True:
-    d = s.recv(4096)
-    if not d:
-        break
-    chunks.append(d)
-s.close()
-open("proxy_mixed_err.txt", "w").write(b"".join(chunks).decode("utf-8", "replace"))
-'
-exit 1"#])
+    let mixed_swarm = Swarm::new(&["exit 1"])
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!("http://127.0.0.1:9/v1"));
     std::fs::write(
@@ -27881,13 +27908,12 @@ exit 1"#])
         .to_string(),
     )
     .expect("write mixed auth");
-    mixed_swarm.ended("agents_ended");
-    let mixed_err = read(&mixed_swarm.work(1, "proxy_mixed_err.txt"));
-    assert!(mixed_err.starts_with("HTTP/1.1 401"), "{mixed_err}");
+    let mixed_err = mixed_swarm.refused();
     assert!(
         mixed_err.contains("mixes api_key with OAuth fields"),
         "{mixed_err}"
     );
+    assert!(!mixed_swarm.run.join("journal.jsonl").exists());
 
     let role_missing_model = Swarm::new(&["exit 0"])
         .with(
@@ -28206,7 +28232,7 @@ esac"#,
         .expect("smenos stop inactive");
     assert_eq!(stop_inactive.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&stop_inactive.stderr).contains("is not active"),
+        String::from_utf8_lossy(&stop_inactive.stderr).contains("has already ended (interrupted)"),
         "{}",
         String::from_utf8_lossy(&stop_inactive.stderr)
     );
@@ -28499,5 +28525,669 @@ exit 1
     assert!(
         tag_status.contains("findings\t1 (area: auth=1; category: crypto=1; severity: high=1)\n"),
         "{tag_status}"
+    );
+}
+
+#[test]
+fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("the tests' directory")
+        .join(format!(
+            "cli-matrix-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let empty_cwd = root.join("empty-cwd");
+    let config_dir = root.join("empty-cfg");
+    std::fs::create_dir_all(&empty_cwd).expect("create empty cwd");
+
+    let run_cli = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .current_dir(&empty_cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run smenos cli")
+    };
+
+    for flag in ["-V", "--version"] {
+        let out = run_cli(&[flag]);
+        assert_eq!(out.status.code(), Some(0), "flag {flag}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("smenos {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    }
+
+    let help_cases: &[&[&str]] = &[
+        &["-h"],
+        &["--help"],
+        &["auth", "-h"],
+        &["auth", "--help"],
+        &["auth", "login", "-h"],
+        &["auth", "login", "--help"],
+        &["auth", "list", "-h"],
+        &["auth", "list", "--help"],
+        &["auth", "remove", "-h"],
+        &["auth", "remove", "--help"],
+        &["init-package", "-h"],
+        &["init-package", "--help"],
+        &["init-package", "./pkg", "--help"],
+        &["init", "-h"],
+        &["init", "--help"],
+        &["init", "./run", "--help"],
+        &["run", "-h"],
+        &["run", "--help"],
+        &["continue", "-h"],
+        &["continue", "--help"],
+        &["drain", "-h"],
+        &["drain", "--help"],
+        &["status", "-h"],
+        &["status", "--help"],
+        &["status", "./run", "--help"],
+        &["stop", "-h"],
+        &["stop", "--help"],
+        &["extend", "-h"],
+        &["extend", "--help"],
+        &["modify", "-h"],
+        &["modify", "--help"],
+        &["replace", "-h"],
+        &["replace", "--help"],
+        &["agent", "-h"],
+        &["agent", "--help"],
+        &["agent", "run", "-h"],
+        &["agent", "run", "--help"],
+    ];
+    for args in help_cases {
+        let out = run_cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "help failed for {args:?}: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("usage:"),
+            "expected usage on stdout for {args:?}, got {stdout:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "",
+            "unexpected stderr for {args:?}"
+        );
+    }
+
+    let bad_flag_cases: &[&[&str]] = &[
+        &["--bogus"],
+        &["init-package", "--objective=catalog"],
+        &["init-package", "--bogus"],
+        &["init", "--bogus"],
+        &["run", "--bogus"],
+        &["continue", "--bogus"],
+        &["drain", "--bogus"],
+        &["status", "--bogus"],
+        &["stop", "--bogus"],
+        &["extend", "--bogus"],
+        &["modify", "--bogus"],
+        &["modify", "./r", "--bogus"],
+        &["replace", "--bogus"],
+        &["replace", "./r", "--bogus"],
+        &["auth", "--bogus"],
+        &["auth", "login", "--bogus"],
+        &["auth", "list", "--bogus"],
+        &["auth", "remove", "--bogus"],
+        &["agent", "--bogus"],
+        &["agent", "run", "--bogus"],
+    ];
+    for args in bad_flag_cases {
+        let out = run_cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}, got {:?}, stdout={}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "",
+            "unexpected stdout for {args:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).is_empty(),
+            "expected error on stderr for {args:?}"
+        );
+    }
+
+    let entries: Vec<_> = std::fs::read_dir(&empty_cwd)
+        .expect("read empty cwd")
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "CLI matrix must create zero files/dirs in CWD, found {entries:?}"
+    );
+
+    let empty_auth_list = run_cli(&["auth", "list"]);
+    assert_eq!(empty_auth_list.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&empty_auth_list.stdout), "");
+    let list_stderr = String::from_utf8_lossy(&empty_auth_list.stderr);
+    assert!(
+        list_stderr.contains("smenos auth login"),
+        "expected login hint on stderr for empty auth list, got {list_stderr:?}"
+    );
+
+    let tmp_pkg = format!("/tmp/smenos-reject-pkg-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&tmp_pkg);
+    let bad_tmp_pkg = run_cli(&["init-package", &tmp_pkg]);
+    assert_eq!(bad_tmp_pkg.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_tmp_pkg.stderr).contains("/tmp"),
+        "{}",
+        String::from_utf8_lossy(&bad_tmp_pkg.stderr)
+    );
+    assert!(!Path::new(&tmp_pkg).exists());
+
+    let ok_pkg = run_cli(&["init-package", "./starter-pkg"]);
+    assert!(
+        ok_pkg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_pkg.stderr)
+    );
+
+    let tmp_run = format!("/tmp/smenos-reject-run-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&tmp_run);
+    let bad_tmp_run = run_cli(&["init", &tmp_run, "--package", "./starter-pkg"]);
+    assert_eq!(bad_tmp_run.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_tmp_run.stderr).contains("/tmp"),
+        "{}",
+        String::from_utf8_lossy(&bad_tmp_run.stderr)
+    );
+    assert!(!Path::new(&tmp_run).exists());
+
+    let ok_run = run_cli(&["init", "./starter-run", "--package", "./starter-pkg"]);
+    assert!(
+        ok_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_run.stderr)
+    );
+    let run_cfg: Value =
+        serde_json::from_str(&read(&empty_cwd.join("starter-run/config.json"))).expect("cfg");
+    assert_eq!(run_cfg["package"], "../starter-pkg");
+
+    let judge_script = empty_cwd.join("starter-pkg/judge/judge.py");
+    let eval_dir = root.join("eval-starter");
+    std::fs::create_dir_all(&eval_dir).expect("mkdir eval");
+    std::fs::write(
+        eval_dir.join("solution.json"),
+        "{\"value\": 1.7976931348623157e+308}\n",
+    )
+    .expect("write huge solution");
+    let huge_out = Command::new("python3")
+        .arg(&judge_script)
+        .current_dir(&eval_dir)
+        .output()
+        .expect("run starter judge on huge float");
+    assert!(huge_out.status.success());
+    let huge_verdict: Value = serde_json::from_slice(&huge_out.stdout).expect("parse huge verdict");
+    assert_eq!(huge_verdict["valid"], false, "{huge_verdict}");
+
+    std::fs::write(eval_dir.join("solution.json"), "{\"value\": 42.5}\n")
+        .expect("write good solution");
+    let good_out = Command::new("python3")
+        .arg(&judge_script)
+        .current_dir(&eval_dir)
+        .output()
+        .expect("run starter judge on 42.5");
+    assert!(good_out.status.success());
+    let good_verdict: Value = serde_json::from_slice(&good_out.stdout).expect("parse good verdict");
+    assert_eq!(good_verdict["valid"], true, "{good_verdict}");
+    let measure = good_verdict["measure"].as_f64().expect("measure float");
+    assert!(
+        measure.is_finite() && measure > 0.0 && measure <= 100.0,
+        "{good_verdict}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    let mismatch_swarm = Swarm::new(&["exit 0"])
+        .with("provider", json!("anthropic"))
+        .with("model", json!("claude-opus-4-6"))
+        .with("max_output_tokens", json!(4096))
+        .with("sandbox", json!("bwrap"));
+    std::fs::write(
+        mismatch_swarm.root.join("auth/auth.json"),
+        json!({"provider": "openai-responses", "api_key": "sk-oai-wrong-slot"}).to_string(),
+    )
+    .expect("write mismatched auth");
+    let mismatch_err = mismatch_swarm.refused();
+    assert!(
+        mismatch_err.contains("openai-responses") && mismatch_err.contains("anthropic"),
+        "{mismatch_err}"
+    );
+    assert!(
+        !mismatch_swarm.run.join("journal.jsonl").exists(),
+        "preflight auth refusal must not create journal.jsonl"
+    );
+
+    let expired_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!("bwrap"));
+    std::fs::write(
+        expired_swarm.root.join("auth/auth.json"),
+        json!({"provider": "openai-responses", "api_key": "sk-exp", "expires_at": 1}).to_string(),
+    )
+    .expect("write expired auth");
+    let expired_err = expired_swarm.refused();
+    assert!(expired_err.contains("expired"), "{expired_err}");
+    assert!(!expired_swarm.run.join("journal.jsonl").exists());
+
+    let bad_schema_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!("bwrap"));
+    std::fs::write(
+        bad_schema_swarm.root.join("auth/auth.json"),
+        "not json at all",
+    )
+    .expect("write bad json");
+    let schema_err = bad_schema_swarm.refused();
+    assert!(schema_err.contains("JSON object"), "{schema_err}");
+    assert!(!bad_schema_swarm.run.join("journal.jsonl").exists());
+
+    let jp_mismatch = Swarm::new(&["exit 0"]).judge_json(json!({
+        "sandbox": "bwrap",
+        "command": JUDGE,
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 67108864,
+    }));
+    let jp_auth_dir = jp_mismatch.root.join("jp-auth");
+    std::fs::create_dir_all(&jp_auth_dir).expect("mkdir jp-auth");
+    let jp_auth = jp_auth_dir.join("auth.json");
+    std::fs::write(
+        &jp_auth,
+        json!({"provider": "openai-responses", "api_key": "sk-oai-jp"}).to_string(),
+    )
+    .expect("write jp auth");
+    let jp_mismatch = jp_mismatch.with(
+        "judge_proxy",
+        json!({
+            "scorer": {
+                "provider": "openrouter",
+                "api_base": "http://127.0.0.1:9/v1",
+                "auth_file": jp_auth,
+            }
+        }),
+    );
+    let jp_err = jp_mismatch.refused();
+    assert!(
+        jp_err.contains("judge_proxy.scorer")
+            && jp_err.contains("openai-responses")
+            && jp_err.contains("openrouter"),
+        "{jp_err}"
+    );
+    assert!(!jp_mismatch.run.join("journal.jsonl").exists());
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let upstream_hits_bg = Arc::clone(&upstream_hits);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
+    let port = listener.local_addr().expect("addr").port();
+    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen_tokens);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut content_length = 0_usize;
+            let mut auth_val = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, val)) = trimmed.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = val.trim().parse().unwrap_or(0);
+                    } else if name.eq_ignore_ascii_case("authorization") {
+                        auth_val = val.trim().to_owned();
+                    }
+                }
+            }
+            if content_length > 0 {
+                let mut discard = vec![0_u8; content_length];
+                let _ = reader.read_exact(&mut discard);
+            }
+            upstream_hits_bg.fetch_add(1, Ordering::SeqCst);
+            seen_bg.lock().expect("lock").push(auth_val);
+            let body = "{}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let mut writer = stream;
+            let _ = writer.write_all(resp.as_bytes());
+            let _ = writer.flush();
+        }
+    });
+
+    let agent_script = r#"
+python3 - <<'PY'
+import json, os, socket, time
+
+def hit_proxy():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    s.connect("/run/smenos-proxy.sock")
+    s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    chunks = []
+    while True:
+        data = s.recv(4096)
+        if not data:
+            break
+        chunks.append(data)
+    s.close()
+    return b"".join(chunks).decode("utf-8", "replace")
+
+def wait_file(path):
+    while not os.path.exists(path):
+        time.sleep(0.02)
+
+open("stage1_ready", "w").close()
+wait_file("go_stage1")
+r_bad_schema = hit_proxy()
+
+open("stage2_ready", "w").close()
+wait_file("go_stage2")
+r_bad_provider = hit_proxy()
+
+open("stage3_ready", "w").close()
+wait_file("go_stage3")
+r_missing = hit_proxy()
+
+with open("proxy_redaction.json", "w") as f:
+    json.dump({
+        "bad_schema": r_bad_schema,
+        "bad_provider": r_bad_provider,
+        "missing": r_missing,
+    }, f)
+PY
+echo 1 > answer
+submit answer >/dev/null
+await judged 1
+idle
+"#;
+
+    let mut swarm = Swarm::new(&[agent_script])
+        .with("sandbox", json!("bwrap"))
+        .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")));
+    let cfg_dir = swarm.root.join("smenos-config");
+    std::fs::create_dir_all(cfg_dir.join("accounts/oai-good")).expect("mkdir oai-good");
+    let good_auth_path = cfg_dir.join("accounts/oai-good/auth.json");
+    std::fs::write(
+        &good_auth_path,
+        json!({"provider": "openai-responses", "api_key": "sk-oai-good"}).to_string(),
+    )
+    .expect("write oai-good");
+    std::fs::create_dir_all(cfg_dir.join("accounts/ant-wrong")).expect("mkdir ant-wrong");
+    std::fs::write(
+        cfg_dir.join("accounts/ant-wrong/auth.json"),
+        json!({"provider": "anthropic", "api_key": "sk-ant-wrong"}).to_string(),
+    )
+    .expect("write ant-wrong");
+    swarm
+        .config
+        .as_object_mut()
+        .expect("cfg obj")
+        .remove("auth_file");
+    swarm = swarm.with("account", json!("oai-good"));
+
+    let child = swarm.spawn();
+    wait_for("stage1_ready", || swarm.work(1, "stage1_ready").exists());
+
+    let live_replace_bad = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .current_dir(&swarm.root)
+        .args(["replace", "./run", "1", "--account", "ant-wrong"])
+        .output()
+        .expect("live replace wrong provider");
+    assert_eq!(live_replace_bad.status.code(), Some(1));
+    let replace_err = String::from_utf8_lossy(&live_replace_bad.stderr);
+    assert!(
+        replace_err.contains("anthropic") && replace_err.contains("openai-responses"),
+        "{replace_err}"
+    );
+
+    std::fs::write(
+        &good_auth_path,
+        json!({"provider": "openai-responses", "api_key": "bad key with spaces"}).to_string(),
+    )
+    .expect("corrupt auth schema");
+    std::fs::write(swarm.work(1, "go_stage1"), "").expect("go stage1");
+    wait_for("stage2_ready", || swarm.work(1, "stage2_ready").exists());
+
+    std::fs::write(
+        &good_auth_path,
+        json!({"provider": "anthropic", "api_key": "sk-ant-mutated"}).to_string(),
+    )
+    .expect("mutate auth provider");
+    std::fs::write(swarm.work(1, "go_stage2"), "").expect("go stage2");
+    wait_for("stage3_ready", || swarm.work(1, "stage3_ready").exists());
+
+    std::fs::remove_file(&good_auth_path).expect("remove auth file");
+    std::fs::write(swarm.work(1, "go_stage3"), "").expect("go stage3");
+
+    wait_for("proxy_redaction.json written and judged", || {
+        swarm.work(1, "proxy_redaction.json").exists()
+            && swarm.run.join("results/1/1.json").exists()
+    });
+
+    let stop_out = swarm.command("stop").output().expect("stop swarm");
+    assert!(stop_out.status.success());
+    let _ = finished(child);
+
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "proxy must reject bad/mismatched credentials before contacting upstream"
+    );
+
+    let report: Value =
+        serde_json::from_str(&read(&swarm.work(1, "proxy_redaction.json"))).expect("report");
+    let root_str = swarm.root.display().to_string();
+    let cfg_str = cfg_dir.display().to_string();
+    let auth_str = good_auth_path.display().to_string();
+    for key in ["bad_schema", "bad_provider", "missing"] {
+        let resp = report[key].as_str().expect("response string");
+        assert!(
+            resp.starts_with("HTTP/1.1 401 Unauthorized"),
+            "{key}: {resp}"
+        );
+        assert!(
+            resp.contains("X-Smenos-Proxy-Error: fatal"),
+            "{key}: {resp}"
+        );
+        for forbidden in [
+            root_str.as_str(),
+            cfg_str.as_str(),
+            auth_str.as_str(),
+            "/home/",
+        ] {
+            assert!(
+                !resp.contains(forbidden),
+                "host path {forbidden:?} leaked in proxy {key} response: {resp}"
+            );
+        }
+    }
+    let bad_prov = report["bad_provider"].as_str().expect("bad_provider");
+    assert!(
+        bad_prov.contains("anthropic") && bad_prov.contains("openai-responses"),
+        "{bad_prov}"
+    );
+}
+
+#[test]
+fn fast_fail_401_404_single_line_errors_stop_preserves_output_and_status_formatting() {
+    for (status_code, pretty_body, expected_snippet) in [
+        (
+            401_u16,
+            "{\n  \"error\": {\n    \"message\": \"invalid api key\"\n  }\n}",
+            "invalid api key",
+        ),
+        (
+            403_u16,
+            "{\n  \"error\": {\n    \"message\": \"forbidden org\"\n  }\n}",
+            "forbidden org",
+        ),
+        (
+            404_u16,
+            "{\n  \"error\": {\n    \"message\": \"model not found\"\n  }\n}",
+            "model not found",
+        ),
+    ] {
+        let body_owned = pretty_body.to_owned();
+        let (port, seen) = spawn_mock_model_server(move |_, _| {
+            (status_code, "application/json", body_owned.clone())
+        });
+        let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
+            .with("restarts_max", json!(5))
+            .with("continue_wait_seconds", json!(60))
+            .with("continue_minutes_min", json!(999.0));
+        write_valid_openai_auth(&swarm);
+
+        let output = swarm.finish();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "total turn-0 failure on {status_code} must exit 1; stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_snippet),
+            "stderr should report failure reason for {status_code}: {stderr}"
+        );
+        assert_eq!(
+            seen.lock().expect("lock seen").len(),
+            1,
+            "status {status_code} must fail fast without retrying/restarting"
+        );
+        assert_eq!(swarm.events_named("agent_start").len(), 1);
+        let exits = swarm.events_named("agent_exit");
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0]["then"], "ended");
+        let last_line = exits[0]["output_last_line"]
+            .as_str()
+            .expect("output_last_line");
+        assert!(
+            last_line.contains(expected_snippet) && !last_line.contains('\n'),
+            "expected collapsed single-line error, got {last_line:?}"
+        );
+        let st = swarm.status();
+        assert!(
+            st.contains(expected_snippet),
+            "status must show collapsed error message instead of '}}': {st}"
+        );
+
+        let stop_ended = swarm.command("stop").output().expect("stop ended run");
+        assert_eq!(stop_ended.status.code(), Some(1));
+        let stop_err = String::from_utf8_lossy(&stop_ended.stderr);
+        assert!(
+            stop_err.contains(&format!(
+                "smenos: run {} has already ended (agents_ended)",
+                swarm.run.display()
+            )),
+            "{stop_err}"
+        );
+        assert!(!stop_err.contains("smenos continue"), "{stop_err}");
+    }
+
+    let pending_swarm = Swarm::new(&["echo fatal-crash-reason >&2; exit 1", "idle"])
+        .with("restarts_max", json!(3))
+        .with("continue_wait_seconds", json!(60));
+    let child = pending_swarm.spawn();
+    wait_for("agent 1 in PendingRestart", || {
+        pending_swarm.run.join("control.sock").exists()
+            && pending_swarm
+                .events_named("agent_exit")
+                .iter()
+                .any(|ev| ev["agent"] == 1 && ev["then"] == "restart")
+    });
+    let stop_out = pending_swarm
+        .command("stop")
+        .output()
+        .expect("stop pending");
+    assert!(stop_out.status.success());
+    let _ = finished(child);
+    let stopped_status = pending_swarm.status();
+    assert!(
+        stopped_status.contains("1\t-\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"fatal-crash-reason\"\n"),
+        "stopped PendingRestart agent must preserve its last failure message: {stopped_status}"
+    );
+
+    let fmt_swarm = Swarm::new(&[r#"
+echo 1 > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#])
+    .judge_json(json!({
+        "sandbox": "none",
+        "command": r#"echo '{"valid":true,"measure":1.7976931348623157e+308,"notes":"huge","spend_dollars":0.0023}'"#,
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 67108864,
+    }));
+    fmt_swarm.ended("agents_ended");
+    let mut journal_text = read(&fmt_swarm.run.join("journal.jsonl"));
+    let ref_ev = json!({
+        "event": "referee_check",
+        "at": 1_700_000_000_u64,
+        "agent": 1,
+        "leg": 1,
+        "trigger": "exit_zero",
+        "plateau_score": 1,
+        "diagnosis": "ok",
+        "action": "keep",
+        "input_tokens": 100,
+        "cached_input_tokens": 0,
+        "output_tokens": 50,
+        "referee_spend_dollars": 0.0045,
+    });
+    journal_text.push_str(&format!("{ref_ev}\n"));
+    std::fs::write(fmt_swarm.run.join("journal.jsonl"), journal_text).expect("append referee");
+    let fmt_status = fmt_swarm.status();
+    assert!(
+        fmt_status.contains("judge_spend\t$0.0023\n"),
+        "expected 4-decimal sub-cent judge_spend: {fmt_status}"
+    );
+    assert!(
+        fmt_status.contains("referee_spend\t$0.0045\n"),
+        "expected 4-decimal sub-cent referee_spend: {fmt_status}"
+    );
+    assert!(
+        fmt_status.contains("1.797693e308"),
+        "expected scientific notation for extreme float: {fmt_status}"
+    );
+    assert!(
+        !fmt_status.contains("17976931348623157"),
+        "must not print 309-digit expanded float: {fmt_status}"
     );
 }

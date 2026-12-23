@@ -17,6 +17,45 @@ const SYSTEM_DIRECTORIES: [&str; 4] = ["/usr", "/etc", "/nix/store", "/run/syste
 const SYSTEM_LINKS: [&str; 5] = ["/bin", "/sbin", "/lib", "/lib64", "/lib32"];
 const ANY_EXECUTE_BITS: u32 = 0o111;
 
+fn path_in_bwrap_reserved_prefix(path: &Path) -> bool {
+    path.starts_with(SANDBOX_TMP)
+        || path.starts_with(PACKAGE_INSIDE)
+        || SYSTEM_DIRECTORIES
+            .iter()
+            .any(|directory| path.starts_with(directory))
+        || SYSTEM_LINKS.iter().any(|link| path.starts_with(link))
+}
+
+pub fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = cursor.canonicalize() {
+            let mut resolved = canonical;
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        let Some(name) = cursor.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return path.to_path_buf();
+        };
+        cursor = parent;
+    }
+}
+
+pub fn is_bwrap_reserved_path(path: &Path) -> bool {
+    if path_in_bwrap_reserved_prefix(path) {
+        return true;
+    }
+    let resolved = resolve_via_existing_ancestor(path);
+    path_in_bwrap_reserved_prefix(&resolved)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,

@@ -370,6 +370,10 @@ struct Agent {
     restart_times: VecDeque<Instant>,
     continue_streak: u32,
     unhealthy_streak: u32,
+    had_success_exit: bool,
+    had_prior_activity: bool,
+    last_exit_failed: bool,
+    last_failure_detail: Option<String>,
     life: Life,
     journal: AgentJournal,
     spend_state: AgentSpendState,
@@ -882,6 +886,7 @@ fn select_usage_limit(
 
 struct Supervisor {
     setup: Setup,
+    is_first_part: bool,
     journal: Journal,
     agents: Vec<Agent>,
     results: Vec<Judged>,
@@ -2497,6 +2502,8 @@ impl Supervisor {
         })?;
         let agent = &mut self.agents[index];
         agent.starts += 1;
+        agent.last_exit_failed = false;
+        agent.last_failure_detail = None;
         agent.life = Life::Running(Running {
             child,
             unit,
@@ -2522,6 +2529,8 @@ impl Supervisor {
         let number = self.agents[index].number;
         let fresh_rejected = status.code() == Some(AGENT_FAILED_STATUS)
             && self.agents[index].journal.ended_rejected();
+        let fatal_end =
+            status.code() == Some(AGENT_FAILED_STATUS) && self.agents[index].journal.ended_fatal();
         self.agents[index].journal.clear_last_end();
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);
@@ -2531,6 +2540,18 @@ impl Supervisor {
             Some(AGENT_REPLIED_STATUS) => EXIT_CONTINUE,
             Some(AGENT_USAGE_LIMIT_STATUS) => EXIT_USAGE_LIMIT,
             Some(AGENT_FAILED_STATUS) if fresh_rejected => EXIT_REJECTED,
+            Some(AGENT_FAILED_STATUS) if fatal_end => {
+                let window = self.setup.config.restart_window();
+                let restart_times = &mut self.agents[index].restart_times;
+                while restart_times
+                    .front()
+                    .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= window)
+                {
+                    restart_times.pop_front();
+                }
+                window_restarts = Some(restart_times.len());
+                EXIT_ENDED
+            }
             Some(_) | None => {
                 let window = self.setup.config.restart_window();
                 let restart_times = &mut self.agents[index].restart_times;
@@ -2620,6 +2641,19 @@ impl Supervisor {
                 .output_last_line()
                 .map_err(|error| format!("cannot read the output of agent {number}: {error}"))?;
             event["output_last_line"] = json!(output_last_line);
+            self.agents[index].last_exit_failed = true;
+            self.agents[index].last_failure_detail =
+                output_last_line
+                    .clone()
+                    .or_else(|| match (status.code(), status.signal()) {
+                        (Some(code), _) => Some(format!("exit {code}")),
+                        (None, Some(sig)) => Some(format!("signal {sig}")),
+                        (None, None) => Some("exited without status".to_owned()),
+                    });
+        } else {
+            self.agents[index].had_success_exit = true;
+            self.agents[index].last_exit_failed = false;
+            self.agents[index].last_failure_detail = None;
         }
         self.journal.event(event)?;
         match then {
@@ -4689,20 +4723,13 @@ impl Supervisor {
                     }
                 };
                 let provider = self.setup.effective_runner(update.agent).provider;
-                if let Some(account) = account_opt.as_deref()
-                    && std::fs::symlink_metadata(&candidate).is_err()
-                {
-                    return Err(format!(
-                        "account {account:?} has no login file at {}; run `{}`",
-                        candidate.display(),
-                        login_command_hint(provider, account)
-                    ));
-                }
                 let agent_bwrap = (self.setup.config.sandbox == SandboxMode::Bwrap)
                     .then_some(self.setup.bwrap.as_ref())
                     .flatten();
-                let canonical = canonicalize_auth_file(
+                let canonical = validate_and_canonicalize_auth_file(
                     &candidate,
+                    account_opt.as_deref(),
+                    provider,
                     &self.setup.run,
                     &self.setup.package.directory,
                     agent_bwrap,
@@ -4832,6 +4859,12 @@ impl Supervisor {
             .join(TRACES_DIRECTORY_NAME)
             .join(format!("{agent}.jsonl"));
         let trace_offset = std::fs::metadata(&trace_path).map_or(0, |meta| meta.len());
+        if self.agents[index].journal.tool_calls > 0
+            || self.agents[index].leg_submissions > 0
+            || self.agents[index].journal.tokens() != TokenCounts::default()
+        {
+            self.agents[index].had_prior_activity = true;
+        }
         self.agents[index].current_leg = new_leg;
         self.agents[index].leg_submissions = 0;
         self.agents[index].leg_advanced_baton = false;
@@ -5867,6 +5900,12 @@ impl Supervisor {
             prices,
             tokens: TokenCounts::default(),
         };
+        if self.agents[index].journal.tool_calls > 0
+            || self.agents[index].leg_submissions > 0
+            || self.agents[index].journal.tokens() != TokenCounts::default()
+        {
+            self.agents[index].had_prior_activity = true;
+        }
         self.agents[index].current_leg = new_leg;
         self.agents[index].leg_submissions = 0;
         self.agents[index].leg_cap_warned = false;
@@ -6261,6 +6300,32 @@ impl Supervisor {
         self.control_poll()?;
         self.control = None;
         println!("smenos: the run ended: {}", reason.name());
+        if self.is_first_part
+            && matches!(reason, Reason::AgentsEnded)
+            && !self.agents.is_empty()
+            && self.agents.iter().all(|agent| {
+                agent.last_exit_failed
+                    && !agent.had_success_exit
+                    && !agent.had_prior_activity
+                    && agent.journal.tool_calls == 0
+                    && agent.leg_submissions == 0
+                    && agent.journal.tokens() == TokenCounts::default()
+            })
+        {
+            let mut details = Vec::new();
+            for agent in &self.agents {
+                if let Some(detail) = agent.last_failure_detail.as_deref() {
+                    details.push(format!("agent {}: {detail}", agent.number));
+                }
+            }
+            if details.is_empty() {
+                return Err("all agents failed with 0 tool calls".to_owned());
+            }
+            return Err(format!(
+                "all agents failed with 0 tool calls ({})",
+                details.join("; ")
+            ));
+        }
         Ok(())
     }
 }
@@ -6543,7 +6608,31 @@ fn not_active_error(run: &Path) -> String {
     )
 }
 
+fn stop_not_active_error(run: &Path) -> String {
+    if let Ok(events) = status::events(run)
+        && let Some((_, Some(end))) = status::part_last(&events)
+        && let Some(reason) = end.reason.as_deref()
+    {
+        return format!("run {} has already ended ({reason})", run.display());
+    }
+    if !run.join(JOURNAL_FILE_NAME).exists() {
+        return format!(
+            "run {} is not active (it has not started yet)",
+            run.display()
+        );
+    }
+    format!("run {} is not active", run.display())
+}
+
 fn control_send(run: &Path, request: &ControlRequest) -> Result<ControlReply, String> {
+    control_send_with_inactive(run, request, not_active_error)
+}
+
+fn control_send_with_inactive(
+    run: &Path,
+    request: &ControlRequest,
+    on_inactive: impl Fn(&Path) -> String,
+) -> Result<ControlReply, String> {
     let socket_path = run.join(CONTROL_SOCKET_FILE_NAME);
     match std::fs::symlink_metadata(&socket_path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -6557,7 +6646,7 @@ fn control_send(run: &Path, request: &ControlRequest) -> Result<ControlReply, St
             return Err(format!("{} is not a Unix socket", socket_path.display()));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(not_active_error(run));
+            return Err(on_inactive(run));
         }
         Err(error) => {
             return Err(format!("cannot inspect {}: {error}", socket_path.display()));
@@ -6567,7 +6656,7 @@ fn control_send(run: &Path, request: &ControlRequest) -> Result<ControlReply, St
         File::open(run).map_err(|error| format!("cannot open {}: {error}", run.display()))?;
     let connect_path = control_socket_access_path(&run_dir, &socket_path);
     let mut stream = UnixStream::connect(&connect_path).map_err(|error| match error.kind() {
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused => not_active_error(run),
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => on_inactive(run),
         _ => format!("cannot connect to {}: {error}", socket_path.display()),
     })?;
     drop(run_dir);
@@ -6836,7 +6925,7 @@ pub fn stop(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             resolved.display()
         )
     })?;
-    match control_send(&run, &ControlRequest::Stop)? {
+    match control_send_with_inactive(&run, &ControlRequest::Stop, stop_not_active_error)? {
         ControlReply::Stopped => {
             println!("smenos: stopping run {}", run.display());
             Ok(())
@@ -7132,11 +7221,14 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
     }
 }
 
-fn check_account_auth_exists(
+fn validate_and_canonicalize_auth_file(
     auth_file: &Path,
     account: Option<&str>,
     provider: Provider,
-) -> Result<(), String> {
+    run: &Path,
+    package: &Path,
+    bwrap: Option<&Bwrap>,
+) -> Result<PathBuf, String> {
     if let Some(account) = account
         && std::fs::symlink_metadata(auth_file).is_err()
     {
@@ -7146,7 +7238,14 @@ fn check_account_auth_exists(
             login_command_hint(provider, account)
         ));
     }
-    Ok(())
+    let canonical = canonicalize_auth_file(auth_file, run, package, bwrap)?;
+    agent::auth::validate_auth_file_for_provider(&canonical, provider).map_err(|error| {
+        match account {
+            Some(account) => format!("account {account:?}: {error}"),
+            None => error,
+        }
+    })?;
+    Ok(canonical)
 }
 
 pub fn run(run: &Path, part: Part) -> Result<(), String> {
@@ -7299,13 +7398,14 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             Some(roles) => roles.iter().any(|role| role.auth_file.is_none()),
         };
         if top_needed_by_any_slot || config.auth_account.is_none() {
-            check_account_auth_exists(
+            let canonical = validate_and_canonicalize_auth_file(
                 &config.auth_file,
                 config.auth_account.as_deref(),
                 top_provider,
+                &run,
+                &package.directory,
+                agent_bwrap,
             )?;
-            let canonical =
-                canonicalize_auth_file(&config.auth_file, &run, &package.directory, agent_bwrap)?;
             push_auth_dirs(&mut auth_dirs, &canonical);
             config.auth_file = canonical;
         }
@@ -7313,13 +7413,14 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             for role in roles {
                 let role_provider = role.provider.unwrap_or(top_provider);
                 if let Some(auth_file) = &role.auth_file {
-                    check_account_auth_exists(
+                    let canonical = validate_and_canonicalize_auth_file(
                         auth_file,
                         role.auth_account.as_deref(),
                         role_provider,
+                        &run,
+                        &package.directory,
+                        agent_bwrap,
                     )?;
-                    let canonical =
-                        canonicalize_auth_file(auth_file, &run, &package.directory, agent_bwrap)?;
                     push_auth_dirs(&mut auth_dirs, &canonical);
                     role.auth_file = Some(canonical);
                 }
@@ -7333,14 +7434,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         );
         assert!(bwrap.is_some(), "judge_proxy requires bwrap to be probed");
         for (name, endpoint) in judge_proxy.iter_mut() {
-            check_account_auth_exists(
+            let canonical = validate_and_canonicalize_auth_file(
                 &endpoint.auth_file,
                 endpoint.auth_account.as_deref(),
                 endpoint.provider,
-            )
-            .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
-            let canonical = canonicalize_auth_file(
-                &endpoint.auth_file,
                 &run,
                 &package.directory,
                 bwrap.as_ref(),
@@ -7548,6 +7645,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 restart_times: VecDeque::new(),
                 continue_streak: 0,
                 unhealthy_streak: 0,
+                had_success_exit: false,
+                had_prior_activity: false,
+                last_exit_failed: false,
+                last_failure_detail: None,
                 life: Life::Ended,
             },
             fresh,
@@ -7786,6 +7887,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let initial_baton_epoch = prior.as_ref().map_or(0, |prior| prior.baton_advance_epoch);
     let mut supervisor = Supervisor {
         setup,
+        is_first_part: part == Part::First,
         journal,
         agents: Vec::new(),
         results: Vec::new(),

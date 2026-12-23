@@ -3,7 +3,9 @@ use crate::config::{
     is_valid_judge_proxy_name,
 };
 use crate::fs_safe::proc_fd_child_path;
-use agent::auth::{AuthError, OPENAI_AUTH_BASE_DEFAULT, classify_transport_error, resolve_token};
+use agent::auth::{
+    AuthError, OPENAI_AUTH_BASE_DEFAULT, classify_transport_error, resolve_token_for_proxy,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -874,7 +876,7 @@ fn host_auth_token(http: &ureq::Agent, upstream: &AgentUpstream) -> Result<Strin
         Ok(guard) => guard.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
-    resolve_token(
+    resolve_token_for_proxy(
         http,
         upstream.provider,
         Some(&upstream.auth_base),
@@ -972,7 +974,12 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
             return;
         }
         HeadRead::Timeout => {
-            send_status(&mut client, "408 Request Timeout");
+            send_proxy_error(
+                &mut client,
+                "408 Request Timeout",
+                "retry",
+                "request header read timed out",
+            );
             return;
         }
         HeadRead::Head { head, leftover } => (head, leftover),
@@ -1023,7 +1030,12 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
             return;
         }
         Err(BodyReadError::Timeout) => {
-            send_status(&mut client, "408 Request Timeout");
+            send_proxy_error(
+                &mut client,
+                "408 Request Timeout",
+                "retry",
+                "request body read timed out",
+            );
             return;
         }
     };

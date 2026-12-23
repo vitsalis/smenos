@@ -4,10 +4,11 @@ use crate::config::{
     Provider, directory_create, duration_fits_instant, file_write_atomic, prices_check,
     resolve_cli_path,
 };
+use crate::sandbox::{is_bwrap_reserved_path, resolve_via_existing_ancestor};
 use serde_json::{Map, Value, json};
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const INIT_PACKAGE_USAGE: &str =
@@ -83,7 +84,7 @@ fn parse_prices_flag(raw: &str) -> Result<Prices, String> {
 fn problem_template(objective: ScaffoldObjective) -> &'static str {
     match objective {
         ScaffoldObjective::SingleDirection => {
-            "# Problem\n\nDescribe the optimization goal and constraints here.\n\n## Submission\n\nWrite `solution.json` in your working directory containing `{\"value\": <number>}` and submit it:\n\n```sh\nsubmit solution.json\n```\n"
+            "# Problem\n\nFind a number `value` in `[-1000, 1000]` that maximizes the judge's bounded objective score (replace this starter task with your own problem and judge).\n\n## Submission\n\nWrite `solution.json` in your working directory containing `{\"value\": <number>}` and submit it:\n\n```sh\nsubmit solution.json\n```\n"
         }
         ScaffoldObjective::ParetoFrontier => {
             "# Problem\n\nDescribe the multi-objective tradeoff and constraints here.\n\n## Submission\n\nWrite `solution.json` in your working directory containing `{\"quality\": <number>, \"cost\": <number>}` and submit it:\n\n```sh\nsubmit solution.json\n```\n"
@@ -123,7 +124,7 @@ fn judge_json_template(objective: ScaffoldObjective) -> Value {
 fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
     match objective {
         ScaffoldObjective::SingleDirection => {
-            "import json\nimport math\nimport pathlib\nimport sys\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\npath = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict) or \"value\" not in payload:\n    reject(\"solution.json must be an object with a numeric 'value' field\")\n\nraw_val = payload[\"value\"]\nif isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):\n    reject(\"'value' must be a finite number\")\n\nmeasure = float(raw_val)\nprint(json.dumps({\"valid\": True, \"measure\": measure, \"notes\": f\"evaluated value={measure}\"}))\n"
+            "import json\nimport math\nimport pathlib\nimport sys\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\npath = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict) or \"value\" not in payload:\n    reject(\"solution.json must be an object with a numeric 'value' field\")\n\nraw_val = payload[\"value\"]\nif isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)):\n    reject(\"'value' must be a finite number\")\n\nx = float(raw_val)\nif x < -1000.0 or x > 1000.0:\n    reject(\"'value' must be between -1000 and 1000\")\n\nmeasure = round(100.0 / (1.0 + (x - 42.5) ** 2), 6)\nprint(json.dumps({\"valid\": True, \"measure\": measure, \"notes\": f\"evaluated value={x} score={measure}\"}))\n"
         }
         ScaffoldObjective::ParetoFrontier => {
             "import json\nimport math\nimport pathlib\nimport sys\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\npath = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"solution.json must be a JSON object\")\n\nmetrics = {}\nfor key in (\"quality\", \"cost\"):\n    if key not in payload:\n        reject(f\"solution.json is missing '{key}'\")\n    val = payload[key]\n    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):\n        reject(f\"'{key}' must be a finite number\")\n    metrics[key] = float(val)\n\nprint(json.dumps({\"valid\": True, \"metrics\": metrics, \"notes\": \"evaluated metrics\"}))\n"
@@ -134,8 +135,55 @@ fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
     }
 }
 
+fn check_bwrap_scaffold_dir(path: &Path, label: &str) -> Result<(), String> {
+    if is_bwrap_reserved_path(path) {
+        return Err(format!(
+            "{label} {} is inside /tmp, /package or a system directory, which the default \"bwrap\" sandbox reserves; choose a directory under your home or project workspace instead",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn relative_path_between(from_dir: &Path, to_path: &Path) -> Option<PathBuf> {
+    let from_parts: Vec<_> = from_dir
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let to_parts: Vec<_> = to_path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..from_parts.len() {
+        relative.push("..");
+    }
+    for part in &to_parts[common..] {
+        relative.push(part);
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(relative)
+}
+
 pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
     let dir = resolve_cli_path(dir_raw, "package directory")?;
+    check_bwrap_scaffold_dir(&dir, "package directory")?;
     let mut objective: Option<ScaffoldObjective> = None;
     let mut index = 0;
     while index < arguments.len() {
@@ -245,6 +293,7 @@ fn paths_overlap(left: &Path, right: &Path) -> bool {
 
 pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let run = resolve_cli_path(run_raw, "run directory")?;
+    check_bwrap_scaffold_dir(&run, "run directory")?;
     let mut package_raw: Option<String> = None;
     let mut provider: Option<Provider> = None;
     let mut model: Option<String> = None;
@@ -403,7 +452,8 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             package_canonical.display()
         ));
     }
-    if paths_overlap(&run, &package_canonical) {
+    let run_resolved = resolve_via_existing_ancestor(&run);
+    if paths_overlap(&run_resolved, &package_canonical) {
         return Err(format!(
             "the run directory {} and the package directory {} overlap; place the run directory outside the package directory",
             run.display(),
@@ -419,10 +469,18 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let minutes = minutes.unwrap_or(DEFAULT_INIT_MINUTES);
     let budget_dollars = budget_dollars.unwrap_or(DEFAULT_INIT_BUDGET_DOLLARS);
 
+    let package_config_value =
+        if !Path::new(package_raw).is_absolute() && !package_raw.starts_with('~') {
+            relative_path_between(&run_resolved, &package_canonical)
+                .unwrap_or_else(|| package_canonical.clone())
+        } else {
+            package_canonical.clone()
+        };
+
     let mut obj = Map::new();
     obj.insert(
         "package".to_owned(),
-        Value::String(package_canonical.display().to_string()),
+        Value::String(package_config_value.display().to_string()),
     );
     obj.insert(
         "provider".to_owned(),
