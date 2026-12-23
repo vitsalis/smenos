@@ -723,7 +723,10 @@ fn spawn_stage(spec: SpawnSpec<'_>) -> Result<Child, String> {
             spec.proxy_sockets.is_none(),
             "preflight never receives judge_proxy sockets"
         );
-        assert!(spec.run_env.is_none(), "preflight never receives SWARM_RUN");
+        assert!(
+            spec.run_env.is_none(),
+            "preflight never receives SMENOS_RUN"
+        );
         assert!(
             spec.recheck_inputs.is_none(),
             "preflight never receives recheck inputs"

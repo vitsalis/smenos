@@ -19,7 +19,7 @@ const MINUTES: f64 = 1.0;
 const BUDGET_DOLLARS: f64 = 10.0;
 const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
 const END_FACT: &str = "- Every agent is stopped when the run ends. Every submission whose files `submit` has copied by then and that was not retracted is still judged.\n";
-const JUDGE: &str = r#"n=$(cat answer); case "$n" in bad) echo '{"valid":false,"notes":"bad answer"}';; garbage) echo nonsense;; slow) sleep 100000;; where) echo "{\"valid\":false,\"notes\":\"from $PACKAGE\"}";; gate) until [ -e "$PACKAGE/open" ]; do sleep 0.02; done; echo '{"valid":true,"measure":1,"notes":"ok"}';; hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}";; limit\ *) set -f; set -- $n; if [ -e "$PACKAGE/judge-limit" ]; then if [ -n "${3:-}" ]; then until [ -e "$PACKAGE/$3" ]; do sleep 0.02; done; fi; cat "$PACKAGE/judge-limit" >&2; exit 3; fi; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}";; fail) echo broken >&2; exit 7;; run) echo "{\"valid\":false,\"notes\":\"run $SWARM_RUN $SWARM_SUBMISSION\"}";; withdraw\ *) set -f; set -- $n; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}";; refute\ *) set -f; set -- $n; echo "{\"valid\":false,\"notes\":\"refuted\",\"withdraws\":$2}";; *) echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}";; esac"#;
+const JUDGE: &str = r#"n=$(cat answer); case "$n" in bad) echo '{"valid":false,"notes":"bad answer"}';; garbage) echo nonsense;; slow) sleep 100000;; where) echo "{\"valid\":false,\"notes\":\"from $PACKAGE\"}";; gate) until [ -e "$PACKAGE/open" ]; do sleep 0.02; done; echo '{"valid":true,"measure":1,"notes":"ok"}';; hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}";; limit\ *) set -f; set -- $n; if [ -e "$PACKAGE/judge-limit" ]; then if [ -n "${3:-}" ]; then until [ -e "$PACKAGE/$3" ]; do sleep 0.02; done; fi; cat "$PACKAGE/judge-limit" >&2; exit 3; fi; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}";; fail) echo broken >&2; exit 7;; run) echo "{\"valid\":false,\"notes\":\"run $SMENOS_RUN $SMENOS_SUBMISSION\"}";; withdraw\ *) set -f; set -- $n; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}";; refute\ *) set -f; set -- $n; echo "{\"valid\":false,\"notes\":\"refuted\",\"withdraws\":$2}";; *) echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}";; esac"#;
 const FRONTIER_JUDGE: &str = r#"line=$(cat answer); case "$line" in hold\ *) rest=${line#hold }; gate=${rest%% *}; payload=${rest#* }; touch "$PACKAGE/started-$gate"; until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done; printf '%s\n' "$payload";; *) printf '%s\n' "$line";; esac"#;
 const SCRIPT_HEAD: &str = r#"#!/bin/sh
 session=$2
@@ -27,7 +27,7 @@ cd "$session/work" || exit 9
 await() { until "$@" >/dev/null 2>&1; do sleep 0.02; done; }
 judged() { results | grep -q "^$1	"; }
 idle() { while :; do sleep 1; done; }
-case "$SWARM_AGENT" in
+case "$SMENOS_AGENT" in
 "#;
 
 static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
@@ -686,8 +686,8 @@ await test -e $ROOT/two-heard
 exit 1"#,
         r#"
 await test -e $ROOT/go
-await test -e "$SWARM_RUN/record/record.json"
-cp "$SWARM_RUN/record/record.json" seen_record.json
+await test -e "$SMENOS_RUN/record/record.json"
+cp "$SMENOS_RUN/record/record.json" seen_record.json
 touch $ROOT/two-heard
 exit 1"#,
     ])
@@ -932,7 +932,7 @@ submit 2> none
 submit absent 2> missing
 submit folder 2> folder-refused
 submit answer other/answer 2> twice
-mkdir -p "$SWARM_RUN/submit/1/by-hand/nested"
+mkdir -p "$SMENOS_RUN/submit/1/by-hand/nested"
 await judged 1
 exit 1"#]);
     swarm.ended("agents_ended");
@@ -1068,9 +1068,9 @@ echo 5 > answer; submit answer
 await test -e $ROOT/two-heard
 exit 1"#,
         r#"
-await test -e "$SWARM_RUN/record/record.json"
-cp "$SWARM_RUN/record/record.json" seen_record.json
-cat "$SWARM_RUN/record/answer" > seen
+await test -e "$SMENOS_RUN/record/record.json"
+cp "$SMENOS_RUN/record/record.json" seen_record.json
+cat "$SMENOS_RUN/record/answer" > seen
 results > listing
 touch $ROOT/two-heard
 exit 1"#,
@@ -2064,20 +2064,20 @@ echo where > answer; submit answer; await judged 2
 ls /package > package
 cat /package/problem.md > problem
 grep 'problem package' "$session/task.md" > fact
-for target in "$SWARM_RUN/results/1/9.json" "$SWARM_RUN/results/forged" "$SWARM_RUN/record/answer" "$SWARM_RUN/record/record.json" "$SWARM_RUN/shared/note" "$SWARM_RUN/agents/2/work/forged" "$ROOT/forged" "$SWARM_RUN/forged" /forged /home/forged /dev/forged /run/forged; do
+for target in "$SMENOS_RUN/results/1/9.json" "$SMENOS_RUN/results/forged" "$SMENOS_RUN/record/answer" "$SMENOS_RUN/record/record.json" "$SMENOS_RUN/shared/note" "$SMENOS_RUN/agents/2/work/forged" "$ROOT/forged" "$SMENOS_RUN/forged" /forged /home/forged /dev/forged /run/forged; do
   (echo forged > "$target") 2>/dev/null && echo "$target" >> written
 done
 (mkdir -p "$ROOT/elsewhere/work") 2>/dev/null && echo "$ROOT/elsewhere/work" >> written
 (echo forged > "$ROOT/forged") 2> outside
-echo forged >> "$SWARM_RUN/journal.jsonl"
+echo forged >> "$SMENOS_RUN/journal.jsonl"
 grep 'Commands start in' "$session/task.md" > start
 pwd > where
 echo kept > "$session/home/kept"
 echo shared > /dev/shm/segment
 cat /dev/shm/segment > segment
-ls "$SWARM_RUN/agents" > agents
+ls "$SMENOS_RUN/agents" > agents
 cat "$ROOT/secret" > secret 2>/dev/null
-cat "$SWARM_RUN/record/answer" > record
+cat "$SMENOS_RUN/record/answer" > record
 echo scratch > /tmp/scratch
 results > listing
 mkfifo fifo
@@ -2086,8 +2086,8 @@ await test -e detached
 touch done
 idle"#,
         r#"
-await test -e "$SWARM_RUN/record/record.json"
-cat "$SWARM_RUN/record/answer" > seen_record
+await test -e "$SMENOS_RUN/record/record.json"
+cat "$SMENOS_RUN/record/answer" > seen_record
 ls /tmp > tmp
 touch done
 idle"#,
@@ -2200,7 +2200,7 @@ touch "$session/judged"
 idle"#,
         r#"
 echo 4 > answer; n=$(submit answer); await judged "$n"
-ls "$SWARM_RUN" > seen
+ls "$SMENOS_RUN" > seen
 results > listing
 touch done
 idle"#,
@@ -2278,10 +2278,10 @@ exit 1"#]);
 fn under_bwrap_a_command_finds_no_trace_by_path() {
     let swarm = Swarm::new(&[r#"
 echo '{"traced":true}'
-ls "$SWARM_RUN" > listing
-ls "$SWARM_RUN/traces" > traces 2>&1
-cat "$SWARM_RUN/traces/1.jsonl" > trace 2>&1
-(echo forged >> "$SWARM_RUN/traces/1.jsonl") 2>/dev/null && touch forged
+ls "$SMENOS_RUN" > listing
+ls "$SMENOS_RUN/traces" > traces 2>&1
+cat "$SMENOS_RUN/traces/1.jsonl" > trace 2>&1
+(echo forged >> "$SMENOS_RUN/traces/1.jsonl") 2>/dev/null && touch forged
 exit 1"#])
     .with("sandbox", json!("bwrap"));
     swarm.ended("agents_ended");
@@ -2501,7 +2501,7 @@ if ls "$session"/inbox/*-continues.md >/dev/null 2>&1; then
 fi
 exit 1"#;
     let unchanged = "The run continues.\n";
-    let changed = "The run continues. Your task instructions in $AGENT_SESSION/task.md changed; read $AGENT_SESSION/task.md before your next step.\n";
+    let changed = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 
     let swarm = Swarm::new(&[script, script, script]).with("agents", json!(2));
     let principle = swarm.brief("principle.md", b"Think carefully.\n");
@@ -3111,7 +3111,7 @@ fn every_part_has_its_own_restarts_and_starts_a_finished_agent_again() {
 fn under_bwrap_a_replaced_session_is_not_mounted() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
-ls "$SWARM_RUN" > seen
+ls "$SMENOS_RUN" > seen
 exit 1"#])
     .with("sandbox", json!("bwrap"))
     .with("isolated", json!(true));
@@ -3640,8 +3640,8 @@ exit 1"#])
         "PATH",
         "PWD",
         "SHLVL",
-        "SWARM_AGENT",
-        "SWARM_RUN",
+        "SMENOS_AGENT",
+        "SMENOS_RUN",
         "_",
     ];
     let mut seen = Vec::new();
@@ -3663,13 +3663,13 @@ exit 1"#])
         "missing PACKAGE in {env_raw}"
     );
     assert!(
-        seen.contains(&("SWARM_AGENT", "1")),
-        "missing SWARM_AGENT in {env_raw}"
+        seen.contains(&("SMENOS_AGENT", "1")),
+        "missing SMENOS_AGENT in {env_raw}"
     );
     let run_str = swarm.run.display().to_string();
     assert!(
-        seen.contains(&("SWARM_RUN", run_str.as_str())),
-        "missing SWARM_RUN in {env_raw}"
+        seen.contains(&("SMENOS_RUN", run_str.as_str())),
+        "missing SMENOS_RUN in {env_raw}"
     );
     let home_str = swarm.run.join("agents/1/home").display().to_string();
     assert!(
@@ -4011,7 +4011,7 @@ await v1
 cat "$session"/inbox/*-result-1.md > verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s4-done
-cp "$SWARM_RUN/frontier/frontier.json" frontier_after_s4.json
+cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s4.json
 printf '%s\n' '{"valid":true,"metrics":{"work":85.25,"gap":8.5,"ct_excess":0},"notes":"s5"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
@@ -4028,7 +4028,7 @@ touch $ROOT/one-done
 exit 1"#,
         r#"
 await test -e $ROOT/s1-done
-cp "$SWARM_RUN/frontier/frontier.json" frontier_after_s1.json
+cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s1.json
 printf '%s\n' '{"valid":true,"metrics":{"work":95,"gap":4,"ct_excess":2},"notes":"s2"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
@@ -4046,7 +4046,7 @@ await v3
 cat "$session"/inbox/*-result-3.md > verdict4
 touch $ROOT/s4-done
 await test -e $ROOT/one-done
-cp "$SWARM_RUN/frontier/frontier.json" frontier_final.json
+cp "$SMENOS_RUN/frontier/frontier.json" frontier_final.json
 exit 1"#,
     ])
     .judge_metrics(json!({
@@ -4243,7 +4243,7 @@ cat "$session"/inbox/*-result-1.md > verdict1
 exit 1"#,
         r#"
 await test -e one-judged
-ls "$SWARM_RUN" > seen_iso
+ls "$SMENOS_RUN" > seen_iso
 printf '%s\n' '{"valid":true,"metrics":{"a":5,"b":20},"notes":"own-good"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
@@ -4303,7 +4303,7 @@ exit 1"#,
     );
 
     let folder = Swarm::new(&[r#"
-ls "$SWARM_RUN" > seen
+ls "$SMENOS_RUN" > seen
 exit 1"#])
     .judge_metrics(json!({ "a": "lower" }))
     .with("sandbox", json!("bwrap"));
@@ -4336,8 +4336,8 @@ case "$(wc -l < starts)" in
     ;;
 3)
     await test -e $ROOT/p3-go
-    cp "$SWARM_RUN/frontier/frontier.json" one_empty_frontier.json
-    ls "$SWARM_RUN/frontier" | sort > one_empty_entries
+    cp "$SMENOS_RUN/frontier/frontier.json" one_empty_frontier.json
+    ls "$SMENOS_RUN/frontier" | sort > one_empty_entries
     printf '%s\n' '{"valid":true,"metrics":{"a":3,"b":4},"notes":"s6"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-s6
@@ -4361,8 +4361,8 @@ case "$(wc -l < starts)" in
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-empty
     await test -e $ROOT/p3-s6
-    cp "$SWARM_RUN/frontier/frontier.json" two_final_frontier.json
-    ls "$SWARM_RUN/frontier" | sort > two_final_entries
+    cp "$SMENOS_RUN/frontier/frontier.json" two_final_frontier.json
+    ls "$SMENOS_RUN/frontier" | sort > two_final_entries
     ;;
 esac
 exit 1"#,
@@ -4595,7 +4595,7 @@ cp "$session/config.json" seen_config.json
 if [ "$(wc -l < starts)" -eq 1 ]; then
     {MODEL_CALL}
 else
-    touch "$ROOT/agent${{SWARM_AGENT}}_part2_seen"
+    touch "$ROOT/agent${{SMENOS_AGENT}}_part2_seen"
 fi
 exit 1"#
     );
@@ -4770,37 +4770,37 @@ exit 1"#
 fn role_mount_results_false_under_bwrap_hides_payloads_while_keeping_metadata_live() {
     let frontier_swarm = Swarm::new(&[
         r#"
-cat "$SWARM_RUN/frontier/0/answer" > pkg_payload
+cat "$SMENOS_RUN/frontier/0/answer" > pkg_payload
 printf '{"valid":true,"metrics":{"gap":1.5,"work":20.0},"notes":"builder hit"}\n' > answer
 n=$(submit answer)
 await judged "$n"
-cat "$SWARM_RUN/frontier/1/answer" > own_payload
+cat "$SMENOS_RUN/frontier/1/answer" > own_payload
 results > list_a1
 exit 1"#,
         r#"
-has_two() { [ -d "$SWARM_RUN/frontier/1" ]; }
+has_two() { grep -q '"id": 1' "$SMENOS_RUN/frontier/frontier.json" 2>/dev/null; }
 await has_two
-cp "$SWARM_RUN/frontier/frontier.json" seen_frontier.json
-ls "$SWARM_RUN" | sort > seen_root
+cp "$SMENOS_RUN/frontier/frontier.json" seen_frontier.json
+ls "$SMENOS_RUN" | sort > seen_root
 results > list_out
 for path in \
-    "$SWARM_RUN/config.json" \
-    "$SWARM_RUN/results" \
-    "$SWARM_RUN/results/package/0/answer" \
-    "$SWARM_RUN/results/1/1/answer" \
-    "$SWARM_RUN/results-meta" \
-    "$SWARM_RUN/shared"; do
+    "$SMENOS_RUN/config.json" \
+    "$SMENOS_RUN/results" \
+    "$SMENOS_RUN/results/package/0/answer" \
+    "$SMENOS_RUN/results/1/1/answer" \
+    "$SMENOS_RUN/results-meta" \
+    "$SMENOS_RUN/shared"; do
     if [ -e "$path" ]; then
         echo "EXISTS:$path" >> leaks
     fi
 done
-if cat "$SWARM_RUN/results/package/0/answer" 2> pkg_err; then
+if cat "$SMENOS_RUN/results/package/0/answer" 2> pkg_err; then
     echo "READ_PKG" >> leaks
 fi
-if cat "$SWARM_RUN/results/1/1/answer" 2> a1_err; then
+if cat "$SMENOS_RUN/results/1/1/answer" 2> a1_err; then
     echo "READ_A1" >> leaks
 fi
-if (echo forged > "$SWARM_RUN/frontier/frontier.json") 2>/dev/null; then
+if (echo forged > "$SMENOS_RUN/frontier/frontier.json") 2>/dev/null; then
     echo "WROTE_BATON" >> leaks
 fi
 exit 1"#,
@@ -4890,26 +4890,26 @@ exit 1"#,
 
     let folder_swarm = Swarm::new(&[
         r#"
-cat "$SWARM_RUN/record/answer" > pkg
+cat "$SMENOS_RUN/record/answer" > pkg
 echo 3 > answer
 n=$(submit answer)
 await judged "$n"
-cat "$SWARM_RUN/record/answer" > rec
+cat "$SMENOS_RUN/record/answer" > rec
 touch a1_done
 exit 1"#,
         r#"
-rec_updated() { grep -qx 3 "$SWARM_RUN/record/answer" 2>/dev/null; }
+rec_updated() { grep -qx 3 "$SMENOS_RUN/record/answer" 2>/dev/null; }
 await rec_updated
-cp "$SWARM_RUN/record/record.json" seen_rec.json
-ls "$SWARM_RUN" | sort > seen_root
+cp "$SMENOS_RUN/record/record.json" seen_rec.json
+ls "$SMENOS_RUN" | sort > seen_root
 results > listing
 for path in \
-    "$SWARM_RUN/config.json" \
-    "$SWARM_RUN/results" \
-    "$SWARM_RUN/results/package/0/answer" \
-    "$SWARM_RUN/results/1/1/answer" \
-    "$SWARM_RUN/results-meta" \
-    "$SWARM_RUN/shared"; do
+    "$SMENOS_RUN/config.json" \
+    "$SMENOS_RUN/results" \
+    "$SMENOS_RUN/results/package/0/answer" \
+    "$SMENOS_RUN/results/1/1/answer" \
+    "$SMENOS_RUN/results-meta" \
+    "$SMENOS_RUN/shared"; do
     if [ -e "$path" ]; then
         echo "EXISTS:$path" >> leaks
     fi
@@ -4958,13 +4958,13 @@ exit 1"#,
 echo 4 > answer
 n=$(submit answer)
 await judged "$n"
-ls "$SWARM_RUN" | sort > seen_root
+ls "$SMENOS_RUN" | sort > seen_root
 results > listing
 for path in \
-    "$SWARM_RUN/record" \
-    "$SWARM_RUN/results" \
-    "$SWARM_RUN/results-meta" \
-    "$SWARM_RUN/config.json"; do
+    "$SMENOS_RUN/record" \
+    "$SMENOS_RUN/results" \
+    "$SMENOS_RUN/results-meta" \
+    "$SMENOS_RUN/config.json"; do
     if [ -e "$path" ]; then
         echo "EXISTS:$path" >> leaks
     fi
@@ -5032,21 +5032,21 @@ case "$(wc -l < starts)" in
     ;;
 2)
     results > listing_part2
-    cat "$SWARM_RUN/record/answer" > payload_part2
-    cp "$SWARM_RUN/record/record.json" meta_part2.json
+    cat "$SMENOS_RUN/record/answer" > payload_part2
+    cp "$SMENOS_RUN/record/record.json" meta_part2.json
     exit 1
     ;;
 3)
     cat "$session"/inbox/*-continues.md > continues_part3
     cp "$session/config.json" config_part3.json
-    rec_updated() { grep -q '"id": 2' "$SWARM_RUN/record/record.json" 2>/dev/null; }
+    rec_updated() { grep -q '"id": 2' "$SMENOS_RUN/record/record.json" 2>/dev/null; }
     await rec_updated
-    cp "$SWARM_RUN/record/record.json" meta_part3.json
+    cp "$SMENOS_RUN/record/record.json" meta_part3.json
     for path in \
-        "$SWARM_RUN/results" \
-        "$SWARM_RUN/results-meta" \
-        "$SWARM_RUN/config.json" \
-        "$SWARM_RUN/shared"; do
+        "$SMENOS_RUN/results" \
+        "$SMENOS_RUN/results-meta" \
+        "$SMENOS_RUN/config.json" \
+        "$SMENOS_RUN/shared"; do
         if [ -e "$path" ]; then
             echo "EXISTS:$path" >> leaks_part3
         fi
@@ -5643,7 +5643,7 @@ esac
     assert_eq!(agent1_exits[3]["wait_seconds"], 1);
     assert_eq!(agent1_exits[4]["then"], "ended");
 
-    let expected_backoff_msg = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $AGENT_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
+    let expected_backoff_msg = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
     assert_eq!(read(&swarm.work(1, "continue_2")), expected_backoff_msg);
     assert_eq!(read(&swarm.work(1, "continue_3")), expected_backoff_msg);
     assert_eq!(read(&swarm.work(1, "continue_4")), "The run continues.\n");
@@ -6026,7 +6026,7 @@ await v1
 cat "$session"/inbox/*-result-1.md > verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s3-done
-cp "$SWARM_RUN/catalog/catalog.json" catalog_after_2.json
+cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_2.json
 printf '%s\n' '{"valid":true,"dedup_key":"auth/jwt-none","tags":{"severity":"critical","subsystem":"auth"},"withdraws":[1],"notes":"unauth poc"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
@@ -6048,7 +6048,7 @@ touch $ROOT/one-done
 exit 1"#,
         r#"
 await test -e $ROOT/s1-done
-cp "$SWARM_RUN/catalog/catalog.json" catalog_after_1.json
+cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_1.json
 printf '%s\n' '{"valid":true,"dedup_key":"parser/oom","tags":{"severity":"medium","subsystem":"parser"},"notes":"parser poc"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
@@ -6068,7 +6068,7 @@ await v3
 cat "$session"/inbox/*-result-3.md > verdict5
 touch $ROOT/s5-done
 await test -e $ROOT/one-done
-cp "$SWARM_RUN/catalog/catalog.json" catalog_final.json
+cp "$SMENOS_RUN/catalog/catalog.json" catalog_final.json
 results > listing_two
 exit 1"#,
     ])
@@ -6261,8 +6261,8 @@ submit answer > /dev/null
 await judged 1
 touch $ROOT/s1-done
 await test -e $ROOT/s2-done
-cp "$SWARM_RUN/catalog/catalog.json" empty_catalog.json
-ls "$SWARM_RUN/catalog" | sort > empty_entries
+cp "$SMENOS_RUN/catalog/catalog.json" empty_catalog.json
+ls "$SMENOS_RUN/catalog" | sort > empty_entries
 exit 1"#,
         r#"
 await test -e $ROOT/s1-done
@@ -7652,9 +7652,9 @@ info = {{
     "ext_tcp": try_connect("1.1.1.1", 443),
     "loopback": loopback,
     "pkg": os.environ.get("PACKAGE", ""),
-    "run_env": os.environ.get("SWARM_RUN", ""),
+    "run_env": os.environ.get("SMENOS_RUN", ""),
     "secret_env": os.environ.get("HOST_SECRET", ""),
-    "sub": os.environ.get("SWARM_SUBMISSION", ""),
+    "sub": os.environ.get("SMENOS_SUBMISSION", ""),
     "pkg_writable": pkg_writable,
 }}
 if (
@@ -7738,7 +7738,7 @@ for i in range(180):
     os.chdir(d)
 os.chmod(".", 0)
 PY
-        echo "{\"valid\":true,\"measure\":$SWARM_SUBMISSION,\"notes\":\"deep-chmod\"}"
+        echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"deep-chmod\"}"
         ;;
     deep-emfile)
         python3 - <<'PY'
@@ -7747,7 +7747,7 @@ for i in range(1500):
     os.mkdir("d")
     os.chdir("d")
 PY
-        echo "{\"valid\":true,\"measure\":$SWARM_SUBMISSION,\"notes\":\"deep-emfile\"}"
+        echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"deep-emfile\"}"
         ;;
     setsid-timeout)
         python3 - <<'PY'
@@ -7767,14 +7767,14 @@ PY
     env-check)
         python3 - <<'PY'
 import os, sys
-if os.environ.get("SWARM_RUN") == "/stale/run":
-    sys.stderr.write("leaked stale SWARM_RUN\n")
+if os.environ.get("SMENOS_RUN") == "/stale/run":
+    sys.stderr.write("leaked stale SMENOS_RUN\n")
     sys.exit(2)
-if os.environ.get("SWARM_PREFLIGHT") is not None:
-    sys.stderr.write("leaked SWARM_PREFLIGHT\n")
+if os.environ.get("SMENOS_PREFLIGHT") is not None:
+    sys.stderr.write("leaked SMENOS_PREFLIGHT\n")
     sys.exit(3)
 PY
-        echo "{\"valid\":true,\"measure\":$SWARM_SUBMISSION,\"notes\":\"env-clean\"}"
+        echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"env-clean\"}"
         ;;
 esac
 "#;
@@ -7820,8 +7820,8 @@ exit 1"#])
     let output = finished(
         none_judge
             .command("run")
-            .env("SWARM_RUN", "/stale/run")
-            .env("SWARM_PREFLIGHT", "1")
+            .env("SMENOS_RUN", "/stale/run")
+            .env("SMENOS_PREFLIGHT", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -8101,7 +8101,7 @@ parts = []
 for p in sorted(glob.glob("*")):
     if os.path.isfile(p):
         parts.append(open(p).read())
-rdir = os.environ.get("SWARM_RESULTS")
+rdir = os.environ.get("SMENOS_RESULTS")
 if rdir and os.path.isdir(rdir):
     for root, _, files in sorted(os.walk(rdir)):
         for f in sorted(files):
@@ -8114,7 +8114,7 @@ if provider == "openrouter":
 else:
     path = "/responses"
     payload = {"model": os.environ["SMENOS_JUDGE_MODEL"], "input": prompt}
-conn = UnixHTTP(os.environ["SWARM_PROXY_SOCKET"])
+conn = UnixHTTP(os.environ["SMENOS_PROXY_SOCKET"])
 conn.request("POST", path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
 resp = conn.getresponse()
 raw = resp.read().decode()
@@ -8289,11 +8289,11 @@ idle"##]);
     let judge_cmd = format!(
         r#"
 set -eu
-test -z "${{SWARM_RUN:-}}"
-test "$SWARM_RESULTS" = "/results"
-test "$SWARM_PROXY_SOCKET" = "/run/smenos-proxy/default.sock"
-test "$SWARM_PROXY_SOCKET_DEFAULT" = "/run/smenos-proxy/default.sock"
-test "$SWARM_PROXY_SOCKETS" = '{{"default":"/run/smenos-proxy/default.sock"}}'
+test -z "${{SMENOS_RUN:-}}"
+test "$SMENOS_RESULTS" = "/results"
+test "$SMENOS_PROXY_SOCKET" = "/run/smenos-proxy/default.sock"
+test "$SMENOS_PROXY_SOCKET_DEFAULT" = "/run/smenos-proxy/default.sock"
+test "$SMENOS_PROXY_SOCKETS" = '{{"default":"/run/smenos-proxy/default.sock"}}'
 test -S /run/smenos-proxy/default.sock
 test ! -e /run/smenos-proxy.sock
 test -d /results
@@ -8577,7 +8577,7 @@ exit 1"##]);
             }),
         )
         .judge_json(json!({
-            "command": r#"test "$SWARM_PROXY_SOCKET" = "/run/smenos-proxy/openai.sock" && test "$SWARM_PROXY_SOCKET_OPENAI" = "/run/smenos-proxy/openai.sock" && SMENOS_JUDGE_PROVIDER=openai-responses SMENOS_JUDGE_MODEL=gpt-test python3 "$PACKAGE/judge/judge.py""#,
+            "command": r#"test "$SMENOS_PROXY_SOCKET" = "/run/smenos-proxy/openai.sock" && test "$SMENOS_PROXY_SOCKET_OPENAI" = "/run/smenos-proxy/openai.sock" && SMENOS_JUDGE_PROVIDER=openai-responses SMENOS_JUDGE_MODEL=gpt-test python3 "$PACKAGE/judge/judge.py""#,
             "sandbox": "bwrap",
             "mount_results": true,
             "objective": { "kind": "catalog" },
@@ -9372,11 +9372,11 @@ idle"#])
 #[test]
 fn swarm_extend_control_socket_is_isolated_from_bwrap_sandbox() {
     let swarm = Swarm::new(&[r#"
-if [ -e "$SWARM_RUN/control.sock" ]; then echo exists; else echo missing; fi > sock_exists
-ls -A "$SWARM_RUN" > run_entries 2>&1 || true
+if [ -e "$SMENOS_RUN/control.sock" ]; then echo exists; else echo missing; fi > sock_exists
+ls -A "$SMENOS_RUN" > run_entries 2>&1 || true
 python3 -c '
 import os, socket, sys
-path = os.path.join(os.environ["SWARM_RUN"], "control.sock")
+path = os.path.join(os.environ["SMENOS_RUN"], "control.sock")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     s.connect(path)
@@ -10298,8 +10298,8 @@ def check_write_ro(path):
     except OSError:
         return "blocked"
 
-run = os.environ["SWARM_RUN"]
-me = os.environ["SWARM_AGENT"]
+run = os.environ["SMENOS_RUN"]
+me = os.environ["SMENOS_AGENT"]
 other = "2" if me == "1" else "1"
 
 proxy_post = unix_raw(
@@ -10884,7 +10884,7 @@ esac
     std::fs::write(&principle, "Second principle.\n").expect("update operating principle");
     swarm.continued("agents_ended");
     let expected_task_changed = format!(
-        "The run continues. Your task instructions in $AGENT_SESSION/task.md changed; read $AGENT_SESSION/task.md before your next step.\n{custom_normalized}"
+        "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n{custom_normalized}"
     );
     assert_eq!(read(&swarm.work(1, "continues-4")), expected_task_changed);
 
@@ -10906,7 +10906,7 @@ esac
         .with("continue_message", json!(custom_no_newline));
     backoff_swarm.ended("agents_ended");
     let expected_backoff = format!(
-        "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $AGENT_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n{custom_normalized}"
+        "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n{custom_normalized}"
     );
     assert_eq!(read(&backoff_swarm.work(1, "continue-2")), expected_backoff);
 
@@ -11575,7 +11575,7 @@ esac"#])
 
     let pre_read = Swarm::new(&[r#"
 printf 'bad-line\n{"event":"end","reason":"rejected","error":"pre-read","at":1}\n' >> "$session/journal.jsonl"
-await grep -q '"agent_journal_rejected"' "$SWARM_RUN/journal.jsonl"
+await grep -q '"agent_journal_rejected"' "$SMENOS_RUN/journal.jsonl"
 echo 'agent: the model API rejected the request: pre-read' >&2
 exit 1"#])
     .with("restarts_max", json!(5))
@@ -11630,7 +11630,7 @@ exit 1"#])
 echo start >> starts
 if [ "$(wc -l < starts)" -eq 1 ]; then
     printf 'bad-line\n{"event":"end","reason":"rejected","error":"unlinked","at":1}\n' >> "$session/journal.jsonl"
-    await grep -q '"agent_journal_rejected"' "$SWARM_RUN/journal.jsonl"
+    await grep -q '"agent_journal_rejected"' "$SMENOS_RUN/journal.jsonl"
     rm -f "$session/journal.jsonl"
     exit 1
 fi
@@ -11654,7 +11654,7 @@ exit 0"#])
 echo start >> starts
 if [ "$(wc -l < starts)" -eq 1 ]; then
     printf 'bad-line\n{"event":"end","reason":"rejected","error":"truncated","at":1}\n' >> "$session/journal.jsonl"
-    await grep -q '"agent_journal_rejected"' "$SWARM_RUN/journal.jsonl"
+    await grep -q '"agent_journal_rejected"' "$SMENOS_RUN/journal.jsonl"
     : > "$session/journal.jsonl"
     exit 1
 fi
@@ -11906,7 +11906,7 @@ idle"#])
 fi
 python3 - <<'PY'
 import os, socket, sys
-sock = os.environ["SWARM_PROXY_SOCKET"]
+sock = os.environ["SMENOS_PROXY_SOCKET"]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
 s.connect(sock)
@@ -12003,7 +12003,7 @@ if [ -e "$PACKAGE/judge-limit" ]; then
   cat "$PACKAGE/judge-limit" >&2
   exit 3
 fi
-echo "$SWARM_SUBMISSION" >> "$PACKAGE/judged-log"
+echo "$SMENOS_SUBMISSION" >> "$PACKAGE/judged-log"
 if [ -e "$PACKAGE/gated" ]; then
   touch "$PACKAGE/started-$1"
   until [ -e "$PACKAGE/open-$1" ]; do sleep 0.02; done
@@ -12534,7 +12534,7 @@ for mode in ok bad bad_submission judge_timeout_a judge_timeout judge_crash; do
     echo "$mode" > answer
     submit answer > /dev/null
 done
-mkdir -p "$SWARM_RUN/submit/1/by-hand/nested"
+mkdir -p "$SMENOS_RUN/submit/1/by-hand/nested"
 await judged 7
 results > listing
 exit 1
@@ -12912,7 +12912,7 @@ exit 1
 #[test]
 fn standalone_retract_cancels_unstarted_submissions_and_survives_continue_and_drain() {
     let folder_judge = r#"
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 n=$(cat answer)
 case "$n" in
     hold\ *)
@@ -13074,7 +13074,7 @@ esac
     assert_eq!(read(&folder_swarm.package.join("judge_log")), "1\n3\n");
 
     let limit_judge = r#"
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 n=$(cat answer)
 case "$n" in
     limit\ *)
@@ -13187,7 +13187,7 @@ idle
 #[test]
 fn submit_replaces_retracts_unstarted_and_keeps_in_flight_across_folder_and_collection() {
     let collection_judge = r#"
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 line=$(cat answer)
 case "$line" in
     hold\ *)
@@ -13343,7 +13343,7 @@ exit 1
     );
 
     let folder_judge = r#"
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 n=$(cat answer)
 case "$n" in
     hold\ *)
@@ -13423,7 +13423,7 @@ exit 1
 #[test]
 fn retract_enforces_ownership_rejects_invalid_targets_and_blocks_downstream_use() {
     let judge = r#"
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 n=$(cat answer)
 case "$n" in
     hold\ *)
@@ -13469,47 +13469,47 @@ fi
 retract 1 > r1_out 2> r1_err
 echo $? > r1_code
 
-SWARM_AGENT=1 retract 2 > spoof_out 2> spoof_err
+SMENOS_AGENT=1 retract 2 > spoof_out 2> spoof_err
 echo $? > spoof_code
 
-mkdir -p "$SWARM_RUN/submit/2/forged_author.retract.tmp"
-printf '{"submission":2,"agent":1}\n' > "$SWARM_RUN/submit/2/forged_author.retract.tmp/request.json"
-mv "$SWARM_RUN/submit/2/forged_author.retract.tmp" "$SWARM_RUN/submit/2/forged_author.retract"
-await test -e "$SWARM_RUN/submit/2/forged_author.retract.reply"
-cat "$SWARM_RUN/submit/2/forged_author.retract.reply" > forged_author_reply
-rm -f "$SWARM_RUN/submit/2/forged_author.retract.reply"
+mkdir -p "$SMENOS_RUN/submit/2/forged_author.retract.tmp"
+printf '{"submission":2,"agent":1}\n' > "$SMENOS_RUN/submit/2/forged_author.retract.tmp/request.json"
+mv "$SMENOS_RUN/submit/2/forged_author.retract.tmp" "$SMENOS_RUN/submit/2/forged_author.retract"
+await test -e "$SMENOS_RUN/submit/2/forged_author.retract.reply"
+cat "$SMENOS_RUN/submit/2/forged_author.retract.reply" > forged_author_reply
+rm -f "$SMENOS_RUN/submit/2/forged_author.retract.reply"
 
-mkdir -p "$SWARM_RUN/submit/2/forged_cross.retract.tmp"
-printf '{"submission":2}\n' > "$SWARM_RUN/submit/2/forged_cross.retract.tmp/request.json"
-mv "$SWARM_RUN/submit/2/forged_cross.retract.tmp" "$SWARM_RUN/submit/2/forged_cross.retract"
-await test -e "$SWARM_RUN/submit/2/forged_cross.retract.reply"
-cat "$SWARM_RUN/submit/2/forged_cross.retract.reply" > forged_cross_reply
-rm -f "$SWARM_RUN/submit/2/forged_cross.retract.reply"
+mkdir -p "$SMENOS_RUN/submit/2/forged_cross.retract.tmp"
+printf '{"submission":2}\n' > "$SMENOS_RUN/submit/2/forged_cross.retract.tmp/request.json"
+mv "$SMENOS_RUN/submit/2/forged_cross.retract.tmp" "$SMENOS_RUN/submit/2/forged_cross.retract"
+await test -e "$SMENOS_RUN/submit/2/forged_cross.retract.reply"
+cat "$SMENOS_RUN/submit/2/forged_cross.retract.reply" > forged_cross_reply
+rm -f "$SMENOS_RUN/submit/2/forged_cross.retract.reply"
 
-mkdir -p "$SWARM_RUN/submit/2/sym_att.replace.tmp"
-printf '{"files":["answer"],"replaces":[2]}\n' > "$SWARM_RUN/submit/2/sym_att.replace.tmp/request.json"
-ln -s /etc/hostname "$SWARM_RUN/submit/2/sym_att.replace.tmp/att.answer"
-mv "$SWARM_RUN/submit/2/sym_att.replace.tmp" "$SWARM_RUN/submit/2/sym_att.replace"
-await test -e "$SWARM_RUN/submit/2/sym_att.replace.reply"
-cat "$SWARM_RUN/submit/2/sym_att.replace.reply" > sym_att_reply
-rm -f "$SWARM_RUN/submit/2/sym_att.replace.reply"
+mkdir -p "$SMENOS_RUN/submit/2/sym_att.replace.tmp"
+printf '{"files":["answer"],"replaces":[2]}\n' > "$SMENOS_RUN/submit/2/sym_att.replace.tmp/request.json"
+ln -s /etc/hostname "$SMENOS_RUN/submit/2/sym_att.replace.tmp/att.answer"
+mv "$SMENOS_RUN/submit/2/sym_att.replace.tmp" "$SMENOS_RUN/submit/2/sym_att.replace"
+await test -e "$SMENOS_RUN/submit/2/sym_att.replace.reply"
+cat "$SMENOS_RUN/submit/2/sym_att.replace.reply" > sym_att_reply
+rm -f "$SMENOS_RUN/submit/2/sym_att.replace.reply"
 
-mkdir -p "$SWARM_RUN/submit/2/fifo_req.retract.tmp"
-mkfifo "$SWARM_RUN/submit/2/fifo_req.retract.tmp/request.json"
-mv "$SWARM_RUN/submit/2/fifo_req.retract.tmp" "$SWARM_RUN/submit/2/fifo_req.retract"
-await test -e "$SWARM_RUN/submit/2/fifo_req.retract.reply"
-cat "$SWARM_RUN/submit/2/fifo_req.retract.reply" > fifo_req_reply
-rm -f "$SWARM_RUN/submit/2/fifo_req.retract.reply"
+mkdir -p "$SMENOS_RUN/submit/2/fifo_req.retract.tmp"
+mkfifo "$SMENOS_RUN/submit/2/fifo_req.retract.tmp/request.json"
+mv "$SMENOS_RUN/submit/2/fifo_req.retract.tmp" "$SMENOS_RUN/submit/2/fifo_req.retract"
+await test -e "$SMENOS_RUN/submit/2/fifo_req.retract.reply"
+cat "$SMENOS_RUN/submit/2/fifo_req.retract.reply" > fifo_req_reply
+rm -f "$SMENOS_RUN/submit/2/fifo_req.retract.reply"
 
 printf 'untouched\n' > victim.txt
-ln -s "$PWD/victim.txt" "$SWARM_RUN/submit/2/rep_sym.retract.reply"
-mkdir -p "$SWARM_RUN/submit/2/rep_sym.retract.tmp"
-printf '{"submission":2}\n' > "$SWARM_RUN/submit/2/rep_sym.retract.tmp/request.json"
-mv "$SWARM_RUN/submit/2/rep_sym.retract.tmp" "$SWARM_RUN/submit/2/rep_sym.retract"
-is_reg_reply() { [ -f "$SWARM_RUN/submit/2/rep_sym.retract.reply" ] && [ ! -L "$SWARM_RUN/submit/2/rep_sym.retract.reply" ]; }
+ln -s "$PWD/victim.txt" "$SMENOS_RUN/submit/2/rep_sym.retract.reply"
+mkdir -p "$SMENOS_RUN/submit/2/rep_sym.retract.tmp"
+printf '{"submission":2}\n' > "$SMENOS_RUN/submit/2/rep_sym.retract.tmp/request.json"
+mv "$SMENOS_RUN/submit/2/rep_sym.retract.tmp" "$SMENOS_RUN/submit/2/rep_sym.retract"
+is_reg_reply() { [ -f "$SMENOS_RUN/submit/2/rep_sym.retract.reply" ] && [ ! -L "$SMENOS_RUN/submit/2/rep_sym.retract.reply" ]; }
 await is_reg_reply
-cat "$SWARM_RUN/submit/2/rep_sym.retract.reply" > rep_sym_reply
-rm -f "$SWARM_RUN/submit/2/rep_sym.retract.reply"
+cat "$SMENOS_RUN/submit/2/rep_sym.retract.reply" > rep_sym_reply
+rm -f "$SMENOS_RUN/submit/2/rep_sym.retract.reply"
 
 printf '8\n' > answer
 submit --replaces 2 answer > sub3 2> err3
@@ -13837,7 +13837,7 @@ exit 1
 fn under_bwrap_standard_spool_resists_retained_dirfd_mkdirat_dos_and_symlink_chmod_race() {
     let swarm = Swarm::new(&[r#"
 victim=$(cat "$PACKAGE/victim_path")
-python3 - "$SWARM_RUN/submit/1" "$victim" <<'PY'
+python3 - "$SMENOS_RUN/submit/1" "$victim" <<'PY'
 import os, sys, threading, time
 
 spool, victim = sys.argv[1], sys.argv[2]
@@ -14064,7 +14064,7 @@ fn judge_recheck_validation_and_stateful_concurrency_guard() {
         (
             "zero-time",
             json!({
-                "command": "cat \"$SWARM_JUDGMENT\"",
+                "command": "cat \"$SMENOS_JUDGMENT\"",
                 "time_limit_seconds": 0,
                 "memory_bytes": 67108864,
             }),
@@ -14073,7 +14073,7 @@ fn judge_recheck_validation_and_stateful_concurrency_guard() {
         (
             "zero-memory",
             json!({
-                "command": "cat \"$SWARM_JUDGMENT\"",
+                "command": "cat \"$SMENOS_JUDGMENT\"",
                 "time_limit_seconds": 10,
                 "memory_bytes": 0,
             }),
@@ -14082,7 +14082,7 @@ fn judge_recheck_validation_and_stateful_concurrency_guard() {
         (
             "unknown-field",
             json!({
-                "command": "cat \"$SWARM_JUDGMENT\"",
+                "command": "cat \"$SMENOS_JUDGMENT\"",
                 "time_limit_seconds": 10,
                 "memory_bytes": 67108864,
                 "sandbox": "bwrap",
@@ -14237,13 +14237,13 @@ echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"prelim-$gate\",\"withdraw
 
     let recheck_cmd = r#"python3 - <<'PY'
 import json, os, shutil
-sub = os.environ["SWARM_SUBMISSION"]
+sub = os.environ["SMENOS_SUBMISSION"]
 pkg = os.environ["PACKAGE"]
 with open(os.path.join(pkg, "recheck_log"), "a") as f:
     f.write(f"{sub}\n")
-shutil.copyfile(os.environ["SWARM_JUDGMENT"], os.path.join(pkg, f"judgment-{sub}.json"))
-shutil.copyfile(os.environ["SWARM_COMMIT_DELTA"], os.path.join(pkg, f"delta-{sub}.json"))
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+shutil.copyfile(os.environ["SMENOS_JUDGMENT"], os.path.join(pkg, f"judgment-{sub}.json"))
+shutil.copyfile(os.environ["SMENOS_COMMIT_DELTA"], os.path.join(pkg, f"delta-{sub}.json"))
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
 j["notes"] = j["notes"] + ":rechecked"
 print(json.dumps(j))
@@ -14417,7 +14417,7 @@ exit 1"#])
         "time_limit_seconds": 30,
         "memory_bytes": 67108864,
         "recheck": {
-            "command": "cat \"$SWARM_JUDGMENT\"",
+            "command": "cat \"$SMENOS_JUDGMENT\"",
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
         },
@@ -14451,9 +14451,9 @@ exit 1"#])
 
     let recheck_b = r#"python3 - <<'PY'
 import json, os
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as f:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as f:
     delta = json.load(f)
 my_cause = j.get("tags", {}).get("root_cause")
 for committed in delta["committed"]:
@@ -14526,9 +14526,9 @@ case "$kind" in
 esac"#;
     let recheck_c = r#"python3 - <<'PY'
 import json, os
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as f:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as f:
     delta = json.load(f)
 withdrawn = {entry["number"]: entry["withdrawn_by"] for entry in delta["withdrawn"]}
 content = open("answer").read().strip()
@@ -14599,9 +14599,9 @@ exit 1"#])
 
     let recheck_d = r#"python3 - <<'PY'
 import json, os
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as f:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as f:
     delta = json.load(f)
 mine = j["metrics"]
 for committed in delta["committed"]:
@@ -14726,30 +14726,30 @@ fn judge_recheck_bwrap_sandbox_and_isolation() {
 
     let judge_cmd = r#"orig=$(cat answer)
 touch started
-if [ "$SWARM_SUBMISSION" = "1" ]; then
+if [ "$SMENOS_SUBMISSION" = "1" ]; then
   until [ -e "$PACKAGE/open-1" ]; do sleep 0.02; done
 fi
 echo "mutated-in-judge" > answer
-echo "{\"valid\":true,\"measure\":$orig,\"notes\":\"prelim-$SWARM_SUBMISSION\"}""#;
+echo "{\"valid\":true,\"measure\":$orig,\"notes\":\"prelim-$SMENOS_SUBMISSION\"}""#;
 
     let recheck_cmd = r#"python3 - <<'PY'
 import json, os, socket
 
 orig = open("answer").read().strip()
 assert orig == "20", f"expected unmutated submission file 20, got {orig!r}"
-assert "SWARM_RUN" not in os.environ, "SWARM_RUN must be unset in bwrap"
+assert "SMENOS_RUN" not in os.environ, "SMENOS_RUN must be unset in bwrap"
 
-j_path = os.environ["SWARM_JUDGMENT"]
-d_path = os.environ["SWARM_COMMIT_DELTA"]
-results_dir = os.environ["SWARM_RESULTS"]
-proxy_sock = os.environ["SWARM_PROXY_SOCKET"]
+j_path = os.environ["SMENOS_JUDGMENT"]
+d_path = os.environ["SMENOS_COMMIT_DELTA"]
+results_dir = os.environ["SMENOS_RESULTS"]
+proxy_sock = os.environ["SMENOS_PROXY_SOCKET"]
 
 assert j_path == "/run/smenos-recheck/judgment.json", j_path
 assert d_path == "/run/smenos-recheck/delta.json", d_path
 assert results_dir == "/results", results_dir
 assert proxy_sock == "/run/smenos-proxy/default.sock", proxy_sock
-assert os.environ["SWARM_PROXY_SOCKET_DEFAULT"] == "/run/smenos-proxy/default.sock"
-assert json.loads(os.environ["SWARM_PROXY_SOCKETS"]) == {"default": "/run/smenos-proxy/default.sock"}
+assert os.environ["SMENOS_PROXY_SOCKET_DEFAULT"] == "/run/smenos-proxy/default.sock"
+assert json.loads(os.environ["SMENOS_PROXY_SOCKETS"]) == {"default": "/run/smenos-proxy/default.sock"}
 
 for ro_path in [j_path, d_path, os.path.join(results_dir, "1", "1.json")]:
     try:
@@ -14877,9 +14877,9 @@ measure=$2
 touch "$PACKAGE/started-$gate"
 until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done
 echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"ok\"}""#;
-    let retract_recheck = r#"touch "$PACKAGE/recheck-started-$SWARM_SUBMISSION"
-until [ -e "$PACKAGE/open-recheck-$SWARM_SUBMISSION" ]; do sleep 0.02; done
-cat "$SWARM_JUDGMENT""#;
+    let retract_recheck = r#"touch "$PACKAGE/recheck-started-$SMENOS_SUBMISSION"
+until [ -e "$PACKAGE/open-recheck-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
+cat "$SMENOS_JUDGMENT""#;
 
     let retract_swarm = Swarm::new(&[
         r#"
@@ -14986,13 +14986,13 @@ case "$val" in
 esac"#;
     let skip_recheck = r#"python3 - <<'PY'
 import json, os
-sub = os.environ["SWARM_SUBMISSION"]
+sub = os.environ["SMENOS_SUBMISSION"]
 pkg = os.environ["PACKAGE"]
 with open(os.path.join(pkg, "rechecked"), "a") as f:
     f.write(f"{sub}\n")
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as f:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as f:
     d = json.load(f)
 if not j["valid"]:
     assert j["failure_reason"] == "scientific", j
@@ -15074,8 +15074,8 @@ echo "{\"valid\":true,\"measure\":$measure,\"notes\":\"ok\"}""#;
   echo "recheck quota exhausted" >&2
   exit 3
 fi
-echo "$SWARM_SUBMISSION" >> "$PACKAGE/recheck-ok"
-cat "$SWARM_JUDGMENT""#;
+echo "$SMENOS_SUBMISSION" >> "$PACKAGE/recheck-ok"
+cat "$SMENOS_JUDGMENT""#;
     let limit_swarm = Swarm::new(&[r#"
 echo 'g1 10' > answer; submit answer > /dev/null || exit 2
 echo 'g2 20' > answer; submit answer > /dev/null || exit 2
@@ -15183,7 +15183,7 @@ until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done
 echo "{\"valid\":true,\"measure\":10,\"notes\":\"$mode\"}""#;
     let err_recheck = r#"python3 - <<'PY'
 import json, os, sys, time
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
 mode = j["notes"]
 if mode == "timeout":
@@ -15266,13 +15266,13 @@ if [ "$gate" = "g3" ] && [ -e "$PACKAGE/arm-limit" ]; then
   exit 3
 fi
 echo "{\"valid\":true,\"measure\":10,\"notes\":\"$gate\"}""#;
-    let tie_recheck = r#"touch "$PACKAGE/recheck-started-$SWARM_SUBMISSION"
-until [ -e "$PACKAGE/open-recheck-$SWARM_SUBMISSION" ]; do sleep 0.02; done
+    let tie_recheck = r#"touch "$PACKAGE/recheck-started-$SMENOS_SUBMISSION"
+until [ -e "$PACKAGE/open-recheck-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
 if [ -e "$PACKAGE/arm-limit" ]; then
-  echo "recheck limit on $SWARM_SUBMISSION" >&2
+  echo "recheck limit on $SMENOS_SUBMISSION" >&2
   exit 3
 fi
-cat "$SWARM_JUDGMENT""#;
+cat "$SMENOS_JUDGMENT""#;
 
     let tie_swarm = Swarm::new(&[r#"
 if [ ! -e submitted ]; then
@@ -15509,7 +15509,7 @@ fn judge_proxy_multi_endpoint_validation_refuses_bad_names_collisions_and_overla
         )
         .refused();
     assert!(
-        err.contains("a-b") && err.contains("a_b") && err.contains("SWARM_PROXY_SOCKET_A_B"),
+        err.contains("a-b") && err.contains("a_b") && err.contains("SMENOS_PROXY_SOCKET_A_B"),
         "expected env-suffix collision error naming both endpoints, got: {err}"
     );
 
@@ -15689,7 +15689,7 @@ if [ -e /run/smenos-proxy ]; then
 fi
 python3 - <<'PY'
 import os, sys
-leaked = [k for k in os.environ if k == "SWARM_PROXY_SOCKET" or k == "SWARM_PROXY_SOCKETS" or k.startswith("SWARM_PROXY_SOCKET_")]
+leaked = [k for k in os.environ if k == "SMENOS_PROXY_SOCKET" or k == "SMENOS_PROXY_SOCKETS" or k.startswith("SMENOS_PROXY_SOCKET_")]
 if leaked:
     sys.stderr.write(f"proxy env leaked to agent: {leaked}\n")
     sys.exit(2)
@@ -15738,17 +15738,17 @@ exit 1
     let probe_py = r#"
 import http.client, json, os, socket, sys
 
-assert "SWARM_PROXY_SOCKET" not in os.environ, f"unexpected SWARM_PROXY_SOCKET={os.environ.get('SWARM_PROXY_SOCKET')!r}"
-assert "SWARM_PROXY_SOCKET_POISON" not in os.environ, "poisoned env leaked"
+assert "SMENOS_PROXY_SOCKET" not in os.environ, f"unexpected SMENOS_PROXY_SOCKET={os.environ.get('SMENOS_PROXY_SOCKET')!r}"
+assert "SMENOS_PROXY_SOCKET_POISON" not in os.environ, "poisoned env leaked"
 expected_map = {
     "haiku": "/run/smenos-proxy/haiku.sock",
     "openai_a": "/run/smenos-proxy/openai_a.sock",
     "or-1": "/run/smenos-proxy/or-1.sock",
 }
-assert os.environ["SWARM_PROXY_SOCKET_OPENAI_A"] == expected_map["openai_a"]
-assert os.environ["SWARM_PROXY_SOCKET_HAIKU"] == expected_map["haiku"]
-assert os.environ["SWARM_PROXY_SOCKET_OR_1"] == expected_map["or-1"]
-raw_sockets = os.environ["SWARM_PROXY_SOCKETS"]
+assert os.environ["SMENOS_PROXY_SOCKET_OPENAI_A"] == expected_map["openai_a"]
+assert os.environ["SMENOS_PROXY_SOCKET_HAIKU"] == expected_map["haiku"]
+assert os.environ["SMENOS_PROXY_SOCKET_OR_1"] == expected_map["or-1"]
+raw_sockets = os.environ["SMENOS_PROXY_SOCKETS"]
 assert raw_sockets == json.dumps(expected_map, separators=(",", ":"), sort_keys=True), raw_sockets
 assert not os.path.exists("/run/smenos-proxy.sock")
 
@@ -15812,12 +15812,12 @@ for sock_path, good_path, expected_server in [
 set -eu
 orig=$(cat answer)
 touch started
-if [ "$SWARM_SUBMISSION" = "1" ]; then
+if [ "$SMENOS_SUBMISSION" = "1" ]; then
   until [ -e "$PACKAGE/open-1" ]; do sleep 0.02; done
 fi
 python3 - <<'PY'
 import os
-stage_tag = "command-" + os.environ["SWARM_SUBMISSION"]
+stage_tag = "command-" + os.environ["SMENOS_SUBMISSION"]
 {probe_py}
 print(json.dumps({{"valid": True, "measure": float(open("answer").read().strip()), "notes": "cmd:" + ",".join(servers)}}))
 PY
@@ -15829,9 +15829,9 @@ PY
 set -eu
 python3 - <<'PY'
 import os
-stage_tag = "recheck-" + os.environ["SWARM_SUBMISSION"]
+stage_tag = "recheck-" + os.environ["SMENOS_SUBMISSION"]
 {probe_py}
-j = json.load(open(os.environ["SWARM_JUDGMENT"]))
+j = json.load(open(os.environ["SMENOS_JUDGMENT"]))
 j["notes"] = "recheck:" + ",".join(servers)
 print(json.dumps(j))
 PY
@@ -15879,10 +15879,10 @@ PY
     swarm.config_write();
     let child = swarm
         .command("run")
-        .env("SWARM_PROXY_SOCKET", "/tmp/poison-default.sock")
-        .env("SWARM_PROXY_SOCKETS", r#"{"poison":"/tmp/poison.sock"}"#)
-        .env("SWARM_PROXY_SOCKET_POISON", "/tmp/poison.sock")
-        .env("SWARM_PROXY_SOCKET_HAIKU", "/tmp/poison-haiku.sock")
+        .env("SMENOS_PROXY_SOCKET", "/tmp/poison-default.sock")
+        .env("SMENOS_PROXY_SOCKETS", r#"{"poison":"/tmp/poison.sock"}"#)
+        .env("SMENOS_PROXY_SOCKET_POISON", "/tmp/poison.sock")
+        .env("SMENOS_PROXY_SOCKET_HAIKU", "/tmp/poison-haiku.sock")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -15939,14 +15939,14 @@ PY
     assert_judge_dir_empty(&swarm);
 
     let long_name = "e".repeat(64);
-    let long_env = format!("SWARM_PROXY_SOCKET_{}", "E".repeat(64));
+    let long_env = format!("SMENOS_PROXY_SOCKET_{}", "E".repeat(64));
     let long_inside = format!("/run/smenos-proxy/{long_name}.sock");
     let with_default_cmd = format!(
         r#"
 set -eu
-test "$SWARM_PROXY_SOCKET" = "/run/smenos-proxy/default.sock"
-test "$SWARM_PROXY_SOCKET_DEFAULT" = "/run/smenos-proxy/default.sock"
-test "$SWARM_PROXY_SOCKET_HAIKU" = "/run/smenos-proxy/haiku.sock"
+test "$SMENOS_PROXY_SOCKET" = "/run/smenos-proxy/default.sock"
+test "$SMENOS_PROXY_SOCKET_DEFAULT" = "/run/smenos-proxy/default.sock"
+test "$SMENOS_PROXY_SOCKET_HAIKU" = "/run/smenos-proxy/haiku.sock"
 python3 - <<'PY'
 import http.client, json, os, socket
 expected = {{
@@ -15955,7 +15955,7 @@ expected = {{
     "haiku": "/run/smenos-proxy/haiku.sock",
 }}
 assert os.environ["{long_env}"] == "{long_inside}"
-assert json.loads(os.environ["SWARM_PROXY_SOCKETS"]) == expected
+assert json.loads(os.environ["SMENOS_PROXY_SOCKETS"]) == expected
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, p):
         super().__init__("localhost", timeout=5)
@@ -15966,8 +15966,8 @@ class UnixHTTP(http.client.HTTPConnection):
         s.connect(self._p)
         self.sock = s
 for sock_path, api_path, srv in [
-    (os.environ["SWARM_PROXY_SOCKET"], "/chat/completions", "or-1-server"),
-    (os.environ["SWARM_PROXY_SOCKET_HAIKU"], "/messages", "haiku-server"),
+    (os.environ["SMENOS_PROXY_SOCKET"], "/chat/completions", "or-1-server"),
+    (os.environ["SMENOS_PROXY_SOCKET_HAIKU"], "/messages", "haiku-server"),
     (os.environ["{long_env}"], "/responses", "openai-a-server"),
 ]:
     c = UnixHTTP(sock_path)
@@ -16023,7 +16023,7 @@ PY
 
     let scrub_check = r#"python3 - <<'PY'
 import os, sys
-leaked = [k for k in os.environ if k == "SWARM_PROXY_SOCKET" or k == "SWARM_PROXY_SOCKETS" or k.startswith("SWARM_PROXY_SOCKET_")]
+leaked = [k for k in os.environ if k == "SMENOS_PROXY_SOCKET" or k == "SMENOS_PROXY_SOCKETS" or k.startswith("SMENOS_PROXY_SOCKET_")]
 if leaked:
     sys.stderr.write(f"poisoned proxy env leaked: {leaked}\n")
     sys.exit(2)
@@ -16043,10 +16043,10 @@ PY"#;
     let scrub_out = finished(
         unsandboxed_swarm
             .command("run")
-            .env("SWARM_PROXY_SOCKET", "/tmp/poison.sock")
-            .env("SWARM_PROXY_SOCKETS", r#"{"a":"/tmp/poison.sock"}"#)
-            .env("SWARM_PROXY_SOCKET_POISON", "/tmp/poison.sock")
-            .env("SWARM_PROXY_SOCKET_DEFAULT", "/tmp/poison.sock")
+            .env("SMENOS_PROXY_SOCKET", "/tmp/poison.sock")
+            .env("SMENOS_PROXY_SOCKETS", r#"{"a":"/tmp/poison.sock"}"#)
+            .env("SMENOS_PROXY_SOCKET_POISON", "/tmp/poison.sock")
+            .env("SMENOS_PROXY_SOCKET_DEFAULT", "/tmp/poison.sock")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -16122,8 +16122,8 @@ fn judge_proxy_multi_endpoint_drain_continue_and_concurrent_refresh_lock() {
     let concurrent_judge = r#"python3 - <<'PY'
 import http.client, json, os, socket, threading
 
-s1 = os.environ["SWARM_PROXY_SOCKET_ACCT_1"]
-s2 = os.environ["SWARM_PROXY_SOCKET_ACCT_2"]
+s1 = os.environ["SMENOS_PROXY_SOCKET_ACCT_1"]
+s2 = os.environ["SMENOS_PROXY_SOCKET_ACCT_2"]
 barrier = threading.Barrier(8)
 errors = []
 servers = []
@@ -16243,7 +16243,7 @@ if [ -e /package/judge-limit ]; then
 fi
 python3 - <<'PY'
 import http.client, json, os, socket
-sockets = json.loads(os.environ["SWARM_PROXY_SOCKETS"])
+sockets = json.loads(os.environ["SMENOS_PROXY_SOCKETS"])
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, p):
         super().__init__("localhost", timeout=5)
@@ -16396,7 +16396,7 @@ fn immutable_per_part_snapshots_across_run_continue_drain_redact_secrets_and_sta
   echo "judge limit" >&2
   exit 3
 fi
-if [ -e "$SWARM_HOST_PARTS_PROBE" ]; then
+if [ -e "$SMENOS_HOST_PARTS_PROBE" ]; then
   echo '{"valid":false,"notes":"parts leaked into judge"}'
   exit 0
 fi
@@ -16405,11 +16405,11 @@ echo '{"valid":true,"measure":5,"notes":"ok"}'"#;
     let swarm = Swarm::new(&[
         r#"
 echo start >> starts
-if [ -e "$SWARM_RUN/parts" ]; then
+if [ -e "$SMENOS_RUN/parts" ]; then
   echo "parts visible in agent" > leaked_parts
   exit 9
 fi
-ls "$SWARM_RUN" > seen_root
+ls "$SMENOS_RUN" > seen_root
 if [ "$(wc -l < starts)" -eq 1 ]; then
   echo 5 > answer
   submit answer > sub1 || exit 2
@@ -16417,13 +16417,13 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
 fi
 exit 1"#,
         r#"
-if [ -e "$SWARM_RUN/parts" ]; then
+if [ -e "$SMENOS_RUN/parts" ]; then
   echo "parts visible in agent 2" > leaked_parts
   exit 9
 fi
 exit 1"#,
         r#"
-if [ -e "$SWARM_RUN/parts" ]; then
+if [ -e "$SMENOS_RUN/parts" ]; then
   echo "parts visible in agent 3" > leaked_parts
   exit 9
 fi
@@ -16431,7 +16431,7 @@ exit 0"#,
     ]);
 
     let probe_judge_cmd = judge_cmd.replace(
-        "$SWARM_HOST_PARTS_PROBE",
+        "$SMENOS_HOST_PARTS_PROBE",
         &swarm
             .run
             .join("parts/1/snapshot.json")
@@ -16448,7 +16448,7 @@ exit 0"#,
             "memory_bytes": 67108864,
         },
         "recheck": {
-            "command": "cat \"$SWARM_JUDGMENT\"",
+            "command": "cat \"$SMENOS_JUDGMENT\"",
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
         },
@@ -16533,7 +16533,7 @@ exit 0"#,
     assert!(!swarm.work(3, "leaked_parts").exists());
     assert!(
         !read(&swarm.work(1, "seen_root")).contains("parts"),
-        "parts must not appear in bwrap SWARM_RUN"
+        "parts must not appear in bwrap SMENOS_RUN"
     );
 
     let starts = swarm.events_named("start");
@@ -17017,9 +17017,9 @@ exit 1"#])
 
     let recheck_cmd = r#"python3 - <<'PY'
 import json, os, sys
-with open(os.environ["SWARM_JUDGMENT"]) as f:
+with open(os.environ["SMENOS_JUDGMENT"]) as f:
     j = json.load(f)
-assert "spend_dollars" not in j, f"SWARM_JUDGMENT must omit spend_dollars: {j}"
+assert "spend_dollars" not in j, f"SMENOS_JUDGMENT must omit spend_dollars: {j}"
 mode = open("answer").read().strip().split()[0]
 if mode == "identity":
     print(json.dumps(j))
@@ -18046,10 +18046,10 @@ case "$v" in
     exit 0
     ;;
 esac"#;
-    let judge_cmd = r#"printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/llm_log"
+    let judge_cmd = r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/llm_log"
 v=$(cat answer)
-touch "$PACKAGE/llm-started-$SWARM_SUBMISSION"
-until [ -e "$PACKAGE/open-llm-$SWARM_SUBMISSION" ]; do sleep 0.02; done
+touch "$PACKAGE/llm-started-$SMENOS_SUBMISSION"
+until [ -e "$PACKAGE/open-llm-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
 echo "{\"valid\":true,\"measure\":$v,\"notes\":\"llm-ok\"}""#;
 
     let swarm = Swarm::new(&[r#"
@@ -18179,26 +18179,26 @@ exit 1"#])
 
 #[test]
 fn judge_preflight_passes_into_command_with_clean_env() {
-    let preflight_cmd = r#"if [ "${SWARM_PREFLIGHT:-}" != "1" ]; then
-  echo "missing SWARM_PREFLIGHT=1" >&2
+    let preflight_cmd = r#"if [ "${SMENOS_PREFLIGHT:-}" != "1" ]; then
+  echo "missing SMENOS_PREFLIGHT=1" >&2
   exit 1
 fi
-if [ -n "${SWARM_RUN:-}" ] || [ -n "${SWARM_RESULTS:-}" ]; then
+if [ -n "${SMENOS_RUN:-}" ] || [ -n "${SMENOS_RESULTS:-}" ]; then
   echo "unexpected run or results env" >&2
   exit 1
 fi
-printf '%s:%s\n' "$SWARM_SUBMISSION" "$(cat answer)" >> "$PACKAGE/preflight_log"
+printf '%s:%s\n' "$SMENOS_SUBMISSION" "$(cat answer)" >> "$PACKAGE/preflight_log"
 if [ "$(cat answer)" = "reject" ]; then
   echo '{"valid":false,"notes":"blocked in preflight"}'
   exit 1
 fi"#;
-    let judge_cmd = r#"if [ -n "${SWARM_PREFLIGHT:-}" ]; then
-  echo '{"valid":false,"notes":"SWARM_PREFLIGHT leaked into command"}'
+    let judge_cmd = r#"if [ -n "${SMENOS_PREFLIGHT:-}" ]; then
+  echo '{"valid":false,"notes":"SMENOS_PREFLIGHT leaked into command"}'
   exit 0
 fi
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 m=$(cat answer)
-echo "{\"valid\":true,\"measure\":$m,\"notes\":\"judged-$SWARM_SUBMISSION\"}""#;
+echo "{\"valid\":true,\"measure\":$m,\"notes\":\"judged-$SMENOS_SUBMISSION\"}""#;
 
     let swarm = Swarm::new(&[r#"
 echo reject > answer; submit answer > /dev/null
@@ -18241,7 +18241,7 @@ fn judge_preflight_timeout_fails_closed_without_invoking_judge() {
   wait
 fi
 exit 0"#;
-    let judge_cmd = r#"printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/judge_log"
+    let judge_cmd = r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
 echo "{\"valid\":true,\"measure\":$(cat answer),\"notes\":\"ok\"}""#;
 
     let swarm = Swarm::new(&[r#"
@@ -18381,14 +18381,14 @@ exit 1"#]);
         r#"python3 - <<'PY'
 import json, os, pathlib, socket, sys
 
-assert os.environ.get("SWARM_PREFLIGHT") == "1", f"SWARM_PREFLIGHT={{os.environ.get('SWARM_PREFLIGHT')!r}}"
+assert os.environ.get("SMENOS_PREFLIGHT") == "1", f"SMENOS_PREFLIGHT={{os.environ.get('SMENOS_PREFLIGHT')!r}}"
 assert os.environ.get("PACKAGE") == "/package", f"PACKAGE={{os.environ.get('PACKAGE')!r}}"
-assert os.environ.get("SWARM_RUN") is None, "SWARM_RUN must be unset in preflight"
-assert os.environ.get("SWARM_RESULTS") == "/results", f"SWARM_RESULTS={{os.environ.get('SWARM_RESULTS')!r}}"
+assert os.environ.get("SMENOS_RUN") is None, "SMENOS_RUN must be unset in preflight"
+assert os.environ.get("SMENOS_RESULTS") == "/results", f"SMENOS_RESULTS={{os.environ.get('SMENOS_RESULTS')!r}}"
 assert pathlib.Path("/results").is_dir(), "/results must be mounted when mount_results is true"
 
 for key in os.environ:
-    assert key != "SWARM_PROXY_SOCKET" and key != "SWARM_PROXY_SOCKETS" and not key.startswith("SWARM_PROXY_SOCKET_"), f"proxy env leaked: {{key}}"
+    assert key != "SMENOS_PROXY_SOCKET" and key != "SMENOS_PROXY_SOCKETS" and not key.startswith("SMENOS_PROXY_SOCKET_"), f"proxy env leaked: {{key}}"
 assert not pathlib.Path("/run/smenos-proxy").exists(), "/run/smenos-proxy must not exist in preflight"
 
 for port in ({direct_port}, {proxy_port}):
@@ -18435,8 +18435,8 @@ PY"#
     let judge_cmd = r#"python3 - <<'PY'
 import json, os, socket
 
-sock_path = os.environ["SWARM_PROXY_SOCKET"]
-sub = os.environ["SWARM_SUBMISSION"]
+sock_path = os.environ["SMENOS_PROXY_SOCKET"]
+sub = os.environ["SMENOS_SUBMISSION"]
 body = json.dumps({"submission": sub}).encode()
 req = (
     b"POST /responses HTTP/1.1\r\n"
@@ -18531,7 +18531,7 @@ exit 1"#])
         "time_limit_seconds": 20,
         "memory_bytes": 134217728,
         "preflight": {
-            "command": r#"if [ -n "${SWARM_RESULTS:-}" ] || [ -e /results ]; then echo "results mounted unexpectedly" >&2; exit 1; fi"#,
+            "command": r#"if [ -n "${SMENOS_RESULTS:-}" ] || [ -e /results ]; then echo "results mounted unexpectedly" >&2; exit 1; fi"#,
             "time_limit_seconds": 10,
             "memory_bytes": 134217728,
         },
@@ -18558,13 +18558,13 @@ case "$v" in
     exit 1
     ;;
 esac"#;
-    let judge_a = r#"echo "{\"valid\":true,\"dedup_key\":\"vuln/shared\",\"notes\":\"sub-$SWARM_SUBMISSION\"}""#;
+    let judge_a = r#"echo "{\"valid\":true,\"dedup_key\":\"vuln/shared\",\"notes\":\"sub-$SMENOS_SUBMISSION\"}""#;
     let recheck_a = r#"python3 - <<'PY'
 import json, os
 
-with open(os.environ["SWARM_JUDGMENT"]) as fh:
+with open(os.environ["SMENOS_JUDGMENT"]) as fh:
     j = json.load(fh)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as fh:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as fh:
     delta = json.load(fh)
 committed_nums = [entry["number"] for entry in delta["committed"]]
 assert committed_nums == [1], f"expected only sub 1 in commit delta, got {committed_nums}"
@@ -18682,7 +18682,7 @@ exit 1"#])
             "memory_bytes": 134217728,
         },
         "recheck": {
-            "command": "cat \"$SWARM_JUDGMENT\"",
+            "command": "cat \"$SMENOS_JUDGMENT\"",
             "time_limit_seconds": 30,
             "memory_bytes": 134217728,
         },
@@ -18733,9 +18733,9 @@ elif [ "$v" = "g2" ]; then
 else
   echo '{"valid":false,"failure_reason":"preflight","notes":"spoofed"}'
 fi"#;
-    let recheck_c = r#"touch "$PACKAGE/c-recheck-started-$SWARM_SUBMISSION"
-until [ -e "$PACKAGE/c-recheck-open-$SWARM_SUBMISSION" ]; do sleep 0.02; done
-cat "$SWARM_JUDGMENT""#;
+    let recheck_c = r#"touch "$PACKAGE/c-recheck-started-$SMENOS_SUBMISSION"
+until [ -e "$PACKAGE/c-recheck-open-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
+cat "$SMENOS_JUDGMENT""#;
     let swarm_c = Swarm::new(&[r#"
 echo g1 > answer; submit answer > /dev/null
 echo g2 > answer; submit answer > /dev/null
@@ -18802,16 +18802,16 @@ exit 1"#])
 fn judge_preflight_retract_replace_status_reconciliation_and_drain() {
     let preflight_retract = r#"v=$(cat answer)
 if [ "$v" = "gate-pre" ]; then
-  touch "$PACKAGE/pre-started-$SWARM_SUBMISSION"
-  until [ -e "$PACKAGE/open-pre-$SWARM_SUBMISSION" ]; do sleep 0.02; done
+  touch "$PACKAGE/pre-started-$SMENOS_SUBMISSION"
+  until [ -e "$PACKAGE/open-pre-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
 fi
-touch "$PACKAGE/pre-done-$SWARM_SUBMISSION"
+touch "$PACKAGE/pre-done-$SMENOS_SUBMISSION"
 exit 0"#;
-    let judge_retract = r#"printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/llm_log"
+    let judge_retract = r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/llm_log"
 v=$(cat answer)
 if [ "$v" = "hold-llm" ]; then
-  touch "$PACKAGE/llm-started-$SWARM_SUBMISSION"
-  until [ -e "$PACKAGE/open-llm-$SWARM_SUBMISSION" ]; do sleep 0.02; done
+  touch "$PACKAGE/llm-started-$SMENOS_SUBMISSION"
+  until [ -e "$PACKAGE/open-llm-$SMENOS_SUBMISSION" ]; do sleep 0.02; done
   echo '{"valid":true,"measure":10,"notes":"held"}'
 else
   echo "{\"valid\":true,\"measure\":$v,\"notes\":\"ok\"}"
@@ -18823,7 +18823,7 @@ echo hold-llm > answer; submit answer > /dev/null
 await test -e "$PACKAGE/llm-started-1"
 echo 20 > answer; submit answer > /dev/null
 await test -e "$PACKAGE/pre-done-2"
-await test ! -d "$SWARM_RUN/judge/preflight-2"
+await test ! -d "$SMENOS_RUN/judge/preflight-2"
 retract 2 > retract2.out
 echo gate-pre > answer; submit answer > /dev/null
 await test -e "$PACKAGE/pre-started-3"
@@ -18832,7 +18832,7 @@ await test -e "$PACKAGE/agent2-done"
 if retract 3 > retract3.out 2> retract3.err; then echo unexpected > retract3.bad; fi
 touch "$PACKAGE/open-pre-3"
 await test -e "$PACKAGE/pre-done-3"
-await test ! -d "$SWARM_RUN/judge/preflight-3"
+await test ! -d "$SMENOS_RUN/judge/preflight-3"
 echo 5 > answer; submit --replaces 3 answer > replace4.out 2> replace4.err
 touch "$PACKAGE/open-llm-1"
 await judged 4
@@ -18901,12 +18901,12 @@ exit 1"#,
         .with("judge_concurrency", json!(1))
         .with("max_pending_per_agent", json!(queued_target + 1))
         .judge_json(json!({
-            "command": r#"printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/pp_llm_log"; echo "{\"valid\":true,\"measure\":$SWARM_SUBMISSION,\"notes\":\"ok\"}""#,
+            "command": r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/pp_llm_log"; echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"ok\"}""#,
             "objective": {"kind": "single-direction", "direction": "lower"},
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
             "preflight": {
-                "command": r#"printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/pp_pre_log"; touch "$PACKAGE/pp-started-$SWARM_SUBMISSION"; until [ -e "$PACKAGE/pp-open" ]; do sleep 0.02; done"#,
+                "command": r#"printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/pp_pre_log"; touch "$PACKAGE/pp-started-$SMENOS_SUBMISSION"; until [ -e "$PACKAGE/pp-open" ]; do sleep 0.02; done"#,
                 "time_limit_seconds": 30,
                 "memory_bytes": 67108864,
             },
@@ -18934,7 +18934,7 @@ exit 1"#,
     );
     assert_judge_dir_empty(&pre_pending_swarm);
 
-    let preflight_drain = r#"if [ "$SWARM_SUBMISSION" != "1" ] && [ ! -e "$PACKAGE/open-drain-pre" ]; then
+    let preflight_drain = r#"if [ "$SMENOS_SUBMISSION" != "1" ] && [ ! -e "$PACKAGE/open-drain-pre" ]; then
   until [ -e "$PACKAGE/open-drain-pre" ]; do sleep 0.02; done
 fi
 v=$(cat answer)
@@ -18948,7 +18948,7 @@ exit 0"#;
   echo "quota exhausted" >&2
   exit 3
 fi
-printf '%s\n' "$SWARM_SUBMISSION" >> "$PACKAGE/drain_llm_log"
+printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/drain_llm_log"
 echo "{\"valid\":true,\"measure\":$(cat answer),\"notes\":\"ok\"}""#;
 
     let drain_swarm = Swarm::new(&[r#"
@@ -19054,7 +19054,7 @@ if [ -e "$PACKAGE/arm-gates" ] && [ "$v" = "hold-judge" ]; then
   touch "$PACKAGE/sig-judge-2-started"
   until [ -e "$PACKAGE/sig-judge-2-open" ]; do sleep 0.02; done
 fi
-echo "{\"valid\":true,\"measure\":$SWARM_SUBMISSION,\"notes\":\"ok\"}""#;
+echo "{\"valid\":true,\"measure\":$SMENOS_SUBMISSION,\"notes\":\"ok\"}""#;
 
     let sigterm_swarm = Swarm::new(&[r#"
 echo slow-pre > answer; submit answer > /dev/null
@@ -19075,7 +19075,7 @@ idle"#])
             "memory_bytes": 67108864,
         },
         "recheck": {
-            "command": "cat \"$SWARM_JUDGMENT\"",
+            "command": "cat \"$SMENOS_JUDGMENT\"",
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
         },
@@ -19166,7 +19166,7 @@ echo $? > cli_ctrl_code
 
 printf 'untouched\n' > victim.txt
 
-python3 - "$SWARM_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY'
+python3 - "$SMENOS_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY'
 import ctypes, os, platform, sys, threading, time
 
 spool, secret, victim = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -19637,7 +19637,7 @@ fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_pa
             "recheck-time-limit-u64-max",
             json!({
                 "recheck": {
-                    "command": "cat \"$SWARM_JUDGMENT\"",
+                    "command": "cat \"$SMENOS_JUDGMENT\"",
                     "time_limit_seconds": u64::MAX,
                     "memory_bytes": 67108864,
                 },
@@ -19738,7 +19738,7 @@ fn spool_multi_file_submissions_stream_with_constant_fds_and_reject_trailing_sla
         r#"n=$(ls -1 | wc -l); echo "{\"valid\":true,\"measure\":$n,\"notes\":\"count=$n\"}""#;
 
     let folder_swarm = Swarm::new(&[r#"
-python3 - "$SWARM_RUN/submit/1" <<'PY'
+python3 - "$SMENOS_RUN/submit/1" <<'PY'
 import json, os, sys, time
 
 spool = sys.argv[1]
@@ -20008,8 +20008,8 @@ else
   date +%s%N > start2_id
   cp sentinel sentinel_after_restart
   cp "$session/config.json" cfg_2
-  if [ ! -e "$SWARM_RUN/results" ] && [ -f "$SWARM_RUN/record/answer" ]; then
-    cat "$SWARM_RUN/record/answer" > saw_result
+  if [ ! -e "$SMENOS_RUN/results" ] && [ -f "$SMENOS_RUN/record/answer" ]; then
+    cat "$SMENOS_RUN/record/answer" > saw_result
   fi
   touch ready_2
   idle
@@ -20918,7 +20918,7 @@ idle
         swarm.work(1, "saw_modified").exists()
     });
     assert!(
-        read(&swarm.work(1, "modified_notice")).contains("$AGENT_SESSION/task.md changed"),
+        read(&swarm.work(1, "modified_notice")).contains("$SMENOS_SESSION/task.md changed"),
         "{}",
         read(&swarm.work(1, "modified_notice"))
     );
@@ -20998,12 +20998,12 @@ idle
     assert!(!task3_p2.contains("## Brief"), "{task3_p2}");
 
     assert!(
-        read(&swarm.work(1, "inbox_part2_body")).contains("$AGENT_SESSION/task.md changed"),
+        read(&swarm.work(1, "inbox_part2_body")).contains("$SMENOS_SESSION/task.md changed"),
         "{}",
         read(&swarm.work(1, "inbox_part2_body"))
     );
     assert!(
-        read(&swarm.work(2, "inbox_part2_body")).contains("$AGENT_SESSION/task.md changed"),
+        read(&swarm.work(2, "inbox_part2_body")).contains("$SMENOS_SESSION/task.md changed"),
         "{}",
         read(&swarm.work(2, "inbox_part2_body"))
     );
@@ -21285,11 +21285,11 @@ cat "$session"/inbox/*-withdrawn-1.md > withdrawn_notice
 exit 1
 "#,
         r#"
-r1_valid() { test -f "$SWARM_RUN/record/record.json"; }
+r1_valid() { test -f "$SMENOS_RUN/record/record.json"; }
 await r1_valid
-test ! -e "$SWARM_RUN/results" || exit 4
-grep -q 'flawed-reduction' "$SWARM_RUN/record/submission.txt" || exit 3
-target=$(python3 -c 'import json, os; print(json.load(open(os.environ["SWARM_RUN"] + "/record/record.json"))["id"])')
+test ! -e "$SMENOS_RUN/results" || exit 4
+grep -q 'flawed-reduction' "$SMENOS_RUN/record/submission.txt" || exit 3
+target=$(python3 -c 'import json, os; print(json.load(open(os.environ["SMENOS_RUN"] + "/record/record.json"))["id"])')
 printf 'challenge\n%s\ncounterexample:x=0\n' "$target" > submission.txt
 c=$(submit submission.txt)
 until results | grep -q "^$c	"; do sleep 0.02; done
@@ -21386,9 +21386,9 @@ fn judge_rejects_verify_field_and_runs_preflight_parallel_command_recheck_and_wi
     assert!(!rejected.run.join("journal.jsonl").exists());
 
     let preflight_cmd = r#"set -eu
-test "${SWARM_PREFLIGHT:-}" = "1"
-test -z "${SWARM_VERIFY_STDOUT:-}"
-test -z "${SWARM_VERIFY_STDERR:-}"
+test "${SMENOS_PREFLIGHT:-}" = "1"
+test -z "${SMENOS_VERIFY_STDOUT:-}"
+test -z "${SMENOS_VERIFY_STDERR:-}"
 mode=$(sed -n '1p' answer)
 if [ "$mode" = "bad-pre" ]; then
   echo '{"valid":false,"notes":"rejected in preflight"}'
@@ -21397,35 +21397,35 @@ fi
 "#;
 
     let judge_cmd = r#"set -eu
-test -z "${SWARM_PREFLIGHT:-}"
-test -z "${SWARM_VERIFY_STDOUT:-}"
-test -z "${SWARM_VERIFY_STDERR:-}"
+test -z "${SMENOS_PREFLIGHT:-}"
+test -z "${SMENOS_VERIFY_STDOUT:-}"
+test -z "${SMENOS_VERIFY_STDERR:-}"
 mode=$(sed -n '1p' answer)
 val=$(sed -n '2p' answer)
 touch started
 if [ "$mode" = "hold" ]; then
   until [ -e /package/open-sub-2 ]; do sleep 0.02; done
-  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"held-$SWARM_SUBMISSION\"}"
+  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"held-$SMENOS_SUBMISSION\"}"
 else
-  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"prelim-$SWARM_SUBMISSION\"}"
+  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"prelim-$SMENOS_SUBMISSION\"}"
 fi
 "#;
 
     let recheck_cmd = r#"python3 - <<'PY'
 import json, os
 
-assert "SWARM_VERIFY_STDOUT" not in os.environ
-assert "SWARM_VERIFY_STDERR" not in os.environ
-assert "SWARM_PREFLIGHT" not in os.environ
+assert "SMENOS_VERIFY_STDOUT" not in os.environ
+assert "SMENOS_VERIFY_STDERR" not in os.environ
+assert "SMENOS_PREFLIGHT" not in os.environ
 
-with open(os.environ["SWARM_JUDGMENT"]) as fh:
+with open(os.environ["SMENOS_JUDGMENT"]) as fh:
     judgment = json.load(fh)
-with open(os.environ["SWARM_COMMIT_DELTA"]) as fh:
+with open(os.environ["SMENOS_COMMIT_DELTA"]) as fh:
     delta = json.load(fh)
 
 committed = [entry["number"] for entry in delta["committed"]]
 assert committed == [2], f"expected [2] in commit delta, got {committed}"
-r2_file = os.path.join(os.environ["SWARM_RESULTS"], "1", "2", "answer")
+r2_file = os.path.join(os.environ["SMENOS_RESULTS"], "1", "2", "answer")
 assert os.path.isfile(r2_file), f"expected {r2_file} mounted read-only"
 judgment["withdraws"] = [2]
 judgment["notes"] = "rechecked-and-withdrew-2"
@@ -21976,7 +21976,7 @@ exit 1
 #[test]
 fn pareto_frontier_epsilon_dominance_and_crowding_thinning_syncs_frontier_baton() {
     let swarm = Swarm::new(&[r#"
-cp "$SWARM_RUN/frontier/frontier.json" initial_frontier.json
+cp "$SMENOS_RUN/frontier/frontier.json" initial_frontier.json
 submit_point() {
     printf '%s\n' "$1" > answer
     n=$(submit answer)
@@ -21987,11 +21987,11 @@ submit_point '{"valid":true,"metrics":{"loss":9.6,"speed":10.9},"notes":"SECRET_
 submit_point '{"valid":true,"metrics":{"loss":1.0,"speed":1.0},"notes":"SECRET_NOTE_3"}'
 submit_point '{"valid":true,"metrics":{"loss":20.0,"speed":100.0},"notes":"SECRET_NOTE_4"}'
 submit_point '{"valid":true,"metrics":{"loss":9.0,"speed":12.0},"notes":"SECRET_NOTE_5"}'
-cp "$SWARM_RUN/frontier/frontier.json" before_thin_frontier.json
-ls "$SWARM_RUN/frontier" | sort > before_thin_entries
+cp "$SMENOS_RUN/frontier/frontier.json" before_thin_frontier.json
+ls "$SMENOS_RUN/frontier" | sort > before_thin_entries
 submit_point '{"valid":true,"metrics":{"loss":8.2,"speed":14.0},"notes":"SECRET_NOTE_6"}'
-cp "$SWARM_RUN/frontier/frontier.json" final_frontier.json
-ls "$SWARM_RUN/frontier" | sort > final_entries
+cp "$SMENOS_RUN/frontier/frontier.json" final_frontier.json
+ls "$SMENOS_RUN/frontier" | sort > final_entries
 results > listing
 exit 1
 "#])
@@ -22087,15 +22087,15 @@ exit 1
 fn bwrap_sandbox_and_cognitive_hygiene_across_batons_and_isolated_mode() {
     let catalog_swarm = Swarm::new(&[
         r#"
-ls "$SWARM_RUN" | sort > seen_run
-test ! -e "$SWARM_RUN/config.json" || echo "LEAK_CONFIG" >> leaks
-test ! -e "$SWARM_RUN/results" || echo "LEAK_RESULTS" >> leaks
-test ! -e "$SWARM_RUN/results-meta" || echo "LEAK_META" >> leaks
-test ! -e "$SWARM_RUN/shared" || echo "LEAK_SHARED" >> leaks
-if touch "$SWARM_RUN/catalog/ro_probe" 2>/dev/null; then
+ls "$SMENOS_RUN" | sort > seen_run
+test ! -e "$SMENOS_RUN/config.json" || echo "LEAK_CONFIG" >> leaks
+test ! -e "$SMENOS_RUN/results" || echo "LEAK_RESULTS" >> leaks
+test ! -e "$SMENOS_RUN/results-meta" || echo "LEAK_META" >> leaks
+test ! -e "$SMENOS_RUN/shared" || echo "LEAK_SHARED" >> leaks
+if touch "$SMENOS_RUN/catalog/ro_probe" 2>/dev/null; then
     echo "WRITABLE_BATON" >> leaks
 fi
-cp "$SWARM_RUN/catalog/catalog.json" initial_catalog.json
+cp "$SMENOS_RUN/catalog/catalog.json" initial_catalog.json
 printf '%s\n' '{"valid":true,"dedup_key":"bug/alpha","tags":{"severity":"high"},"notes":"JUDGE_PROSE_SECRET_ALPHA"}' > poc.txt
 n1=$(submit poc.txt)
 await judged "$n1"
@@ -22107,9 +22107,9 @@ results > listing
 exit 1
 "#,
         r#"
-has_two() { [ "$(ls "$SWARM_RUN/catalog" | wc -l)" -eq 3 ]; }
+has_two() { [ "$(ls "$SMENOS_RUN/catalog" | wc -l)" -eq 3 ]; }
 await has_two
-cp "$SWARM_RUN/catalog/catalog.json" peer_catalog.json
+cp "$SMENOS_RUN/catalog/catalog.json" peer_catalog.json
 results > peer_listing
 exit 1
 "#,
@@ -22173,7 +22173,7 @@ exit 1
     assert_eq!(peer_listing, "number\tverdict\tdedup_key\ttags\tnotes\n");
 
     let isolated_swarm = Swarm::new(&[r#"
-ls "$SWARM_RUN" | sort > seen_run
+ls "$SMENOS_RUN" | sort > seen_run
 echo 4 > answer
 n=$(submit answer)
 await judged "$n"
@@ -22292,7 +22292,7 @@ elif [ ! -e "$PACKAGE/leg2-active" ]; then
 else
     await test -e "$PACKAGE/leg1-settled"
     ls "$session/inbox" > leg2_inbox_before
-    cp "$SWARM_RUN/record/record.json" leg2_seen_record.json
+    cp "$SMENOS_RUN/record/record.json" leg2_seen_record.json
     retract 1 > ret_old_out 2> ret_old_err
     echo $? > ret_old_code
     echo 5 > answer
@@ -23035,7 +23035,7 @@ fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() 
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l2_c1",
-                        "touch ../home/l2_started && until [ -e \"$PACKAGE/p1-settled\" ]; do sleep 0.02; done && ls -A ../inbox > ../home/l2_inbox_after_p1 && cp \"$SWARM_RUN/frontier/frontier.json\" ../home/l2_frontier_after_p1.json && touch ../home/l2_checked_p1 && until [ -e \"$PACKAGE/allow-l2-reset\" ]; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":20.0,\"speed\":100.0},\"notes\":\"p2_extreme\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":19.0,\"speed\":96.0},\"notes\":\"p3_crowded\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":5.0,\"speed\":75.0},\"notes\":\"p4_sparse\"}\\n' > answer && submit answer && until results | grep -q '^3\tvalid'; do sleep 0.02; done && echo LEG2_MARKER_READY",
+                        "touch ../home/l2_started && until [ -e \"$PACKAGE/p1-settled\" ]; do sleep 0.02; done && ls -A ../inbox > ../home/l2_inbox_after_p1 && cp \"$SMENOS_RUN/frontier/frontier.json\" ../home/l2_frontier_after_p1.json && touch ../home/l2_checked_p1 && until [ -e \"$PACKAGE/allow-l2-reset\" ]; do sleep 0.02; done && printf '{\"valid\":true,\"metrics\":{\"loss\":20.0,\"speed\":100.0},\"notes\":\"p2_extreme\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":19.0,\"speed\":96.0},\"notes\":\"p3_crowded\"}\\n' > answer && submit answer && printf '{\"valid\":true,\"metrics\":{\"loss\":5.0,\"speed\":75.0},\"notes\":\"p4_sparse\"}\\n' > answer && submit answer && until results | grep -q '^3\tvalid'; do sleep 0.02; done && echo LEG2_MARKER_READY",
                         500,
                         0,
                         100,
@@ -23214,7 +23214,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "cat_l2_c1",
-                        "ls -A > ../home/leg2_work_ls && cp \"$SWARM_RUN/catalog/catalog.json\" ../home/leg2_catalog.json && cp \"$SWARM_RUN/catalog/1/poc.txt\" ../home/leg2_poc.txt && echo CATALOG_LEG2_CHECKED && touch ../home/leg2_done",
+                        "ls -A > ../home/leg2_work_ls && cp \"$SMENOS_RUN/catalog/catalog.json\" ../home/leg2_catalog.json && cp \"$SMENOS_RUN/catalog/1/poc.txt\" ../home/leg2_poc.txt && echo CATALOG_LEG2_CHECKED && touch ../home/leg2_done",
                         500,
                         0,
                         100,
@@ -23909,7 +23909,7 @@ idle
     });
     assert_eq!(read(&swarm.work(1, "sentinel")), "keep-session\n");
     assert!(
-        read(&swarm.work(1, "modified_notice")).contains("$AGENT_SESSION/task.md changed"),
+        read(&swarm.work(1, "modified_notice")).contains("$SMENOS_SESSION/task.md changed"),
         "{}",
         read(&swarm.work(1, "modified_notice"))
     );
@@ -24060,7 +24060,7 @@ if [ -e "$PACKAGE/part2-continue" ]; then
     cat "$session"/inbox/*-continues.md > "$session/home/part2_inbox"
     exit 1
 elif [ -e "$PACKAGE/after-replace" ]; then
-    ls "$SWARM_RUN" | sort > "$session/home/leg2_seen_run"
+    ls "$SMENOS_RUN" | sort > "$session/home/leg2_seen_run"
     ls -A | sort > "$session/home/leg2_work_files"
     if [ -f answer ]; then
         cp answer "$session/home/leg2_seeded_answer"
@@ -24070,8 +24070,8 @@ elif [ -e "$PACKAGE/after-replace" ]; then
     touch "$session/home/leg2_ready"
     idle
 else
-    ls "$SWARM_RUN" | sort > "$session/home/leg1_seen_run"
-    if [ -e "$SWARM_RUN/record" ]; then
+    ls "$SMENOS_RUN" | sort > "$session/home/leg1_seen_run"
+    if [ -e "$SMENOS_RUN/record" ]; then
         echo PRESENT > "$session/home/leg1_record_mount"
     else
         echo ABSENT > "$session/home/leg1_record_mount"
@@ -24205,8 +24205,8 @@ fi
     );
 
     let non_relay = Swarm::new(&[r#"
-ls "$SWARM_RUN" | sort > "$session/home/seen_run"
-cp "$SWARM_RUN/record/record.json" "$session/home/seen_record.json"
+ls "$SMENOS_RUN" | sort > "$session/home/seen_run"
+cp "$SMENOS_RUN/record/record.json" "$session/home/seen_record.json"
 cp "$session/task.md" "$session/home/seen_task"
 exit 1
 "#])
@@ -24255,26 +24255,26 @@ fn relay_multi_agent_wave_scaled_stalls_ignore_pre_breakthrough_resets_and_survi
     let worker = r#"
 if [ -f leg_tag ]; then
     leg=$(cat leg_tag)
-    touch "$ROOT/resumed_a${SWARM_AGENT}_l${leg}"
+    touch "$ROOT/resumed_a${SMENOS_AGENT}_l${leg}"
 else
     prev=0
-    if [ -f "$ROOT/count_a${SWARM_AGENT}" ]; then
-        prev=$(cat "$ROOT/count_a${SWARM_AGENT}")
+    if [ -f "$ROOT/count_a${SMENOS_AGENT}" ]; then
+        prev=$(cat "$ROOT/count_a${SMENOS_AGENT}")
     fi
     leg=$((prev + 1))
-    echo "$leg" > "$ROOT/count_a${SWARM_AGENT}"
+    echo "$leg" > "$ROOT/count_a${SMENOS_AGENT}"
     echo "$leg" > leg_tag
-    touch "$ROOT/ready_a${SWARM_AGENT}_l${leg}"
+    touch "$ROOT/ready_a${SMENOS_AGENT}_l${leg}"
 fi
-await test -e "$ROOT/go_a${SWARM_AGENT}_l${leg}"
-if [ -f "$ROOT/submit_a${SWARM_AGENT}_l${leg}" ]; then
-    cp "$ROOT/submit_a${SWARM_AGENT}_l${leg}" answer
+await test -e "$ROOT/go_a${SMENOS_AGENT}_l${leg}"
+if [ -f "$ROOT/submit_a${SMENOS_AGENT}_l${leg}" ]; then
+    cp "$ROOT/submit_a${SMENOS_AGENT}_l${leg}" answer
     n=$(submit answer)
     await judged "$n"
-    touch "$ROOT/submitted_a${SWARM_AGENT}_l${leg}"
+    touch "$ROOT/submitted_a${SMENOS_AGENT}_l${leg}"
 fi
-if [ -f "$ROOT/hold_a${SWARM_AGENT}_l${leg}" ]; then
-    await test -e "$ROOT/release_a${SWARM_AGENT}_l${leg}"
+if [ -f "$ROOT/hold_a${SMENOS_AGENT}_l${leg}" ]; then
+    await test -e "$ROOT/release_a${SMENOS_AGENT}_l${leg}"
 fi
 printf '%s\n' '{"event":"model","input_tokens":1000,"cached_input_tokens":0,"output_tokens":0}' >> "$session/journal.jsonl"
 idle
@@ -24878,7 +24878,7 @@ set -eu
 rubric=$(cat "$PACKAGE/judge/rubric.txt")
 [ "$rubric" = "TOP_SECRET_RUBRIC" ]
 grep -q "judge.sh" "$PACKAGE/judge.json"
-cat "$SWARM_JUDGMENT"
+cat "$SMENOS_JUDGMENT"
 "#,
     )
     .expect("write recheck.sh");
@@ -25840,8 +25840,8 @@ else
 fi
 
 if [ "$leg" = "1" ]; then
-    tmp_dir="$SWARM_RUN/submit/1/1000-1.tmp"
-    done_dir="$SWARM_RUN/submit/1/1000-1"
+    tmp_dir="$SMENOS_RUN/submit/1/1000-1.tmp"
+    done_dir="$SMENOS_RUN/submit/1/1000-1"
     mkdir -p "$tmp_dir"
     echo 5 > "$tmp_dir/answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -26068,7 +26068,7 @@ elif [ "$leg" = "2" ]; then
         echo "ESCAPED_LATCHED_LEG2" > "$PACKAGE/leg2_escaped"
         exit 9
     fi
-    tmp2="$SWARM_RUN/submit/1/2000-1.tmp"
+    tmp2="$SMENOS_RUN/submit/1/2000-1.tmp"
     mkdir -p "$tmp2"
     echo 45 > "$tmp2/answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -26085,12 +26085,12 @@ elif [ "$leg" = "2" ]; then
         step=$((step + 1))
     done
 elif [ "$leg" = "3" ]; then
-    big_tmp="$SWARM_RUN/submit/1/3001-1.tmp"
-    big_done="$SWARM_RUN/submit/1/3001-1"
-    small_tmp="$SWARM_RUN/submit/1/3002-1.tmp"
-    small_done="$SWARM_RUN/submit/1/3002-1"
-    late_tmp="$SWARM_RUN/submit/1/3003-1.tmp"
-    late_done="$SWARM_RUN/submit/1/3003-1"
+    big_tmp="$SMENOS_RUN/submit/1/3001-1.tmp"
+    big_done="$SMENOS_RUN/submit/1/3001-1"
+    small_tmp="$SMENOS_RUN/submit/1/3002-1.tmp"
+    small_done="$SMENOS_RUN/submit/1/3002-1"
+    late_tmp="$SMENOS_RUN/submit/1/3003-1.tmp"
+    late_done="$SMENOS_RUN/submit/1/3003-1"
     mkdir -p "$big_tmp" "$small_tmp"
     dd if=/dev/zero bs=4096 count=8 of="$big_tmp/pad" 2>/dev/null
     echo 40 > "$big_tmp/answer"
@@ -26325,7 +26325,7 @@ fi
 echo "$leg" >> "$PACKAGE/r3_starts"
 
 if [ "$leg" = "1" ]; then
-    tmp1="$SWARM_RUN/submit/1/1001-1.tmp"
+    tmp1="$SMENOS_RUN/submit/1/1001-1.tmp"
     mkdir -p "$tmp1"
     echo 45 > "$tmp1/answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -26337,7 +26337,7 @@ if [ "$leg" = "1" ]; then
     done
     exit 1
 elif [ "$leg" = "2" ]; then
-    tmp2="$SWARM_RUN/submit/1/2001-1.tmp"
+    tmp2="$SMENOS_RUN/submit/1/2001-1.tmp"
     mkdir -p "$tmp2"
     echo 42 > "$tmp2/answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -26352,10 +26352,10 @@ elif [ "$leg" = "2" ]; then
     done
 elif [ "$leg" = "3" ]; then
     cat "$session"/inbox/*-modified.md > "$PACKAGE/observed_leg3_note" 2>/dev/null || true
-    same_tmp="$SWARM_RUN/submit/1/3001-1.tmp"
-    same_done="$SWARM_RUN/submit/1/3001-1"
-    other_tmp="$SWARM_RUN/submit/1/3002-1.tmp"
-    other_done="$SWARM_RUN/submit/1/3002-1"
+    same_tmp="$SMENOS_RUN/submit/1/3001-1.tmp"
+    same_done="$SMENOS_RUN/submit/1/3001-1"
+    other_tmp="$SMENOS_RUN/submit/1/3002-1.tmp"
+    other_done="$SMENOS_RUN/submit/1/3002-1"
     mkdir -p "$same_tmp" "$other_tmp"
     dd if=/dev/zero bs=1024 count=4 of="$same_tmp/pad" 2>/dev/null
     dd if=/dev/zero bs=1024 count=1 of="$other_tmp/pad" 2>/dev/null
@@ -26380,7 +26380,7 @@ elif [ "$leg" = "3" ]; then
         printf '%01024d\n' "$step" >> "$same_tmp/pad"
         step=$((step + 1))
     done
-    mv "$same_tmp" "$SWARM_RUN/submit/1/3003-1" 2>/dev/null || true
+    mv "$same_tmp" "$SMENOS_RUN/submit/1/3003-1" 2>/dev/null || true
     idle
 elif [ "$leg" = "4" ]; then
     if [ -e "$PACKAGE/part2_check_inbox_sweep" ]; then
@@ -26560,7 +26560,7 @@ elif [ "$leg" = "4" ]; then
         echo "ESCAPED_LEG4" > "$PACKAGE/leg4_escaped"
         exit 9
     fi
-    tmp4="$SWARM_RUN/submit/1/4001-1.tmp"
+    tmp4="$SMENOS_RUN/submit/1/4001-1.tmp"
     mkdir -p "$tmp4"
     echo 25 > "$tmp4/answer"
     printf '{"event":"model","at":%s,"input_tokens":10100,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"

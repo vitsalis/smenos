@@ -11,7 +11,7 @@ Security reports cover flaws that break `smenos` isolation boundaries when
   `<run>/control.sock`, or masked `/package/judge` and `/package/judge.json`
   entries inside an agent sandbox.
 - Bypassing host reverse-proxy URL/path restrictions or cross-agent submission
-  spool isolation (`.submit/<agent>/`).
+  spool isolation (`<run>/submit/<agent>/` and `<run>/submit-work/`).
 
 Runs configured with `"sandbox": "none"` or `"allow_host_network": true` grant
 host access by configuration and are not sandbox bypasses.

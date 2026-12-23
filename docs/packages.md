@@ -46,7 +46,7 @@ Scaffold a starter package with `smenos init-package <dir>` (passing
 |---|---|---|
 | `command` | required | Non-empty shell command executed with `/bin/sh` (`"bwrap"`) or `sh` (`"none"`) in a fresh writable copy of one submission's files. |
 | `sandbox` | `"none"` | `"bwrap"` runs stages inside `bubblewrap` (`--unshare-pid`, `--unshare-net`, `--clearenv`); `"none"` runs stages with host user access (`smenos init-package` defaults to `"bwrap"`). |
-| `mount_results` | `false` | Requires `"sandbox": "bwrap"`. Mounts `<run>/results` read-only at `/results` (`$SWARM_RESULTS=/results`). Requires `recheck` whenever `judge_concurrency > 1`. |
+| `mount_results` | `false` | Requires `"sandbox": "bwrap"`. Mounts `<run>/results` read-only at `/results` (`$SMENOS_RESULTS=/results`, holding `<author>/<id>/` files and `<author>/<id>.json` metadata where `<author>` is `"package"` or `"1".."<agents>"`). Requires `recheck` whenever `judge_concurrency > 1`. |
 | `preflight` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` fast deterministic check run outside `judge_concurrency`. |
 | `recheck` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` serial commit-lane check run when concurrent commits land during `command`. |
 | `objective` | required | Tagged objective object: `single-direction`, `pareto-frontier`, or `catalog` (see [Objectives and Baton Directories](#objectives-and-baton-directories)). |
@@ -121,7 +121,7 @@ index files (`record.json`, `frontier.json`, `catalog.json`) omit judge `notes`,
 ## Tiered Judge Stages and Environment Variables
 
 1. **`preflight` (optional)**: Runs asynchronously as soon as files are staged,
-   outside `judge_concurrency`, with `$SWARM_PREFLIGHT=1`, `--unshare-net`, a
+   outside `judge_concurrency`, with `$SMENOS_PREFLIGHT=1`, `--unshare-net`, a
    read-only staged submission directory, private writable `/tmp` and `HOME`,
    and zero `judge_proxy` sockets. Exit `0` enqueues the submission for
    `command`. Any non-zero exit or OOM kill settles immediately as `invalid`
@@ -136,21 +136,21 @@ index files (`record.json`, `frontier.json`, `catalog.json`) omit judge `notes`,
    only when `command` returns a `"valid": true` or `"scientific"` `"valid":
    false` verdict *and* at least one other commit or withdrawal landed while
    `command` was running. `recheck` runs in its own writable copy of the
-   submitted files with read-only `$SWARM_JUDGMENT` and `$SWARM_COMMIT_DELTA`,
+   submitted files with read-only `$SMENOS_JUDGMENT` and `$SMENOS_COMMIT_DELTA`,
    emitting the final judgment JSON line on stdout.
 
 | Environment variable | Stages where set | Value |
 |---|---|---|
 | `PACKAGE` | `preflight`, `command`, `recheck` | `/package` under `"bwrap"`, or host canonical package path under `"none"`. |
-| `SWARM_SUBMISSION` | `preflight`, `command`, `recheck` | Integer submission number (`0` for `<package>/record/`, `1+` for worker submissions). |
-| `SWARM_PREFLIGHT` | `preflight` only | `"1"`. Unset in `command` and `recheck`. |
-| `SWARM_RESULTS` | `command`, `recheck` (and `preflight` if mounted) | `/results` under `"bwrap"` when `"mount_results": true`; `<run>/results` under `"none"`. |
-| `SWARM_RUN` | `command`, `recheck` (`"none"` only) | Host `<run>` directory path; never set under `"bwrap"` or in `preflight`. |
-| `SWARM_PROXY_SOCKET_<NAME>` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | `/run/smenos-proxy/<name>.sock` for each configured `judge_proxy` endpoint (`-` mapped to `_` and uppercased). |
-| `SWARM_PROXY_SOCKETS` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | JSON object mapping endpoint names to `/run/smenos-proxy/<name>.sock`. |
-| `SWARM_PROXY_SOCKET` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | Default socket path when `judge_proxy` has 1 endpoint or an endpoint named `"default"`. |
-| `SWARM_JUDGMENT` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/judgment.json` under `"bwrap"`) holding `command`'s parsed verdict with `spend_dollars` stripped. |
-| `SWARM_COMMIT_DELTA` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/delta.json` under `"bwrap"`) holding `{ "snapshot_version", "current_version", "committed": [...], "withdrawn": [{"number", "withdrawn_by"}] }`. |
+| `SMENOS_SUBMISSION` | `preflight`, `command`, `recheck` | Integer submission number (`0` for `<package>/record/`, `1+` for worker submissions). |
+| `SMENOS_PREFLIGHT` | `preflight` only | `"1"`. Unset in `command` and `recheck`. |
+| `SMENOS_RESULTS` | `command`, `recheck` (and `preflight` if mounted) | `/results` under `"bwrap"` when `"mount_results": true`; `<run>/results` under `"none"`. Contains `<author>/<id>/` submission files and `<author>/<id>.json` judgment metadata (`<author>` is `"package"` for `0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
+| `SMENOS_RUN` | `command`, `recheck` (`"none"` only) | Host `<run>` directory path; never set under `"bwrap"` or in `preflight`. |
+| `SMENOS_PROXY_SOCKET_<NAME>` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | `/run/smenos-proxy/<name>.sock` for each configured `judge_proxy` endpoint (`-` mapped to `_` and uppercased). |
+| `SMENOS_PROXY_SOCKETS` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | JSON object mapping endpoint names to `/run/smenos-proxy/<name>.sock`. |
+| `SMENOS_PROXY_SOCKET` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | Default socket path when `judge_proxy` has 1 endpoint or an endpoint named `"default"`. |
+| `SMENOS_JUDGMENT` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/judgment.json` under `"bwrap"`) holding `command`'s parsed verdict with `spend_dollars` stripped. |
+| `SMENOS_COMMIT_DELTA` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/delta.json` under `"bwrap"`) holding `{ "snapshot_version", "current_version", "committed": [...], "withdrawn": [{"number", "withdrawn_by"}] }`. |
 
 ## Verdict JSON Schema, Spend, and Withdrawals
 
@@ -170,10 +170,11 @@ must be a single JSON object (unknown fields settle as `"judge_error"`):
 ### Judge Spend (`spend_dollars`)
 
 Any `command` or `recheck` judgment JSON may include `"spend_dollars": <finite
-number >= 0>`. `$SWARM_JUDGMENT` omits `spend_dollars` so pass-through `recheck`
-scripts that echo `$SWARM_JUDGMENT` never double-count; `smenos` sums `command`
-and `recheck` spend automatically, logs `judge_spend_dollars`, and reports total
-`judge_spend` separately from worker `budget_dollars` in `smenos status`.
+number >= 0>`. `$SMENOS_JUDGMENT` omits `spend_dollars` so pass-through
+`recheck` scripts that echo `$SMENOS_JUDGMENT` never double-count; `smenos` sums
+`command` and `recheck` spend automatically, logs `judge_spend_dollars`, and
+reports total `judge_spend` separately from worker `budget_dollars` in
+`smenos status`.
 
 ### Superseding and Refuting Results (`withdraws`)
 
@@ -192,12 +193,13 @@ include `"withdraws": [<id>, ...]`:
 
 ## Worker Queue Commands (`submit`, `retract`, `results`)
 
-`smenos` places three helper commands on `PATH` inside every worker's `work/`
-directory, scoped strictly to the current `(agent, leg)`:
+`smenos` places three helper commands on `PATH` (via `<run>/bin/`) inside every
+worker's `work/` directory, scoped strictly to the current `(agent, leg)`:
 
 - `submit <file>...`: Stages one or more regular, single-link files (single file
-  names without `/`, `..`, or control characters) into `.submit/<agent>/`. If
-  the leg already holds `max_pending_per_agent` unstarted queued submissions,
+  names without `/`, `..`, or control characters) into `<run>/submit/<agent>/`,
+  from which the host moves requests into `<run>/submit-work/` for verification.
+  If the leg already holds `max_pending_per_agent` unstarted queued submissions,
   the oldest unstarted submission is automatically retracted (`replaced_by`).
 - `submit --replaces <n> <file>...`: Stages files and atomically retracts
   unstarted queued submission `<n>` from the same `(agent, leg)` once accepted.
@@ -206,5 +208,6 @@ directory, scoped strictly to the current `(agent, leg)`:
 - `results`: Prints settled judgments and active queue entries belonging to the
   current `(agent, leg)`, including judge `notes` and `failure_reason`.
 
-Workers also receive `$AGENT_SESSION` pointing to `agents/<n>/`; files dropped
-into `$AGENT_SESSION/inbox` arrive as user messages before the next turn.
+Workers also receive `$SMENOS_RUN`, `$SMENOS_AGENT`, `PACKAGE`, and
+`$SMENOS_SESSION` (pointing to `agents/<n>/`); files dropped into
+`$SMENOS_SESSION/inbox` arrive as user messages before the next turn.

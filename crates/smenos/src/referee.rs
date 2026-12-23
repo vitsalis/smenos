@@ -1609,8 +1609,8 @@ mod tests {
     #[test]
     fn redact_usd_redacts_dollar_amounts_and_preserves_env_vars() {
         assert_eq!(
-            redact_usd("spent $42.50 and $1,200.00 in $SWARM_RUN/$PACKAGE"),
-            "spent [redacted] and [redacted] in $SWARM_RUN/$PACKAGE"
+            redact_usd("spent $42.50 and $1,200.00 in $SMENOS_RUN/$PACKAGE"),
+            "spent [redacted] and [redacted] in $SMENOS_RUN/$PACKAGE"
         );
     }
 

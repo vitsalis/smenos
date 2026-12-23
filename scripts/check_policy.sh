@@ -47,6 +47,10 @@ if [ "${#documentation_files[@]}" -gt 0 ]; then
   fail "documentation files are allowed only as README.md, SECURITY.md, docs/[a-z0-9_-]+.md, crates/agent/prompt.md, AGENTS.md, CLAUDE.md and .agents/skills/*/SKILL.md"
 fi
 
+if git grep --untracked -InE 'SWARM_|AGENT_SESSION' -- . ':!scripts/check_policy.sh'; then
+  fail "legacy SWARM_* and AGENT_SESSION environment variable names are not allowed"
+fi
+
 if [ "$failures" -gt 0 ]; then
   exit 1
 fi

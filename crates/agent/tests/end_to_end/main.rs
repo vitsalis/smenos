@@ -619,7 +619,7 @@ fn a_long_output_is_cut_in_the_middle_and_kept_whole_in_a_file() {
         )]),
         stream(&[call(
             "c2",
-            "tail -c +33 \"$AGENT_SESSION/outputs/1-1\" | head -c 8",
+            "tail -c +33 \"$SMENOS_SESSION/outputs/1-1\" | head -c 8",
         )]),
         stream(&[message("Done.")]),
     ]);
@@ -839,7 +839,7 @@ fn a_command_with_a_nul_byte_is_rejected_without_crashing() {
 #[test]
 fn an_inbox_file_becomes_a_user_message() {
     let run = Run::start(vec![
-        stream(&[call("c1", "echo third > \"$AGENT_SESSION/inbox/c.md\"")]),
+        stream(&[call("c1", "echo third > \"$SMENOS_SESSION/inbox/c.md\"")]),
         stream(&[message("Done.")]),
     ]);
     let inbox = run.session.join("inbox");
@@ -861,11 +861,11 @@ fn an_inbox_file_becomes_a_user_message() {
 fn bash_edits_to_transcript_are_overwritten_and_turns_append_no_meter() {
     let first = call(
         "c1",
-        "echo one > note; cp edited.json \"$AGENT_SESSION/transcript.json\"",
+        "echo one > note; cp edited.json \"$SMENOS_SESSION/transcript.json\"",
     );
     let second = call(
         "c2",
-        "echo nonsense > \"$AGENT_SESSION/transcript.json\"; cat note",
+        "echo nonsense > \"$SMENOS_SESSION/transcript.json\"; cat note",
     );
     let run = Run::start(vec![
         stream(std::slice::from_ref(&first)),
@@ -1926,7 +1926,7 @@ fn started_again(run: &Run, turn: u64) -> Value {
 fn a_reply_over_the_window_starts_the_transcript_again_from_the_task() {
     let first = call(
         "c1",
-        "echo one > note; cat \"$AGENT_SESSION/transcript.json\" > before",
+        "echo one > note; cat \"$SMENOS_SESSION/transcript.json\" > before",
     );
     let run = Run::start(vec![
         overflowing(std::slice::from_ref(&first)),
@@ -1966,7 +1966,7 @@ fn a_reply_over_the_window_starts_the_transcript_again_from_the_task() {
 
 #[test]
 fn an_overflowing_turn_that_writes_transcript_json_still_starts_again() {
-    let edit = call("c1", "cp edited.json \"$AGENT_SESSION/transcript.json\"");
+    let edit = call("c1", "cp edited.json \"$SMENOS_SESSION/transcript.json\"");
     let run = Run::start(vec![
         overflowing(std::slice::from_ref(&edit)),
         stream(&[message("Done.")]),
@@ -2061,7 +2061,7 @@ fn a_restarted_transcript_has_the_task_as_it_is_then() {
     let run = Run::start(vec![
         overflowing(&[call(
             "c1",
-            "printf 'Count the lines.\\n' > \"$AGENT_SESSION/task.md\"",
+            "printf 'Count the lines.\\n' > \"$SMENOS_SESSION/task.md\"",
         )]),
         stream(&[message("Done.")]),
     ]);
@@ -2519,7 +2519,7 @@ fn anthropic_ignores_bash_transcript_edits_and_resumes_interrupted_call() {
         "type": "tool_use",
         "id": "toolu_edit",
         "name": "bash",
-        "input": { "command": "cp edited.json \"$AGENT_SESSION/transcript.json\"" },
+        "input": { "command": "cp edited.json \"$SMENOS_SESSION/transcript.json\"" },
     });
     let run = start_anthropic(
         vec![
@@ -3898,7 +3898,7 @@ fn openrouter_ignores_bash_transcript_edits_and_resumes_interrupted_call() {
                             "type": "function",
                             "function": {
                                 "name": "bash",
-                                "arguments": "{\"command\":\"cp edited.json \\\"$AGENT_SESSION/transcript.json\\\"\"}",
+                                "arguments": "{\"command\":\"cp edited.json \\\"$SMENOS_SESSION/transcript.json\\\"\"}",
                             },
                         }],
                     },
@@ -5015,7 +5015,7 @@ fn openrouter_tool_call_reply(call_id: &str, command: &str) -> Answer {
 fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_session_id_across_providers()
  {
     let flagged_cmd =
-        "cat flagged.txt; printf 'inbox notice' > \"$AGENT_SESSION/inbox/01-note.md\"";
+        "cat flagged.txt; printf 'inbox notice' > \"$SMENOS_SESSION/inbox/01-note.md\"";
 
     let openai = Run::start(vec![
         stream(&[call("c1", "printf 'turn-one-ok\\n'")]),

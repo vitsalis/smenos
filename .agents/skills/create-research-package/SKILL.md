@@ -57,7 +57,7 @@ Keep behavioral prose minimal:
 ## 3. Build a Tiered, Sandboxed Judge (`preflight`, `command`, `recheck`)
 
 Run judges under `"sandbox": "bwrap"` (`--unshare-pid`, `--unshare-net`,
-`--clearenv`) with optional `"mount_results": true` (`$SWARM_RESULTS=/results`)
+`--clearenv`) with optional `"mount_results": true` (`$SMENOS_RESULTS=/results`)
 and host-authenticated model endpoints via `judge_proxy` in `config.json`:
 
 ```json
@@ -82,22 +82,22 @@ and host-authenticated model endpoints via `judge_proxy` in `config.json`:
 ```
 
 1. **Deterministic `preflight`**: Runs asynchronously outside
-   `judge_concurrency` with `$SWARM_PREFLIGHT=1`, `--unshare-net`, a read-only
+   `judge_concurrency` with `$SMENOS_PREFLIGHT=1`, `--unshare-net`, a read-only
    staged submission workdir, writable `/tmp` and `HOME`, and no `judge_proxy`
    sockets. Share one validation schema between `problem.md`, an agent-callable
    helper in `/package/` (outside masked `/package/judge`), and `preflight`.
    Non-zero exit settles immediately as `invalid` (`"preflight"`) without using
    a judge slot.
 2. **Tool-enabled `command`**: Connects to host-authenticated model endpoints
-   over `/run/smenos-proxy/<name>.sock` (`$SWARM_PROXY_SOCKET_<UPPER_NAME>`,
-   `$SWARM_PROXY_SOCKETS`, and `$SWARM_PROXY_SOCKET` when a single endpoint or
-   `"default"` is configured) so credentials never enter `bwrap`. Report
+   over `/run/smenos-proxy/<name>.sock` (`$SMENOS_PROXY_SOCKET_<UPPER_NAME>`,
+   `$SMENOS_PROXY_SOCKETS`, and `$SMENOS_PROXY_SOCKET` when a single endpoint
+   or `"default"` is configured) so credentials never enter `bwrap`. Report
    optional `"spend_dollars"` on verdict JSON lines so `smenos status` tracks
    `judge_spend` separately from worker `budget_dollars`.
 3. **Serial commit-lane `recheck`**: Required whenever `judge_concurrency > 1`
    with `"mount_results": true`. Dirty `valid` or `"scientific"` `invalid`
    verdicts run `recheck.command` serially in arrival order with read-only
-   `$SWARM_JUDGMENT` (`spend_dollars` stripped) and `$SWARM_COMMIT_DELTA` to
+   `$SMENOS_JUDGMENT` (`spend_dollars` stripped) and `$SMENOS_COMMIT_DELTA` to
    reconcile concurrent `dedup_key` collisions or `withdraws` targets.
 4. **Usage-limit exit status `3`**: Exit with exact status `3` only on
    confirmed model quota or usage-limit responses so the submission stays

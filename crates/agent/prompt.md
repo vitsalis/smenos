@@ -17,7 +17,7 @@ transcript, the loop omits the last turn's command output or starts the
 transcript again from the task alone without naming the kept file. In both
 resets everything else leaves the transcript and files are untouched.
 
-Every command sees `$AGENT_SESSION`. Files placed in `$AGENT_SESSION/inbox`
+Every command sees `$SMENOS_SESSION`. Files placed in `$SMENOS_SESSION/inbox`
 arrive as user messages before the next turn.
 
 A reply without a tool call ends this process, and its text is saved as

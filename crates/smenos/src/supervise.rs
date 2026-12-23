@@ -91,9 +91,9 @@ const INBOX_PART_KIND: &str = "continues";
 const INBOX_MODIFY_KIND: &str = "modified";
 const INBOX_CONTINUE_IMMEDIATE: &str = "Continue.\n";
 const INBOX_CONTINUES: &str = "The run continues.\n";
-const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $AGENT_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
-const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $AGENT_SESSION/task.md changed; read $AGENT_SESSION/task.md before your next step.\n";
-const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $AGENT_SESSION/task.md changed; read $AGENT_SESSION/task.md before your next step.\n";
+const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
+const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
+const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 static AGENT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_agent_unit_name() -> String {
