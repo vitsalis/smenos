@@ -1,0 +1,906 @@
+use crate::config::{
+    AGENTS_DIRECTORY_NAME, Config, JOURNAL_FILE_NAME, Objective, Package, SandboxMode, text_read,
+};
+use crate::results::{self, Judged, Verdict, author};
+use crate::spend::{
+    AgentEpoch, AgentJournal, add_finite_dollars, agent_spend_state, referee_spend_total,
+};
+use crate::supervise::{
+    AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_FINISHED, EVENT_AGENT_MODIFIED, EVENT_AGENT_QUIESCED,
+    EVENT_AGENT_REPLACED, EVENT_AGENT_START, EVENT_CATALOG, EVENT_END, EVENT_FRONTIER,
+    EVENT_LEG_RESET, EVENT_RECORD, EVENT_RECORD_NONE, EVENT_RESULT, EVENT_RUN_EXTENDED,
+    EVENT_START, EVENT_SUBMISSION, EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED,
+    EXIT_JUDGE_USAGE_LIMIT, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT, read_session_leg,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::fs::{File, TryLockError};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SECONDS_PER_MINUTE: u64 = 60;
+
+#[derive(Deserialize)]
+pub struct Event {
+    pub event: String,
+    pub at: u64,
+    pub agent: Option<u32>,
+    pub from_leg: Option<u64>,
+    pub leg: Option<u64>,
+    pub leg_number: Option<u64>,
+    pub number: Option<u64>,
+    pub numbers: Option<Vec<u64>>,
+    pub agents: Option<u32>,
+    pub ends_at: Option<u64>,
+    pub budget_dollars: Option<f64>,
+    pub isolated: Option<bool>,
+    pub sandbox: Option<SandboxMode>,
+    pub roles: Option<Vec<String>>,
+    pub role: Option<String>,
+    pub agent_epochs: Option<Vec<AgentEpoch>>,
+    pub new_epoch: Option<AgentEpoch>,
+    pub agent_epoch: Option<AgentEpoch>,
+    pub dollars: Option<f64>,
+    pub judge_spend_dollars: Option<f64>,
+    pub referee_spend_dollars: Option<f64>,
+    pub trace_offset: Option<u64>,
+    #[serde(default)]
+    pub drain: bool,
+    #[serde(default)]
+    pub live: bool,
+    pub restarted: Option<bool>,
+    exit: Option<i32>,
+    signal: Option<i32>,
+    then: Option<String>,
+    window_restarts: Option<u64>,
+    pub reason: Option<String>,
+    pub percent: Option<u64>,
+    triggered_by: Option<u32>,
+    output_last_line: Option<String>,
+}
+
+const OUTPUT_NOT_SHOWN: &str = "-";
+const OUTPUT_EMPTY: &str = "none";
+const BASH_TIMEOUT_SECONDS_MAX_KEY: &str = "bash_timeout_seconds_max";
+const MODEL_CALL_SECONDS_MAX_KEY: &str = "model_call_seconds_max";
+
+#[derive(Default)]
+enum AgentState {
+    #[default]
+    Running,
+    NotStarted,
+    PendingContinue {
+        how: String,
+        output: String,
+    },
+    PendingRestart {
+        how: String,
+        output: String,
+    },
+    Terminal {
+        state: String,
+        output: String,
+    },
+    Quiesced {
+        reason: String,
+        output: String,
+    },
+}
+
+struct AgentRow {
+    role: Option<String>,
+    leg: u64,
+    leg_resets: u64,
+    starts: u64,
+    restarts: u64,
+    restart_ats: VecDeque<u64>,
+    last_start_at: Option<u64>,
+    state: AgentState,
+}
+
+impl Default for AgentRow {
+    fn default() -> Self {
+        Self {
+            role: None,
+            leg: 1,
+            leg_resets: 0,
+            starts: 0,
+            restarts: 0,
+            restart_ats: VecDeque::new(),
+            last_start_at: None,
+            state: AgentState::default(),
+        }
+    }
+}
+
+fn window_count(restart_ats: &VecDeque<u64>, at: u64, window_secs: f64) -> u64 {
+    restart_ats
+        .iter()
+        .filter(|&&restart_at| (at.saturating_sub(restart_at) as f64) < window_secs)
+        .count() as u64
+}
+
+fn live_restart_suffix(window: u64, total: u64, restarts_max: u32) -> String {
+    if total > window {
+        format!(" ({window}/{restarts_max} restarts, {total} total)")
+    } else {
+        format!(" ({window}/{restarts_max} restarts)")
+    }
+}
+
+fn output_cell(line: Option<&str>) -> String {
+    match line {
+        Some(line) => serde_json::Value::from(line).to_string(),
+        None => OUTPUT_EMPTY.to_owned(),
+    }
+}
+
+pub fn part_last(events: &[Event]) -> Option<(&Event, Option<&Event>)> {
+    let index = events
+        .iter()
+        .rposition(|event| event.event == EVENT_START)?;
+    let end = events[index..]
+        .iter()
+        .find(|event| event.event == EVENT_END);
+    Some((&events[index], end))
+}
+
+pub fn frontier_movement(events: &[Event], running_until: Option<u64>) -> (u64, Option<u64>) {
+    let mut accumulated: u64 = 0;
+    let mut part_start: Option<u64> = None;
+    let mut part_last_at: Option<u64> = None;
+    let mut last_move: Option<u64> = None;
+    for event in events {
+        match event.event.as_str() {
+            EVENT_START => {
+                if let (Some(start), Some(last)) = (part_start, part_last_at) {
+                    accumulated = accumulated.saturating_add(last.saturating_sub(start));
+                }
+                part_start = Some(event.at);
+                part_last_at = Some(event.at);
+            }
+            EVENT_END => {
+                if let Some(start) = part_start.take() {
+                    accumulated = accumulated.saturating_add(event.at.saturating_sub(start));
+                }
+                part_last_at = None;
+            }
+            EVENT_RECORD | EVENT_RECORD_NONE | EVENT_FRONTIER | EVENT_CATALOG => {
+                if let Some(start) = part_start {
+                    last_move = Some(accumulated.saturating_add(event.at.saturating_sub(start)));
+                    part_last_at = Some(event.at);
+                }
+            }
+            other if !(other == EVENT_AGENT_REPLACED && !event.live) && part_start.is_some() => {
+                part_last_at = Some(event.at);
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = part_start {
+        let end = match running_until {
+            Some(until) => until,
+            None => part_last_at.unwrap_or(start),
+        };
+        accumulated = accumulated.saturating_add(end.saturating_sub(start));
+    }
+    (accumulated, last_move)
+}
+
+fn read_complete_journal_text(run: &Path) -> Result<String, String> {
+    let path = run.join(JOURNAL_FILE_NAME);
+    if !path.exists() {
+        return Err(format!(
+            "{} never ran; start it with `swarm run`",
+            run.display()
+        ));
+    }
+    let text = text_read(&path)?;
+    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
+    Ok(complete.to_owned())
+}
+
+fn parse_events_text(run: &Path, complete: &str) -> Result<Vec<Event>, String> {
+    let path = run.join(JOURNAL_FILE_NAME);
+    complete
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line).map_err(|error| {
+                format!(
+                    "{} has a line that is not an event: {error}",
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
+fn read_events_raw(run: &Path) -> Result<(String, Vec<Event>), String> {
+    let complete = read_complete_journal_text(run)?;
+    let parsed = parse_events_text(run, &complete)?;
+    Ok((complete, parsed))
+}
+
+pub fn events(run: &Path) -> Result<Vec<Event>, String> {
+    read_events_raw(run).map(|(_, parsed)| parsed)
+}
+
+fn expected_agent_legs(agents: u32, events: &[Event]) -> Vec<u64> {
+    let mut legs = vec![1_u64; agents as usize];
+    for event in events {
+        if (event.event == EVENT_AGENT_REPLACED || event.event == EVENT_LEG_RESET)
+            && let Some(agent) = event.agent
+            && let Some(slot) = agent
+                .checked_sub(1)
+                .and_then(|index| legs.get_mut(index as usize))
+        {
+            *slot = event.leg.unwrap_or(slot.saturating_add(1));
+        }
+    }
+    legs
+}
+
+enum RunState<'a> {
+    Running,
+    Draining,
+    Ended {
+        reason: &'a str,
+        output_last_line: Option<&'a str>,
+    },
+    Crashed,
+}
+
+fn try_shared_lock(run: &Path) -> Result<Option<File>, String> {
+    let dir = File::open(run).map_err(|error| format!("cannot open {}: {error}", run.display()))?;
+    match dir.try_lock_shared() {
+        Ok(()) => Ok(Some(dir)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => {
+            Err(format!("cannot check lock on {}: {error}", run.display()))
+        }
+    }
+}
+
+struct StatusSnapshot {
+    events: Vec<Event>,
+    supervisor_alive: bool,
+    judged: Vec<Judged>,
+    journals: Vec<AgentJournal>,
+}
+
+fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String> {
+    assert!(agents >= 1, "validated agents is at least one");
+    let max_attempts = (agents as usize).saturating_add(1).saturating_mul(8);
+    for _ in 0..max_attempts {
+        let (mut raw_before, mut events) = read_events_raw(run)?;
+        let mut supervisor_alive = true;
+        if let Some((_, None)) = part_last(&events)
+            && let Some(shared_lock) = try_shared_lock(run)?
+        {
+            (raw_before, events) = read_events_raw(run)?;
+            drop(shared_lock);
+            supervisor_alive = false;
+        }
+        let expected_legs = expected_agent_legs(agents, &events);
+        let mut journals = Vec::with_capacity(agents as usize);
+        let mut leg_changed = false;
+        for (index, &expected_leg) in expected_legs.iter().enumerate() {
+            let number = index as u32 + 1;
+            let leg_before = read_session_leg(run, number)?;
+            let mut journal = AgentJournal::new(
+                run.join(AGENTS_DIRECTORY_NAME)
+                    .join(number.to_string())
+                    .join(AGENT_JOURNAL_FILE_NAME),
+            );
+            if leg_before.is_none_or(|dir_leg| dir_leg == expected_leg) {
+                journal.read()?;
+            }
+            let leg_after = read_session_leg(run, number)?;
+            if leg_after != leg_before {
+                leg_changed = true;
+                break;
+            }
+            journals.push(journal);
+        }
+        if leg_changed {
+            continue;
+        }
+        let judged = results::read_all(run)?;
+        let raw_after = read_complete_journal_text(run)?;
+        if raw_after == raw_before {
+            return Ok(StatusSnapshot {
+                events,
+                supervisor_alive,
+                judged,
+                journals,
+            });
+        }
+    }
+    Err(format!(
+        "{} kept changing across {max_attempts} concurrent status reads; run `swarm status {}` again",
+        run.join(JOURNAL_FILE_NAME).display(),
+        run.display()
+    ))
+}
+
+pub fn print(run: &Path) -> Result<(), String> {
+    let config = Config::read(run)?;
+    let package = Package::read(&config.package)?;
+    let StatusSnapshot {
+        events,
+        supervisor_alive,
+        judged,
+        journals,
+    } = consistent_snapshot(run, config.agents)?;
+    results::check_objective(&judged, &package.judge.objective)?;
+    let Some(start_index) = events.iter().rposition(|event| event.event == EVENT_START) else {
+        return Err(format!(
+            "{} has no start event",
+            run.join(JOURNAL_FILE_NAME).display()
+        ));
+    };
+    let latest_part = &events[start_index..];
+    let started = &latest_part[0];
+    let end = latest_part.iter().find(|event| event.event == EVENT_END);
+    let run_state = match end {
+        Some(end) => {
+            let Some(reason) = end.reason.as_deref() else {
+                return Err(format!(
+                    "{} has an end event without a reason",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            };
+            RunState::Ended {
+                reason,
+                output_last_line: end.output_last_line.as_deref(),
+            }
+        }
+        None if !supervisor_alive => RunState::Crashed,
+        None if started.drain => RunState::Draining,
+        None => RunState::Running,
+    };
+    let is_live = matches!(run_state, RunState::Running | RunState::Draining);
+    let mut effective_ends_at = started.ends_at;
+    let mut effective_budget = started.budget_dollars;
+    for event in &latest_part[1..] {
+        if event.event == EVENT_END {
+            break;
+        }
+        if event.event == EVENT_RUN_EXTENDED {
+            if let Some(ends_at) = event.ends_at {
+                effective_ends_at = Some(ends_at);
+            }
+            if let Some(budget) = event.budget_dollars {
+                effective_budget = Some(budget);
+            }
+        }
+    }
+    let effective_minutes = effective_ends_at
+        .map(|ends_at| ends_at.saturating_sub(started.at) as f64 / SECONDS_PER_MINUTE as f64)
+        .unwrap_or(config.minutes);
+    let effective_budget = effective_budget.unwrap_or(config.budget_dollars);
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        unreachable!("the clock is after 1970");
+    };
+    let until = match run_state {
+        RunState::Ended { .. } => {
+            let Some(end) = end else {
+                unreachable!("ended run has an end event");
+            };
+            end.at
+        }
+        RunState::Running | RunState::Draining => now.as_secs(),
+        RunState::Crashed => latest_part
+            .iter()
+            .rfind(|event| !(event.event == EVENT_AGENT_REPLACED && !event.live))
+            .map_or(started.at, |event| event.at),
+    };
+    let window_secs = config.restart_window().as_secs_f64();
+    let mut rows: Vec<AgentRow> = (0..config.agents).map(|_| AgentRow::default()).collect();
+    for event in &events {
+        if event.event == EVENT_START {
+            for (index, row) in rows.iter_mut().enumerate() {
+                row.role = event
+                    .roles
+                    .as_ref()
+                    .and_then(|roles| roles.get(index))
+                    .cloned();
+                row.restarts = 0;
+                row.restart_ats.clear();
+                row.last_start_at = None;
+                row.state = if event.drain {
+                    AgentState::NotStarted
+                } else {
+                    AgentState::Running
+                };
+            }
+        }
+        if event.event == EVENT_AGENT_QUIESCED {
+            let Some(agent) = event.agent else {
+                return Err(format!(
+                    "{} has an {EVENT_AGENT_QUIESCED} event without an agent",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            };
+            if agent == 0 {
+                return Err(format!(
+                    "{} has an {EVENT_AGENT_QUIESCED} event for agent 0; agent numbers start at 1",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            if event
+                .reason
+                .as_deref()
+                .is_none_or(|reason| reason.trim().is_empty())
+            {
+                return Err(format!(
+                    "{} has an {EVENT_AGENT_QUIESCED} event without a reason",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+        }
+        let Some(agent) = event.agent else {
+            continue;
+        };
+        let Some(row) = agent
+            .checked_sub(1)
+            .and_then(|index| rows.get_mut(index as usize))
+        else {
+            continue;
+        };
+        match (event.event.as_str(), event.then.as_deref()) {
+            (EVENT_AGENT_REPLACED, _) => {
+                if let Some(role) = &event.role {
+                    row.role = Some(role.clone());
+                }
+                row.leg = event.leg.unwrap_or(row.leg.saturating_add(1));
+                if event.live {
+                    row.restarts = 0;
+                    row.restart_ats.clear();
+                }
+            }
+            (EVENT_LEG_RESET, _) => {
+                row.leg = event.leg.unwrap_or(row.leg.saturating_add(1));
+                row.leg_resets = row.leg_resets.saturating_add(1);
+                row.restarts = 0;
+                row.restart_ats.clear();
+            }
+            (EVENT_AGENT_MODIFIED, _) => {
+                if let Some(role) = &event.role {
+                    row.role = Some(role.clone());
+                }
+                if event.restarted == Some(true) {
+                    row.restarts = 0;
+                    row.restart_ats.clear();
+                }
+            }
+            (EVENT_AGENT_START, _) => {
+                row.starts += 1;
+                row.last_start_at = Some(event.at);
+                row.state = AgentState::Running;
+            }
+            (EVENT_AGENT_FINISHED, _) => {
+                row.state = AgentState::Terminal {
+                    state: EXIT_FINISHED.to_owned(),
+                    output: OUTPUT_NOT_SHOWN.to_owned(),
+                };
+            }
+            (EVENT_AGENT_QUIESCED, _) => {
+                let Some(reason) = event.reason.as_deref() else {
+                    unreachable!("validated agent_quiesced event has a reason");
+                };
+                let output = match &row.state {
+                    AgentState::Terminal { output, .. } if event.triggered_by == Some(agent) => {
+                        output.clone()
+                    }
+                    _ => OUTPUT_NOT_SHOWN.to_owned(),
+                };
+                row.state = AgentState::Quiesced {
+                    reason: reason.to_owned(),
+                    output,
+                };
+            }
+            ("agent_exit", Some(then)) => {
+                if then == EXIT_RESTART {
+                    row.restarts += 1;
+                    row.restart_ats.push_back(event.at);
+                    if let Some(window) = event.window_restarts {
+                        while (row.restart_ats.len() as u64) > window {
+                            row.restart_ats.pop_front();
+                        }
+                    }
+                }
+                let how = match (event.exit, event.signal) {
+                    (Some(code), _) => format!("exit {code}"),
+                    (None, Some(signal)) => format!("signal {signal}"),
+                    (None, None) => "no status".to_owned(),
+                };
+                let output = match then {
+                    EXIT_CONTINUE | EXIT_FINISHED => OUTPUT_NOT_SHOWN.to_owned(),
+                    _ => output_cell(event.output_last_line.as_deref()),
+                };
+                row.state = match then {
+                    EXIT_CONTINUE => AgentState::PendingContinue { how, output },
+                    EXIT_RESTART => AgentState::PendingRestart { how, output },
+                    EXIT_ENDED => {
+                        let window = event.window_restarts.unwrap_or_else(|| {
+                            window_count(&row.restart_ats, event.at, window_secs)
+                        });
+                        let state = if row.restarts > window {
+                            format!(
+                                "ended: {how} after {window} restarts in window ({} total)",
+                                row.restarts
+                            )
+                        } else {
+                            format!("ended: {how} after {window} restarts")
+                        };
+                        AgentState::Terminal { state, output }
+                    }
+                    EXIT_REJECTED => AgentState::Terminal {
+                        state: "ended: rejected".to_owned(),
+                        output,
+                    },
+                    EXIT_USAGE_LIMIT => AgentState::Terminal {
+                        state: "ended: usage limit".to_owned(),
+                        output,
+                    },
+                    EXIT_FINISHED => AgentState::Terminal {
+                        state: EXIT_FINISHED.to_owned(),
+                        output,
+                    },
+                    other => AgentState::Terminal {
+                        state: format!("{other} after {how}"),
+                        output,
+                    },
+                };
+            }
+            _ => {}
+        }
+    }
+    let judged_numbers: HashSet<u64> = judged.iter().map(|result| result.number).collect();
+    let mut seen_submissions: HashSet<u64> = HashSet::new();
+    let mut pending: usize = 0;
+    for event in &events {
+        if event.event == EVENT_SUBMISSION {
+            let (Some(number), Some(_)) = (event.number, event.agent) else {
+                return Err(format!(
+                    "{} has a submission event without a number or an agent",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            };
+            if number == 0 {
+                return Err(format!(
+                    "{} has a submission event with number 0; submission numbers start at 1",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            if !seen_submissions.insert(number) {
+                return Err(format!(
+                    "{} has duplicate submission event for number {number}; remove the duplicate event",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            let (Some(leg), Some(leg_number)) = (event.leg, event.leg_number) else {
+                return Err(format!(
+                    "{} has a submission event for number {number} without leg or leg_number",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            };
+            if leg == 0 || leg_number == 0 {
+                return Err(format!(
+                    "{} has a submission event for number {number} with zero leg or leg_number; leg and leg_number start at 1",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            if !judged_numbers.contains(&number) {
+                pending += 1;
+            }
+        }
+    }
+    let global_frontier = results::frontier(&judged, &package.judge.objective);
+    let stall_threshold = config
+        .agent
+        .get(BASH_TIMEOUT_SECONDS_MAX_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .zip(
+            config
+                .agent
+                .get(MODEL_CALL_SECONDS_MAX_KEY)
+                .and_then(serde_json::Value::as_u64),
+        )
+        .map(|(bash_max, model_max)| bash_max.saturating_add(model_max));
+    let mut judge_spend_total: Option<f64> = None;
+    for event in &events {
+        if event.event == EVENT_RESULT
+            && let Some(dollars) = event.judge_spend_dollars
+        {
+            if !dollars.is_finite() || dollars < 0.0 {
+                return Err(format!(
+                    "{} has a result event with invalid judge_spend_dollars {dollars}",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            let next = judge_spend_total.unwrap_or(0.0) + dollars;
+            if !next.is_finite() {
+                return Err(format!(
+                    "{} has overflowing judge_spend_dollars total",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            judge_spend_total = Some(next);
+        }
+    }
+    let referee_spend = referee_spend_total(run, &events)?;
+    let mut spend_total = referee_spend;
+    let mut submissions = 0;
+    let mut valid_count = 0;
+    let mut withdrawn_count = 0;
+    let mut invalid_count = 0;
+    let mut retracted_count = 0;
+    let header = match &package.judge.objective {
+        Objective::SingleDirection { .. } => {
+            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput"
+        }
+        Objective::ParetoFrontier { .. } => {
+            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput"
+        }
+        Objective::Catalog => {
+            "agent\trole\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput"
+        }
+    };
+    let mut lines = vec![header.to_owned()];
+    for ((number, row), journal) in (1..=config.agents).zip(&rows).zip(&journals) {
+        let prices = config.prices_for_agent(number);
+        let spend_state = agent_spend_state(run, &events, number)?;
+        let spend = spend_state.total_dollars(journal.tokens(), prices, number)?;
+        spend_total = add_finite_dollars(spend_total, spend, "total run spend")?;
+        let own: Vec<_> = judged
+            .iter()
+            .filter(|result| result.agent == Some(number))
+            .collect();
+        submissions += own.len();
+        for result in &own {
+            match result.verdict {
+                Verdict::Valid { .. } => valid_count += 1,
+                Verdict::Withdrawn { .. } => withdrawn_count += 1,
+                Verdict::Invalid { .. } => invalid_count += 1,
+                Verdict::Retracted { .. } => retracted_count += 1,
+            }
+        }
+        let role = row.role.as_deref().unwrap_or("-");
+        let (state, output) = match (&row.state, is_live) {
+            (AgentState::Terminal { state, output }, _) => (state.clone(), output.as_str()),
+            (AgentState::Quiesced { reason, output }, _) => {
+                (format!("quiesced ({reason})"), output.as_str())
+            }
+            (AgentState::NotStarted, _) => ("stopped".to_owned(), OUTPUT_NOT_SHOWN),
+            (AgentState::PendingContinue { how, output }, true) => {
+                (format!("starting after {how}"), output.as_str())
+            }
+            (AgentState::PendingRestart { how, output }, true) => {
+                let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
+                let suffix = live_restart_suffix(window, row.restarts, config.restarts_max);
+                (format!("starting after {how}{suffix}"), output.as_str())
+            }
+            (
+                AgentState::PendingContinue { .. }
+                | AgentState::PendingRestart { .. }
+                | AgentState::Running,
+                false,
+            ) => ("stopped".to_owned(), OUTPUT_NOT_SHOWN),
+            (AgentState::Running, true) => {
+                let state = if row.restarts > 0 {
+                    let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
+                    let suffix = live_restart_suffix(window, row.restarts, config.restarts_max);
+                    format!("running{suffix}")
+                } else {
+                    "running".to_owned()
+                };
+                (state, OUTPUT_NOT_SHOWN)
+            }
+        };
+        let idle = if matches!((&row.state, is_live), (AgentState::Running, true)) {
+            let floor = row.last_start_at.unwrap_or(started.at);
+            let last_activity = journal.last_at.map_or(floor, |at| at.max(floor));
+            let idle_secs = now.as_secs().saturating_sub(last_activity);
+            let idle_mins = idle_secs / SECONDS_PER_MINUTE;
+            if stall_threshold.is_some_and(|threshold| idle_secs > threshold) {
+                format!("{idle_mins}m (stalled)")
+            } else {
+                format!("{idle_mins}m")
+            }
+        } else {
+            OUTPUT_NOT_SHOWN.to_owned()
+        };
+        let standing = match &package.judge.objective {
+            Objective::SingleDirection {
+                direction,
+                min_delta,
+            } => results::record(own.iter().copied(), *direction, *min_delta)
+                .and_then(|result| result.measure())
+                .map_or("-".to_owned(), |measure| measure.to_string()),
+            Objective::ParetoFrontier { .. } | Objective::Catalog => {
+                let count = global_frontier
+                    .iter()
+                    .filter(|result| result.agent == Some(number))
+                    .count();
+                if count == 0 {
+                    "-".to_owned()
+                } else {
+                    count.to_string()
+                }
+            }
+        };
+        lines.push(format!(
+            "{number}\t{role}\t{state}\t{}\t${spend:.2}\t{}\t{}\t{standing}\t{idle}\t{output}",
+            row.starts,
+            own.len(),
+            own.iter().filter(|result| result.is_valid()).count(),
+        ));
+    }
+    let state = match run_state {
+        RunState::Ended {
+            reason: reason @ (EXIT_USAGE_LIMIT | EXIT_JUDGE_USAGE_LIMIT),
+            output_last_line,
+        } => format!("ended: {reason}\t{}", output_cell(output_last_line)),
+        RunState::Ended { reason, .. } => format!("ended: {reason}"),
+        RunState::Draining => "draining".to_owned(),
+        RunState::Running => "running".to_owned(),
+        RunState::Crashed => "crashed".to_owned(),
+    };
+    println!("run\t{state}");
+    println!(
+        "time\t{:.1} / {:.1} min",
+        until.saturating_sub(started.at) as f64 / SECONDS_PER_MINUTE as f64,
+        effective_minutes
+    );
+    println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
+    if let Some(judge_spend) = judge_spend_total {
+        println!("judge_spend\t${judge_spend:.2}");
+    }
+    if referee_spend > 0.0 {
+        println!("referee_spend\t${referee_spend:.2}");
+    }
+    let total_leg_resets: u64 = rows.iter().map(|row| row.leg_resets).sum();
+    if config.relay.is_some() || total_leg_resets > 0 {
+        let per_agent: Vec<String> = (1..=config.agents)
+            .zip(&rows)
+            .map(|(number, row)| format!("agent {number}: leg {}", row.leg))
+            .collect();
+        let reset_label = if total_leg_resets == 1 {
+            "1 reset".to_owned()
+        } else {
+            format!("{total_leg_resets} resets")
+        };
+        println!("legs\t{} ({reset_label})", per_agent.join(", "));
+    }
+    let mut quiesced_by_reason: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
+    for (number, row) in (1..=config.agents).zip(&rows) {
+        if let AgentState::Quiesced { reason, .. } = &row.state {
+            quiesced_by_reason
+                .entry(reason.as_str())
+                .or_default()
+                .push(number);
+        }
+    }
+    let quiesced_total: usize = quiesced_by_reason.values().map(Vec::len).sum();
+    if quiesced_total > 0 {
+        let details: Vec<String> = quiesced_by_reason
+            .iter()
+            .map(|(reason, agents)| {
+                if agents.len() == 1 {
+                    format!("{reason}: agent {}", agents[0])
+                } else {
+                    let list = agents
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{reason}: agents {list}")
+                }
+            })
+            .collect();
+        println!("quiesced\t{quiesced_total} ({})", details.join("; "));
+    }
+    assert_eq!(
+        valid_count + withdrawn_count + invalid_count + retracted_count,
+        submissions,
+        "settled agent submissions partition into valid, withdrawn, invalid and retracted"
+    );
+    let mut summary_parts = Vec::new();
+    if pending > 0 {
+        summary_parts.push(format!("{pending} pending"));
+    }
+    if retracted_count > 0 {
+        summary_parts.push(format!("{retracted_count} retracted"));
+    }
+    if let Some(failures) = results::format_non_scientific_failures(
+        judged.iter().filter(|result| result.agent.is_some()),
+    ) {
+        summary_parts.push(failures);
+    }
+    if summary_parts.is_empty() {
+        println!("submissions\t{submissions}");
+    } else {
+        println!("submissions\t{submissions} ({})", summary_parts.join("; "));
+    }
+    match &package.judge.objective {
+        Objective::SingleDirection { .. } => {
+            let record = match global_frontier.first() {
+                Some(result) => format!(
+                    "result {}, agent {}, measure {}",
+                    result.number,
+                    author(result.agent),
+                    result
+                        .measure()
+                        .map_or("-".to_owned(), |measure| measure.to_string())
+                ),
+                None => "none".to_owned(),
+            };
+            println!("record\t{record}");
+        }
+        Objective::ParetoFrontier { .. } => {
+            if global_frontier.is_empty() {
+                println!("frontier\tnone");
+            } else {
+                for result in &global_frontier {
+                    let Some(metrics) = result.metrics() else {
+                        unreachable!("a frontier result has metrics");
+                    };
+                    println!(
+                        "frontier\tresult {}, agent {}, {}",
+                        result.number,
+                        author(result.agent),
+                        results::format_metrics(metrics)
+                    );
+                }
+            }
+        }
+        Objective::Catalog => {
+            if global_frontier.is_empty() {
+                println!("findings\tnone");
+            } else {
+                match results::format_tag_counts(global_frontier.iter().copied()) {
+                    Some(summary) => println!("findings\t{} ({summary})", global_frontier.len()),
+                    None => println!("findings\t{}", global_frontier.len()),
+                }
+                let older = global_frontier
+                    .len()
+                    .saturating_sub(results::DEFAULT_STATUS_FINDINGS);
+                for result in &global_frontier[older..] {
+                    let Some((dedup_key, tags)) = result.finding() else {
+                        unreachable!("a catalog result has a finding");
+                    };
+                    if tags.is_empty() {
+                        println!(
+                            "finding\tresult {}, agent {}, {dedup_key}",
+                            result.number,
+                            author(result.agent),
+                        );
+                    } else {
+                        println!(
+                            "finding\tresult {}, agent {}, {dedup_key}, {}",
+                            result.number,
+                            author(result.agent),
+                            results::format_tags(tags),
+                        );
+                    }
+                }
+                if older > 0 {
+                    println!("findings_folded\t{older} older");
+                }
+            }
+        }
+    }
+    let (active_secs, last_move_secs) = frontier_movement(&events, is_live.then_some(until));
+    let last_move = match last_move_secs {
+        Some(moved) => format!(
+            "{}m ago",
+            active_secs.saturating_sub(moved) / SECONDS_PER_MINUTE
+        ),
+        None => "none".to_owned(),
+    };
+    println!("last_move\t{last_move}");
+    println!("{}", lines.join("\n"));
+    Ok(())
+}

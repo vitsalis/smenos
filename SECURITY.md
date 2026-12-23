@@ -1,0 +1,27 @@
+# Security Policy
+
+## Scope
+
+Security reports cover flaws that break `smenos` isolation boundaries when
+`"sandbox": "bwrap"` is active:
+
+- Escaping `bubblewrap` filesystem, PID, or `--unshare-net` confinement from an
+  agent or sandboxed judge stage.
+- Exposing host `auth_file` credentials, `<run>/config.json`,
+  `<run>/control.sock`, or masked `/package/judge` and `/package/judge.json`
+  entries inside an agent sandbox.
+- Bypassing host reverse-proxy URL/path restrictions or cross-agent submission
+  spool isolation (`.submit/<agent>/`).
+
+Runs configured with `"sandbox": "none"` or `"allow_host_network": true` grant
+host access by configuration and are not sandbox bypasses.
+
+## Reporting a Vulnerability
+
+Do not open a public GitHub issue for security vulnerabilities. Report them
+privately through GitHub Security Advisories:
+
+<https://github.com/vitsalis/smenos/security/advisories/new>
+
+Include a minimal reproduction (`config.json`, `judge.json`, and command
+output) showing the boundary violation.

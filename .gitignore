@@ -1,0 +1,10 @@
+/target
+/.worktrees
+/.claude
+__pycache__/
+.DS_Store
+*.swp
+.env
+.env.*
+*auth*.json
+*auth*.json.lock
