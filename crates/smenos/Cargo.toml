@@ -1,5 +1,5 @@
 [package]
-name = "swarm"
+name = "smenos"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+agent = { path = "../agent" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }

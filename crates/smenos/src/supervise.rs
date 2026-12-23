@@ -1,3 +1,4 @@
+use crate::auth::{login_command_hint, resolve_account_auth_file, validate_account_name};
 use crate::config::{
     AGENT_VARIABLE, AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, CATALOG_DIRECTORY_NAME,
     CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config, Direction,
@@ -5,7 +6,8 @@ use crate::config::{
     NativeRunner, Objective, PACKAGE_VARIABLE, Package, Prices, Provider, RECORD_DIRECTORY_NAME,
     RECORD_FILE_NAME, RESULTS_COMMAND, RETRACT_COMMAND, RUN_VARIABLE, RoleSlot, SUBMIT_COMMAND,
     SUBMIT_DIRECTORY_NAME, SandboxMode, clean_absolute_path, directory_create, file_read,
-    files_copy, files_regular, prices_check, scrub_proxy_env, text_read, validate_role_name,
+    files_copy, files_regular, prices_check, resolve_cli_path, scrub_proxy_env, text_read,
+    validate_role_name,
 };
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, is_atomic_write_temp_name,
@@ -129,10 +131,12 @@ const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
 const SESSION_WARNED_FILE_PREFIX: &str = ".warned-";
 const SESSION_LATCHED_FILE_PREFIX: &str = ".latched-";
 const UNSEEDED_SESSION_LEG: u64 = 0;
-const EXTEND_USAGE: &str = "swarm extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
-const REPLACE_USAGE: &str = "swarm replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>]";
-const MODIFY_USAGE: &str = "swarm modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
-const DRAIN_USAGE: &str = "swarm drain <run> [--max-submissions <n>]";
+const DEFAULT_AGENT_PROMPT: &str = include_str!("../../agent/prompt.md");
+const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
+const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
+const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--brief <file> | --no-brief] [--role <name>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
+const DRAIN_USAGE: &str = "smenos drain <run> [--max-submissions <n>]";
+const STOP_USAGE: &str = "smenos stop <run>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -392,6 +396,12 @@ struct SlotOverride {
     model: Option<String>,
     reasoning_effort: Option<String>,
     prices: Option<Prices>,
+    auth_file: Option<PathBuf>,
+}
+
+enum AgentLaunch {
+    BuiltIn,
+    Custom(PathBuf),
 }
 
 struct Setup {
@@ -410,10 +420,18 @@ struct Setup {
     preflight_memory: Option<MemoryLimit>,
     recheck_memory: Option<MemoryLimit>,
     executable: PathBuf,
-    program: Option<PathBuf>,
+    launch: Option<AgentLaunch>,
 }
 
 impl Setup {
+    fn launch_program(&self) -> Option<&Path> {
+        match &self.launch {
+            Some(AgentLaunch::BuiltIn) => Some(&self.executable),
+            Some(AgentLaunch::Custom(program)) => Some(program),
+            None => None,
+        }
+    }
+
     fn effective_role(&self, agent: u32) -> Option<(&str, Option<&str>)> {
         self.slot_roles.as_ref().map(|roles| {
             let slot = &roles[agent as usize - 1];
@@ -429,6 +447,9 @@ impl Setup {
         }
         if let Some(effort) = slot.reasoning_effort.as_deref() {
             native.reasoning_effort = effort;
+        }
+        if let Some(auth_file) = slot.auth_file.as_deref() {
+            native.auth_file = auth_file;
         }
         native
     }
@@ -502,12 +523,15 @@ struct LiveAgentUpdate {
     model: Option<String>,
     reasoning_effort: Option<String>,
     prices: Option<Prices>,
+    account: Option<String>,
+    auth_file: Option<PathBuf>,
     message: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlRequest {
+    Stop,
     Extend {
         #[serde(default)]
         add_minutes: Option<f64>,
@@ -530,6 +554,10 @@ enum ControlRequest {
         reasoning_effort: Option<String>,
         #[serde(default)]
         prices: Option<Prices>,
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        auth_file: Option<PathBuf>,
         #[serde(default)]
         message: Option<String>,
     },
@@ -557,6 +585,7 @@ enum ControlRequest {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlReply {
+    Stopped,
     Ok {
         ends_at: u64,
         remaining_minutes: f64,
@@ -877,6 +906,7 @@ struct Supervisor {
     ends_at: Duration,
     end_warned: bool,
     phase: Phase,
+    interrupted: Arc<AtomicBool>,
     control: Option<ControlSocket>,
     _lock: File,
 }
@@ -1250,7 +1280,7 @@ fn journal_append(run: &Path) -> Result<Journal, String> {
     let path = run.join(JOURNAL_FILE_NAME);
     if !path.exists() {
         return Err(format!(
-            "{} never ran; start it with `swarm run`",
+            "{} never ran; start it with `smenos run`",
             run.display()
         ));
     }
@@ -1432,7 +1462,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     let events = status::events(run)?;
     let Some((started, end)) = status::part_last(&events) else {
         return Err(format!(
-            "{} has no start event, so the run never started; remove it and start the run with `swarm run`",
+            "{} has no start event, so the run never started; remove it and start the run with `smenos run`",
             journal.display()
         ));
     };
@@ -1550,19 +1580,19 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
             match (old_role, new_role) {
                 (Some(old), Some(new)) if old != new => {
                     return Err(format!(
-                        "agent {number} ran as role \"{old}\" and is now \"{new}\"; append new agents at the end of roles, or run `swarm replace {} {number}` first",
+                        "agent {number} ran as role \"{old}\" and is now \"{new}\"; append new agents at the end of roles, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
                 (Some(old), None) => {
                     return Err(format!(
-                        "agent {number} ran as role \"{old}\" and now has no role; keep its role in roles, or run `swarm replace {} {number}` first",
+                        "agent {number} ran as role \"{old}\" and now has no role; keep its role in roles, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
                 (None, Some(new)) => {
                     return Err(format!(
-                        "agent {number} ran without a role and is now \"{new}\"; omit roles, or run `swarm replace {} {number}` first",
+                        "agent {number} ran without a role and is now \"{new}\"; omit roles, or run `smenos replace {} {number}` first",
                         run.display()
                     ));
                 }
@@ -1581,7 +1611,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
             let new_native = config.runner_for_agent(number);
             if old_provider != new_native.provider {
                 return Err(format!(
-                    "agent {number} ran with provider \"{}\" and is now \"{}\"; keep its provider, or run `swarm replace {} {number}` first",
+                    "agent {number} ran with provider \"{}\" and is now \"{}\"; keep its provider, or run `smenos replace {} {number}` first",
                     old_provider.as_str(),
                     new_native.provider.as_str(),
                     run.display()
@@ -2071,8 +2101,12 @@ impl Setup {
         let agent_value = agent.to_string();
         let package = self.package_seen();
         let native = self.effective_runner(agent);
-        let Some(program) = &self.program else {
-            unreachable!("validated run has agent_program");
+        let Some(launch) = &self.launch else {
+            unreachable!("validated run has agent launch");
+        };
+        let (program, built_in) = match launch {
+            AgentLaunch::BuiltIn => (self.executable.as_path(), true),
+            AgentLaunch::Custom(custom) => (custom.as_path(), false),
         };
         let mut command = match self.config.sandbox {
             SandboxMode::None => {
@@ -2090,6 +2124,9 @@ impl Setup {
                     Some(limit) => limit.command_in_unit(program, unit),
                     None => Command::new(program),
                 };
+                if built_in {
+                    command.arg("agent");
+                }
                 command
                     .arg("run")
                     .arg(&session)
@@ -2125,7 +2162,9 @@ impl Setup {
                     proxy.socket_for_agent(agent).to_path_buf(),
                     PathBuf::from(PROXY_SOCKET_INSIDE),
                 ));
-                binds.push(Bind::read_only(program.clone()));
+                if !built_in && program != self.executable.as_path() {
+                    binds.push(Bind::read_only(program.to_path_buf()));
+                }
                 let env = [
                     ("HOME", home.as_os_str()),
                     (RUN_VARIABLE, run.as_os_str()),
@@ -2138,7 +2177,13 @@ impl Setup {
                     workdir: &work,
                     path_first: Some(&bin),
                 };
-                let arguments = [OsStr::new("run"), session.as_os_str()];
+                let built_in_args = [OsStr::new("agent"), OsStr::new("run"), session.as_os_str()];
+                let custom_args = [OsStr::new("run"), session.as_os_str()];
+                let arguments: &[&OsStr] = if built_in {
+                    &built_in_args
+                } else {
+                    &custom_args
+                };
                 if native.allow_host_network {
                     bwrap.command_with_host_network(
                         confinement,
@@ -2146,7 +2191,7 @@ impl Setup {
                         self.memory.as_ref(),
                         unit,
                         program,
-                        &arguments,
+                        arguments,
                     )?
                 } else {
                     bwrap.command(
@@ -2155,7 +2200,7 @@ impl Setup {
                         self.memory.as_ref(),
                         unit,
                         program,
-                        &arguments,
+                        arguments,
                     )?
                 }
             }
@@ -2440,8 +2485,8 @@ impl Supervisor {
                 Ok((output, length))
             })
             .map_err(|error| format!("cannot read {}: {error}", output_path.display()))?;
-        let Some(launch_program) = self.setup.program.as_deref() else {
-            unreachable!("validated run has agent_program");
+        let Some(launch_program) = self.setup.launch_program() else {
+            unreachable!("validated run has agent launch");
         };
         let child = command.spawn().map_err(|error| {
             format!(
@@ -4512,7 +4557,7 @@ impl Supervisor {
         if self.phase == Phase::Ending {
             return Ok(ControlReply::Error {
                 error: format!(
-                    "run {} is already ending; wait for it to finish, edit {} and run `swarm continue` instead",
+                    "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
                     self.setup.run.display(),
                     self.setup.run.join(CONFIG_FILE_NAME).display()
                 ),
@@ -4529,7 +4574,7 @@ impl Supervisor {
         {
             return Ok(ControlReply::Error {
                 error: format!(
-                    "run {} is already ending (only --judge-concurrency can be changed while judging drains); wait for it to finish, edit {} and run `swarm continue` instead",
+                    "run {} is already ending (only --judge-concurrency can be changed while judging drains); wait for it to finish, edit {} and run `smenos continue` instead",
                     self.setup.run.display(),
                     self.setup.run.join(CONFIG_FILE_NAME).display()
                 ),
@@ -4668,24 +4713,24 @@ impl Supervisor {
     fn validate_live_agent_update(
         &self,
         update: &LiveAgentUpdate,
-    ) -> Result<Option<ResolvedBriefUpdate>, String> {
+    ) -> Result<(Option<ResolvedBriefUpdate>, Option<PathBuf>), String> {
         if self.phase != Phase::Running || Instant::now() >= self.deadline {
             return Err(format!(
-                "run {} is already ending or draining; wait for it to finish, edit {} and run `swarm continue` instead",
+                "run {} is already ending or draining; wait for it to finish, edit {} and run `smenos continue` instead",
                 self.setup.run.display(),
                 self.setup.run.join(CONFIG_FILE_NAME).display()
             ));
         }
         if update.agent == 0 || update.agent > self.setup.config.agents {
             return Err(format!(
-                "agent {} is out of range 1..={}; check `swarm status`",
+                "agent {} is out of range 1..={}; check `smenos status`",
                 update.agent, self.setup.config.agents
             ));
         }
         if let Some(name) = update.role.as_deref() {
             if self.setup.slot_roles.is_none() {
                 return Err(
-                    "this run has no roles configured; omit --role or configure roles before `swarm continue`"
+                    "this run has no roles configured; omit --role or configure roles before `smenos continue`"
                         .to_owned(),
                 );
             }
@@ -4700,7 +4745,7 @@ impl Supervisor {
             Some(BriefUpdate::Set(path)) => {
                 if self.setup.slot_roles.is_none() {
                     return Err(
-                        "this run has no roles configured; omit --brief or configure roles before `swarm continue`"
+                        "this run has no roles configured; omit --brief or configure roles before `smenos continue`"
                             .to_owned(),
                     );
                 }
@@ -4709,7 +4754,7 @@ impl Supervisor {
             Some(BriefUpdate::Clear) => {
                 if self.setup.slot_roles.is_none() {
                     return Err(
-                        "this run has no roles configured; omit --no-brief or configure roles before `swarm continue`"
+                        "this run has no roles configured; omit --no-brief or configure roles before `smenos continue`"
                             .to_owned(),
                     );
                 }
@@ -4742,20 +4787,59 @@ impl Supervisor {
         if let Some(prices) = update.prices.as_ref() {
             prices_check(prices, None)?;
         }
+        let resolved_auth = match (&update.auth_file, &update.account) {
+            (None, None) => None,
+            (provided_path, account_opt) => {
+                if let Some(account) = account_opt {
+                    validate_account_name(account)?;
+                }
+                let candidate = match provided_path {
+                    Some(path) => path.clone(),
+                    None => {
+                        let Some(account) = account_opt.as_deref() else {
+                            unreachable!("matched Some account or auth_file");
+                        };
+                        resolve_account_auth_file(account)?
+                    }
+                };
+                let provider = self.setup.effective_runner(update.agent).provider;
+                if let Some(account) = account_opt.as_deref()
+                    && std::fs::symlink_metadata(&candidate).is_err()
+                {
+                    return Err(format!(
+                        "account {account:?} has no login file at {}; run `{}`",
+                        candidate.display(),
+                        login_command_hint(provider, account)
+                    ));
+                }
+                let agent_bwrap = (self.setup.config.sandbox == SandboxMode::Bwrap)
+                    .then_some(self.setup.bwrap.as_ref())
+                    .flatten();
+                let canonical = canonicalize_auth_file(
+                    &candidate,
+                    &self.setup.run,
+                    &self.setup.package.directory,
+                    agent_bwrap,
+                )?;
+                Some(canonical)
+            }
+        };
         if let Some(message) = update.message.as_deref()
             && message.trim().is_empty()
         {
             return Err("--message is blank; give a non-empty message".to_owned());
         }
-        Ok(brief_update)
+        Ok((brief_update, resolved_auth))
     }
 
     fn apply_slot_overrides(
         &mut self,
         update: LiveAgentUpdate,
         brief_update: Option<ResolvedBriefUpdate>,
+        resolved_auth: Option<PathBuf>,
     ) {
-        let index = update.agent as usize - 1;
+        let agent = update.agent;
+        let index = agent as usize - 1;
         if let Some(roles) = &mut self.setup.slot_roles {
             if let Some(name) = update.role {
                 roles[index].name = name;
@@ -4775,6 +4859,27 @@ impl Supervisor {
                 "role and brief updates require configured slot_roles"
             );
         }
+        if let Some(canonical_auth) = resolved_auth {
+            if let Some(parent) = canonical_auth.parent() {
+                self.setup.auth_dirs.push(parent.to_path_buf());
+            }
+            if let Ok(real) = canonical_auth.canonicalize()
+                && let Some(parent) = real.parent()
+            {
+                self.setup.auth_dirs.push(parent.to_path_buf());
+            }
+            if let Some(proxy) = &self.setup.proxy
+                && self.setup.config.sandbox == SandboxMode::Bwrap
+            {
+                proxy.update_agent_auth_file(agent, canonical_auth.clone());
+            }
+            self.setup.slot_overrides[index].auth_file = Some(canonical_auth.clone());
+            let provider = self.setup.effective_runner(agent).provider;
+            self.agents[index].credential = Some(CredentialIdentity {
+                provider,
+                auth_file: resolve_auth_file_identity(&canonical_auth),
+            });
+        }
         let slot = &mut self.setup.slot_overrides[index];
         if let Some(model) = update.model {
             slot.model = Some(model);
@@ -4788,8 +4893,8 @@ impl Supervisor {
     }
 
     fn apply_replace(&mut self, mut update: LiveAgentUpdate) -> Result<ControlReply, String> {
-        let brief_text = match self.validate_live_agent_update(&update) {
-            Ok(brief_text) => brief_text,
+        let (brief_text, resolved_auth) = match self.validate_live_agent_update(&update) {
+            Ok(validated) => validated,
             Err(error) => return Ok(ControlReply::Error { error }),
         };
         let agent = update.agent;
@@ -4822,7 +4927,7 @@ impl Supervisor {
         };
         let session = session_directory(&self.setup.run, agent);
         write_session_leg(&self.setup.run, agent, old_leg)?;
-        self.apply_slot_overrides(update, brief_text);
+        self.apply_slot_overrides(update, brief_text, resolved_auth);
         let new_model = self.setup.effective_model(agent).to_owned();
         let new_prices = self.setup.effective_prices(agent).clone();
         let new_role = self
@@ -4974,10 +5079,14 @@ impl Supervisor {
                 ),
             });
         }
-        let brief_text = match self.validate_live_agent_update(&update) {
-            Ok(brief_text) => brief_text,
+        let (brief_text, resolved_auth) = match self.validate_live_agent_update(&update) {
+            Ok(validated) => validated,
             Err(error) => return Ok(ControlReply::Error { error }),
         };
+        assert!(
+            resolved_auth.is_none(),
+            "modify never overrides account auth_file"
+        );
         let agent = update.agent;
         let message = update.message.take();
         let index = agent as usize - 1;
@@ -5001,7 +5110,7 @@ impl Supervisor {
         if !need_restart && !was_active {
             return Ok(ControlReply::Error {
                 error: format!(
-                    "agent {agent} is not active; pass --restart or use `swarm replace {} {agent}` to start it again",
+                    "agent {agent} is not active; pass --restart or use `smenos replace {} {agent}` to start it again",
                     self.setup.run.display()
                 ),
             });
@@ -5021,7 +5130,7 @@ impl Supervisor {
             }
             self.agent_journal_read(index)?;
         }
-        self.apply_slot_overrides(update, brief_text);
+        self.apply_slot_overrides(update, brief_text, None);
         let task_changed = match self
             .setup
             .session_refresh_with_hints(agent, &self.agents[index].task_hints)
@@ -5149,7 +5258,7 @@ impl Supervisor {
                 &mut stream,
                 &ControlReply::Error {
                     error: format!(
-                        "run {} is already ending; wait for it to finish, edit {} and run `swarm continue` instead",
+                        "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
                         self.setup.run.display(),
                         self.setup.run.join(CONFIG_FILE_NAME).display()
                     ),
@@ -5181,6 +5290,10 @@ impl Supervisor {
             }
         };
         let reply = match request {
+            ControlRequest::Stop => {
+                self.interrupted.store(true, Ordering::Relaxed);
+                ControlReply::Stopped
+            }
             ControlRequest::Extend {
                 add_minutes,
                 budget_dollars,
@@ -5194,6 +5307,8 @@ impl Supervisor {
                 model,
                 reasoning_effort,
                 prices,
+                account,
+                auth_file,
                 message,
             } => match BriefUpdate::from_wire(brief, no_brief) {
                 Ok(brief) => self.apply_replace(LiveAgentUpdate {
@@ -5203,6 +5318,8 @@ impl Supervisor {
                     model,
                     reasoning_effort,
                     prices,
+                    account,
+                    auth_file,
                     message,
                 })?,
                 Err(error) => ControlReply::Error { error },
@@ -5226,6 +5343,8 @@ impl Supervisor {
                         model,
                         reasoning_effort,
                         prices,
+                        account: None,
+                        auth_file: None,
                         message,
                     },
                     restart,
@@ -6072,12 +6191,11 @@ impl Supervisor {
     }
 
     fn supervise(&mut self) -> Result<Reason, String> {
-        let interrupted = Self::spawn_interrupt_watcher();
         loop {
-            if interrupted.load(Ordering::Relaxed) {
+            self.control_poll()?;
+            if self.interrupted.load(Ordering::Relaxed) {
                 return Ok(Reason::Interrupted);
             }
-            self.control_poll()?;
             if let Some(reason) = self.agents_poll()? {
                 return Ok(reason);
             }
@@ -6100,6 +6218,7 @@ impl Supervisor {
     }
 
     fn finish(&mut self, mut reason: Reason) -> Result<(), String> {
+        self.interrupted.store(false, Ordering::Relaxed);
         self.phase = if matches!(reason, Reason::JudgeUsageLimit { .. }) {
             Phase::Ending
         } else {
@@ -6111,22 +6230,43 @@ impl Supervisor {
         if matches!(reason, Reason::JudgeUsageLimit { .. }) {
             self.judging_end()?;
         } else {
-            while !self.preflight_pending.is_empty()
-                || !self.preflighting.is_empty()
-                || !self.pending.is_empty()
-                || !self.judging.is_empty()
-                || !self.ready.is_empty()
-                || self.rechecking.is_some()
-            {
+            let preflight_enabled = self.setup.package.judge.preflight.is_some();
+            let mut drain_interrupted = false;
+            loop {
                 self.control_poll()?;
-                if let Some(limit_reason) = self.judge_step(DispatchBudget::Unlimited)? {
+                if !drain_interrupted && self.interrupted.load(Ordering::Relaxed) {
+                    drain_interrupted = true;
+                    self.phase = Phase::Ending;
+                    reason = Reason::Interrupted;
+                }
+                let dispatch = if drain_interrupted {
+                    DispatchBudget::Paused
+                } else {
+                    DispatchBudget::Unlimited
+                };
+                if let Some(limit_reason) = self.judge_step(dispatch)? {
                     self.judging_end()?;
                     reason = limit_reason;
                     break;
                 }
+                let can_dispatch = if preflight_enabled {
+                    (!drain_interrupted && !self.preflight_pending.is_empty())
+                        || (!self.pending.is_empty()
+                            && (!drain_interrupted || self.pending_blocks_in_flight()))
+                } else {
+                    !drain_interrupted && !self.pending.is_empty()
+                };
+                if self.preflighting.is_empty()
+                    && self.judging.is_empty()
+                    && self.ready.is_empty()
+                    && self.rechecking.is_none()
+                    && !can_dispatch
+                {
+                    break;
+                }
                 std::thread::sleep(POLL_PAUSE);
             }
-            if !matches!(reason, Reason::JudgeUsageLimit { .. }) {
+            if !drain_interrupted && !matches!(reason, Reason::JudgeUsageLimit { .. }) {
                 assert!(
                     self.preflight_pending.is_empty()
                         && self.preflighting.is_empty()
@@ -6147,16 +6287,15 @@ impl Supervisor {
             Phase::DrainingJudges,
             "drain starts in DrainingJudges phase"
         );
-        let interrupted = Self::spawn_interrupt_watcher();
         let mut remaining = max_submissions.map(NonZeroUsize::get);
         let mut was_interrupted = false;
         let preflight_enabled = self.setup.package.judge.preflight.is_some();
         let reason = loop {
-            if !was_interrupted && interrupted.load(Ordering::Relaxed) {
+            self.control_poll()?;
+            if !was_interrupted && self.interrupted.load(Ordering::Relaxed) {
                 was_interrupted = true;
                 self.phase = Phase::Ending;
             }
-            self.control_poll()?;
             let dispatch = if was_interrupted {
                 DispatchBudget::Paused
             } else {
@@ -6235,7 +6374,7 @@ impl Supervisor {
         self.journal.event(event)?;
         self.control_poll()?;
         self.control = None;
-        println!("swarm: the run ended: {}", reason.name());
+        println!("smenos: the run ended: {}", reason.name());
         Ok(())
     }
 }
@@ -6512,7 +6651,7 @@ pub fn parse_drain_args(arguments: &[String]) -> Result<Option<NonZeroUsize>, St
 
 fn not_active_error(run: &Path) -> String {
     format!(
-        "run {} is not active; edit {} and run `swarm continue` instead",
+        "run {} is not active; edit {} and run `smenos continue` instead",
         run.display(),
         run.join(CONFIG_FILE_NAME).display()
     )
@@ -6576,11 +6715,11 @@ fn control_send(run: &Path, request: &ControlRequest) -> Result<ControlReply, St
 
 fn parse_agent_number(agent: &str) -> Result<u32, String> {
     let number: u32 = agent.parse().map_err(|_| {
-        format!("{agent:?} is not an agent's number; give one that `swarm status` lists")
+        format!("{agent:?} is not an agent's number; give one that `smenos status` lists")
     })?;
     if number == 0 {
         return Err(
-            "\"0\" is not an agent's number; agent numbers start at 1 (see `swarm status`)"
+            "\"0\" is not an agent's number; agent numbers start at 1 (see `smenos status`)"
                 .to_owned(),
         );
     }
@@ -6642,6 +6781,7 @@ struct AgentUpdateFlags {
     model: Option<String>,
     reasoning_effort: Option<String>,
     prices: Option<Prices>,
+    account: Option<String>,
     message: Option<String>,
     restart: bool,
 }
@@ -6653,6 +6793,7 @@ impl AgentUpdateFlags {
             && self.model.is_none()
             && self.reasoning_effort.is_none()
             && self.prices.is_none()
+            && self.account.is_none()
             && self.message.is_none()
             && !self.restart
     }
@@ -6661,6 +6802,7 @@ impl AgentUpdateFlags {
 fn parse_agent_update_flags(
     arguments: &[String],
     allow_restart: bool,
+    allow_account: bool,
     usage: &str,
 ) -> Result<AgentUpdateFlags, String> {
     let mut role: Option<String> = None;
@@ -6668,6 +6810,7 @@ fn parse_agent_update_flags(
     let mut model: Option<String> = None;
     let mut reasoning_effort: Option<String> = None;
     let mut prices: Option<Prices> = None;
+    let mut account: Option<String> = None;
     let mut message: Option<String> = None;
     let mut restart = false;
     let mut index = 0;
@@ -6742,6 +6885,14 @@ fn parse_agent_update_flags(
                 }
                 prices = Some(parse_prices_flag(raw)?);
             }
+            "--account" if allow_account => {
+                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
+                if account.is_some() {
+                    return Err("--account was given more than once".to_owned());
+                }
+                validate_account_name(raw)?;
+                account = Some(raw.to_owned());
+            }
             "--message" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
                 if message.is_some() {
@@ -6769,9 +6920,44 @@ fn parse_agent_update_flags(
         model,
         reasoning_effort,
         prices,
+        account,
         message,
         restart,
     })
+}
+
+fn canonicalize_run_arg(run: &Path) -> Result<PathBuf, String> {
+    let raw = run
+        .to_str()
+        .ok_or_else(|| format!("run directory {} is not valid UTF-8", run.display()))?;
+    let resolved = resolve_cli_path(raw, "run directory")?;
+    resolved.canonicalize().map_err(|error| {
+        format!(
+            "cannot use the run directory {}: {error}",
+            resolved.display()
+        )
+    })
+}
+
+pub fn stop(run_raw: &str, arguments: &[String]) -> Result<(), String> {
+    if let Some(extra) = arguments.first() {
+        return Err(format!("unexpected argument {extra:?}; use `{STOP_USAGE}`"));
+    }
+    let resolved = resolve_cli_path(run_raw, "run directory")?;
+    let run = resolved.canonicalize().map_err(|error| {
+        format!(
+            "cannot use the run directory {}: {error}",
+            resolved.display()
+        )
+    })?;
+    match control_send(&run, &ControlRequest::Stop)? {
+        ControlReply::Stopped => {
+            println!("smenos: stopping run {}", run.display());
+            Ok(())
+        }
+        ControlReply::Error { error } => Err(error),
+        _ => Err("unexpected control reply from supervisor".to_owned()),
+    }
 }
 
 pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
@@ -6826,9 +7012,7 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
             "give at least one of --add-minutes <minutes>, --budget-dollars <dollars> or --judge-concurrency <n>; use `{EXTEND_USAGE}`"
         ));
     }
-    let run = run
-        .canonicalize()
-        .map_err(|error| format!("cannot use the run directory {}: {error}", run.display()))?;
+    let run = canonicalize_run_arg(run)?;
     let request = ControlRequest::Extend {
         add_minutes,
         budget_dollars,
@@ -6843,7 +7027,7 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
             judge_concurrency,
         } => {
             println!(
-                "swarm: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}; applies to the current part only (update {CONFIG_FILE_NAME} before a later `swarm continue`)"
+                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}; applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
             );
             Ok(())
         }
@@ -6854,16 +7038,14 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
 
 pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
     let number = parse_agent_number(agent)?;
-    let flags = parse_agent_update_flags(arguments, true, MODIFY_USAGE)?;
+    let flags = parse_agent_update_flags(arguments, true, false, MODIFY_USAGE)?;
     if flags.is_empty() {
         return Err(format!(
             "give at least one of --brief, --no-brief, --role, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
         ));
     }
     let model_without_prices = flags.model.is_some() && flags.prices.is_none();
-    let run = run
-        .canonicalize()
-        .map_err(|error| format!("cannot use the run directory {}: {error}", run.display()))?;
+    let run = canonicalize_run_arg(run)?;
     let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
     let request = ControlRequest::Modify {
         agent: number,
@@ -6900,7 +7082,7 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
                 String::new()
             };
             println!(
-                "swarm: agent {agent} {action} (role {role_label}, model {model}, task_changed {task_changed}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `swarm continue`)"
+                "smenos: agent {agent} {action} (role {role_label}, model {model}, task_changed {task_changed}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
             );
             Ok(())
         }
@@ -6911,17 +7093,15 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
 
 pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
     let number = parse_agent_number(agent)?;
-    let flags = parse_agent_update_flags(arguments, false, REPLACE_USAGE)?;
-    let run = run
-        .canonicalize()
-        .map_err(|error| format!("cannot use the run directory {}: {error}", run.display()))?;
+    let flags = parse_agent_update_flags(arguments, false, true, REPLACE_USAGE)?;
+    let run = canonicalize_run_arg(run)?;
     let lock_file =
         File::open(&run).map_err(|error| format!("cannot open {}: {error}", run.display()))?;
     match lock_file.try_lock() {
         Ok(()) => {
             if !flags.is_empty() {
                 return Err(format!(
-                    "live replace options require a running swarm; edit {}, run `swarm replace {} {number}` without options, and run `swarm continue`",
+                    "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
                     run.join(CONFIG_FILE_NAME).display(),
                     run.display()
                 ));
@@ -6956,7 +7136,7 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                 Ok(meta) => meta,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     return Err(format!(
-                        "agent {number} has no session in {}: it was replaced already or the run never had it; `swarm status` lists the agents",
+                        "agent {number} has no session in {}: it was replaced already or the run never had it; `smenos status` lists the agents",
                         run.display()
                     ));
                 }
@@ -7012,7 +7192,7 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
             retire_session_directory(&run, number)?;
             write_session_leg_unseeded(&run, number)?;
             println!(
-                "swarm: removed the session of agent {number} ({}); the agent starts fresh at the next `swarm continue`",
+                "smenos: removed the session of agent {number} ({}); the agent starts fresh at the next `smenos continue`",
                 session.display()
             );
             Ok(())
@@ -7020,6 +7200,10 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
         Err(TryLockError::WouldBlock) => {
             drop(lock_file);
             let model_without_prices = flags.model.is_some() && flags.prices.is_none();
+            let auth_file = match flags.account.as_deref() {
+                Some(account) => Some(resolve_account_auth_file(account)?),
+                None => None,
+            };
             let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
             let request = ControlRequest::Replace {
                 agent: number,
@@ -7029,6 +7213,8 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                 model: flags.model,
                 reasoning_effort: flags.reasoning_effort,
                 prices: flags.prices,
+                account: flags.account,
+                auth_file,
                 message: flags.message,
             };
             match control_send(&run, &request)? {
@@ -7048,7 +7234,7 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                         String::new()
                     };
                     println!(
-                        "swarm: replaced agent {agent} live (role {role_label}, model {model}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `swarm continue`)"
+                        "smenos: replaced agent {agent} live (role {role_label}, model {model}{price_note}); applies to the current part only (update {CONFIG_FILE_NAME} before a later `smenos continue`)"
                     );
                     Ok(())
                 }
@@ -7060,16 +7246,31 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
     }
 }
 
+fn check_account_auth_exists(
+    auth_file: &Path,
+    account: Option<&str>,
+    provider: Provider,
+) -> Result<(), String> {
+    if let Some(account) = account
+        && std::fs::symlink_metadata(auth_file).is_err()
+    {
+        return Err(format!(
+            "account {account:?} has no login file at {}; run `{}` or set auth_file in {CONFIG_FILE_NAME}",
+            auth_file.display(),
+            login_command_hint(provider, account)
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let is_drain = matches!(part, Part::Drain { .. });
-    let run = run
-        .canonicalize()
-        .map_err(|error| format!("cannot use the run directory {}: {error}", run.display()))?;
-    let lock = lock(&run, "watch it with `swarm status`")?;
+    let run = canonicalize_run_arg(run)?;
+    let lock = lock(&run, "watch it with `smenos status`")?;
     let journal_path = run.join(JOURNAL_FILE_NAME);
     if part == Part::First && journal_path.exists() {
         return Err(format!(
-            "{} already ran; continue it with `swarm continue`, or start a new run in a new directory",
+            "{} already ran; continue it with `smenos continue`, or start a new run in a new directory",
             run.display()
         ));
     }
@@ -7121,15 +7322,27 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         config.operating_principle_read()?
     };
     let roles = if is_drain { None } else { config.roles_read()? };
-    let (prompt, program) = if !is_drain {
-        let prompt = text_read(&config.agent_prompt)?;
-        let program = config.agent_program.canonicalize().map_err(|error| {
-            format!(
-                "cannot use agent_program {}: {error}",
-                config.agent_program.display()
-            )
-        })?;
-        (Some(prompt), Some(program))
+    let (prompt, launch) = if !is_drain {
+        let prompt = match &config.agent_prompt {
+            Some(path) => text_read(path)?,
+            None => {
+                assert!(
+                    !DEFAULT_AGENT_PROMPT.trim().is_empty(),
+                    "built-in agent prompt must not be empty"
+                );
+                DEFAULT_AGENT_PROMPT.to_owned()
+            }
+        };
+        let launch = match &config.agent_program {
+            Some(path) => {
+                let canonical = path.canonicalize().map_err(|error| {
+                    format!("cannot use agent_program {}: {error}", path.display())
+                })?;
+                AgentLaunch::Custom(canonical)
+            }
+            None => AgentLaunch::BuiltIn,
+        };
+        (Some(prompt), Some(launch))
     } else {
         (None, None)
     };
@@ -7167,7 +7380,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 package.directory.display()
             ));
         }
-        if let Some(program) = &program
+        if let Some(AgentLaunch::Custom(program)) = &launch
             && program.starts_with(PACKAGE_INSIDE)
         {
             return Err(format!(
@@ -7188,14 +7401,32 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             dirs.push(parent.to_path_buf());
         }
     };
+    let top_provider = config.provider.unwrap_or_default();
     if !is_drain {
-        let canonical =
-            canonicalize_auth_file(&config.auth_file, &run, &package.directory, agent_bwrap)?;
-        push_auth_dirs(&mut auth_dirs, &canonical);
-        config.auth_file = canonical;
+        let top_needed_by_any_slot = match &config.roles {
+            None => true,
+            Some(roles) => roles.iter().any(|role| role.auth_file.is_none()),
+        };
+        if top_needed_by_any_slot || config.auth_account.is_none() {
+            check_account_auth_exists(
+                &config.auth_file,
+                config.auth_account.as_deref(),
+                top_provider,
+            )?;
+            let canonical =
+                canonicalize_auth_file(&config.auth_file, &run, &package.directory, agent_bwrap)?;
+            push_auth_dirs(&mut auth_dirs, &canonical);
+            config.auth_file = canonical;
+        }
         if let Some(roles) = &mut config.roles {
             for role in roles {
+                let role_provider = role.provider.unwrap_or(top_provider);
                 if let Some(auth_file) = &role.auth_file {
+                    check_account_auth_exists(
+                        auth_file,
+                        role.auth_account.as_deref(),
+                        role_provider,
+                    )?;
                     let canonical =
                         canonicalize_auth_file(auth_file, &run, &package.directory, agent_bwrap)?;
                     push_auth_dirs(&mut auth_dirs, &canonical);
@@ -7211,6 +7442,12 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         );
         assert!(bwrap.is_some(), "judge_proxy requires bwrap to be probed");
         for (name, endpoint) in judge_proxy.iter_mut() {
+            check_account_auth_exists(
+                &endpoint.auth_file,
+                endpoint.auth_account.as_deref(),
+                endpoint.provider,
+            )
+            .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
             let canonical = canonicalize_auth_file(
                 &endpoint.auth_file,
                 &run,
@@ -7250,7 +7487,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         .map_err(|error| format!("cannot find this program: {error}"))?;
     if needs_agent_bwrap && executable.starts_with(PACKAGE_INSIDE) {
         return Err(format!(
-            "swarm executable {} is inside {PACKAGE_INSIDE}, which bwrap mounts for the problem package; move swarm outside {PACKAGE_INSIDE}, or set sandbox to \"none\"",
+            "smenos executable {} is inside {PACKAGE_INSIDE}, which bwrap mounts for the problem package; move smenos outside {PACKAGE_INSIDE}, or set sandbox to \"none\"",
             executable.display()
         ));
     }
@@ -7488,7 +7725,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         preflight_memory,
         recheck_memory,
         executable,
-        program,
+        launch,
     };
     let starting = match (&setup.package.record, part) {
         (Some(files), Part::First) => {
@@ -7683,6 +7920,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         ends_at,
         end_warned: false,
         phase,
+        interrupted: Supervisor::spawn_interrupt_watcher(),
         control: Some(control),
         _lock: lock,
     };

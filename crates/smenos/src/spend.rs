@@ -382,6 +382,7 @@ pub struct AgentJournal {
     peak_context_tokens: u64,
     pub last_at: Option<u64>,
     pub tool_calls: u64,
+    pub last_event: Option<String>,
     last_end_reason: Option<String>,
 }
 
@@ -398,6 +399,7 @@ impl AgentJournal {
             peak_context_tokens: 0,
             last_at: None,
             tool_calls: 0,
+            last_event: None,
             last_end_reason: None,
         }
     }
@@ -542,6 +544,7 @@ impl AgentJournal {
         if let Some(at) = event.at {
             self.last_at = Some(self.last_at.map_or(at, |previous| previous.max(at)));
         }
+        self.last_event = Some(event.event);
         Ok(())
     }
 }

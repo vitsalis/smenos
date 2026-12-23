@@ -1,5 +1,6 @@
 use crate::config::{
-    AGENTS_DIRECTORY_NAME, Config, JOURNAL_FILE_NAME, Objective, Package, SandboxMode, text_read,
+    AGENTS_DIRECTORY_NAME, Config, Direction, JOURNAL_FILE_NAME, Objective, Package, SandboxMode,
+    resolve_cli_path, text_read,
 };
 use crate::results::{self, Judged, Verdict, author};
 use crate::spend::{
@@ -13,17 +14,20 @@ use crate::supervise::{
     EXIT_JUDGE_USAGE_LIMIT, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT, read_session_leg,
 };
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SECONDS_PER_MINUTE: u64 = 60;
+const STATUS_USAGE: &str = "smenos status <run> [--json]";
 
 #[derive(Deserialize)]
 pub struct Event {
     pub event: String,
     pub at: u64,
+    pub part: Option<u64>,
     pub agent: Option<u32>,
     pub from_leg: Option<u64>,
     pub leg: Option<u64>,
@@ -191,7 +195,7 @@ fn read_complete_journal_text(run: &Path) -> Result<String, String> {
     let path = run.join(JOURNAL_FILE_NAME);
     if !path.exists() {
         return Err(format!(
-            "{} never ran; start it with `swarm run`",
+            "{} never ran; start it with `smenos run`",
             run.display()
         ));
     }
@@ -317,13 +321,31 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
         }
     }
     Err(format!(
-        "{} kept changing across {max_attempts} concurrent status reads; run `swarm status {}` again",
+        "{} kept changing across {max_attempts} concurrent status reads; run `smenos status {}` again",
         run.join(JOURNAL_FILE_NAME).display(),
         run.display()
     ))
 }
 
-pub fn print(run: &Path) -> Result<(), String> {
+pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
+    let run = resolve_cli_path(run_raw, "run directory")?;
+    let mut json_mode = false;
+    for arg in arguments {
+        if arg == "--json" {
+            if json_mode {
+                return Err("--json was given more than once".to_owned());
+            }
+            json_mode = true;
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown flag {arg:?}; use `{STATUS_USAGE}`"));
+        } else {
+            return Err(format!("unexpected argument {arg:?}; use `{STATUS_USAGE}`"));
+        }
+    }
+    print_with_format(&run, json_mode)
+}
+
+fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let config = Config::read(run)?;
     let package = Package::read(&config.package)?;
     let StatusSnapshot {
@@ -649,6 +671,7 @@ pub fn print(run: &Path) -> Result<(), String> {
         }
     };
     let mut lines = vec![header.to_owned()];
+    let mut json_agents: Vec<Value> = Vec::with_capacity(config.agents as usize);
     for ((number, row), journal) in (1..=config.agents).zip(&rows).zip(&journals) {
         let prices = config.prices_for_agent(number);
         let spend_state = agent_spend_state(run, &events, number)?;
@@ -699,19 +722,30 @@ pub fn print(run: &Path) -> Result<(), String> {
                 (state, OUTPUT_NOT_SHOWN)
             }
         };
-        let idle = if matches!((&row.state, is_live), (AgentState::Running, true)) {
+        let idle_seconds_opt = if matches!((&row.state, is_live), (AgentState::Running, true)) {
             let floor = row.last_start_at.unwrap_or(started.at);
             let last_activity = journal.last_at.map_or(floor, |at| at.max(floor));
-            let idle_secs = now.as_secs().saturating_sub(last_activity);
-            let idle_mins = idle_secs / SECONDS_PER_MINUTE;
-            if stall_threshold.is_some_and(|threshold| idle_secs > threshold) {
-                format!("{idle_mins}m (stalled)")
-            } else {
-                format!("{idle_mins}m")
-            }
+            Some(now.as_secs().saturating_sub(last_activity))
         } else {
-            OUTPUT_NOT_SHOWN.to_owned()
+            None
         };
+        let idle = match idle_seconds_opt {
+            Some(idle_secs) => {
+                let idle_mins = idle_secs / SECONDS_PER_MINUTE;
+                if stall_threshold.is_some_and(|threshold| idle_secs > threshold) {
+                    format!("{idle_mins}m (stalled)")
+                } else {
+                    format!("{idle_mins}m")
+                }
+            }
+            None => OUTPUT_NOT_SHOWN.to_owned(),
+        };
+        let last_event = journal.last_event.clone().or_else(|| {
+            events
+                .iter()
+                .rfind(|ev| ev.agent == Some(number))
+                .map(|ev| ev.event.clone())
+        });
         let standing = match &package.judge.objective {
             Objective::SingleDirection {
                 direction,
@@ -731,12 +765,108 @@ pub fn print(run: &Path) -> Result<(), String> {
                 }
             }
         };
-        lines.push(format!(
-            "{number}\t{role}\t{state}\t{}\t${spend:.2}\t{}\t{}\t{standing}\t{idle}\t{output}",
-            row.starts,
-            own.len(),
-            own.iter().filter(|result| result.is_valid()).count(),
-        ));
+        if json_mode {
+            json_agents.push(json!({
+                "id": number,
+                "role": row.role,
+                "state": state,
+                "leg": row.leg,
+                "calls": journal.tool_calls,
+                "spend_dollars": spend,
+                "idle_seconds": idle_seconds_opt,
+                "restarts": row.restarts,
+                "last_event": last_event,
+            }));
+        } else {
+            lines.push(format!(
+                "{number}\t{role}\t{state}\t{}\t${spend:.2}\t{}\t{}\t{standing}\t{idle}\t{output}",
+                row.starts,
+                own.len(),
+                own.iter().filter(|result| result.is_valid()).count(),
+            ));
+        }
+    }
+    assert_eq!(
+        valid_count + withdrawn_count + invalid_count + retracted_count,
+        submissions,
+        "settled agent submissions partition into valid, withdrawn, invalid and retracted"
+    );
+    if json_mode {
+        let part_num = started.part.unwrap_or_else(|| {
+            events
+                .iter()
+                .filter(|event| event.event == EVENT_START)
+                .count() as u64
+        });
+        let (state_label, ended_reason) = match run_state {
+            RunState::Running => ("running", None),
+            RunState::Draining => ("draining", None),
+            RunState::Ended { reason, .. } => ("ended", Some(reason)),
+            RunState::Crashed => ("crashed", None),
+        };
+        let objective_json = match &package.judge.objective {
+            Objective::SingleDirection { direction, .. } => {
+                let dir_label = match direction {
+                    Direction::Higher => "higher",
+                    Direction::Lower => "lower",
+                };
+                let record_val = global_frontier.first().map(|result| {
+                    json!({
+                        "number": result.number,
+                        "agent": author(result.agent),
+                        "measure": result.measure(),
+                    })
+                });
+                json!({
+                    "kind": "single-direction",
+                    "direction": dir_label,
+                    "record": record_val,
+                })
+            }
+            Objective::ParetoFrontier { .. } => json!({
+                "kind": "pareto-frontier",
+                "frontier_count": global_frontier.len(),
+            }),
+            Objective::Catalog => json!({
+                "kind": "catalog",
+                "catalog_count": global_frontier.len(),
+            }),
+        };
+        let mut root = Map::new();
+        root.insert("state".to_owned(), json!(state_label));
+        if let Some(reason) = ended_reason {
+            root.insert("ended_reason".to_owned(), json!(reason));
+        }
+        root.insert("part".to_owned(), json!(part_num));
+        root.insert(
+            "elapsed_seconds".to_owned(),
+            json!(until.saturating_sub(started.at)),
+        );
+        root.insert("spend_dollars".to_owned(), json!(spend_total));
+        root.insert("budget_dollars".to_owned(), json!(effective_budget));
+        root.insert("referee_spend_dollars".to_owned(), json!(referee_spend));
+        root.insert(
+            "judge_spend_dollars".to_owned(),
+            json!(judge_spend_total.unwrap_or(0.0)),
+        );
+        root.insert("objective".to_owned(), objective_json);
+        root.insert(
+            "submissions".to_owned(),
+            json!({
+                "total": submissions + pending,
+                "valid": valid_count,
+                "invalid": invalid_count,
+                "pending": pending,
+                "withdrawn": withdrawn_count,
+                "retracted": retracted_count,
+            }),
+        );
+        root.insert("agents".to_owned(), Value::Array(json_agents));
+        let Ok(rendered) = serde_json::to_string(&Value::Object(root)) else {
+            unreachable!("status JSON object serializes");
+        };
+        println!("{rendered}");
+        return Ok(());
     }
     let state = match run_state {
         RunState::Ended {
@@ -802,11 +932,6 @@ pub fn print(run: &Path) -> Result<(), String> {
             .collect();
         println!("quiesced\t{quiesced_total} ({})", details.join("; "));
     }
-    assert_eq!(
-        valid_count + withdrawn_count + invalid_count + retracted_count,
-        submissions,
-        "settled agent submissions partition into valid, withdrawn, invalid and retracted"
-    );
     let mut summary_parts = Vec::new();
     if pending > 0 {
         summary_parts.push(format!("{pending} pending"));

@@ -1,6 +1,10 @@
+use crate::auth::{
+    default_account_for_provider, home_dir, resolve_account_auth_file, validate_account_name,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,13 +43,28 @@ const JUDGE_PROXY_NAME_MAX_LEN: usize = 64;
 pub const PROBLEM_FILE_NAME: &str = "problem.md";
 pub const JUDGE_FILE_NAME: &str = "judge.json";
 const SECONDS_PER_MINUTE: f64 = 60.0;
+const DEFAULT_REASONING_EFFORT: &str = "high";
+const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 32_768;
+const DEFAULT_RESTARTS_MAX: u32 = 3;
 const DEFAULT_RESTART_WINDOW_MINUTES: f64 = 60.0;
+const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
 const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
 const DEFAULT_MAX_PENDING_PER_AGENT: usize = 1;
+const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
 const DEFAULT_PLATEAU_THRESHOLD: u8 = 80;
 const DEFAULT_MIN_TOOL_CALLS: u64 = 8;
 const DEFAULT_REFEREE_INTERVAL_SECONDS: u64 = 720;
 const DEFAULT_REFEREE_REASONING_EFFORT: &str = "medium";
+const DEFAULT_AGENT_PASSTHROUGH_VALUES: [(&str, u64); 8] = [
+    ("bash_timeout_seconds", 120),
+    ("bash_timeout_seconds_max", 300),
+    ("bash_output_bytes_max", 40_000),
+    ("context_window_tokens", 272_000),
+    ("model_call_seconds_max", 900),
+    ("retries", 3),
+    ("retry_wait_seconds", 10),
+    ("refusals_max", 3),
+];
 const AGENT_KEYS_SET: [&str; 9] = [
     "model",
     "reasoning_effort",
@@ -85,6 +104,14 @@ impl Provider {
             Provider::OpenAiResponses => "openai-responses",
             Provider::Anthropic => "anthropic",
             Provider::OpenRouter => "openrouter",
+        }
+    }
+
+    pub fn default_api_base(self) -> &'static str {
+        match self {
+            Provider::OpenAiResponses => "https://api.openai.com/v1",
+            Provider::Anthropic => "https://api.anthropic.com/v1",
+            Provider::OpenRouter => "https://openrouter.ai/api/v1",
         }
     }
 }
@@ -156,41 +183,74 @@ pub struct RoleSlot {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawRole {
+    name: String,
+    count: u32,
+    #[serde(default)]
+    brief: Option<PathBuf>,
+    #[serde(default)]
+    provider: Option<Provider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    api_base: Option<String>,
+    #[serde(default)]
+    auth_base: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    auth_file: Option<PathBuf>,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    #[serde(default)]
+    prices: Option<Prices>,
+    #[serde(default)]
+    allow_host_network: Option<bool>,
+}
+
+#[derive(Clone)]
 pub struct Role {
     pub name: String,
     pub count: u32,
-    #[serde(default)]
     pub brief: Option<PathBuf>,
-    #[serde(default)]
     pub provider: Option<Provider>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub reasoning_effort: Option<String>,
-    #[serde(default)]
     pub api_base: Option<String>,
-    #[serde(default)]
     pub auth_base: Option<String>,
-    #[serde(default)]
+    pub auth_account: Option<String>,
     pub auth_file: Option<PathBuf>,
-    #[serde(default)]
     pub max_output_tokens: Option<u64>,
-    #[serde(default)]
     pub prices: Option<Prices>,
-    #[serde(default)]
     pub allow_host_network: Option<bool>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct JudgeProxy {
+struct RawJudgeProxy {
     #[serde(default)]
+    provider: Provider,
+    #[serde(default)]
+    api_base: Option<String>,
+    #[serde(default)]
+    auth_base: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    auth_file: Option<PathBuf>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct JudgeProxy {
     pub provider: Provider,
     pub api_base: String,
-    #[serde(default)]
     pub auth_base: Option<String>,
+    pub auth_account: Option<String>,
     pub auth_file: PathBuf,
-    #[serde(default)]
     pub timeout_seconds: Option<u64>,
 }
 
@@ -265,54 +325,105 @@ impl From<RawRelay> for Relay {
 }
 
 #[derive(Deserialize)]
-pub struct Config {
-    pub package: PathBuf,
-    pub agents: u32,
+struct RawConfig {
+    package: PathBuf,
+    agents: u32,
     #[serde(default)]
-    pub provider: Option<Provider>,
-    pub model: String,
-    pub reasoning_effort: String,
-    pub api_base: String,
+    provider: Option<Provider>,
+    model: String,
     #[serde(default)]
-    pub auth_base: Option<String>,
+    reasoning_effort: Option<String>,
     #[serde(default)]
-    pub max_output_tokens: Option<u64>,
-    pub minutes: f64,
-    pub budget_dollars: f64,
+    api_base: Option<String>,
     #[serde(default)]
-    pub isolated: bool,
-    pub agent_program: PathBuf,
-    pub agent_prompt: PathBuf,
-    pub auth_file: PathBuf,
-    pub sandbox: SandboxMode,
+    auth_base: Option<String>,
     #[serde(default)]
-    pub allow_host_network: Option<bool>,
-    pub restarts_max: u32,
+    max_output_tokens: Option<u64>,
+    minutes: f64,
+    budget_dollars: f64,
+    #[serde(default)]
+    isolated: bool,
+    #[serde(default)]
+    agent_program: Option<PathBuf>,
+    #[serde(default)]
+    agent_prompt: Option<PathBuf>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    auth_file: Option<PathBuf>,
+    #[serde(default)]
+    sandbox: Option<SandboxMode>,
+    #[serde(default)]
+    allow_host_network: Option<bool>,
+    #[serde(default)]
+    restarts_max: Option<u32>,
     #[serde(
         default = "default_restart_window_minutes",
         deserialize_with = "restart_window_minutes"
     )]
-    pub restart_window_minutes: f64,
-    #[serde(deserialize_with = "continue_minutes_min")]
-    pub continue_minutes_min: f64,
+    restart_window_minutes: f64,
+    #[serde(
+        default = "default_continue_minutes_min",
+        deserialize_with = "continue_minutes_min"
+    )]
+    continue_minutes_min: f64,
     #[serde(default = "default_continue_wait_seconds")]
-    pub continue_wait_seconds: u64,
+    continue_wait_seconds: u64,
     #[serde(default)]
-    pub continue_message: Option<String>,
+    continue_message: Option<String>,
     #[serde(default, deserialize_with = "end_warning_minutes")]
-    pub end_warning_minutes: f64,
+    end_warning_minutes: f64,
     #[serde(default = "default_max_pending_per_agent")]
+    max_pending_per_agent: usize,
+    #[serde(default)]
+    judge_concurrency: Option<u32>,
+    prices: Prices,
+    #[serde(default)]
+    operating_principle: Option<PathBuf>,
+    #[serde(default)]
+    roles: Option<Vec<RawRole>>,
+    #[serde(default)]
+    agent_memory_bytes: Option<u64>,
+    #[serde(default)]
+    judge_proxy: Option<BTreeMap<String, RawJudgeProxy>>,
+    #[serde(default)]
+    relay: Option<Relay>,
+    #[serde(flatten)]
+    agent: Map<String, Value>,
+}
+
+pub struct Config {
+    pub package: PathBuf,
+    pub agents: u32,
+    pub provider: Option<Provider>,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub api_base: String,
+    pub auth_base: Option<String>,
+    pub max_output_tokens: Option<u64>,
+    pub minutes: f64,
+    pub budget_dollars: f64,
+    pub isolated: bool,
+    pub agent_program: Option<PathBuf>,
+    pub agent_prompt: Option<PathBuf>,
+    pub auth_account: Option<String>,
+    pub auth_file: PathBuf,
+    pub sandbox: SandboxMode,
+    pub allow_host_network: Option<bool>,
+    pub restarts_max: u32,
+    pub restart_window_minutes: f64,
+    pub continue_minutes_min: f64,
+    pub continue_wait_seconds: u64,
+    pub continue_message: Option<String>,
+    pub end_warning_minutes: f64,
     pub max_pending_per_agent: usize,
     pub judge_concurrency: u32,
     pub prices: Prices,
     pub operating_principle: Option<PathBuf>,
     pub roles: Option<Vec<Role>>,
     pub agent_memory_bytes: Option<u64>,
-    #[serde(default)]
     pub judge_proxy: Option<BTreeMap<String, JudgeProxy>>,
-    #[serde(default)]
     pub relay: Option<Relay>,
-    #[serde(flatten)]
     pub agent: Map<String, Value>,
 }
 
@@ -527,6 +638,81 @@ pub fn clean_absolute_path(
     Ok(())
 }
 
+fn lexically_normalize_absolute(joined: &Path) -> PathBuf {
+    assert!(
+        joined.is_absolute(),
+        "lexical normalization requires an absolute base path"
+    );
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+                if normalized.as_os_str().is_empty() {
+                    normalized.push(Path::new("/"));
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(Path::new("/"));
+    }
+    normalized
+}
+
+pub fn resolve_cli_path(raw: &str, key: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{key} is blank; give a path"));
+    }
+    let joined = if raw == "~" {
+        home_dir()?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir()?.join(rest)
+    } else {
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot read working directory: {error}"))?
+                .join(path)
+        }
+    };
+    let normalized = lexically_normalize_absolute(&joined);
+    clean_absolute_path(&normalized, key, false)?;
+    Ok(normalized)
+}
+
+pub fn resolve_config_path(raw: &Path, run: &Path, key: &str) -> Result<PathBuf, String> {
+    if raw.is_absolute() {
+        return Ok(raw.to_path_buf());
+    }
+    if raw.as_os_str().is_empty() || raw.to_str().is_some_and(|value| value.trim().is_empty()) {
+        return Err(format!("{key} is blank; give a path"));
+    }
+    let had_trailing_slash = raw.as_os_str().as_encoded_bytes().ends_with(b"/");
+    let joined = if let Some(raw_str) = raw.to_str() {
+        if raw_str == "~" {
+            home_dir()?
+        } else if let Some(rest) = raw_str.strip_prefix("~/") {
+            home_dir()?.join(rest)
+        } else {
+            run.join(raw)
+        }
+    } else {
+        run.join(raw)
+    };
+    let mut normalized = lexically_normalize_absolute(&joined);
+    if had_trailing_slash && !normalized.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        let mut os: OsString = normalized.into_os_string();
+        os.push("/");
+        normalized = PathBuf::from(os);
+    }
+    Ok(normalized)
+}
+
 fn amount(value: f64, key: &str) -> Result<(), String> {
     if value.is_finite() && value > 0.0 {
         return Ok(());
@@ -658,6 +844,10 @@ fn restart_window_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<
         })
 }
 
+fn default_continue_minutes_min() -> f64 {
+    DEFAULT_CONTINUE_MINUTES_MIN
+}
+
 fn continue_minutes_min<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     minutes_non_negative(deserializer, "continue_minutes_min")
 }
@@ -696,17 +886,264 @@ pub fn validate_role_name(name: &str) -> Result<(), String> {
 
 impl Config {
     pub fn read(run: &Path) -> Result<Self, String> {
+        let resolved_run = if run.is_absolute() {
+            run.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot read working directory: {error}"))?
+                .join(run)
+        };
         let path = run.join(CONFIG_FILE_NAME);
-        let config: Config = serde_json::from_slice(&file_read(&path)?).map_err(|error| {
+        let raw: RawConfig = serde_json::from_slice(&file_read(&path)?).map_err(|error| {
             format!(
                 "{} is not a valid run configuration: {error}",
                 path.display()
             )
         })?;
+        let config = Self::from_raw(raw, &resolved_run)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         config
             .check()
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(config)
+    }
+
+    fn from_raw(mut raw: RawConfig, run: &Path) -> Result<Self, String> {
+        for key in AGENT_KEYS_SET {
+            if raw.agent.contains_key(key) {
+                return Err(format!(
+                    "{key} is set for each agent by the supervisor; remove it"
+                ));
+            }
+        }
+        for key in raw.agent.keys() {
+            if !AGENT_PASSTHROUGH_KEYS.contains(&key.as_str()) {
+                return Err(format!("unknown field `{key}`; remove it"));
+            }
+        }
+        for (key, default_val) in DEFAULT_AGENT_PASSTHROUGH_VALUES {
+            raw.agent
+                .entry(key.to_owned())
+                .or_insert_with(|| Value::from(default_val));
+        }
+
+        let top_provider = raw.provider.unwrap_or_default();
+        let package = resolve_config_path(&raw.package, run, "package")?;
+        let reasoning_effort = raw
+            .reasoning_effort
+            .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned());
+        let api_base = raw
+            .api_base
+            .unwrap_or_else(|| top_provider.default_api_base().to_owned());
+        let max_output_tokens = match raw.max_output_tokens {
+            Some(tokens) => Some(tokens),
+            None if top_provider == Provider::Anthropic => {
+                Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+            }
+            None => None,
+        };
+        let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
+        let restarts_max = raw.restarts_max.unwrap_or(DEFAULT_RESTARTS_MAX);
+        let judge_concurrency = raw.judge_concurrency.unwrap_or(DEFAULT_JUDGE_CONCURRENCY);
+        let agent_program = match raw.agent_program {
+            Some(path) => Some(resolve_config_path(&path, run, "agent_program")?),
+            None => None,
+        };
+        let agent_prompt = match raw.agent_prompt {
+            Some(path) => Some(resolve_config_path(&path, run, "agent_prompt")?),
+            None => None,
+        };
+        let operating_principle = match raw.operating_principle {
+            Some(path) => Some(resolve_config_path(&path, run, "operating_principle")?),
+            None => None,
+        };
+        if raw.account.is_some() && raw.auth_file.is_some() {
+            return Err("cannot set both account and auth_file; remove one".to_owned());
+        }
+        let (auth_file, auth_account) = match (raw.auth_file, raw.account) {
+            (Some(path), None) => (resolve_config_path(&path, run, "auth_file")?, None),
+            (None, Some(account)) => {
+                validate_account_name(&account)?;
+                let resolved = resolve_account_auth_file(&account)?;
+                (resolved, Some(account))
+            }
+            (None, None) => {
+                let account = default_account_for_provider(top_provider).to_owned();
+                let resolved = resolve_account_auth_file(&account)?;
+                (resolved, Some(account))
+            }
+            (Some(_), Some(_)) => unreachable!("checked account and auth_file conflict"),
+        };
+
+        let roles = match raw.roles {
+            Some(raw_roles) => {
+                let mut resolved_roles = Vec::with_capacity(raw_roles.len());
+                for raw_role in raw_roles {
+                    let brief = match raw_role.brief {
+                        Some(path) => Some(resolve_config_path(
+                            &path,
+                            run,
+                            &format!("the brief of role \"{}\"", raw_role.name),
+                        )?),
+                        None => None,
+                    };
+                    let role_provider = raw_role.provider.unwrap_or(top_provider);
+                    let switched = role_provider != top_provider;
+                    if raw_role.account.is_some() && raw_role.auth_file.is_some() {
+                        return Err(format!(
+                            "role \"{}\": cannot set both account and auth_file; remove one",
+                            raw_role.name
+                        ));
+                    }
+                    let (role_auth_file, role_auth_account) =
+                        match (raw_role.auth_file, raw_role.account) {
+                            (Some(path), None) => (
+                                Some(resolve_config_path(
+                                    &path,
+                                    run,
+                                    &format!("the auth_file of role \"{}\"", raw_role.name),
+                                )?),
+                                None,
+                            ),
+                            (None, Some(account)) => {
+                                validate_account_name(&account).map_err(|error| {
+                                    format!("role \"{}\": {error}", raw_role.name)
+                                })?;
+                                let resolved = resolve_account_auth_file(&account)?;
+                                (Some(resolved), Some(account))
+                            }
+                            (None, None) if switched => {
+                                let account =
+                                    default_account_for_provider(role_provider).to_owned();
+                                let resolved = resolve_account_auth_file(&account)?;
+                                (Some(resolved), Some(account))
+                            }
+                            (None, None) => (None, None),
+                            (Some(_), Some(_)) => {
+                                unreachable!("checked role account and auth_file conflict")
+                            }
+                        };
+                    let role_api_base = match raw_role.api_base {
+                        Some(base) => Some(base),
+                        None if switched => Some(role_provider.default_api_base().to_owned()),
+                        None => None,
+                    };
+                    let role_max_output_tokens = match raw_role.max_output_tokens {
+                        Some(tokens) => Some(tokens),
+                        None if switched && role_provider == Provider::Anthropic => {
+                            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+                        }
+                        None => None,
+                    };
+                    resolved_roles.push(Role {
+                        name: raw_role.name,
+                        count: raw_role.count,
+                        brief,
+                        provider: raw_role.provider,
+                        model: raw_role.model,
+                        reasoning_effort: raw_role.reasoning_effort,
+                        api_base: role_api_base,
+                        auth_base: raw_role.auth_base,
+                        auth_account: role_auth_account,
+                        auth_file: role_auth_file,
+                        max_output_tokens: role_max_output_tokens,
+                        prices: raw_role.prices,
+                        allow_host_network: raw_role.allow_host_network,
+                    });
+                }
+                Some(resolved_roles)
+            }
+            None => None,
+        };
+
+        let judge_proxy = match raw.judge_proxy {
+            Some(raw_endpoints) => {
+                let mut endpoints = BTreeMap::new();
+                for (name, raw_ep) in raw_endpoints {
+                    validate_judge_proxy_name(&name)?;
+                    if raw_ep.account.is_some() && raw_ep.auth_file.is_some() {
+                        return Err(format!(
+                            "judge_proxy.{name}: cannot set both account and auth_file; remove one"
+                        ));
+                    }
+                    let (ep_auth_file, ep_auth_account) = match (raw_ep.auth_file, raw_ep.account) {
+                        (Some(path), None) => (
+                            resolve_config_path(
+                                &path,
+                                run,
+                                &format!("judge_proxy.{name}.auth_file"),
+                            )?,
+                            None,
+                        ),
+                        (None, Some(account)) => {
+                            validate_account_name(&account)
+                                .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
+                            let resolved = resolve_account_auth_file(&account)?;
+                            (resolved, Some(account))
+                        }
+                        (None, None) => {
+                            let account = default_account_for_provider(raw_ep.provider).to_owned();
+                            let resolved = resolve_account_auth_file(&account)?;
+                            (resolved, Some(account))
+                        }
+                        (Some(_), Some(_)) => {
+                            unreachable!("checked judge_proxy account and auth_file conflict")
+                        }
+                    };
+                    let ep_api_base = raw_ep
+                        .api_base
+                        .unwrap_or_else(|| raw_ep.provider.default_api_base().to_owned());
+                    endpoints.insert(
+                        name,
+                        JudgeProxy {
+                            provider: raw_ep.provider,
+                            api_base: ep_api_base,
+                            auth_base: raw_ep.auth_base,
+                            auth_account: ep_auth_account,
+                            auth_file: ep_auth_file,
+                            timeout_seconds: raw_ep.timeout_seconds,
+                        },
+                    );
+                }
+                Some(endpoints)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            package,
+            agents: raw.agents,
+            provider: raw.provider,
+            model: raw.model,
+            reasoning_effort,
+            api_base,
+            auth_base: raw.auth_base,
+            max_output_tokens,
+            minutes: raw.minutes,
+            budget_dollars: raw.budget_dollars,
+            isolated: raw.isolated,
+            agent_program,
+            agent_prompt,
+            auth_account,
+            auth_file,
+            sandbox,
+            allow_host_network: raw.allow_host_network,
+            restarts_max,
+            restart_window_minutes: raw.restart_window_minutes,
+            continue_minutes_min: raw.continue_minutes_min,
+            continue_wait_seconds: raw.continue_wait_seconds,
+            continue_message: raw.continue_message,
+            end_warning_minutes: raw.end_warning_minutes,
+            max_pending_per_agent: raw.max_pending_per_agent,
+            judge_concurrency,
+            prices: raw.prices,
+            operating_principle,
+            roles,
+            agent_memory_bytes: raw.agent_memory_bytes,
+            judge_proxy,
+            relay: raw.relay,
+            agent: raw.agent,
+        })
     }
 
     fn check(&self) -> Result<(), String> {
@@ -827,13 +1264,13 @@ impl Config {
                 ));
             }
         }
-        for (path, key) in [
-            (&self.agent_program, "agent_program"),
-            (&self.agent_prompt, "agent_prompt"),
-            (&self.auth_file, "auth_file"),
-        ] {
-            absolute(path, key)?;
+        if let Some(path) = &self.agent_program {
+            absolute(path, "agent_program")?;
         }
+        if let Some(path) = &self.agent_prompt {
+            absolute(path, "agent_prompt")?;
+        }
+        absolute(&self.auth_file, "auth_file")?;
         non_empty(&self.model, "model", "give a non-empty model name")?;
         non_empty(
             &self.reasoning_effort,
