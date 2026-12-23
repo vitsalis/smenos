@@ -16,11 +16,11 @@ curated `PATH` containing only directories visible inside those system mounts.
 | Boundary | Worker Agent (`"sandbox": "bwrap"`) | Judge `preflight` (`"bwrap"`) | Judge `command` & `recheck` (`"bwrap"`) |
 |---|---|---|---|
 | **Writable mounts (`rw`)** | `agents/<n>/`, `submit/<n>/`, private `/tmp` | Private `/tmp`, private `HOME` (submission workdir is `ro`) | Fresh submission copy (`work/`), private `/tmp`, private `HOME` |
-| **Read-only mounts (`ro`)** | System dirs, `bin/`, agent binary & prompt, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SMENOS_JUDGMENT` & `$SMENOS_COMMIT_DELTA` (`0400`) |
-| **Hidden host paths** | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/submit-work/`, `<run>/results/`, sibling `agents/` & `submit/` dirs, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` / `auth_file`, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
+| **Read-only mounts (`ro`)** | System dirs, `bin/`, `smenos` binary, `/package` (`judge` and `judge.json` masked), objective baton dir (omitted when `isolated: true`) | System dirs, full `/package` (including `judge/`), staged submission files, optional `/results` (`mount_results: true`), stage script | System dirs, full `/package` (including `judge/`), optional `/results` (`mount_results: true`), stage script, in `recheck`: `$SMENOS_JUDGMENT` & `$SMENOS_COMMIT_DELTA` (`0400`) |
+| **Hidden host paths** | Account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/submit-work/`, `<run>/results/`, sibling `agents/` & `submit/` dirs, host `$HOME` | Account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` | Account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, agent sessions, host `$HOME` |
 | **Network namespace** | `--unshare-net` by default (loopback only); host network only if `allow_host_network: true` | Always `--unshare-net` | Always `--unshare-net` |
 | **Memory enforcement** | Optional `agent_memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=continue`) | Required `preflight.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) | Required `memory_bytes` / `recheck.memory_bytes` via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`) |
-| **Model proxy sockets** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account/auth_file)` | None (`judge_proxy` never mounted in `preflight`) | Optional `/run/smenos-proxy/<name>.sock` (`ro`) for configured `judge_proxy` endpoints |
+| **Model proxy sockets** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account)` | None (`judge_proxy` never mounted in `preflight`) | Optional `/run/smenos-proxy/<name>.sock` (`ro`) for configured `judge_proxy` endpoints |
 
 ## Package Judge Masking and Link Verification
 
@@ -62,10 +62,10 @@ the supervisor creates a private `0700` host socket directory
 (`/tmp/smenos-proxy-<pid>-<seq>`) containing `0600` Unix domain listeners and
 bind-mounts each listener read-only into its designated sandbox:
 
-- **Strict URL validation**: `api_base` and `auth_base` must begin with
-  `http://` or `https://`, contain no whitespace, control characters, userinfo
-  (`@`), query string (`?`), or fragment (`#`), and have a valid ASCII hostname
-  or bracketed IPv6 address and port (`1..=65535`).
+- **Strict URL validation**: `api_base` (and OAuth `auth_base` stored in
+  `auth.json`) must begin with `http://` or `https://`, contain no whitespace,
+  control characters, userinfo (`@`), query string (`?`), or fragment (`#`), and
+  have a valid ASCII hostname or bracketed IPv6 address and port (`1..=65535`).
 - **Endpoint path pinning**: Each listener accepts HTTP/1.1 requests only for
   its configured provider's exact upstream path (`/responses` for
   `"openai-responses"`, `/messages` for `"anthropic"`, `/chat/completions` for
@@ -78,30 +78,26 @@ bind-mounts each listener read-only into its designated sandbox:
   listener.
 - **Host credential injection and refresh**: For each request, the host reads
   the account's `0600` `auth.json` (refreshing expiring ChatGPT OAuth tokens
-  under `<auth_file>.lock` and atomically rewriting `auth.json` with mode
-  `0600`) and injects `Authorization: Bearer <token>` or `x-api-key: <key>` over
+  under `auth.json.lock` and atomically rewriting `auth.json` with mode `0600`)
+  and injects `Authorization: Bearer <token>` or `x-api-key: <key>` over
   outbound HTTPS.
 
-## Credential Path Restrictions
+## Credential Storage Restrictions
 
 `smenos auth login` places credentials in `~/.config/smenos/accounts/<account>/`
-(mode `0700`, file mode `0600`). Whether resolved via `account` or an explicit
-`auth_file`, `smenos` validates every worker and `judge_proxy` credential path
-before starting:
+(mode `0700`, file mode `0600`). Run configurations reference credentials only
+by named `account`, and `smenos` validates every worker and `judge_proxy`
+account before starting:
 
-- Must be a clean file path without `..` components, inside an existing
-  directory (never naming a directory itself).
-- Under `"bwrap"`, its canonical parent directory must not be `/`, must not lie
-  inside `/package`, `/tmp`, or any sandbox-mounted system directory (`/usr`,
-  `/etc`, `/nix/store`, `/run/systemd/resolve`, `/bin`, `/sbin`, `/lib*`), and
-  must not overlap `<run>` or `<package>` in either direction.
-- If `auth_file` is a symlink under `"bwrap"`, it must resolve to an existing
-  target inside the same parent directory.
-- Role `brief` files may not reside inside any credential directory.
+- Account names must be `1..=64` ASCII characters matching `[a-z0-9][a-z0-9_-]*`
+  and resolve strictly inside the configured accounts directory.
+- Each account's `auth.json` must be a regular file (or a symlink resolving
+  inside its own account directory) matching its configured `provider`.
+- Agent `brief` files may not reside inside the accounts directory.
 
 ## Configuration Tradeoffs (`allow_host_network`, `sandbox: "none"`)
 
-- **`"allow_host_network": true`** (top-level or per-role, allowed only with
+- **`"allow_host_network": true`** (top-level or per-agent, allowed only with
   `"sandbox": "bwrap"`): Omits `--unshare-net` for affected workers so they can
   reach external hosts or package registries while keeping filesystem masking
   and host-proxied credentials intact; sandboxed judge stages always keep

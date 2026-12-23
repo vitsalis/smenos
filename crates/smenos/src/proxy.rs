@@ -3,15 +3,13 @@ use crate::config::{
     is_valid_judge_proxy_name,
 };
 use crate::fs_safe::proc_fd_child_path;
-use agent::auth::{
-    AuthError, OPENAI_AUTH_BASE_DEFAULT, classify_transport_error, resolve_token_for_proxy,
-};
+use agent::auth::{AuthError, classify_transport_error, resolve_token_for_proxy};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{Ipv6Addr, Shutdown};
+use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -34,19 +32,22 @@ const MAX_CONNECTIONS_PER_AGENT: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const HEADER_END: &[u8] = b"\r\n\r\n";
-const DEFAULT_HTTP_PORT: u16 = 80;
-const DEFAULT_HTTPS_PORT: u16 = 443;
+pub use agent::auth::validate_base_url;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const PROXY_ERROR_HEADER: &str = "X-Smenos-Proxy-Error";
 
 static PROXY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct AgentUpstream {
+#[derive(Clone)]
+struct UpstreamTarget {
     provider: Provider,
     expected_path: &'static str,
     upstream_url: String,
-    auth_base: String,
-    auth_file: RwLock<PathBuf>,
+    auth_file: PathBuf,
+}
+
+struct AgentUpstream {
+    target: RwLock<UpstreamTarget>,
     timeout: Duration,
 }
 
@@ -121,21 +122,6 @@ impl Drop for ConnectionSlot {
     }
 }
 
-fn has_invalid_url_bytes(value: &str) -> bool {
-    value.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
-}
-
-fn is_valid_hostname(host: &str) -> bool {
-    if host.is_empty() || host.starts_with('.') || host.starts_with('-') || host.ends_with('-') {
-        return false;
-    }
-    if host.contains("..") {
-        return false;
-    }
-    host.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
-}
-
 fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -167,96 +153,28 @@ fn is_valid_header_value(value: &str) -> bool {
         .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
-fn parse_port(raw: &str) -> Result<u16, String> {
-    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("invalid port {raw:?}"));
-    }
-    raw.parse::<u16>()
-        .map_err(|_| format!("port {raw:?} is out of range 1..=65535"))
-}
-
-fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), String> {
-    if authority.is_empty() {
-        return Err("missing host".to_owned());
-    }
-    if authority.contains('@') {
-        return Err("userinfo in URL is not allowed".to_owned());
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((ipv6_raw, suffix)) = rest.split_once(']') else {
-            return Err("unclosed IPv6 bracket in host".to_owned());
-        };
-        let _: Ipv6Addr = ipv6_raw
-            .parse()
-            .map_err(|_| format!("invalid IPv6 host {ipv6_raw:?}"))?;
-        if suffix.is_empty() {
-            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
-        } else if let Some(port_raw) = suffix.strip_prefix(':') {
-            let _ = parse_port(port_raw)?;
-        } else {
-            return Err(format!("unexpected text after IPv6 host: {suffix:?}"));
-        }
-        return Ok(());
-    }
-    if authority.contains('[') || authority.contains(']') {
-        return Err("unexpected bracket in host".to_owned());
-    }
-    let host_raw = match authority.split_once(':') {
-        Some((host_part, port_part)) => {
-            if port_part.contains(':') {
-                return Err("IPv6 host must be enclosed in brackets".to_owned());
-            }
-            let _ = parse_port(port_part)?;
-            host_part
-        }
-        None => {
-            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
-            authority
-        }
-    };
-    if !is_valid_hostname(host_raw) {
-        return Err(format!("invalid host {host_raw:?}"));
-    }
-    Ok(())
-}
-
-pub fn validate_base_url(raw: &str) -> Result<(), String> {
-    if has_invalid_url_bytes(raw) {
-        return Err("URL contains whitespace or control characters".to_owned());
-    }
-    let Some((scheme_raw, rest)) = raw.split_once("://") else {
-        return Err("URL must start with http:// or https://".to_owned());
-    };
-    let default_port = match scheme_raw.to_ascii_lowercase().as_str() {
-        "http" => DEFAULT_HTTP_PORT,
-        "https" => DEFAULT_HTTPS_PORT,
-        _ => {
-            return Err(format!(
-                "unsupported URL scheme {scheme_raw:?}; use http or https"
-            ));
-        }
-    };
-    if rest.contains('?') || rest.contains('#') {
-        return Err("base URL must not contain a query string or fragment".to_owned());
-    }
-    let split_at = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..split_at];
-    validate_authority(authority, Some(default_port))
-}
-
-fn agent_upstream(config: &Config, native: &NativeRunner<'_>) -> Result<AgentUpstream, String> {
-    let provider = native.provider;
-    let api_base = native.api_base;
+fn build_upstream_target(
+    provider: Provider,
+    api_base: &str,
+    auth_file: PathBuf,
+) -> Result<UpstreamTarget, String> {
     validate_base_url(api_base)?;
     let expected_path = provider.endpoint_path();
     let upstream_url = format!("{}{expected_path}", api_base.trim_end_matches('/'));
-    let auth_base = native
-        .auth_base
-        .unwrap_or(OPENAI_AUTH_BASE_DEFAULT)
-        .to_owned();
-    if provider == Provider::OpenAiResponses {
-        validate_base_url(&auth_base)?;
-    }
+    Ok(UpstreamTarget {
+        provider,
+        expected_path,
+        upstream_url,
+        auth_file,
+    })
+}
+
+fn agent_upstream(config: &Config, native: &NativeRunner<'_>) -> Result<AgentUpstream, String> {
+    let target = build_upstream_target(
+        native.provider,
+        native.api_base,
+        native.auth_file.to_path_buf(),
+    )?;
     let timeout_seconds = config
         .agent
         .get("model_call_seconds_max")
@@ -264,11 +182,7 @@ fn agent_upstream(config: &Config, native: &NativeRunner<'_>) -> Result<AgentUps
         .filter(|seconds| *seconds > 0)
         .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT_SECONDS);
     Ok(AgentUpstream {
-        provider,
-        expected_path,
-        upstream_url,
-        auth_base,
-        auth_file: RwLock::new(native.auth_file.to_path_buf()),
+        target: RwLock::new(target),
         timeout: Duration::from_secs(timeout_seconds),
     })
 }
@@ -277,19 +191,11 @@ fn judge_upstream(
     judge_proxy: &JudgeProxy,
     judge_time_limit_seconds: u64,
 ) -> Result<AgentUpstream, String> {
-    let provider = judge_proxy.provider;
-    let api_base = &judge_proxy.api_base;
-    validate_base_url(api_base)?;
-    let expected_path = provider.endpoint_path();
-    let upstream_url = format!("{}{expected_path}", api_base.trim_end_matches('/'));
-    let auth_base = judge_proxy
-        .auth_base
-        .as_deref()
-        .unwrap_or(OPENAI_AUTH_BASE_DEFAULT)
-        .to_owned();
-    if provider == Provider::OpenAiResponses {
-        validate_base_url(&auth_base)?;
-    }
+    let target = build_upstream_target(
+        judge_proxy.provider,
+        &judge_proxy.api_base,
+        judge_proxy.auth_file.clone(),
+    )?;
     let timeout_seconds = judge_proxy
         .timeout_seconds
         .unwrap_or(judge_time_limit_seconds);
@@ -298,11 +204,7 @@ fn judge_upstream(
         "validated judge proxy timeout is above zero"
     );
     Ok(AgentUpstream {
-        provider,
-        expected_path,
-        upstream_url,
-        auth_base,
-        auth_file: RwLock::new(judge_proxy.auth_file.clone()),
+        target: RwLock::new(target),
         timeout: Duration::from_secs(timeout_seconds),
     })
 }
@@ -467,17 +369,25 @@ impl Proxy {
         &self.sockets[agent as usize - 1]
     }
 
-    pub fn update_agent_auth_file(&self, agent: u32, auth_file: PathBuf) {
+    pub fn update_agent_upstream(
+        &self,
+        agent: u32,
+        provider: Provider,
+        api_base: &str,
+        auth_file: PathBuf,
+    ) -> Result<(), String> {
         assert!(
             agent >= 1 && agent as usize <= self.agent_upstreams.len(),
             "agent {agent} is out of range 1..={}",
             self.agent_upstreams.len()
         );
-        let mut guard = match self.agent_upstreams[agent as usize - 1].auth_file.write() {
+        let next = build_upstream_target(provider, api_base, auth_file)?;
+        let mut guard = match self.agent_upstreams[agent as usize - 1].target.write() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = auth_file;
+        *guard = next;
+        Ok(())
     }
 
     pub fn judge_sockets(&self) -> &BTreeMap<String, PathBuf> {
@@ -909,18 +819,8 @@ fn read_request_body(
     }
 }
 
-fn host_auth_token(http: &ureq::Agent, upstream: &AgentUpstream) -> Result<String, AuthError> {
-    let auth_file = match upstream.auth_file.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    };
-    resolve_token_for_proxy(
-        http,
-        upstream.provider,
-        Some(&upstream.auth_base),
-        &auth_file,
-        None,
-    )
+fn host_auth_token(http: &ureq::Agent, target: &UpstreamTarget) -> Result<String, AuthError> {
+    resolve_token_for_proxy(http, target.provider, None, &target.auth_file, None)
 }
 
 fn should_forward_response_header(name: &str) -> bool {
@@ -1001,6 +901,10 @@ fn effective_upstream_timeout(timeout: Duration) -> Option<Duration> {
 }
 
 fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
+    let target = match upstream.target.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
     let (head, leftover) = match read_request_head_with_timeout(&mut client, HEADER_READ_TIMEOUT) {
         HeadRead::Closed => return,
         HeadRead::TooLarge => {
@@ -1032,7 +936,7 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
         return;
     };
     let parts: Vec<&str> = request_line.split(' ').collect();
-    let [method, target, version] = parts.as_slice() else {
+    let [method, request_target, version] = parts.as_slice() else {
         send_status(&mut client, "400 Bad Request");
         return;
     };
@@ -1044,7 +948,7 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
         send_status(&mut client, "400 Bad Request");
         return;
     }
-    if *method != "POST" || *target != upstream.expected_path {
+    if *method != "POST" || *request_target != target.expected_path {
         send_status(&mut client, "403 Forbidden");
         return;
     }
@@ -1089,7 +993,7 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
             .timeout_global(upstream_timeout)
             .build(),
     );
-    let token = match host_auth_token(&http, upstream) {
+    let token = match host_auth_token(&http, &target) {
         Ok(token) => token,
         Err(AuthError::Fatal(message)) => {
             send_proxy_error(&mut client, "401 Unauthorized", "fatal", &message);
@@ -1104,8 +1008,8 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
             return;
         }
     };
-    let mut request = http.post(&upstream.upstream_url);
-    request = match upstream.provider {
+    let mut request = http.post(&target.upstream_url);
+    request = match target.provider {
         Provider::Anthropic => request.header("x-api-key", &token),
         Provider::OpenAiResponses | Provider::OpenRouter => {
             request.header("Authorization", format!("Bearer {token}"))
@@ -1118,7 +1022,7 @@ fn handle_client(mut client: UnixStream, upstream: &AgentUpstream) {
         Ok(response) => response,
         Err(error) => {
             match classify_transport_error(
-                &format!("the request to {} failed", upstream.upstream_url),
+                &format!("the request to {} failed", target.upstream_url),
                 error,
             ) {
                 AuthError::Connection(message) => {

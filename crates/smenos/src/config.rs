@@ -2,7 +2,7 @@ use crate::auth::{
     default_account_for_provider, home_dir, resolve_account_auth_file, validate_account_name,
 };
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -38,54 +38,42 @@ pub const DEFAULT_JUDGE_PROXY_ENDPOINT: &str = "default";
 pub const JUDGMENT_VARIABLE: &str = "SMENOS_JUDGMENT";
 pub const COMMIT_DELTA_VARIABLE: &str = "SMENOS_COMMIT_DELTA";
 pub const TEST_AGENT_PROGRAM_VARIABLE: &str = "SMENOS_TEST_AGENT_PROGRAM";
+pub const TEST_CONTINUE_WAIT_SECONDS_VARIABLE: &str = "SMENOS_TEST_CONTINUE_WAIT_SECONDS";
 const JUDGE_PROXY_NAME_MAX_LEN: usize = 64;
 pub const PROBLEM_FILE_NAME: &str = "problem.md";
 pub const JUDGE_FILE_NAME: &str = "judge.json";
 const SECONDS_PER_MINUTE: f64 = 60.0;
-const DEFAULT_REASONING_EFFORT: &str = "high";
-const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 32_768;
-const DEFAULT_RESTARTS_MAX: u32 = 3;
-const DEFAULT_RESTART_WINDOW_MINUTES: f64 = 60.0;
-const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
-const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
-const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
-const DEFAULT_PLATEAU_THRESHOLD: u8 = 80;
-const DEFAULT_MIN_TOOL_CALLS: u64 = 8;
-const DEFAULT_REFEREE_INTERVAL_SECONDS: u64 = 720;
-const DEFAULT_REFEREE_REASONING_EFFORT: &str = "medium";
-const DEFAULT_AGENT_PASSTHROUGH_VALUES: [(&str, u64); 8] = [
-    ("bash_timeout_seconds", 120),
-    ("bash_timeout_seconds_max", 300),
-    ("bash_output_bytes_max", 40_000),
-    ("context_window_tokens", 272_000),
-    ("model_call_seconds_max", 900),
-    ("retries", 3),
-    ("retry_wait_seconds", 10),
-    ("refusals_max", 3),
-];
-const AGENT_KEYS_SET: [&str; 9] = [
-    "model",
-    "reasoning_effort",
-    "workdir",
-    "auth_file",
-    "provider",
-    "api_base",
-    "auth_base",
-    "max_output_tokens",
-    "proxy_socket",
-];
-const AGENT_PASSTHROUGH_KEYS: [&str; 8] = [
-    "bash_timeout_seconds",
-    "bash_timeout_seconds_max",
-    "bash_output_bytes_max",
-    "context_window_tokens",
-    "model_call_seconds_max",
-    "retries",
-    "retry_wait_seconds",
-    "refusals_max",
-];
+pub const DEFAULT_REASONING_EFFORT: &str = "high";
+pub const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 32_768;
+pub const DEFAULT_RESTARTS_MAX: u32 = 3;
+pub const DEFAULT_RESTART_WINDOW_MINUTES: f64 = 60.0;
+pub const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
+pub const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
+pub const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
+pub const RELAY_PLATEAU_THRESHOLD: u8 = 80;
+pub const RELAY_MIN_TOOL_CALLS: u64 = 8;
+pub const DEFAULT_REFEREE_INTERVAL_SECONDS: u64 = 720;
+pub const RELAY_REFEREE_REASONING_EFFORT: &str = "medium";
+pub const DEFAULT_BASH_TIMEOUT_SECONDS: u64 = 120;
+pub const MIN_BASH_TIMEOUT_SECONDS_MAX: u64 = 300;
+pub const DEFAULT_BASH_OUTPUT_BYTES_MAX: u64 = 40_000;
+pub const DEFAULT_MODEL_CALL_SECONDS_MAX: u64 = 900;
+pub const DEFAULT_RETRIES: u64 = 3;
+pub const DEFAULT_RETRY_WAIT_SECONDS: u64 = 10;
+pub const DEFAULT_REFUSALS_MAX: u64 = 3;
+const DEFAULT_CONTEXT_WINDOW_ANTHROPIC: u64 = 200_000;
+const DEFAULT_CONTEXT_WINDOW_OPENAI: u64 = 272_000;
+const DEFAULT_CONTEXT_WINDOW_OPENROUTER: u64 = 128_000;
 
 pub use agent::Provider;
+
+pub fn default_context_window_tokens(provider: Provider) -> u64 {
+    match provider {
+        Provider::Anthropic => DEFAULT_CONTEXT_WINDOW_ANTHROPIC,
+        Provider::OpenAiResponses => DEFAULT_CONTEXT_WINDOW_OPENAI,
+        Provider::OpenRouter => DEFAULT_CONTEXT_WINDOW_OPENROUTER,
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -140,62 +128,91 @@ pub struct NativeRunner<'a> {
     pub model: &'a str,
     pub reasoning_effort: &'a str,
     pub api_base: &'a str,
-    pub auth_base: Option<&'a str>,
+    pub account: &'a str,
     pub auth_file: &'a Path,
     pub max_output_tokens: Option<u64>,
+    pub context_window_tokens: u64,
     pub allow_host_network: bool,
-}
-
-#[derive(Clone)]
-pub struct RoleSlot {
-    pub name: String,
-    pub brief: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRole {
-    name: String,
-    count: u32,
+struct RawAgentSpec {
     #[serde(default)]
-    brief: Option<PathBuf>,
+    name: Option<String>,
+    #[serde(default)]
+    count: Option<u32>,
     #[serde(default)]
     provider: Option<Provider>,
     #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    prices: Option<Prices>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     api_base: Option<String>,
     #[serde(default)]
-    auth_base: Option<String>,
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    auth_file: Option<PathBuf>,
-    #[serde(default)]
     max_output_tokens: Option<u64>,
     #[serde(default)]
-    prices: Option<Prices>,
-    #[serde(default)]
     allow_host_network: Option<bool>,
+    #[serde(default)]
+    brief: Option<PathBuf>,
 }
 
-#[derive(Clone)]
-pub struct Role {
-    pub name: String,
-    pub count: u32,
+enum RawAgents {
+    Count(u32),
+    Specs(Vec<RawAgentSpec>),
+}
+
+impl<'de> Deserialize<'de> for RawAgents {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match value {
+            Value::Number(_) => {
+                let count = u32::deserialize(value).map_err(|_| {
+                    serde::de::Error::custom(
+                        "agents must be a positive integer or a non-empty array of agent specs",
+                    )
+                })?;
+                Ok(RawAgents::Count(count))
+            }
+            Value::Array(_) => {
+                let specs =
+                    Vec::<RawAgentSpec>::deserialize(value).map_err(serde::de::Error::custom)?;
+                Ok(RawAgents::Specs(specs))
+            }
+            _ => Err(serde::de::Error::custom(
+                "agents must be a positive integer or a non-empty array of agent specs",
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentSlot {
+    pub name: Option<String>,
     pub brief: Option<PathBuf>,
-    pub provider: Option<Provider>,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub api_base: Option<String>,
-    pub auth_base: Option<String>,
-    pub auth_account: Option<String>,
-    pub auth_file: Option<PathBuf>,
+    pub brief_raw: Option<PathBuf>,
+    pub provider: Provider,
+    pub configured_provider: Option<Provider>,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub api_base: String,
+    pub account: String,
+    pub auth_file: PathBuf,
     pub max_output_tokens: Option<u64>,
-    pub prices: Option<Prices>,
-    pub allow_host_network: Option<bool>,
+    pub context_window_tokens: u64,
+    pub prices: Prices,
+    pub allow_host_network: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentGroup {
+    pub slot: AgentSlot,
+    pub count: u32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -206,11 +223,7 @@ struct RawJudgeProxy {
     #[serde(default)]
     api_base: Option<String>,
     #[serde(default)]
-    auth_base: Option<String>,
-    #[serde(default)]
     account: Option<String>,
-    #[serde(default)]
-    auth_file: Option<PathBuf>,
     #[serde(default)]
     timeout_seconds: Option<u64>,
 }
@@ -219,77 +232,40 @@ struct RawJudgeProxy {
 pub struct JudgeProxy {
     pub provider: Provider,
     pub api_base: String,
-    pub auth_base: Option<String>,
-    pub auth_account: Option<String>,
+    pub api_base_configured: bool,
+    pub auth_account: String,
+    pub account_configured: bool,
     pub auth_file: PathBuf,
     pub timeout_seconds: Option<u64>,
-}
-
-fn default_plateau_threshold() -> u8 {
-    DEFAULT_PLATEAU_THRESHOLD
-}
-
-fn default_min_tool_calls() -> u64 {
-    DEFAULT_MIN_TOOL_CALLS
 }
 
 fn default_referee_interval_seconds() -> u64 {
     DEFAULT_REFEREE_INTERVAL_SECONDS
 }
 
-fn default_referee_reasoning_effort() -> String {
-    DEFAULT_REFEREE_REASONING_EFFORT.to_owned()
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    pub leg_budget_dollars: f64,
+    #[serde(default = "default_referee_interval_seconds")]
+    pub referee_interval_seconds: u64,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRelay {
-    leg_budget_dollars: f64,
-    #[serde(default = "default_plateau_threshold")]
-    plateau_threshold: u8,
-    #[serde(default = "default_min_tool_calls")]
-    min_tool_calls: u64,
-    #[serde(default = "default_referee_interval_seconds")]
-    referee_interval_seconds: u64,
-    #[serde(default = "default_referee_reasoning_effort")]
-    referee_reasoning_effort: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-#[serde(from = "RawRelay")]
-pub struct Relay {
-    pub leg_budget_dollars: f64,
-    pub plateau_threshold: u8,
-    pub min_tool_calls: u64,
-    pub referee_interval_seconds: u64,
-    pub referee_reasoning_effort: String,
-}
-
-impl From<RawRelay> for Relay {
-    fn from(raw: RawRelay) -> Self {
-        Self {
-            leg_budget_dollars: raw.leg_budget_dollars,
-            plateau_threshold: raw.plateau_threshold,
-            min_tool_calls: raw.min_tool_calls,
-            referee_interval_seconds: raw.referee_interval_seconds,
-            referee_reasoning_effort: raw.referee_reasoning_effort.trim_matches(' ').to_owned(),
-        }
-    }
-}
-
-#[derive(Deserialize)]
 struct RawConfig {
     package: PathBuf,
-    agents: u32,
+    agents: RawAgents,
     #[serde(default)]
     provider: Option<Provider>,
-    model: String,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     api_base: Option<String>,
     #[serde(default)]
-    auth_base: Option<String>,
+    account: Option<String>,
     #[serde(default)]
     max_output_tokens: Option<u64>,
     minutes: f64,
@@ -297,80 +273,54 @@ struct RawConfig {
     #[serde(default)]
     isolated: bool,
     #[serde(default)]
-    agent_prompt: Option<PathBuf>,
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    auth_file: Option<PathBuf>,
-    #[serde(default)]
     sandbox: Option<SandboxMode>,
     #[serde(default)]
     allow_host_network: Option<bool>,
     #[serde(default)]
-    restarts_max: Option<u32>,
-    #[serde(
-        default = "default_restart_window_minutes",
-        deserialize_with = "restart_window_minutes"
-    )]
-    restart_window_minutes: f64,
-    #[serde(
-        default = "default_continue_minutes_min",
-        deserialize_with = "continue_minutes_min"
-    )]
-    continue_minutes_min: f64,
-    #[serde(default = "default_continue_wait_seconds")]
-    continue_wait_seconds: u64,
-    #[serde(default)]
-    continue_message: Option<String>,
-    #[serde(default, deserialize_with = "end_warning_minutes")]
-    end_warning_minutes: f64,
-    #[serde(default)]
     judge_concurrency: Option<u32>,
-    prices: Prices,
     #[serde(default)]
-    operating_principle: Option<PathBuf>,
-    #[serde(default)]
-    roles: Option<Vec<RawRole>>,
+    prices: Option<Prices>,
     #[serde(default)]
     agent_memory_bytes: Option<u64>,
     #[serde(default)]
     judge_proxy: Option<BTreeMap<String, RawJudgeProxy>>,
     #[serde(default)]
     relay: Option<Relay>,
-    #[serde(flatten)]
-    agent: Map<String, Value>,
+    #[serde(default)]
+    bash_timeout_seconds: Option<u64>,
+    #[serde(default)]
+    context_window_tokens: Option<u64>,
 }
 
 pub struct Config {
     pub package: PathBuf,
+    pub package_raw: PathBuf,
     pub agents: u32,
+    pub agents_is_list: bool,
+    pub groups: Vec<AgentGroup>,
     pub provider: Option<Provider>,
-    pub model: String,
+    pub model: Option<String>,
     pub reasoning_effort: String,
+    pub reasoning_effort_configured: bool,
     pub api_base: String,
-    pub auth_base: Option<String>,
+    pub api_base_configured: bool,
+    pub account: Option<String>,
     pub max_output_tokens: Option<u64>,
+    pub max_output_tokens_configured: bool,
     pub minutes: f64,
     pub budget_dollars: f64,
     pub isolated: bool,
-    pub agent_prompt: Option<PathBuf>,
-    pub auth_account: Option<String>,
-    pub auth_file: PathBuf,
     pub sandbox: SandboxMode,
     pub allow_host_network: Option<bool>,
     pub restarts_max: u32,
-    pub restart_window_minutes: f64,
-    pub continue_minutes_min: f64,
-    pub continue_wait_seconds: u64,
-    pub continue_message: Option<String>,
-    pub end_warning_minutes: f64,
     pub judge_concurrency: u32,
-    pub prices: Prices,
-    pub operating_principle: Option<PathBuf>,
-    pub roles: Option<Vec<Role>>,
+    pub prices: Option<Prices>,
     pub agent_memory_bytes: Option<u64>,
     pub judge_proxy: Option<BTreeMap<String, JudgeProxy>>,
     pub relay: Option<Relay>,
+    pub bash_timeout_seconds: u64,
+    pub bash_timeout_seconds_configured: bool,
+    pub context_window_tokens_override: Option<u64>,
     pub agent: Map<String, Value>,
 }
 
@@ -608,6 +558,56 @@ fn lexically_normalize_absolute(joined: &Path) -> PathBuf {
     normalized
 }
 
+pub fn relative_path_between(from_dir: &Path, to_path: &Path) -> Option<PathBuf> {
+    let from_parts: Vec<_> = from_dir
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let to_parts: Vec<_> = to_path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..from_parts.len() {
+        relative.push("..");
+    }
+    for part in &to_parts[common..] {
+        relative.push(part);
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(relative)
+}
+
+pub fn relative_package_hint(raw: &Path, run: &Path) -> String {
+    if raw.is_absolute()
+        || raw
+            .to_str()
+            .is_some_and(|value| value == "~" || value.starts_with("~/"))
+    {
+        return String::new();
+    }
+    format!(
+        "; relative paths in {CONFIG_FILE_NAME} resolve relative to the run directory {} (for example, \"../../my-problem\")",
+        run.display()
+    )
+}
+
 pub fn resolve_cli_path(raw: &str, key: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err(format!("{key} is blank; give a path"));
@@ -657,6 +657,20 @@ pub fn resolve_config_path(raw: &Path, run: &Path, key: &str) -> Result<PathBuf,
         normalized = PathBuf::from(os);
     }
     Ok(normalized)
+}
+
+fn format_config_path(resolved: &Path, raw_hint: Option<&Path>, run: &Path) -> String {
+    if let Some(raw) = raw_hint
+        && resolve_config_path(raw, run, "path").is_ok_and(|path| path == resolved)
+    {
+        return raw.display().to_string();
+    }
+    if let Some(relative) = relative_path_between(run, resolved)
+        && resolve_config_path(&relative, run, "path").is_ok_and(|path| path == resolved)
+    {
+        return relative.display().to_string();
+    }
+    resolved.display().to_string()
 }
 
 fn amount(value: f64, key: &str) -> Result<(), String> {
@@ -726,7 +740,8 @@ pub fn scrub_proxy_env(command: &mut std::process::Command) {
     command
         .env_remove(PROXY_SOCKET_VARIABLE)
         .env_remove(PROXY_SOCKETS_VARIABLE)
-        .env_remove(TEST_AGENT_PROGRAM_VARIABLE);
+        .env_remove(TEST_AGENT_PROGRAM_VARIABLE)
+        .env_remove(TEST_CONTINUE_WAIT_SECONDS_VARIABLE);
     for (key, _) in std::env::vars_os() {
         if key
             .as_encoded_bytes()
@@ -737,15 +752,15 @@ pub fn scrub_proxy_env(command: &mut std::process::Command) {
     }
 }
 
-pub fn prices_check(prices: &Prices, role: Option<&str>) -> Result<(), String> {
+pub fn prices_check(prices: &Prices, label: Option<&str>) -> Result<(), String> {
     for (price, field) in [
         (prices.input, "input"),
         (prices.cached_input, "cached_input"),
         (prices.output, "output"),
     ] {
         if !price.is_finite() || price < 0.0 {
-            let key = match role {
-                Some(name) => format!("prices.{field} of role \"{name}\""),
+            let key = match label {
+                Some(name) => format!("prices.{field} of {name}"),
                 None => format!("prices.{field}"),
             };
             return Err(format!(
@@ -756,64 +771,13 @@ pub fn prices_check(prices: &Prices, role: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn minutes_non_negative<'de, D: Deserializer<'de>>(
-    deserializer: D,
-    key: &str,
-) -> Result<f64, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    value
-        .as_f64()
-        .filter(|minutes| {
-            *minutes >= 0.0 && Duration::try_from_secs_f64(minutes * SECONDS_PER_MINUTE).is_ok()
-        })
-        .ok_or_else(|| {
-            serde::de::Error::custom(format!("{key} is {value}; give minutes, zero or more"))
-        })
-}
-
-fn default_restart_window_minutes() -> f64 {
-    DEFAULT_RESTART_WINDOW_MINUTES
-}
-
-fn restart_window_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    value
-        .as_f64()
-        .filter(|minutes| {
-            *minutes > 0.0
-                && Duration::try_from_secs_f64(minutes * SECONDS_PER_MINUTE)
-                    .is_ok_and(|duration| !duration.is_zero())
-        })
-        .ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "restart_window_minutes is {value}; give minutes above zero"
-            ))
-        })
-}
-
-fn default_continue_minutes_min() -> f64 {
-    DEFAULT_CONTINUE_MINUTES_MIN
-}
-
-fn continue_minutes_min<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    minutes_non_negative(deserializer, "continue_minutes_min")
-}
-
-fn default_continue_wait_seconds() -> u64 {
-    DEFAULT_CONTINUE_WAIT_SECONDS
-}
-
-fn end_warning_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    minutes_non_negative(deserializer, "end_warning_minutes")
-}
-
-pub fn validate_role_name(name: &str) -> Result<(), String> {
+pub fn validate_agent_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("a role has an empty name; give a non-empty name".to_owned());
+        return Err("an agent has an empty name; give a non-empty name".to_owned());
     }
     if name == "-" {
         return Err(
-            "role name \"-\" is reserved for agents without a role; give another name".to_owned(),
+            "agent name \"-\" is reserved for unnamed agents; give another name".to_owned(),
         );
     }
     if name
@@ -821,10 +785,37 @@ pub fn validate_role_name(name: &str) -> Result<(), String> {
         .any(|character| character.is_whitespace() || character.is_control())
     {
         return Err(format!(
-            "role name {name:?} contains whitespace or control characters; give a name without them"
+            "agent name {name:?} contains whitespace or control characters; give a name without them"
         ));
     }
     Ok(())
+}
+
+fn build_agent_passthrough_map(bash_timeout_seconds: u64) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert(
+        "bash_timeout_seconds".to_owned(),
+        Value::from(bash_timeout_seconds),
+    );
+    map.insert(
+        "bash_timeout_seconds_max".to_owned(),
+        Value::from(bash_timeout_seconds.max(MIN_BASH_TIMEOUT_SECONDS_MAX)),
+    );
+    map.insert(
+        "bash_output_bytes_max".to_owned(),
+        Value::from(DEFAULT_BASH_OUTPUT_BYTES_MAX),
+    );
+    map.insert(
+        "model_call_seconds_max".to_owned(),
+        Value::from(DEFAULT_MODEL_CALL_SECONDS_MAX),
+    );
+    map.insert("retries".to_owned(), Value::from(DEFAULT_RETRIES));
+    map.insert(
+        "retry_wait_seconds".to_owned(),
+        Value::from(DEFAULT_RETRY_WAIT_SECONDS),
+    );
+    map.insert("refusals_max".to_owned(), Value::from(DEFAULT_REFUSALS_MAX));
+    map
 }
 
 impl Config {
@@ -851,33 +842,19 @@ impl Config {
         Ok(config)
     }
 
-    fn from_raw(mut raw: RawConfig, run: &Path) -> Result<Self, String> {
-        for key in AGENT_KEYS_SET {
-            if raw.agent.contains_key(key) {
-                return Err(format!(
-                    "{key} is set for each agent by the supervisor; remove it"
-                ));
-            }
-        }
-        for key in raw.agent.keys() {
-            if !AGENT_PASSTHROUGH_KEYS.contains(&key.as_str()) {
-                return Err(format!("unknown field `{key}`; remove it"));
-            }
-        }
-        for (key, default_val) in DEFAULT_AGENT_PASSTHROUGH_VALUES {
-            raw.agent
-                .entry(key.to_owned())
-                .or_insert_with(|| Value::from(default_val));
-        }
-
+    fn from_raw(raw: RawConfig, run: &Path) -> Result<Self, String> {
         let top_provider = raw.provider.unwrap_or_default();
+        let package_raw = raw.package.clone();
         let package = resolve_config_path(&raw.package, run, "package")?;
+        let reasoning_effort_configured = raw.reasoning_effort.is_some();
         let reasoning_effort = raw
             .reasoning_effort
             .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned());
+        let api_base_configured = raw.api_base.is_some();
         let api_base = raw
             .api_base
             .unwrap_or_else(|| top_provider.default_api_base().to_owned());
+        let max_output_tokens_configured = raw.max_output_tokens.is_some();
         let max_output_tokens = match raw.max_output_tokens {
             Some(tokens) => Some(tokens),
             None if top_provider == Provider::Anthropic => {
@@ -886,113 +863,174 @@ impl Config {
             None => None,
         };
         let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
-        let restarts_max = raw.restarts_max.unwrap_or(DEFAULT_RESTARTS_MAX);
         let judge_concurrency = raw.judge_concurrency.unwrap_or(DEFAULT_JUDGE_CONCURRENCY);
-        let agent_prompt = match raw.agent_prompt {
-            Some(path) => Some(resolve_config_path(&path, run, "agent_prompt")?),
-            None => None,
-        };
-        let operating_principle = match raw.operating_principle {
-            Some(path) => Some(resolve_config_path(&path, run, "operating_principle")?),
-            None => None,
-        };
-        if raw.account.is_some() && raw.auth_file.is_some() {
-            return Err("cannot set both account and auth_file; remove one".to_owned());
+        let bash_timeout_seconds_configured = raw.bash_timeout_seconds.is_some();
+        let bash_timeout_seconds = raw
+            .bash_timeout_seconds
+            .unwrap_or(DEFAULT_BASH_TIMEOUT_SECONDS);
+        let context_window_tokens_override = raw.context_window_tokens;
+        if let Some(account) = &raw.account {
+            validate_account_name(account)?;
         }
-        let (auth_file, auth_account) = match (raw.auth_file, raw.account) {
-            (Some(path), None) => (resolve_config_path(&path, run, "auth_file")?, None),
-            (None, Some(account)) => {
-                validate_account_name(&account)?;
-                let resolved = resolve_account_auth_file(&account)?;
-                (resolved, Some(account))
-            }
-            (None, None) => {
-                let account = default_account_for_provider(top_provider).to_owned();
-                let resolved = resolve_account_auth_file(&account)?;
-                (resolved, Some(account))
-            }
-            (Some(_), Some(_)) => unreachable!("checked account and auth_file conflict"),
-        };
+        let top_account = raw
+            .account
+            .clone()
+            .unwrap_or_else(|| default_account_for_provider(top_provider).to_owned());
+        let top_auth_file = resolve_account_auth_file(&top_account)?;
 
-        let roles = match raw.roles {
-            Some(raw_roles) => {
-                let mut resolved_roles = Vec::with_capacity(raw_roles.len());
-                for raw_role in raw_roles {
-                    let brief = match raw_role.brief {
-                        Some(path) => Some(resolve_config_path(
-                            &path,
-                            run,
-                            &format!("the brief of role \"{}\"", raw_role.name),
-                        )?),
-                        None => None,
-                    };
-                    let role_provider = raw_role.provider.unwrap_or(top_provider);
-                    let switched = role_provider != top_provider;
-                    if raw_role.account.is_some() && raw_role.auth_file.is_some() {
-                        return Err(format!(
-                            "role \"{}\": cannot set both account and auth_file; remove one",
-                            raw_role.name
-                        ));
+        let (agents_is_list, agents, groups) = match raw.agents {
+            RawAgents::Count(count) => {
+                if count == 0 {
+                    return Err("agents is 0; give at least one agent".to_owned());
+                }
+                let Some(model) = raw.model.as_ref() else {
+                    return Err(
+                        "model is required when agents is a number; give model or use an agents array"
+                            .to_owned(),
+                    );
+                };
+                let Some(prices) = raw.prices.as_ref() else {
+                    return Err(
+                        "prices is required when agents is a number; give prices or use an agents array"
+                            .to_owned(),
+                    );
+                };
+                let context_window_tokens = context_window_tokens_override
+                    .unwrap_or_else(|| default_context_window_tokens(top_provider));
+                let slot = AgentSlot {
+                    name: None,
+                    brief: None,
+                    brief_raw: None,
+                    provider: top_provider,
+                    configured_provider: raw.provider,
+                    model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    api_base: api_base.clone(),
+                    account: top_account.clone(),
+                    auth_file: top_auth_file.clone(),
+                    max_output_tokens,
+                    context_window_tokens,
+                    prices: prices.clone(),
+                    allow_host_network: raw.allow_host_network.unwrap_or(false),
+                };
+                (false, count, vec![AgentGroup { slot, count }])
+            }
+            RawAgents::Specs(specs) => {
+                if specs.is_empty() {
+                    return Err("agents is empty; give at least one agent".to_owned());
+                }
+                let mut groups: Vec<AgentGroup> = Vec::with_capacity(specs.len());
+                let mut total: u32 = 0;
+                for (index, spec) in specs.into_iter().enumerate() {
+                    if let Some(name) = &spec.name {
+                        validate_agent_name(name)?;
                     }
-                    let (role_auth_file, role_auth_account) =
-                        match (raw_role.auth_file, raw_role.account) {
-                            (Some(path), None) => (
-                                Some(resolve_config_path(
-                                    &path,
-                                    run,
-                                    &format!("the auth_file of role \"{}\"", raw_role.name),
-                                )?),
-                                None,
-                            ),
-                            (None, Some(account)) => {
-                                validate_account_name(&account).map_err(|error| {
-                                    format!("role \"{}\": {error}", raw_role.name)
-                                })?;
-                                let resolved = resolve_account_auth_file(&account)?;
-                                (Some(resolved), Some(account))
-                            }
-                            (None, None) if switched => {
-                                let account =
-                                    default_account_for_provider(role_provider).to_owned();
-                                let resolved = resolve_account_auth_file(&account)?;
-                                (Some(resolved), Some(account))
-                            }
-                            (None, None) => (None, None),
-                            (Some(_), Some(_)) => {
-                                unreachable!("checked role account and auth_file conflict")
-                            }
-                        };
-                    let role_api_base = match raw_role.api_base {
-                        Some(base) => Some(base),
-                        None if switched => Some(role_provider.default_api_base().to_owned()),
-                        None => None,
+                    let label = match &spec.name {
+                        Some(name) => format!("agent \"{name}\""),
+                        None => format!("agents[{index}]"),
                     };
-                    let role_max_output_tokens = match raw_role.max_output_tokens {
+                    let count = spec.count.unwrap_or(1);
+                    if count == 0 {
+                        return Err(format!("{label} has count 0; give at least one"));
+                    }
+                    let Some(next_total) = total.checked_add(count) else {
+                        return Err("total agent count exceeds maximum supported count".to_owned());
+                    };
+                    total = next_total;
+                    let spec_provider = spec.provider.unwrap_or(top_provider);
+                    let switched = spec_provider != top_provider;
+                    let configured_provider = spec.provider.or(raw.provider);
+                    let model = if switched {
+                        match spec.model {
+                            Some(model) => model,
+                            None => {
+                                return Err(format!(
+                                    "{label} switches provider to \"{}\" without model; give model for that provider",
+                                    spec_provider.as_str()
+                                ));
+                            }
+                        }
+                    } else {
+                        match spec.model.or_else(|| raw.model.clone()) {
+                            Some(model) => model,
+                            None => {
+                                return Err(format!(
+                                    "{label} has no model and top-level model is omitted; give model on the agent entry or at top level"
+                                ));
+                            }
+                        }
+                    };
+                    let prices = match spec.prices.or_else(|| raw.prices.clone()) {
+                        Some(prices) => prices,
+                        None => {
+                            return Err(format!(
+                                "{label} has no prices and top-level prices is omitted; give prices on the agent entry or at top level"
+                            ));
+                        }
+                    };
+                    let account = match spec.account {
+                        Some(account) => {
+                            validate_account_name(&account)
+                                .map_err(|error| format!("{label}: {error}"))?;
+                            account
+                        }
+                        None if switched => default_account_for_provider(spec_provider).to_owned(),
+                        None => top_account.clone(),
+                    };
+                    let auth_file = resolve_account_auth_file(&account)?;
+                    let spec_api_base = match spec.api_base {
+                        Some(base) => base,
+                        None if switched => spec_provider.default_api_base().to_owned(),
+                        None => api_base.clone(),
+                    };
+                    let spec_max_output_tokens = match spec.max_output_tokens {
                         Some(tokens) => Some(tokens),
-                        None if switched && role_provider == Provider::Anthropic => {
+                        None if switched && spec_provider == Provider::Anthropic => {
                             Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
                         }
-                        None => None,
+                        None if switched => None,
+                        None => max_output_tokens,
                     };
-                    resolved_roles.push(Role {
-                        name: raw_role.name,
-                        count: raw_role.count,
+                    let spec_context_window_tokens = context_window_tokens_override
+                        .unwrap_or_else(|| default_context_window_tokens(spec_provider));
+                    let spec_reasoning_effort = spec
+                        .reasoning_effort
+                        .unwrap_or_else(|| reasoning_effort.clone());
+                    let spec_allow_host_network = spec
+                        .allow_host_network
+                        .or(raw.allow_host_network)
+                        .unwrap_or(false);
+                    let (brief, brief_raw) = match spec.brief {
+                        Some(raw_path) => {
+                            let resolved = resolve_config_path(
+                                &raw_path,
+                                run,
+                                &format!("the brief of {label}"),
+                            )?;
+                            (Some(resolved), Some(raw_path))
+                        }
+                        None => (None, None),
+                    };
+                    let slot = AgentSlot {
+                        name: spec.name,
                         brief,
-                        provider: raw_role.provider,
-                        model: raw_role.model,
-                        reasoning_effort: raw_role.reasoning_effort,
-                        api_base: role_api_base,
-                        auth_base: raw_role.auth_base,
-                        auth_account: role_auth_account,
-                        auth_file: role_auth_file,
-                        max_output_tokens: role_max_output_tokens,
-                        prices: raw_role.prices,
-                        allow_host_network: raw_role.allow_host_network,
-                    });
+                        brief_raw,
+                        provider: spec_provider,
+                        configured_provider,
+                        model,
+                        reasoning_effort: spec_reasoning_effort,
+                        api_base: spec_api_base,
+                        account,
+                        auth_file,
+                        max_output_tokens: spec_max_output_tokens,
+                        context_window_tokens: spec_context_window_tokens,
+                        prices,
+                        allow_host_network: spec_allow_host_network,
+                    };
+                    groups.push(AgentGroup { slot, count });
                 }
-                Some(resolved_roles)
+                (true, total, groups)
             }
-            None => None,
         };
 
         let judge_proxy = match raw.judge_proxy {
@@ -1000,35 +1038,17 @@ impl Config {
                 let mut endpoints = BTreeMap::new();
                 for (name, raw_ep) in raw_endpoints {
                     validate_judge_proxy_name(&name)?;
-                    if raw_ep.account.is_some() && raw_ep.auth_file.is_some() {
-                        return Err(format!(
-                            "judge_proxy.{name}: cannot set both account and auth_file; remove one"
-                        ));
-                    }
-                    let (ep_auth_file, ep_auth_account) = match (raw_ep.auth_file, raw_ep.account) {
-                        (Some(path), None) => (
-                            resolve_config_path(
-                                &path,
-                                run,
-                                &format!("judge_proxy.{name}.auth_file"),
-                            )?,
-                            None,
-                        ),
-                        (None, Some(account)) => {
+                    let account_configured = raw_ep.account.is_some();
+                    let ep_account = match raw_ep.account {
+                        Some(account) => {
                             validate_account_name(&account)
                                 .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
-                            let resolved = resolve_account_auth_file(&account)?;
-                            (resolved, Some(account))
+                            account
                         }
-                        (None, None) => {
-                            let account = default_account_for_provider(raw_ep.provider).to_owned();
-                            let resolved = resolve_account_auth_file(&account)?;
-                            (resolved, Some(account))
-                        }
-                        (Some(_), Some(_)) => {
-                            unreachable!("checked judge_proxy account and auth_file conflict")
-                        }
+                        None => default_account_for_provider(raw_ep.provider).to_owned(),
                     };
+                    let ep_auth_file = resolve_account_auth_file(&ep_account)?;
+                    let api_base_configured = raw_ep.api_base.is_some();
                     let ep_api_base = raw_ep
                         .api_base
                         .unwrap_or_else(|| raw_ep.provider.default_api_base().to_owned());
@@ -1037,8 +1057,9 @@ impl Config {
                         JudgeProxy {
                             provider: raw_ep.provider,
                             api_base: ep_api_base,
-                            auth_base: raw_ep.auth_base,
-                            auth_account: ep_auth_account,
+                            api_base_configured,
+                            auth_account: ep_account,
+                            account_configured,
                             auth_file: ep_auth_file,
                             timeout_seconds: raw_ep.timeout_seconds,
                         },
@@ -1049,50 +1070,69 @@ impl Config {
             None => None,
         };
 
+        let agent = build_agent_passthrough_map(bash_timeout_seconds);
+
         Ok(Self {
             package,
-            agents: raw.agents,
+            package_raw,
+            agents,
+            agents_is_list,
+            groups,
             provider: raw.provider,
             model: raw.model,
             reasoning_effort,
+            reasoning_effort_configured,
             api_base,
-            auth_base: raw.auth_base,
+            api_base_configured,
+            account: raw.account,
             max_output_tokens,
+            max_output_tokens_configured,
             minutes: raw.minutes,
             budget_dollars: raw.budget_dollars,
             isolated: raw.isolated,
-            agent_prompt,
-            auth_account,
-            auth_file,
             sandbox,
             allow_host_network: raw.allow_host_network,
-            restarts_max,
-            restart_window_minutes: raw.restart_window_minutes,
-            continue_minutes_min: raw.continue_minutes_min,
-            continue_wait_seconds: raw.continue_wait_seconds,
-            continue_message: raw.continue_message,
-            end_warning_minutes: raw.end_warning_minutes,
+            restarts_max: DEFAULT_RESTARTS_MAX,
             judge_concurrency,
             prices: raw.prices,
-            operating_principle,
-            roles,
             agent_memory_bytes: raw.agent_memory_bytes,
             judge_proxy,
             relay: raw.relay,
-            agent: raw.agent,
+            bash_timeout_seconds,
+            bash_timeout_seconds_configured,
+            context_window_tokens_override,
+            agent,
         })
     }
 
     fn check(&self) -> Result<(), String> {
         absolute(&self.package, "package")?;
-        if self.agents == 0 {
+        if self.agents == 0 || self.groups.is_empty() {
             return Err("agents is 0; give at least one agent".to_owned());
         }
+        let mut counted: u32 = 0;
+        for group in &self.groups {
+            assert!(group.count >= 1, "agent group count must be at least 1");
+            let Some(next) = counted.checked_add(group.count) else {
+                unreachable!("agent group counts must not overflow");
+            };
+            counted = next;
+        }
+        assert_eq!(
+            counted, self.agents,
+            "agent group counts match agents count"
+        );
         if self.judge_concurrency == 0 {
             return Err("judge_concurrency is 0; give at least one".to_owned());
         }
         if self.agent_memory_bytes == Some(0) {
             return Err("agent_memory_bytes is 0; give bytes above zero".to_owned());
+        }
+        if self.bash_timeout_seconds == 0 {
+            return Err("bash_timeout_seconds is 0; give seconds above zero".to_owned());
+        }
+        if self.context_window_tokens_override == Some(0) {
+            return Err("context_window_tokens is 0; give tokens above zero".to_owned());
         }
         if self.allow_host_network == Some(true) && self.sandbox == SandboxMode::None {
             return Err(
@@ -1100,15 +1140,71 @@ impl Config {
                     .to_owned(),
             );
         }
-        if let Some(message) = &self.continue_message
-            && message.trim().is_empty()
-        {
-            return Err(
-                "continue_message is empty; give a non-empty message or omit it".to_owned(),
-            );
+        if let Some(model) = &self.model {
+            non_empty(model, "model", "give a non-empty model name")?;
         }
-        if let Some(path) = &self.operating_principle {
-            absolute(path, "operating_principle")?;
+        non_empty(
+            &self.reasoning_effort,
+            "reasoning_effort",
+            "give a non-empty reasoning effort",
+        )?;
+        non_empty(&self.api_base, "api_base", "give a non-empty API base URL")?;
+        crate::proxy::validate_base_url(&self.api_base)
+            .map_err(|error| format!("api_base is not a valid URL: {error}"))?;
+        if self.max_output_tokens == Some(0) {
+            return Err("max_output_tokens is 0; give tokens above zero".to_owned());
+        }
+        if let Some(prices) = &self.prices {
+            prices_check(prices, None)?;
+        }
+        let mut first_agent: u32 = 1;
+        for group in &self.groups {
+            let slot = &group.slot;
+            let label = match &slot.name {
+                Some(name) => format!("agent \"{name}\""),
+                None => format!("agent {first_agent}"),
+            };
+            if let Some(name) = &slot.name {
+                validate_agent_name(name)?;
+            }
+            if let Some(brief) = &slot.brief {
+                absolute(brief, &format!("the brief of {label}"))?;
+            }
+            non_empty(
+                &slot.model,
+                &format!("the model of {label}"),
+                "give a non-empty model name",
+            )?;
+            non_empty(
+                &slot.reasoning_effort,
+                &format!("the reasoning_effort of {label}"),
+                "give a non-empty reasoning effort",
+            )?;
+            non_empty(
+                &slot.api_base,
+                &format!("the api_base of {label}"),
+                "give a non-empty API base URL",
+            )?;
+            crate::proxy::validate_base_url(&slot.api_base)
+                .map_err(|error| format!("the api_base of {label} is not a valid URL: {error}"))?;
+            validate_account_name(&slot.account).map_err(|error| format!("{label}: {error}"))?;
+            if slot.max_output_tokens == Some(0) {
+                return Err(format!(
+                    "the max_output_tokens of {label} is 0; give tokens above zero or omit it"
+                ));
+            }
+            if slot.provider == Provider::Anthropic && slot.max_output_tokens.is_none() {
+                return Err(format!(
+                    "{label} uses provider \"anthropic\" without max_output_tokens; give a positive integer"
+                ));
+            }
+            if slot.allow_host_network && self.sandbox == SandboxMode::None {
+                return Err(format!(
+                    "{label}: allow_host_network: true requires sandbox \"bwrap\" (sandbox \"none\" already has no network isolation); set sandbox to \"bwrap\" or omit allow_host_network"
+                ));
+            }
+            prices_check(&slot.prices, Some(&label))?;
+            first_agent = first_agent.saturating_add(group.count);
         }
         if let Some(judge_proxy) = &self.judge_proxy {
             if judge_proxy.is_empty() {
@@ -1134,22 +1230,8 @@ impl Config {
                 )?;
                 crate::proxy::validate_base_url(&endpoint.api_base)
                     .map_err(|error| format!("{prefix}.api_base is not a valid URL: {error}"))?;
-                if let Some(auth_base) = &endpoint.auth_base {
-                    if endpoint.provider != Provider::OpenAiResponses {
-                        return Err(format!(
-                            "{prefix}.auth_base is only used with provider \"openai-responses\"; remove {prefix}.auth_base"
-                        ));
-                    }
-                    non_empty(
-                        auth_base,
-                        &format!("{prefix}.auth_base"),
-                        "give a non-empty auth base URL or omit it",
-                    )?;
-                    crate::proxy::validate_base_url(auth_base).map_err(|error| {
-                        format!("{prefix}.auth_base is not a valid URL: {error}")
-                    })?;
-                }
-                absolute(&endpoint.auth_file, &format!("{prefix}.auth_file"))?;
+                validate_account_name(&endpoint.auth_account)
+                    .map_err(|error| format!("{prefix}: {error}"))?;
                 if let Some(seconds) = endpoint.timeout_seconds {
                     if seconds == 0 {
                         return Err(format!(
@@ -1164,207 +1246,7 @@ impl Config {
                 }
             }
         }
-        if let Some(roles) = &self.roles {
-            if roles.is_empty() {
-                return Err("roles is empty; omit roles or give at least one role".to_owned());
-            }
-            let mut total: u64 = 0;
-            for role in roles {
-                validate_role_name(&role.name)?;
-                if role.count == 0 {
-                    return Err(format!(
-                        "role \"{}\" has count 0; give at least one",
-                        role.name
-                    ));
-                }
-                if let Some(brief) = &role.brief {
-                    absolute(brief, &format!("the brief of role \"{}\"", role.name))?;
-                }
-                if let Some(prices) = &role.prices {
-                    prices_check(prices, Some(&role.name))?;
-                }
-                if role.allow_host_network == Some(true) && self.sandbox == SandboxMode::None {
-                    return Err(format!(
-                        "role \"{}\": allow_host_network: true requires sandbox \"bwrap\" (sandbox \"none\" already has no network isolation); set sandbox to \"bwrap\" or omit allow_host_network",
-                        role.name
-                    ));
-                }
-                total += u64::from(role.count);
-            }
-            if total != u64::from(self.agents) {
-                return Err(format!(
-                    "the total role count is {total} but agents is {}; make the role counts sum to agents",
-                    self.agents
-                ));
-            }
-        }
-        if let Some(path) = &self.agent_prompt {
-            absolute(path, "agent_prompt")?;
-        }
-        absolute(&self.auth_file, "auth_file")?;
-        non_empty(&self.model, "model", "give a non-empty model name")?;
-        non_empty(
-            &self.reasoning_effort,
-            "reasoning_effort",
-            "give a non-empty reasoning effort",
-        )?;
-        non_empty(&self.api_base, "api_base", "give a non-empty API base URL")?;
-        crate::proxy::validate_base_url(&self.api_base)
-            .map_err(|error| format!("api_base is not a valid URL: {error}"))?;
-        if let Some(auth_base) = &self.auth_base {
-            non_empty(
-                auth_base,
-                "auth_base",
-                "give a non-empty auth base URL or omit it",
-            )?;
-            crate::proxy::validate_base_url(auth_base)
-                .map_err(|error| format!("auth_base is not a valid URL: {error}"))?;
-        }
-        if self.max_output_tokens == Some(0) {
-            return Err("max_output_tokens is 0; give tokens above zero".to_owned());
-        }
-        let top_provider = self.provider.unwrap_or_default();
-        if top_provider != Provider::OpenAiResponses && self.auth_base.is_some() {
-            return Err(
-                "auth_base is only used with provider \"openai-responses\"; remove auth_base"
-                    .to_owned(),
-            );
-        }
-        if self.roles.is_none()
-            && top_provider == Provider::Anthropic
-            && self.max_output_tokens.is_none()
-        {
-            return Err(
-                "max_output_tokens is required for provider \"anthropic\"; give a positive integer"
-                    .to_owned(),
-            );
-        }
-        if let Some(roles) = &self.roles {
-            for role in roles {
-                if let Some(role_model) = &role.model {
-                    non_empty(
-                        role_model,
-                        &format!("the model of role \"{}\"", role.name),
-                        "give a non-empty model name or omit it",
-                    )?;
-                }
-                if let Some(effort) = &role.reasoning_effort {
-                    non_empty(
-                        effort,
-                        &format!("the reasoning_effort of role \"{}\"", role.name),
-                        "give a non-empty reasoning effort or omit it",
-                    )?;
-                }
-                if let Some(role_api_base) = &role.api_base {
-                    non_empty(
-                        role_api_base,
-                        &format!("the api_base of role \"{}\"", role.name),
-                        "give a non-empty API base URL or omit it",
-                    )?;
-                    crate::proxy::validate_base_url(role_api_base).map_err(|error| {
-                        format!(
-                            "the api_base of role \"{}\" is not a valid URL: {error}",
-                            role.name
-                        )
-                    })?;
-                }
-                if let Some(role_auth_base) = &role.auth_base {
-                    non_empty(
-                        role_auth_base,
-                        &format!("the auth_base of role \"{}\"", role.name),
-                        "give a non-empty auth base URL or omit it",
-                    )?;
-                    crate::proxy::validate_base_url(role_auth_base).map_err(|error| {
-                        format!(
-                            "the auth_base of role \"{}\" is not a valid URL: {error}",
-                            role.name
-                        )
-                    })?;
-                }
-                if let Some(role_auth_file) = &role.auth_file {
-                    absolute(
-                        role_auth_file,
-                        &format!("the auth_file of role \"{}\"", role.name),
-                    )?;
-                }
-                if role.max_output_tokens == Some(0) {
-                    return Err(format!(
-                        "the max_output_tokens of role \"{}\" is 0; give tokens above zero or omit it",
-                        role.name
-                    ));
-                }
-                let role_provider = role.provider.unwrap_or(top_provider);
-                if role_provider != top_provider {
-                    if role.model.is_none() {
-                        return Err(format!(
-                            "role \"{}\" switches provider to \"{}\" without model; give model for that provider",
-                            role.name,
-                            role_provider.as_str()
-                        ));
-                    }
-                    if role.api_base.is_none() {
-                        return Err(format!(
-                            "role \"{}\" switches provider to \"{}\" without api_base; give api_base for that provider",
-                            role.name,
-                            role_provider.as_str()
-                        ));
-                    }
-                    if role.auth_file.is_none() {
-                        return Err(format!(
-                            "role \"{}\" switches provider to \"{}\" without auth_file; give auth_file for that provider",
-                            role.name,
-                            role_provider.as_str()
-                        ));
-                    }
-                }
-                let role_auth_base = if role.auth_base.is_some() {
-                    role.auth_base.as_deref()
-                } else if role_provider != top_provider {
-                    None
-                } else {
-                    self.auth_base.as_deref()
-                };
-                if role_provider != Provider::OpenAiResponses && role_auth_base.is_some() {
-                    return Err(format!(
-                        "role \"{}\" uses provider \"{}\" which does not use auth_base; remove auth_base",
-                        role.name,
-                        role_provider.as_str()
-                    ));
-                }
-                let role_max_output_tokens = if role.max_output_tokens.is_some() {
-                    role.max_output_tokens
-                } else if role_provider != top_provider {
-                    None
-                } else {
-                    self.max_output_tokens
-                };
-                if role_provider == Provider::Anthropic && role_max_output_tokens.is_none() {
-                    return Err(format!(
-                        "role \"{}\" uses provider \"anthropic\" without max_output_tokens; give a positive integer",
-                        role.name
-                    ));
-                }
-            }
-        }
-        for key in AGENT_KEYS_SET {
-            if self.agent.contains_key(key) {
-                return Err(format!(
-                    "{key} is set for each agent by the supervisor; remove it"
-                ));
-            }
-        }
-        for key in self.agent.keys() {
-            if !AGENT_PASSTHROUGH_KEYS.contains(&key.as_str()) {
-                return Err(format!("unknown field `{key}`; remove it"));
-            }
-        }
         amount(self.minutes, "minutes")?;
-        if self.end_warning_minutes > 0.0 && self.end_warning_minutes >= self.minutes {
-            return Err(format!(
-                "end_warning_minutes is {} which is not less than minutes ({}); give a value below minutes or 0 to disable",
-                self.end_warning_minutes, self.minutes
-            ));
-        }
         amount(self.budget_dollars, "budget_dollars")?;
         if Duration::try_from_secs_f64(self.minutes * SECONDS_PER_MINUTE)
             .ok()
@@ -1376,18 +1258,8 @@ impl Config {
                 self.minutes
             ));
         }
-        prices_check(&self.prices, None)?;
         if let Some(relay) = &self.relay {
             amount(relay.leg_budget_dollars, "relay.leg_budget_dollars")?;
-            if !(1..=100).contains(&relay.plateau_threshold) {
-                return Err(format!(
-                    "relay.plateau_threshold is {}; give an integer from 1 to 100",
-                    relay.plateau_threshold
-                ));
-            }
-            if relay.min_tool_calls == 0 {
-                return Err("relay.min_tool_calls is 0; give an integer of at least 1".to_owned());
-            }
             if relay.referee_interval_seconds == 0 {
                 return Err(
                     "relay.referee_interval_seconds is 0; give seconds of at least 1".to_owned(),
@@ -1399,118 +1271,138 @@ impl Config {
                     relay.referee_interval_seconds
                 ));
             }
-            if relay.referee_reasoning_effort.is_empty() {
-                return Err(
-                    "relay.referee_reasoning_effort is blank; give a non-empty reasoning effort"
-                        .to_owned(),
-                );
-            }
-            if relay.referee_reasoning_effort.chars().any(char::is_control) {
-                return Err(format!(
-                    "relay.referee_reasoning_effort {:?} contains control characters; give a reasoning effort without them",
-                    relay.referee_reasoning_effort
-                ));
-            }
-            if let Some(window) = self.agent.get("context_window_tokens")
-                && window.as_u64().filter(|&tokens| tokens > 0).is_none()
-            {
-                return Err(format!(
-                    "context_window_tokens is {window}; give an integer above zero"
-                ));
-            }
         }
         Ok(())
     }
 
-    pub fn context_window_tokens(&self) -> Option<u64> {
-        self.agent
-            .get("context_window_tokens")
-            .and_then(Value::as_u64)
-            .filter(|&tokens| tokens > 0)
+    pub fn agent_count(&self) -> u32 {
+        self.agents
     }
 
-    pub fn operating_principle_read(&self) -> Result<Option<String>, String> {
-        let Some(path) = &self.operating_principle else {
-            return Ok(None);
-        };
-        let text = text_read(path)
-            .map_err(|error| format!("{error}; give operating_principle a readable UTF-8 file"))?;
-        if text.trim().is_empty() {
-            return Err(format!(
-                "{} is blank; write the operating principle in it",
-                path.display()
-            ));
+    pub fn slot(&self, agent: u32) -> &AgentSlot {
+        let count = self.agent_count();
+        assert!(
+            agent >= 1 && agent <= count,
+            "agent {agent} is out of range 1..={count}"
+        );
+        let mut remaining = agent - 1;
+        for group in &self.groups {
+            assert!(group.count >= 1, "agent group count must be at least 1");
+            if remaining < group.count {
+                return &group.slot;
+            }
+            remaining -= group.count;
         }
-        Ok(Some(text))
+        unreachable!("agent {agent} must fall within validated groups");
+    }
+
+    pub fn slot_mut(&mut self, agent: u32) -> &mut AgentSlot {
+        assert!(
+            agent >= 1 && agent <= self.agents,
+            "agent {agent} is out of range 1..={}",
+            self.agents
+        );
+        let mut remaining = agent - 1;
+        let mut found = None;
+        for (index, group) in self.groups.iter().enumerate() {
+            assert!(group.count >= 1, "agent group count must be at least 1");
+            if remaining < group.count {
+                found = Some((index, remaining));
+                break;
+            }
+            remaining -= group.count;
+        }
+        let Some((index, offset)) = found else {
+            unreachable!("agent {agent} must fall within validated groups");
+        };
+        if self.groups[index].count == 1 {
+            return &mut self.groups[index].slot;
+        }
+        let total = self.groups[index].count;
+        let before = offset;
+        let after = total - offset - 1;
+        let slot = self.groups[index].slot.clone();
+        let mut replacement = Vec::with_capacity(3);
+        if before > 0 {
+            replacement.push(AgentGroup {
+                slot: slot.clone(),
+                count: before,
+            });
+        }
+        let target_offset = replacement.len();
+        replacement.push(AgentGroup {
+            slot: slot.clone(),
+            count: 1,
+        });
+        if after > 0 {
+            replacement.push(AgentGroup { slot, count: after });
+        }
+        self.groups.splice(index..=index, replacement);
+        &mut self.groups[index + target_offset].slot
+    }
+
+    pub fn slot_name(&self, agent: u32) -> Option<&str> {
+        self.slot(agent).name.as_deref()
     }
 
     pub fn role_names(&self) -> Option<Vec<String>> {
-        let roles = self.roles.as_ref()?;
+        if self.groups.iter().all(|group| group.slot.name.is_none()) {
+            return None;
+        }
         let mut names = Vec::with_capacity(self.agents as usize);
-        for role in roles {
-            for _ in 0..role.count {
-                names.push(role.name.clone());
+        for group in &self.groups {
+            let name = group.slot.name.as_deref().unwrap_or("-");
+            for _ in 0..group.count {
+                names.push(name.to_owned());
             }
         }
-        assert_eq!(names.len(), self.agents as usize);
         Some(names)
     }
 
-    pub fn roles_read(&self) -> Result<Option<Vec<RoleSlot>>, String> {
-        let Some(roles) = &self.roles else {
-            return Ok(None);
-        };
-        let mut expanded = Vec::with_capacity(self.agents as usize);
-        for role in roles {
-            let brief = match &role.brief {
-                Some(brief) => {
-                    if let Ok(metadata) = std::fs::symlink_metadata(brief) {
-                        if metadata.file_type().is_symlink() {
-                            return Err(format!(
-                                "{} is a symlink; give role \"{}\" a regular UTF-8 brief file",
-                                brief.display(),
-                                role.name
-                            ));
-                        }
-                        if !metadata.file_type().is_file() {
-                            return Err(format!(
-                                "{} is not a regular file; give role \"{}\" a regular UTF-8 brief file",
-                                brief.display(),
-                                role.name
-                            ));
-                        }
-                    }
-                    let text = text_read(brief).map_err(|error| {
-                        format!(
-                            "{error}; give role \"{}\" a readable UTF-8 brief",
-                            role.name
-                        )
-                    })?;
-                    if text.trim().is_empty() {
+    pub fn briefs_read(&self) -> Result<BTreeMap<PathBuf, String>, String> {
+        let mut texts = BTreeMap::new();
+        let mut first_agent: u32 = 1;
+        for group in &self.groups {
+            let slot = &group.slot;
+            let label = match &slot.name {
+                Some(name) => format!("agent \"{name}\""),
+                None => format!("agent {first_agent}"),
+            };
+            if let Some(brief) = &slot.brief
+                && !texts.contains_key(brief)
+            {
+                if let Ok(metadata) = std::fs::symlink_metadata(brief) {
+                    if metadata.file_type().is_symlink() {
                         return Err(format!(
-                            "{} is blank; write the brief of role \"{}\" in it",
-                            brief.display(),
-                            role.name
+                            "{} is a symlink; give {label} a regular UTF-8 brief file",
+                            brief.display()
                         ));
                     }
-                    Some(text)
+                    if !metadata.file_type().is_file() {
+                        return Err(format!(
+                            "{} is not a regular file; give {label} a regular UTF-8 brief file",
+                            brief.display()
+                        ));
+                    }
                 }
-                None => None,
-            };
-            for _ in 0..role.count {
-                expanded.push(RoleSlot {
-                    name: role.name.clone(),
-                    brief: brief.clone(),
-                });
+                let text = text_read(brief)
+                    .map_err(|error| format!("{error}; give {label} a readable UTF-8 brief"))?;
+                if text.trim().is_empty() {
+                    return Err(format!(
+                        "{} is blank; write the brief of {label} in it",
+                        brief.display()
+                    ));
+                }
+                texts.insert(brief.clone(), text);
             }
+            first_agent = first_agent.saturating_add(group.count);
         }
-        assert_eq!(expanded.len(), self.agents as usize);
-        Ok(Some(expanded))
+        Ok(texts)
     }
 
     pub fn restart_window(&self) -> Duration {
         let Ok(duration) =
-            Duration::try_from_secs_f64(self.restart_window_minutes * SECONDS_PER_MINUTE)
+            Duration::try_from_secs_f64(DEFAULT_RESTART_WINDOW_MINUTES * SECONDS_PER_MINUTE)
         else {
             unreachable!("validated restart_window_minutes converts to Duration");
         };
@@ -1519,116 +1411,55 @@ impl Config {
     }
 
     pub fn continue_min(&self) -> Duration {
-        Duration::from_secs_f64(self.continue_minutes_min * SECONDS_PER_MINUTE)
-    }
-
-    pub fn continue_message_text(&self) -> Option<String> {
-        self.continue_message.as_ref().map(|message| {
-            assert!(
-                !message.trim().is_empty(),
-                "validated continue_message is non-empty"
-            );
-            if message.ends_with('\n') {
-                message.clone()
-            } else {
-                format!("{message}\n")
-            }
-        })
-    }
-
-    pub fn end_warning(&self) -> Duration {
-        Duration::from_secs_f64(self.end_warning_minutes * SECONDS_PER_MINUTE)
+        Duration::from_secs_f64(DEFAULT_CONTINUE_MINUTES_MIN * SECONDS_PER_MINUTE)
     }
 
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.minutes * SECONDS_PER_MINUTE)
     }
 
-    fn role_for_agent(&self, agent: u32) -> Option<&Role> {
-        assert!(
-            agent >= 1 && agent <= self.agents,
-            "agent {agent} is out of range 1..={}",
-            self.agents
-        );
-        let roles = self.roles.as_ref()?;
-        let mut offset: u32 = 0;
-        for role in roles {
-            let Some(next) = offset.checked_add(role.count) else {
-                unreachable!("validated role counts sum to agents");
-            };
-            if agent <= next {
-                return Some(role);
-            }
-            offset = next;
-        }
-        unreachable!("validated role counts sum to agents")
-    }
-
     pub fn runner_for_agent(&self, agent: u32) -> NativeRunner<'_> {
-        let role = self.role_for_agent(agent);
-        let top_provider = self.provider.unwrap_or_default();
-        let configured_provider = role.and_then(|role| role.provider).or(self.provider);
-        let provider = configured_provider.unwrap_or_default();
-        let switched_provider = role
-            .and_then(|role| role.provider)
-            .is_some_and(|role_provider| role_provider != top_provider);
-        let model = role
-            .and_then(|role| role.model.as_deref())
-            .unwrap_or(&self.model);
-        let reasoning_effort = role
-            .and_then(|role| role.reasoning_effort.as_deref())
-            .unwrap_or(&self.reasoning_effort);
-        let api_base = role
-            .and_then(|role| role.api_base.as_deref())
-            .unwrap_or(&self.api_base);
-        let auth_base = role
-            .and_then(|role| role.auth_base.as_deref())
-            .or(if switched_provider {
-                None
-            } else {
-                self.auth_base.as_deref()
-            });
-        let auth_file = role
-            .and_then(|role| role.auth_file.as_deref())
-            .unwrap_or(&self.auth_file);
-        let max_output_tokens =
-            role.and_then(|role| role.max_output_tokens)
-                .or(if switched_provider {
-                    None
-                } else {
-                    self.max_output_tokens
-                });
-        let allow_host_network = role
-            .and_then(|role| role.allow_host_network)
-            .or(self.allow_host_network)
-            .unwrap_or(false);
+        let slot = self.slot(agent);
         NativeRunner {
-            provider,
-            configured_provider,
-            model,
-            reasoning_effort,
-            api_base,
-            auth_base,
-            auth_file,
-            max_output_tokens,
-            allow_host_network,
+            provider: slot.provider,
+            configured_provider: slot.configured_provider,
+            model: &slot.model,
+            reasoning_effort: &slot.reasoning_effort,
+            api_base: &slot.api_base,
+            account: self.account_for_agent(agent),
+            auth_file: &slot.auth_file,
+            max_output_tokens: slot.max_output_tokens,
+            context_window_tokens: slot.context_window_tokens,
+            allow_host_network: slot.allow_host_network,
         }
     }
 
     pub fn prices_for_agent(&self, agent: u32) -> &Prices {
-        self.role_for_agent(agent)
-            .and_then(|role| role.prices.as_ref())
-            .unwrap_or(&self.prices)
+        &self.slot(agent).prices
     }
 
     pub fn model_for_agent(&self, agent: u32) -> &str {
-        self.runner_for_agent(agent).model
+        &self.slot(agent).model
+    }
+
+    pub fn account_for_agent(&self, agent: u32) -> &str {
+        &self.slot(agent).account
+    }
+
+    pub fn context_window_for_agent(&self, agent: u32) -> u64 {
+        self.slot(agent).context_window_tokens
     }
 
     pub fn agent_config(&self, native: &NativeRunner<'_>) -> Value {
         let mut config = self.agent.clone();
+        config.insert(
+            "context_window_tokens".to_owned(),
+            Value::from(native.context_window_tokens),
+        );
         if let Some(provider) = native.configured_provider {
             config.insert("provider".to_owned(), Value::from(provider.as_str()));
+        } else if native.provider != Provider::OpenAiResponses {
+            config.insert("provider".to_owned(), Value::from(native.provider.as_str()));
         }
         config.insert("model".to_owned(), Value::from(native.model.to_owned()));
         config.insert(
@@ -1655,15 +1486,265 @@ impl Config {
                 Value::from(crate::proxy::PROXY_SOCKET_INSIDE),
             );
         } else {
-            if let Some(auth_base) = native.auth_base {
-                config.insert("auth_base".to_owned(), Value::from(auth_base.to_owned()));
-            }
             config.insert(
                 "auth_file".to_owned(),
                 Value::from(native.auth_file.display().to_string()),
             );
         }
         Value::Object(config)
+    }
+
+    fn slot_matches_top_defaults(&self, slot: &AgentSlot) -> bool {
+        let top_provider = self.provider.unwrap_or_default();
+        let top_account = self
+            .account
+            .as_deref()
+            .unwrap_or_else(|| default_account_for_provider(top_provider));
+        let Some(top_model) = self.model.as_deref() else {
+            return false;
+        };
+        let Some(top_prices) = self.prices.as_ref() else {
+            return false;
+        };
+        slot.name.is_none()
+            && slot.brief.is_none()
+            && slot.provider == top_provider
+            && slot.model == top_model
+            && &slot.prices == top_prices
+            && slot.account == top_account
+            && slot.reasoning_effort == self.reasoning_effort
+            && slot.api_base == self.api_base
+            && slot.max_output_tokens == self.max_output_tokens
+            && slot.allow_host_network == self.allow_host_network.unwrap_or(false)
+    }
+
+    pub fn to_json_value(&self, run: &Path) -> Value {
+        let top_provider = self.provider.unwrap_or_default();
+        let top_account = self
+            .account
+            .as_deref()
+            .unwrap_or_else(|| default_account_for_provider(top_provider));
+        let mut obj = Map::new();
+        obj.insert(
+            "package".to_owned(),
+            Value::String(format_config_path(
+                &self.package,
+                Some(&self.package_raw),
+                run,
+            )),
+        );
+        if let Some(provider) = self.provider {
+            obj.insert(
+                "provider".to_owned(),
+                Value::String(provider.as_str().to_owned()),
+            );
+        }
+        if let Some(model) = &self.model {
+            obj.insert("model".to_owned(), Value::String(model.clone()));
+        }
+        if let Some(account) = &self.account {
+            obj.insert("account".to_owned(), Value::String(account.clone()));
+        }
+        if self.reasoning_effort_configured || self.reasoning_effort != DEFAULT_REASONING_EFFORT {
+            obj.insert(
+                "reasoning_effort".to_owned(),
+                Value::String(self.reasoning_effort.clone()),
+            );
+        }
+        if self.api_base_configured || self.api_base != top_provider.default_api_base() {
+            obj.insert("api_base".to_owned(), Value::String(self.api_base.clone()));
+        }
+        if self.max_output_tokens_configured
+            && let Some(tokens) = self.max_output_tokens
+        {
+            obj.insert("max_output_tokens".to_owned(), Value::from(tokens));
+        }
+        obj.insert("minutes".to_owned(), json!(self.minutes));
+        obj.insert("budget_dollars".to_owned(), json!(self.budget_dollars));
+        if let Some(prices) = &self.prices {
+            obj.insert("prices".to_owned(), json!(prices));
+        }
+        if self.isolated {
+            obj.insert("isolated".to_owned(), Value::Bool(true));
+        }
+        if self.sandbox != SandboxMode::Bwrap {
+            obj.insert("sandbox".to_owned(), json!(self.sandbox));
+        }
+        if let Some(allow_host_network) = self.allow_host_network {
+            obj.insert(
+                "allow_host_network".to_owned(),
+                Value::Bool(allow_host_network),
+            );
+        }
+        if self.judge_concurrency != DEFAULT_JUDGE_CONCURRENCY {
+            obj.insert(
+                "judge_concurrency".to_owned(),
+                Value::from(self.judge_concurrency),
+            );
+        }
+        if let Some(bytes) = self.agent_memory_bytes {
+            obj.insert("agent_memory_bytes".to_owned(), Value::from(bytes));
+        }
+        if self.bash_timeout_seconds_configured
+            || self.bash_timeout_seconds != DEFAULT_BASH_TIMEOUT_SECONDS
+        {
+            obj.insert(
+                "bash_timeout_seconds".to_owned(),
+                Value::from(self.bash_timeout_seconds),
+            );
+        }
+        if let Some(tokens) = self.context_window_tokens_override {
+            obj.insert("context_window_tokens".to_owned(), Value::from(tokens));
+        }
+
+        let keep_count = !self.agents_is_list
+            && self
+                .groups
+                .iter()
+                .all(|group| self.slot_matches_top_defaults(&group.slot));
+        if keep_count {
+            obj.insert("agents".to_owned(), Value::from(self.agents));
+        } else {
+            let mut specs: Vec<(Map<String, Value>, u32)> = Vec::new();
+            for group in &self.groups {
+                let slot = &group.slot;
+                let switched = slot.provider != top_provider;
+                let mut spec = Map::new();
+                if let Some(name) = &slot.name {
+                    spec.insert("name".to_owned(), Value::String(name.clone()));
+                }
+                if switched || slot.configured_provider.is_some() && self.provider.is_none() {
+                    spec.insert(
+                        "provider".to_owned(),
+                        Value::String(slot.provider.as_str().to_owned()),
+                    );
+                }
+                if switched || self.model.as_deref() != Some(slot.model.as_str()) {
+                    spec.insert("model".to_owned(), Value::String(slot.model.clone()));
+                }
+                let expected_account = if switched {
+                    default_account_for_provider(slot.provider)
+                } else {
+                    top_account
+                };
+                if slot.account != expected_account {
+                    spec.insert("account".to_owned(), Value::String(slot.account.clone()));
+                }
+                if self.prices.as_ref() != Some(&slot.prices) {
+                    spec.insert("prices".to_owned(), json!(slot.prices));
+                }
+                if slot.reasoning_effort != self.reasoning_effort {
+                    spec.insert(
+                        "reasoning_effort".to_owned(),
+                        Value::String(slot.reasoning_effort.clone()),
+                    );
+                }
+                let expected_api_base = if switched {
+                    slot.provider.default_api_base()
+                } else {
+                    self.api_base.as_str()
+                };
+                if slot.api_base != expected_api_base {
+                    spec.insert("api_base".to_owned(), Value::String(slot.api_base.clone()));
+                }
+                let expected_max_output = if switched {
+                    if slot.provider == Provider::Anthropic {
+                        Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.max_output_tokens
+                };
+                if slot.max_output_tokens != expected_max_output
+                    && let Some(tokens) = slot.max_output_tokens
+                {
+                    spec.insert("max_output_tokens".to_owned(), Value::from(tokens));
+                }
+                if slot.allow_host_network != self.allow_host_network.unwrap_or(false) {
+                    spec.insert(
+                        "allow_host_network".to_owned(),
+                        Value::Bool(slot.allow_host_network),
+                    );
+                }
+                if let Some(brief) = &slot.brief {
+                    spec.insert(
+                        "brief".to_owned(),
+                        Value::String(format_config_path(brief, slot.brief_raw.as_deref(), run)),
+                    );
+                }
+                if let Some((last_spec, count)) = specs.last_mut()
+                    && last_spec == &spec
+                {
+                    let Some(next) = count.checked_add(group.count) else {
+                        unreachable!("serialized agent group counts must not overflow");
+                    };
+                    *count = next;
+                } else {
+                    specs.push((spec, group.count));
+                }
+            }
+            let rendered: Vec<Value> = specs
+                .into_iter()
+                .map(|(mut spec, count)| {
+                    if count > 1 {
+                        spec.insert("count".to_owned(), Value::from(count));
+                    }
+                    Value::Object(spec)
+                })
+                .collect();
+            obj.insert("agents".to_owned(), Value::Array(rendered));
+        }
+
+        if let Some(relay) = &self.relay {
+            let mut relay_obj = Map::new();
+            relay_obj.insert(
+                "leg_budget_dollars".to_owned(),
+                json!(relay.leg_budget_dollars),
+            );
+            if relay.referee_interval_seconds != DEFAULT_REFEREE_INTERVAL_SECONDS {
+                relay_obj.insert(
+                    "referee_interval_seconds".to_owned(),
+                    Value::from(relay.referee_interval_seconds),
+                );
+            }
+            obj.insert("relay".to_owned(), Value::Object(relay_obj));
+        }
+
+        if let Some(judge_proxy) = &self.judge_proxy {
+            let mut jp_obj = Map::new();
+            for (name, ep) in judge_proxy {
+                let mut ep_obj = Map::new();
+                ep_obj.insert(
+                    "provider".to_owned(),
+                    Value::String(ep.provider.as_str().to_owned()),
+                );
+                if ep.account_configured
+                    || ep.auth_account != default_account_for_provider(ep.provider)
+                {
+                    ep_obj.insert("account".to_owned(), Value::String(ep.auth_account.clone()));
+                }
+                if ep.api_base_configured || ep.api_base != ep.provider.default_api_base() {
+                    ep_obj.insert("api_base".to_owned(), Value::String(ep.api_base.clone()));
+                }
+                if let Some(timeout) = ep.timeout_seconds {
+                    ep_obj.insert("timeout_seconds".to_owned(), Value::from(timeout));
+                }
+                jp_obj.insert(name.clone(), Value::Object(ep_obj));
+            }
+            obj.insert("judge_proxy".to_owned(), Value::Object(jp_obj));
+        }
+
+        Value::Object(obj)
+    }
+
+    pub fn write_to_run(&self, run: &Path) -> Result<(), String> {
+        let value = self.to_json_value(run);
+        let Ok(mut bytes) = serde_json::to_vec_pretty(&value) else {
+            unreachable!("validated run config serializes to JSON");
+        };
+        bytes.push(b'\n');
+        file_write_atomic(&run.join(CONFIG_FILE_NAME), &bytes)
     }
 }
 
@@ -1816,9 +1897,21 @@ impl RawJudge {
 
 impl Package {
     pub fn read(directory: &Path) -> Result<Self, String> {
-        let directory = directory
-            .canonicalize()
-            .map_err(|error| format!("cannot use the package {}: {error}", directory.display()))?;
+        Self::read_with_hint(directory, "")
+    }
+
+    pub fn read_for_run(directory: &Path, raw: &Path, run: &Path) -> Result<Self, String> {
+        let hint = relative_package_hint(raw, run);
+        Self::read_with_hint(directory, &hint)
+    }
+
+    fn read_with_hint(directory: &Path, hint: &str) -> Result<Self, String> {
+        let directory = directory.canonicalize().map_err(|error| {
+            format!(
+                "cannot use the package {}: {error}{hint}",
+                directory.display()
+            )
+        })?;
         let problem = text_read(&directory.join(PROBLEM_FILE_NAME))?;
         let judge_path = directory.join(JUDGE_FILE_NAME);
         let judge_json = file_read(&judge_path)?;
@@ -1875,5 +1968,109 @@ impl Package {
 
     pub fn record_directory(&self) -> PathBuf {
         self.directory.join(RECORD_DIRECTORY_NAME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_config(value: Value, run: &Path) -> Result<Config, String> {
+        let raw: RawConfig = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let config = Config::from_raw(raw, run)?;
+        config.check()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn large_agent_counts_stay_run_length_encoded() {
+        let run = Path::new("/var/tmp/smenos-rle-unit");
+        let base = json!({
+            "package": "/var/tmp/smenos-rle-pkg",
+            "agents": u32::MAX,
+            "model": "model-under-test",
+            "minutes": 5.0,
+            "budget_dollars": 1.0,
+            "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+        });
+        let mut config = parse_config(base, run).expect("parse u32::MAX agents count");
+        assert_eq!(config.agents, u32::MAX);
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.groups[0].count, u32::MAX);
+        assert_eq!(config.slot(1).model, "model-under-test");
+        assert_eq!(config.slot(u32::MAX).model, "model-under-test");
+        assert_eq!(config.to_json_value(run)["agents"], json!(u32::MAX));
+
+        config.slot_mut(2).model = "special-mid".to_owned();
+        assert_eq!(config.groups.len(), 3);
+        assert_eq!(config.groups[0].count, 1);
+        assert_eq!(config.groups[1].count, 1);
+        assert_eq!(config.groups[2].count, u32::MAX - 2);
+        assert_eq!(config.slot(1).model, "model-under-test");
+        assert_eq!(config.slot(2).model, "special-mid");
+        assert_eq!(config.slot(3).model, "model-under-test");
+        assert_eq!(config.slot(u32::MAX).model, "model-under-test");
+
+        config.slot_mut(u32::MAX).model = "special-last".to_owned();
+        assert_eq!(config.groups.len(), 4);
+        assert_eq!(config.slot(u32::MAX - 1).model, "model-under-test");
+        assert_eq!(config.slot(u32::MAX).model, "special-last");
+
+        let rendered = config.to_json_value(run);
+        assert_eq!(
+            rendered["agents"],
+            json!([
+                {},
+                { "model": "special-mid" },
+                { "count": u32::MAX - 3 },
+                { "model": "special-last" }
+            ])
+        );
+
+        config.slot_mut(2).model = "model-under-test".to_owned();
+        config.slot_mut(u32::MAX).model = "model-under-test".to_owned();
+        assert_eq!(config.to_json_value(run)["agents"], json!(u32::MAX));
+    }
+
+    #[test]
+    fn large_agent_specs_overflow_without_expanding() {
+        let run = Path::new("/var/tmp/smenos-rle-overflow");
+        let overflow = json!({
+            "package": "/var/tmp/smenos-rle-pkg",
+            "agents": [
+                { "name": "scout", "count": u32::MAX },
+                { "name": "builder", "count": 1 }
+            ],
+            "model": "model-under-test",
+            "minutes": 5.0,
+            "budget_dollars": 1.0,
+            "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+        });
+        let error = parse_config(overflow, run).err().expect("refuse overflow");
+        assert!(
+            error.contains("total agent count exceeds maximum supported count"),
+            "{error}"
+        );
+
+        let max_spec = json!({
+            "package": "/var/tmp/smenos-rle-pkg",
+            "agents": [
+                { "name": "scout", "count": u32::MAX }
+            ],
+            "model": "model-under-test",
+            "minutes": 5.0,
+            "budget_dollars": 1.0,
+            "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+        });
+        let config = parse_config(max_spec, run).expect("parse u32::MAX spec");
+        assert_eq!(config.agents, u32::MAX);
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.slot_name(1), Some("scout"));
+        assert_eq!(config.slot_name(u32::MAX), Some("scout"));
+        assert!(config.briefs_read().expect("read empty briefs").is_empty());
+        assert_eq!(
+            config.to_json_value(run)["agents"],
+            json!([{ "name": "scout", "count": u32::MAX }])
+        );
     }
 }

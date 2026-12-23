@@ -1,12 +1,107 @@
 use crate::session::{Config, Provider, file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::fs::OpenOptions;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const REFRESH_WITHIN_SECONDS: u64 = 300;
+const DEFAULT_HTTP_PORT: u16 = 80;
+const DEFAULT_HTTPS_PORT: u16 = 443;
 pub const OPENAI_AUTH_BASE_DEFAULT: &str = "https://auth.openai.com";
 pub const OPENAI_REFRESH_RESOURCE: &str = "https://api.openai.com/v1";
+
+fn has_invalid_url_bytes(value: &str) -> bool {
+    value.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.starts_with('-') || host.ends_with('-') {
+        return false;
+    }
+    if host.contains("..") {
+        return false;
+    }
+    host.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+}
+
+fn parse_port(raw: &str) -> Result<u16, String> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid port {raw:?}"));
+    }
+    raw.parse::<u16>()
+        .map_err(|_| format!("port {raw:?} is out of range 1..=65535"))
+}
+
+fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err("missing host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("userinfo in URL is not allowed".to_owned());
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6_raw, suffix)) = rest.split_once(']') else {
+            return Err("unclosed IPv6 bracket in host".to_owned());
+        };
+        let _: Ipv6Addr = ipv6_raw
+            .parse()
+            .map_err(|_| format!("invalid IPv6 host {ipv6_raw:?}"))?;
+        if suffix.is_empty() {
+            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
+        } else if let Some(port_raw) = suffix.strip_prefix(':') {
+            let _ = parse_port(port_raw)?;
+        } else {
+            return Err(format!("unexpected text after IPv6 host: {suffix:?}"));
+        }
+        return Ok(());
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return Err("unexpected bracket in host".to_owned());
+    }
+    let host_raw = match authority.split_once(':') {
+        Some((host_part, port_part)) => {
+            if port_part.contains(':') {
+                return Err("IPv6 host must be enclosed in brackets".to_owned());
+            }
+            let _ = parse_port(port_part)?;
+            host_part
+        }
+        None => {
+            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
+            authority
+        }
+    };
+    if !is_valid_hostname(host_raw) {
+        return Err(format!("invalid host {host_raw:?}"));
+    }
+    Ok(())
+}
+
+pub fn validate_base_url(raw: &str) -> Result<(), String> {
+    if has_invalid_url_bytes(raw) {
+        return Err("URL contains whitespace or control characters".to_owned());
+    }
+    let Some((scheme_raw, rest)) = raw.split_once("://") else {
+        return Err("URL must start with http:// or https://".to_owned());
+    };
+    let default_port = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => DEFAULT_HTTP_PORT,
+        "https" => DEFAULT_HTTPS_PORT,
+        _ => {
+            return Err(format!(
+                "unsupported URL scheme {scheme_raw:?}; use http or https"
+            ));
+        }
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err("base URL must not contain a query string or fragment".to_owned());
+    }
+    let split_at = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..split_at];
+    validate_authority(authority, Some(default_port))
+}
 
 #[derive(Debug)]
 pub enum AuthError {
@@ -209,6 +304,17 @@ fn openai_credential_read_inner(
     if client_id.is_empty() {
         return Err(wrong("has an empty client_id"));
     }
+    match fields.get("auth_base") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(raw)) => {
+            validate_base_url(raw).map_err(|error| {
+                format!("{label} has an invalid auth_base URL: {error}; {schema}")
+            })?;
+        }
+        Some(_) => {
+            return Err(wrong("has an invalid auth_base URL"));
+        }
+    }
     Ok(OpenAiCredential::OAuth(OpenAiLogin {
         access_token,
         refresh_token,
@@ -303,7 +409,16 @@ fn resolve_token_inner(
             OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
             OpenAiCredential::OAuth(login) => login,
         };
-    let resolved_auth_base = auth_base.unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
+    let file_auth_base = login
+        .fields
+        .get("auth_base")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let resolved_auth_base = file_auth_base
+        .as_deref()
+        .or(auth_base)
+        .unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
     let refreshed = refresh_openai(
         http,
         resolved_auth_base,
@@ -344,7 +459,7 @@ pub(crate) fn token(
     resolve_token(
         http,
         config.provider,
-        Some(config.auth_base()),
+        config.auth_base.as_deref(),
         auth_file,
         Some(Duration::from_secs(config.model_call_seconds_max)),
     )

@@ -1,4 +1,3 @@
-use crate::auth::OPENAI_AUTH_BASE_DEFAULT;
 use crate::model::{Reply, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,14 +194,6 @@ pub struct Config {
     pub retries: u64,
     pub retry_wait_seconds: u64,
     pub refusals_max: u64,
-}
-
-impl Config {
-    pub fn auth_base(&self) -> &str {
-        self.auth_base
-            .as_deref()
-            .unwrap_or(OPENAI_AUTH_BASE_DEFAULT)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -57,9 +57,8 @@ time.
 ## Running smenos
 
 - Give each run its own run directory.
-- Sign in with `smenos auth login` (`account` in `config.json`) or an explicit
-  `auth_file`. Never print, log or copy any account `auth.json` or `auth_file`
-  sign-in file.
+- Sign in with `smenos auth login` (`account` in `config.json`). Never print,
+  log or copy any account `auth.json` sign-in or credential file.
 - Stop live runs cleanly with `smenos stop <run>` or by signaling only the
   `smenos run` process you started by pid (`kill -TERM <pid>`). Never stop
   processes by name or pattern.

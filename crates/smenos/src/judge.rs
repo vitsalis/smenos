@@ -1884,8 +1884,9 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
             JudgeProxy {
                 provider,
                 api_base: provider.default_api_base().to_owned(),
-                auth_base: None,
-                auth_account: Some(account),
+                api_base_configured: false,
+                auth_account: account,
+                account_configured: true,
                 auth_file,
                 timeout_seconds: None,
             },
