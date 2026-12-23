@@ -5738,3 +5738,65 @@ fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
     );
     assert!(!uncommitted.session.join("state/inbox_claim.json").exists());
 }
+
+#[test]
+fn openai_static_api_key_runs_without_refresh_and_rejects_expired_or_mixed_logins() {
+    let valid_run = Run::start(vec![stream(&[message("OpenAI static key ok.")])]);
+    valid_run.config_remove("auth_base");
+    std::fs::write(
+        valid_run.root.join("auth.json"),
+        json!({ "provider": "openai-responses", "api_key": "sk-proj-static-test-key" }).to_string(),
+    )
+    .expect("write static openai api_key");
+    valid_run.run_to_reply();
+    assert_eq!(valid_run.result(), "OpenAI static key ok.");
+    let requests = valid_run.fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/responses");
+    assert_eq!(
+        requests[0].header("authorization"),
+        "Bearer sk-proj-static-test-key"
+    );
+
+    let lib_run = Run::start(vec![stream(&[message("Library run_session ok.")])]);
+    std::fs::write(
+        lib_run.root.join("auth.json"),
+        json!({ "api_key": "sk-proj-lib-key", "expires_at": unix_seconds() + 3600 }).to_string(),
+    )
+    .expect("write static openai api_key with future expiry");
+    agent::run_session(&lib_run.session).expect("run_session succeeds");
+    assert_eq!(lib_run.result(), "Library run_session ok.");
+
+    let expired_run = Run::start(vec![]);
+    std::fs::write(
+        expired_run.root.join("auth.json"),
+        json!({ "api_key": "sk-proj-expired", "expires_at": 1 }).to_string(),
+    )
+    .expect("write expired static openai api_key");
+    let expired_out = expired_run.run();
+    assert_eq!(expired_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&expired_out.stderr).contains("has expired"),
+        "{}",
+        String::from_utf8_lossy(&expired_out.stderr)
+    );
+    assert!(expired_run.fake.requests().is_empty());
+
+    for mixed in [
+        json!({ "api_key": "sk-proj-1", "access_token": "tok" }),
+        json!({ "api_key": "sk-proj-1", "refresh_token": "ref" }),
+        json!({ "api_key": "sk-proj-1", "client_id": "cid" }),
+    ] {
+        let mixed_run = Run::start(vec![]);
+        std::fs::write(mixed_run.root.join("auth.json"), mixed.to_string())
+            .expect("write mixed auth");
+        let mixed_out = mixed_run.run();
+        assert_eq!(mixed_out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&mixed_out.stderr).contains("mixes api_key with OAuth"),
+            "{}",
+            String::from_utf8_lossy(&mixed_out.stderr)
+        );
+        assert!(mixed_run.fake.requests().is_empty());
+    }
+}

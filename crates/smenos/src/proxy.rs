@@ -12,8 +12,8 @@ use std::net::{Ipv6Addr, Shutdown};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,13 +47,14 @@ struct AgentUpstream {
     expected_path: &'static str,
     upstream_url: String,
     auth_base: String,
-    auth_file: PathBuf,
+    auth_file: RwLock<PathBuf>,
     timeout: Duration,
 }
 
 pub struct Proxy {
     directory: PathBuf,
     sockets: Vec<PathBuf>,
+    agent_upstreams: Vec<Arc<AgentUpstream>>,
     judge_sockets: BTreeMap<String, PathBuf>,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -280,7 +281,7 @@ fn agent_upstream(config: &Config, native: &NativeRunner<'_>) -> Result<AgentUps
         expected_path,
         upstream_url,
         auth_base,
-        auth_file: native.auth_file.to_path_buf(),
+        auth_file: RwLock::new(native.auth_file.to_path_buf()),
         timeout: Duration::from_secs(timeout_seconds),
     })
 }
@@ -314,7 +315,7 @@ fn judge_upstream(
         expected_path,
         upstream_url,
         auth_base,
-        auth_file: judge_proxy.auth_file.clone(),
+        auth_file: RwLock::new(judge_proxy.auth_file.clone()),
         timeout: Duration::from_secs(timeout_seconds),
     })
 }
@@ -354,17 +355,21 @@ impl Proxy {
         let mut proxy = Self {
             directory,
             sockets: Vec::new(),
+            agent_upstreams: Vec::new(),
             judge_sockets: BTreeMap::new(),
             shutdown,
             threads: Vec::new(),
         };
         if start_agents {
             proxy.sockets.reserve(config.agents as usize);
+            proxy.agent_upstreams.reserve(config.agents as usize);
             for agent in 1..=config.agents {
                 let native = config.runner_for_agent(agent);
-                let upstream = agent_upstream(config, &native)?;
-                let socket_path = proxy.spawn_listener(&format!("{agent}.sock"), upstream)?;
+                let upstream = Arc::new(agent_upstream(config, &native)?);
+                let socket_path =
+                    proxy.spawn_listener(&format!("{agent}.sock"), Arc::clone(&upstream))?;
                 proxy.sockets.push(socket_path);
+                proxy.agent_upstreams.push(upstream);
             }
         }
         if let Some(judge_proxy) = &config.judge_proxy {
@@ -377,7 +382,7 @@ impl Proxy {
                     is_valid_judge_proxy_name(name),
                     "validated judge_proxy endpoint name: {name:?}"
                 );
-                let upstream = judge_upstream(endpoint, judge_time_limit_seconds)?;
+                let upstream = Arc::new(judge_upstream(endpoint, judge_time_limit_seconds)?);
                 let socket_path = proxy.spawn_listener(&format!("judge-{name}.sock"), upstream)?;
                 let replaced = proxy.judge_sockets.insert(name.clone(), socket_path);
                 assert!(
@@ -396,9 +401,8 @@ impl Proxy {
     fn spawn_listener(
         &mut self,
         file_name: &str,
-        upstream: AgentUpstream,
+        upstream: Arc<AgentUpstream>,
     ) -> Result<PathBuf, String> {
-        let upstream = Arc::new(upstream);
         let socket_path = self.directory.join(file_name);
         let (_dir, bind_path) = socket_access_path(&self.directory, &socket_path)?;
         let listener = UnixListener::bind(&bind_path).map_err(|error| {
@@ -436,6 +440,19 @@ impl Proxy {
             self.sockets.len()
         );
         &self.sockets[agent as usize - 1]
+    }
+
+    pub fn update_agent_auth_file(&self, agent: u32, auth_file: PathBuf) {
+        assert!(
+            agent >= 1 && agent as usize <= self.agent_upstreams.len(),
+            "agent {agent} is out of range 1..={}",
+            self.agent_upstreams.len()
+        );
+        let mut guard = match self.agent_upstreams[agent as usize - 1].auth_file.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = auth_file;
     }
 
     pub fn judge_sockets(&self) -> &BTreeMap<String, PathBuf> {
@@ -881,6 +898,11 @@ struct OpenAiLogin {
     expires_at: u64,
 }
 
+enum OpenAiCredential {
+    ApiKey(String),
+    OAuth(OpenAiLogin),
+}
+
 fn unix_seconds() -> u64 {
     let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         unreachable!("the clock is after 1970");
@@ -910,16 +932,17 @@ fn private_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     written.map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-fn static_token_read(path: &Path, key: &str) -> Result<String, String> {
+fn validate_static_token_fields(
+    path: &Path,
+    fields: &Map<String, Value>,
+    key: &str,
+) -> Result<String, String> {
     let wrong = |what: &str| {
         format!(
             "the login file {} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)",
             path.display()
         )
     };
-    let bytes = std::fs::read(path).map_err(|error| wrong(&format!("cannot be read: {error}")))?;
-    let fields: Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|_| wrong("is not a JSON object"))?;
     let token = fields
         .get(key)
         .and_then(Value::as_str)
@@ -943,16 +966,43 @@ fn static_token_read(path: &Path, key: &str) -> Result<String, String> {
     Ok(token)
 }
 
-fn openai_login_read(path: &Path) -> Result<OpenAiLogin, String> {
+fn static_token_read(path: &Path, key: &str) -> Result<String, String> {
     let wrong = |what: &str| {
         format!(
-            "the login file {} {what}; it must be a JSON object with access_token, refresh_token, client_id and expires_at (unix seconds)",
+            "the login file {} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)",
             path.display()
         )
     };
     let bytes = std::fs::read(path).map_err(|error| wrong(&format!("cannot be read: {error}")))?;
     let fields: Map<String, Value> =
         serde_json::from_slice(&bytes).map_err(|_| wrong("is not a JSON object"))?;
+    validate_static_token_fields(path, &fields, key)
+}
+
+fn openai_credential_read(path: &Path) -> Result<OpenAiCredential, String> {
+    let wrong = |what: &str| {
+        format!(
+            "the login file {} {what}; it must be a JSON object with api_key or with access_token, refresh_token, client_id and expires_at (unix seconds)",
+            path.display()
+        )
+    };
+    let bytes = std::fs::read(path).map_err(|error| wrong(&format!("cannot be read: {error}")))?;
+    let fields: Map<String, Value> =
+        serde_json::from_slice(&bytes).map_err(|_| wrong("is not a JSON object"))?;
+    let has_api_key = fields.contains_key("api_key");
+    let has_oauth = fields.contains_key("access_token")
+        || fields.contains_key("refresh_token")
+        || fields.contains_key("client_id");
+    if has_api_key && has_oauth {
+        return Err(format!(
+            "the login file {} mixes api_key with OAuth fields (access_token, refresh_token, client_id); keep only api_key or only OAuth credentials",
+            path.display()
+        ));
+    }
+    if has_api_key {
+        return validate_static_token_fields(path, &fields, "api_key")
+            .map(OpenAiCredential::ApiKey);
+    }
     let text = |name: &str| {
         fields
             .get(name)
@@ -964,7 +1014,7 @@ fn openai_login_read(path: &Path) -> Result<OpenAiLogin, String> {
     if !is_valid_bearer_token(&access_token) {
         return Err(wrong("has no valid non-empty string access_token"));
     }
-    Ok(OpenAiLogin {
+    Ok(OpenAiCredential::OAuth(OpenAiLogin {
         access_token,
         refresh_token: text("refresh_token")?,
         client_id: text("client_id")?,
@@ -973,7 +1023,7 @@ fn openai_login_read(path: &Path) -> Result<OpenAiLogin, String> {
             .and_then(Value::as_u64)
             .ok_or_else(|| wrong("has no integer expires_at"))?,
         fields,
-    })
+    }))
 }
 
 fn fresh(login: &OpenAiLogin) -> bool {
@@ -1069,9 +1119,10 @@ pub(crate) fn resolve_host_auth_token(
         }
         Provider::OpenAiResponses => {}
     }
-    let login = openai_login_read(auth_file).map_err(AuthError::Fatal)?;
-    if fresh(&login) {
-        return Ok(login.access_token);
+    match openai_credential_read(auth_file).map_err(AuthError::Fatal)? {
+        OpenAiCredential::ApiKey(key) => return Ok(key),
+        OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
+        OpenAiCredential::OAuth(_) => {}
     }
     let mut lock_path = auth_file.as_os_str().to_owned();
     lock_path.push(".lock");
@@ -1087,10 +1138,11 @@ pub(crate) fn resolve_host_auth_token(
         .map_err(|error| {
             AuthError::Fatal(format!("cannot lock {}: {error}", lock_path.display()))
         })?;
-    let login = openai_login_read(auth_file).map_err(AuthError::Fatal)?;
-    if fresh(&login) {
-        return Ok(login.access_token);
-    }
+    let login = match openai_credential_read(auth_file).map_err(AuthError::Fatal)? {
+        OpenAiCredential::ApiKey(key) => return Ok(key),
+        OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
+        OpenAiCredential::OAuth(login) => login,
+    };
     let resolved_auth_base = auth_base.unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
     let refreshed = refresh_openai(http, resolved_auth_base, auth_file, login)?;
     drop(lock);
@@ -1098,11 +1150,15 @@ pub(crate) fn resolve_host_auth_token(
 }
 
 fn host_auth_token(http: &ureq::Agent, upstream: &AgentUpstream) -> Result<String, AuthError> {
+    let auth_file = match upstream.auth_file.read() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
     resolve_host_auth_token(
         http,
         upstream.provider,
         Some(&upstream.auth_base),
-        &upstream.auth_file,
+        &auth_file,
     )
 }
 

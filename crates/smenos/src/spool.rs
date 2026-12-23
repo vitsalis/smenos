@@ -317,7 +317,7 @@ fn parse_submission_number(raw: &str) -> Result<u64, String> {
 fn caller() -> Result<(PathBuf, u32), String> {
     let outside = || {
         format!(
-            "{RUN_VARIABLE} and {AGENT_VARIABLE} are not both set: `{SUBMIT_COMMAND}`, `{RETRACT_COMMAND}` and `{RESULTS_COMMAND}` are run by an agent of a swarm; use `swarm status <run>` to see a run from outside"
+            "{RUN_VARIABLE} and {AGENT_VARIABLE} are not both set: `{SUBMIT_COMMAND}`, `{RETRACT_COMMAND}` and `{RESULTS_COMMAND}` are run by an agent of a swarm; use `smenos status <run>` to see a run from outside"
         )
     };
     let run = std::env::var(RUN_VARIABLE).map_err(|_| outside())?;
@@ -501,7 +501,7 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         SpoolReply::Submitted { number, notes } => {
             println!("{number}");
             for note in notes {
-                eprintln!("swarm: {note}");
+                eprintln!("smenos: {note}");
             }
             Ok(())
         }
