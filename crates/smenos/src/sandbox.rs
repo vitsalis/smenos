@@ -386,7 +386,7 @@ impl MemoryLimit {
         if let Some(directory) = &self.runtime_dir {
             command.env("XDG_RUNTIME_DIR", directory);
         }
-        command.args(["--user", "--scope", "--quiet"]);
+        command.args(["--user", "--scope", "--quiet", "--collect"]);
         if let Some(unit) = unit {
             command.arg(format!("--unit={unit}"));
         }

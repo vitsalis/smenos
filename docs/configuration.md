@@ -276,10 +276,13 @@ smenos agent run <session>
   judgment counts; `--json` emits machine-readable JSON for external coding
   agents and automation.
 - **`smenos stop <run>`**: Requests a graceful shutdown over
-  `<run>/control.sock` (equivalent to sending `SIGINT` or `SIGTERM` to `smenos
-  run`). Never kill the child supervisor process directly: doing so skips the
-  `end` event (`status` reports `crashed`) and leaves `"sandbox": "none"`
-  children running.
+  `<run>/control.sock`, stopping workers and draining queued judgments; running
+  `smenos stop <run>` a second time halts new queued judge dispatches so
+  remaining submissions can be settled later with `smenos drain <run>`. Sending
+  `SIGINT` or `SIGTERM` to `smenos run` exits the foreground CLI immediately
+  while the detached supervisor finishes draining in the background. Never kill
+  the child supervisor process directly: doing so skips the `end` event
+  (`status` reports `crashed`) and leaves `"sandbox": "none"` children running.
 - **`smenos extend <run>`**: Raises the current part's deadline
   (`--add-minutes`), raises `budget_dollars`, or adjusts `judge_concurrency`
   live (`run_extended`), atomically persisting `budget_dollars` and
