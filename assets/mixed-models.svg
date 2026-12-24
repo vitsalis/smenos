@@ -44,8 +44,7 @@
   <g transform="translate(46.4,140.2) scale(0.8)" fill="#111111">
     <path d="M17.3 3.5h-3.5l6.5 17h3.5l-6.5-17zM6.7 3.5L.2 20.5h3.6l1.3-3.6h7l1.3 3.6H17L10.5 3.5H6.7zm-.2 10.4l2.1-5.8 2.1 5.8H6.5z"/>
   </g>
-  <text x="78" y="146" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">Anthropic</text>
-  <text x="78" y="162" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Messages API</text>
+  <text x="78" y="153" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">Anthropic</text>
 
   <rect x="32" y="188" width="164" height="58" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
   <rect x="42" y="203" width="28" height="28" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
@@ -57,14 +56,12 @@
     <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(240)"/>
     <path d="M 0 -3.2 L 4.4 -5.7 A 3.3 3.3 0 1 1 7.7 0 L 2.8 2.8" transform="rotate(300)"/>
   </g>
-  <text x="78" y="214" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenAI</text>
-  <text x="78" y="230" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">ChatGPT or API key</text>
+  <text x="78" y="221" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenAI</text>
 
   <rect x="32" y="256" width="164" height="58" rx="4" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
   <rect x="42" y="271" width="28" height="28" rx="5" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1"/>
   <path d="M 47 285 H 54 L 60 279 H 65 M 54 285 L 60 291 H 65 M 62.5 276.8 L 65.2 279 L 62.5 281.2 M 62.5 288.8 L 65.2 291 L 62.5 293.2" fill="none" stroke="#111111" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="78" y="282" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenRouter</text>
-  <text x="78" y="298" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Chat Completions</text>
+  <text x="78" y="289" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700" fill="#111111">OpenRouter</text>
 
   <path d="M 196 149 L 218 149 L 218 138 L 244 138" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
   <path d="M 218 149 L 218 178 L 244 178" fill="none" stroke="#111111" stroke-width="1.25" marker-end="url(#mm-arrow)"/>
@@ -78,19 +75,19 @@
   <rect x="246" y="122" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
   <rect x="252" y="128" width="24" height="20" rx="3" fill="#111111"/>
   <text x="264" y="142" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A1</text>
-  <text x="284" y="142" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus 5.5</text>
+  <text x="284" y="142" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus</text>
 
   <rect x="246" y="162" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
   <rect x="252" y="168" width="24" height="20" rx="3" fill="#111111"/>
   <text x="264" y="182" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A2</text>
-  <text x="284" y="182" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus 5.5</text>
+  <text x="284" y="182" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Opus</text>
   <rect x="346" y="168" width="98" height="20" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
   <text x="395" y="181" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#52525B">+ focus brief A</text>
 
   <rect x="246" y="202" width="204" height="32" rx="3" fill="#F4F4F5" stroke="#D4D4D8" stroke-width="1.1"/>
   <rect x="252" y="208" width="24" height="20" rx="3" fill="#111111"/>
   <text x="264" y="222" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" font-weight="700" fill="#FFFFFF">A3</text>
-  <text x="284" y="222" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Astra 6.3</text>
+  <text x="284" y="222" font-family="system-ui, -apple-system, sans-serif" font-size="11.5" font-weight="700" fill="#111111">Astra</text>
   <rect x="346" y="208" width="98" height="20" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1"/>
   <text x="395" y="221" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="600" fill="#52525B">+ focus brief B</text>
 
@@ -157,7 +154,7 @@
   <text x="765" y="210" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.4" font-weight="600" fill="#52525B">Astra</text>
 
   <polygon points="794,186 800,180 806,186 800,192" fill="#2563EB" stroke="#111111" stroke-width="1.1"/>
-  <text x="790" y="175" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1D4ED8">Opus 5.5</text>
+  <text x="800" y="175" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.8" font-weight="700" fill="#1D4ED8">Opus</text>
 
   <text x="836" y="310" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="8.4" fill="#52525B">turns / legs</text>
 
