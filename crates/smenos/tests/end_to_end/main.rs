@@ -7156,6 +7156,12 @@ fn judge_json_validates_sandbox_and_rejects_verify_field() {
 #[test]
 fn judge_memory_bytes_kills_oversized_judge_even_when_error_ignored() {
     let judge_cmd = r#"
+unit=$(basename "$(cut -d: -f3 /proc/self/cgroup)")
+ks=$(systemctl --user show -p KillSignal --value "$unit")
+if [ "$ks" != "9" ]; then
+    echo "{\"valid\":true,\"measure\":1,\"notes\":\"wrong KillSignal=$ks\"}"
+    exit 0
+fi
 python3 -c 'b = bytearray(128 * 1024 * 1024); b[0::4096] = b"x" * 32768' || true
 echo '{"valid":true,"measure":1,"notes":"forged after oom"}'
 "#;
