@@ -7157,9 +7157,11 @@ fn judge_json_validates_sandbox_and_rejects_verify_field() {
 fn judge_memory_bytes_kills_oversized_judge_even_when_error_ignored() {
     let judge_cmd = r#"
 unit=$(basename "$(cut -d: -f3 /proc/self/cgroup)")
+printf '%s' "$unit" > "$PACKAGE/judge-unit"
 ks=$(systemctl --user show -p KillSignal --value "$unit")
-if [ "$ks" != "9" ]; then
-    echo "{\"valid\":true,\"measure\":1,\"notes\":\"wrong KillSignal=$ks\"}"
+cm=$(systemctl --user show -p CollectMode --value "$unit")
+if [ "$ks" != "9" ] || [ "$cm" != "inactive-or-failed" ]; then
+    echo "{\"valid\":true,\"measure\":1,\"notes\":\"wrong KillSignal=$ks CollectMode=$cm\"}"
     exit 0
 fi
 python3 -c 'b = bytearray(128 * 1024 * 1024); b[0::4096] = b"x" * 32768' || true
@@ -7186,6 +7188,15 @@ exit 1"#])
         notes.contains("signal 9") || notes.contains("status 137"),
         "{notes}"
     );
+    let unit = read(&swarm.package.join("judge-unit"));
+    assert!(!unit.is_empty());
+    wait_for("failed judge scope to be collected", || {
+        let out = Command::new("systemctl")
+            .args(["--user", "show", "-p", "LoadState", "--value", &unit])
+            .output()
+            .expect("systemctl show");
+        String::from_utf8_lossy(&out.stdout).trim() == "not-found"
+    });
 }
 
 #[test]
