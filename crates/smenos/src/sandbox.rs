@@ -390,17 +390,18 @@ impl MemoryLimit {
         if let Some(unit) = unit {
             command.arg(format!("--unit={unit}"));
         }
-        command
-            .args([
-                "-p",
-                &format!("MemoryMax={}", self.bytes),
-                "-p",
-                "MemorySwapMax=0",
-                "-p",
-                self.policy.systemd_value(),
-                "--",
-            ])
-            .arg(program);
+        command.args([
+            "-p",
+            &format!("MemoryMax={}", self.bytes),
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            self.policy.systemd_value(),
+        ]);
+        if self.policy == OomPolicy::Kill {
+            command.args(["-p", "KillSignal=SIGKILL"]);
+        }
+        command.arg("--").arg(program);
         command
     }
 
