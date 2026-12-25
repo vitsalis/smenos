@@ -37,7 +37,11 @@ fn parse_port(raw: &str) -> Result<u16, String> {
         .map_err(|_| format!("port {raw:?} is out of range 1..=65535"))
 }
 
-fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), String> {
+fn is_loopback_ipv4_or_hostname(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<bool, String> {
     if authority.is_empty() {
         return Err("missing host".to_owned());
     }
@@ -48,7 +52,7 @@ fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), 
         let Some((ipv6_raw, suffix)) = rest.split_once(']') else {
             return Err("unclosed IPv6 bracket in host".to_owned());
         };
-        let _: Ipv6Addr = ipv6_raw
+        let ipv6: Ipv6Addr = ipv6_raw
             .parse()
             .map_err(|_| format!("invalid IPv6 host {ipv6_raw:?}"))?;
         if suffix.is_empty() {
@@ -58,7 +62,7 @@ fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), 
         } else {
             return Err(format!("unexpected text after IPv6 host: {suffix:?}"));
         }
-        return Ok(());
+        return Ok(ipv6 == Ipv6Addr::LOCALHOST);
     }
     if authority.contains('[') || authority.contains(']') {
         return Err("unexpected bracket in host".to_owned());
@@ -79,7 +83,7 @@ fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<(), 
     if !is_valid_hostname(host_raw) {
         return Err(format!("invalid host {host_raw:?}"));
     }
-    Ok(())
+    Ok(is_loopback_ipv4_or_hostname(host_raw))
 }
 
 pub fn validate_base_url(raw: &str) -> Result<(), String> {
@@ -87,14 +91,14 @@ pub fn validate_base_url(raw: &str) -> Result<(), String> {
         return Err("URL contains whitespace or control characters".to_owned());
     }
     let Some((scheme_raw, rest)) = raw.split_once("://") else {
-        return Err("URL must start with http:// or https://".to_owned());
+        return Err("URL must start with https:// (or http:// for loopback)".to_owned());
     };
-    let default_port = match scheme_raw.to_ascii_lowercase().as_str() {
-        "http" => DEFAULT_HTTP_PORT,
-        "https" => DEFAULT_HTTPS_PORT,
+    let (is_http, default_port) = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => (true, DEFAULT_HTTP_PORT),
+        "https" => (false, DEFAULT_HTTPS_PORT),
         _ => {
             return Err(format!(
-                "unsupported URL scheme {scheme_raw:?}; use http or https"
+                "unsupported URL scheme {scheme_raw:?}; use https (or http for loopback)"
             ));
         }
     };
@@ -103,7 +107,14 @@ pub fn validate_base_url(raw: &str) -> Result<(), String> {
     }
     let split_at = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..split_at];
-    validate_authority(authority, Some(default_port))
+    let is_loopback = validate_authority(authority, Some(default_port))?;
+    if is_http && !is_loopback {
+        return Err(
+            "plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); use https://"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -557,6 +568,8 @@ fn resolve_token_inner(
         .as_deref()
         .or(auth_base)
         .unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
+    validate_base_url(resolved_auth_base)
+        .map_err(|error| AuthError::Fatal(format!("invalid auth_base URL: {error}")))?;
     let refresh_timeout =
         timeout.map_or(REFRESH_TIMEOUT_MAX, |limit| limit.min(REFRESH_TIMEOUT_MAX));
     let login_expires_at = login.expires_at;

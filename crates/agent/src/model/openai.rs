@@ -366,6 +366,7 @@ fn openai_usage(usage: &Value) -> Result<Usage, Failure> {
     let usage = Usage {
         input_tokens: read(&usage["input_tokens"])?,
         cached_input_tokens,
+        cache_write_input_tokens: 0,
         output_tokens: read(&usage["output_tokens"])?,
     };
     if usage.cached_input_tokens > usage.input_tokens {

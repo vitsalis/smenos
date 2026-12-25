@@ -97,6 +97,18 @@ impl AnthropicUsage {
         }
         if let Some(value) = raw["cache_creation_input_tokens"].as_u64() {
             self.cache_creation_input_tokens = value;
+        } else if let Some(cc) = raw.get("cache_creation").and_then(Value::as_object) {
+            let mut sum: u64 = 0;
+            let mut any = false;
+            for val in cc.values() {
+                if let Some(tokens) = val.as_u64() {
+                    sum = sum.saturating_add(tokens);
+                    any = true;
+                }
+            }
+            if any {
+                self.cache_creation_input_tokens = sum;
+            }
         }
         if let Some(value) = raw["cache_read_input_tokens"].as_u64() {
             self.cache_read_input_tokens = value;
@@ -112,12 +124,18 @@ impl AnthropicUsage {
                 "the reply carried incomplete usage counts".to_owned(),
             ));
         };
-        let input_tokens = uncached
-            .saturating_add(self.cache_creation_input_tokens)
-            .saturating_add(self.cache_read_input_tokens);
+        let Some(input_tokens) = uncached
+            .checked_add(self.cache_creation_input_tokens)
+            .and_then(|sum| sum.checked_add(self.cache_read_input_tokens))
+        else {
+            return Err(Failure::Fatal(
+                "the reply overflowed input token counts".to_owned(),
+            ));
+        };
         Ok(Usage {
             input_tokens,
             cached_input_tokens: self.cache_read_input_tokens,
+            cache_write_input_tokens: self.cache_creation_input_tokens,
             output_tokens,
         })
     }

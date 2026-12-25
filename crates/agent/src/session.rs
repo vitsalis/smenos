@@ -1,4 +1,4 @@
-use crate::model::{Reply, Usage};
+use crate::model::{Reply, Usage, is_zero_u64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,8 @@ pub enum JournalEvent {
         turn: u64,
         input_tokens: u64,
         cached_input_tokens: u64,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        cache_write_input_tokens: u64,
         output_tokens: u64,
         #[serde(default)]
         seconds: f64,
@@ -210,6 +212,8 @@ struct State {
     turns: u64,
     input_tokens: u64,
     cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    cache_write_input_tokens: u64,
     output_tokens: u64,
     seconds: u64,
     phase: TranscriptPhase,
@@ -558,6 +562,8 @@ impl Session {
         if config.api_base.trim().is_empty() {
             return Err("api_base is blank; give the model API base URL".to_owned());
         }
+        crate::auth::validate_base_url(&config.api_base)
+            .map_err(|error| format!("api_base is not a valid URL: {error}"))?;
         if config.max_output_tokens == Some(0) {
             return Err("max_output_tokens is 0; give tokens above zero".to_owned());
         }
@@ -645,6 +651,7 @@ impl Session {
                 turns: 0,
                 input_tokens: 0,
                 cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
                 output_tokens: 0,
                 seconds: 0,
                 phase: TranscriptPhase::Fresh,
@@ -945,11 +952,13 @@ impl Session {
         self.trace(reply)?;
         self.state.input_tokens += reply.usage.input_tokens;
         self.state.cached_input_tokens += reply.usage.cached_input_tokens;
+        self.state.cache_write_input_tokens += reply.usage.cache_write_input_tokens;
         self.state.output_tokens += reply.usage.output_tokens;
         self.journal(JournalEvent::Model {
             turn: self.state.turns,
             input_tokens: reply.usage.input_tokens,
             cached_input_tokens: reply.usage.cached_input_tokens,
+            cache_write_input_tokens: reply.usage.cache_write_input_tokens,
             output_tokens: reply.usage.output_tokens,
             seconds: reply.seconds,
             incomplete: reply.incomplete.clone(),
@@ -969,11 +978,13 @@ impl Session {
     pub fn usage_record(&mut self, usage: Usage, seconds: f64) -> Result<(), Stop> {
         self.state.input_tokens += usage.input_tokens;
         self.state.cached_input_tokens += usage.cached_input_tokens;
+        self.state.cache_write_input_tokens += usage.cache_write_input_tokens;
         self.state.output_tokens += usage.output_tokens;
         self.journal(JournalEvent::Model {
             turn: self.state.turns,
             input_tokens: usage.input_tokens,
             cached_input_tokens: usage.cached_input_tokens,
+            cache_write_input_tokens: usage.cache_write_input_tokens,
             output_tokens: usage.output_tokens,
             seconds,
             incomplete: None,
