@@ -18,7 +18,7 @@ pub const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
 pub const DEFAULT_MEMORY_BYTES: u64 = 67_108_864;
 
 const JUDGE_DEFAULT: &str =
-    r#"n=$(cat answer); echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}""#;
+    r#"n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#;
 
 const SCRIPT_HEAD: &str = r#"#!/bin/sh
 session=$2
@@ -106,16 +106,6 @@ pub fn finished(mut child: Child) -> Output {
     must(child.wait_with_output(), "read child output")
 }
 
-pub fn send_signal(pid: u32, name: &str) {
-    let status = must(
-        Command::new("kill")
-            .args(["-s", name, &pid.to_string()])
-            .status(),
-        "run kill",
-    );
-    assert!(status.success());
-}
-
 pub fn read_http_json_body(stream: &TcpStream) -> Option<Value> {
     let mut reader = BufReader::new(must(stream.try_clone(), "clone stream"));
     let mut content_len = 0_usize;
@@ -172,17 +162,6 @@ pub fn write_openai_sse_response(
     let _ = stream.flush();
 }
 
-pub fn write_http_json_error(stream: &mut TcpStream, status_line: &str, err_body: Value) {
-    let text = err_body.to_string();
-    let resp = format!(
-        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        text.len(),
-        text
-    );
-    let _ = stream.write_all(resp.as_bytes());
-    let _ = stream.flush();
-}
-
 pub struct Harness {
     pub root: PathBuf,
     pub run: PathBuf,
@@ -190,6 +169,7 @@ pub struct Harness {
     pub config_dir: PathBuf,
     pub config: Value,
     pub test_agent_program: Option<PathBuf>,
+    pub continue_wait_seconds: u64,
 }
 
 impl Drop for Harness {
@@ -209,8 +189,8 @@ impl Harness {
             must(std::fs::create_dir_all(directory), "create test directory");
         }
         must(
-            std::fs::write(package.join("problem.md"), PROBLEM),
-            "write problem.md",
+            std::fs::write(package.join("brief.md"), PROBLEM),
+            "write brief.md",
         );
         must(
             std::fs::write(
@@ -236,19 +216,23 @@ impl Harness {
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)),
             "chmod agent.sh",
         );
-        let judge_value = json!({
-            "sandbox": "none",
-            "command": JUDGE_DEFAULT,
+        let manifest_value = json!({
             "objective": {
                 "kind": "single-direction",
                 "direction": "lower",
             },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
+            "judge": {
+                "sandbox": "none",
+                "concurrency": 1,
+                "command": JUDGE_DEFAULT,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+            "referee": "relay",
         });
         must(
-            std::fs::write(package.join("judge.json"), judge_value.to_string()),
-            "write judge.json",
+            std::fs::write(package.join("manifest.json"), manifest_value.to_string()),
+            "write manifest.json",
         );
         let config = json!({
             "package": package,
@@ -258,7 +242,6 @@ impl Harness {
             "minutes": MINUTES,
             "budget_dollars": BUDGET_DOLLARS,
             "sandbox": "none",
-            "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
             "api_base": "http://127.0.0.1:9",
             "bash_timeout_seconds": 60,
@@ -270,19 +253,8 @@ impl Harness {
             config_dir,
             config,
             test_agent_program: Some(program),
+            continue_wait_seconds: 0,
         }
-    }
-
-    pub fn add_account(&self, name: &str, provider: &str, key: &str) {
-        let dir = self.config_dir.join("accounts").join(name);
-        must(std::fs::create_dir_all(&dir), "mkdir account");
-        must(
-            std::fs::write(
-                dir.join("auth.json"),
-                json!({"provider": provider, "api_key": key}).to_string(),
-            ),
-            "write account auth.json",
-        );
     }
 
     pub fn with(mut self, key: &str, value: Value) -> Self {
@@ -290,10 +262,10 @@ impl Harness {
         self
     }
 
-    pub fn judge_json(self, value: Value) -> Self {
+    pub fn manifest_json(self, value: Value) -> Self {
         must(
-            std::fs::write(self.package.join("judge.json"), value.to_string()),
-            "write judge.json",
+            std::fs::write(self.package.join("manifest.json"), value.to_string()),
+            "write manifest.json",
         );
         self
     }
@@ -307,8 +279,10 @@ impl Harness {
 
     pub fn command_on(&self, subcommand: &str, target_run: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_smenos"));
-        cmd.env("SMENOS_CONFIG_DIR", &self.config_dir)
-            .env("SMENOS_TEST_CONTINUE_WAIT_SECONDS", "0");
+        cmd.env("SMENOS_CONFIG_DIR", &self.config_dir).env(
+            "SMENOS_TEST_CONTINUE_WAIT_SECONDS",
+            self.continue_wait_seconds.to_string(),
+        );
         if let Some(program) = &self.test_agent_program {
             cmd.env("SMENOS_TEST_AGENT_PROGRAM", program);
         }
@@ -355,16 +329,6 @@ impl Harness {
             .into_iter()
             .filter(|ev| ev["event"] == name)
             .collect()
-    }
-
-    pub fn status_text_on(&self, target_run: &Path) -> String {
-        let out = must(self.command_on("status", target_run).output(), "run status");
-        assert!(
-            out.status.success(),
-            "status failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     pub fn status_json_on(&self, target_run: &Path) -> Value {

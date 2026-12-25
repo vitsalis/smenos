@@ -1,25 +1,15 @@
 use super::*;
 
 pub(crate) const STATE_WAIT: Duration = Duration::from_secs(60);
-
 pub(crate) const POLL_PAUSE: Duration = Duration::from_millis(10);
-
 pub(crate) const PROBLEM: &str = "Find the smallest number.\n";
-
 pub(crate) const BUILTIN_PROMPT: &str = include_str!("../../../agent/prompt.md");
-
 pub(crate) const MINUTES: f64 = 1.0;
-
 pub(crate) const BUDGET_DOLLARS: f64 = 10.0;
-
 pub(crate) const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
-
 pub(crate) const END_FACT: &str = "- Every agent is stopped when the run ends. Every submission whose files `submit` has copied by then and that was not retracted is still judged.\n";
-
-pub(crate) const JUDGE: &str = r#"n=$(cat answer); case "$n" in bad) echo '{"valid":false,"notes":"bad answer"}';; garbage) echo nonsense;; slow) sleep 100000;; where) echo "{\"valid\":false,\"notes\":\"from $PACKAGE\"}";; gate) until [ -e "$PACKAGE/open" ]; do sleep 0.02; done; echo '{"valid":true,"measure":1,"notes":"ok"}';; hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}";; limit\ *) set -f; set -- $n; if [ -e "$PACKAGE/judge-limit" ]; then if [ -n "${3:-}" ]; then until [ -e "$PACKAGE/$3" ]; do sleep 0.02; done; fi; cat "$PACKAGE/judge-limit" >&2; exit 3; fi; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}";; fail) echo broken >&2; exit 7;; run) echo "{\"valid\":false,\"notes\":\"run $SMENOS_RUN $SMENOS_SUBMISSION\"}";; withdraw\ *) set -f; set -- $n; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}";; refute\ *) set -f; set -- $n; echo "{\"valid\":false,\"notes\":\"refuted\",\"withdraws\":$2}";; *) echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}";; esac"#;
-
-pub(crate) const FRONTIER_JUDGE: &str = r#"line=$(cat answer); case "$line" in hold\ *) rest=${line#hold }; gate=${rest%% *}; payload=${rest#* }; touch "$PACKAGE/started-$gate"; until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done; printf '%s\n' "$payload";; *) printf '%s\n' "$line";; esac"#;
-
+pub(crate) const JUDGE: &str = r#"sub_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_id"])'); n=$(cat answer); case "$n" in bad) echo '{"status":"invalid","feedback":"bad answer"}';; garbage) echo nonsense;; slow) sleep 100000;; where) echo "{\"status\":\"invalid\",\"feedback\":\"from $PACKAGE\"}";; gate) until [ -e "$PACKAGE/open" ]; do sleep 0.02; done; echo '{"status":"valid","score":1,"feedback":"ok"}';; hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"status\":\"valid\",\"score\":$3,\"feedback\":\"ok\"}";; limit\ *) set -f; set -- $n; if [ -e "$PACKAGE/judge-limit" ]; then if [ -n "${3:-}" ]; then until [ -e "$PACKAGE/$3" ]; do sleep 0.02; done; fi; python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'; cat "$PACKAGE/judge-limit" >&2; exit 3; fi; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\"}";; fail) echo broken >&2; exit 7;; run) echo "{\"status\":\"invalid\",\"feedback\":\"run $(dirname "$SMENOS_BATON") $sub_id\"}";; withdraw\ *) set -f; set -- $n; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\",\"withdraws\":$3}";; refute\ *) set -f; set -- $n; echo "{\"status\":\"invalid\",\"feedback\":\"refuted\",\"withdraws\":$2}";; *) echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}";; esac"#;
+pub(crate) const FRONTIER_JUDGE: &str = r#"line=$(cat answer); case "$line" in hold\ *) rest=${line#hold }; gate=${rest%% *}; payload=${rest#* }; touch "$PACKAGE/started-$gate"; [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$gate"; until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done; printf '%s\n' "$payload";; *) printf '%s\n' "$line";; esac"#;
 pub(crate) const SCRIPT_HEAD: &str = r#"#!/bin/sh
 session=$2
 cd "$session/work" || exit 9
@@ -28,7 +18,6 @@ judged() { results | grep -q "^$1	"; }
 idle() { while :; do sleep 1; done; }
 case "$SMENOS_AGENT" in
 "#;
-
 pub(crate) const SCRIPT_HEAD_FATAL_EXIT1: &str = r#"#!/bin/sh
 session=$2
 cd "$session/work" || exit 9
@@ -46,6 +35,7 @@ pub(crate) struct Swarm {
     pub(crate) run: PathBuf,
     pub(crate) package: PathBuf,
     pub(crate) config: Value,
+    pub(crate) judge_concurrency_val: u32,
     pub(crate) test_agent_program: Option<PathBuf>,
     pub(crate) test_continue_wait_seconds: Option<String>,
 }
@@ -136,7 +126,7 @@ impl Swarm {
         for directory in [&run, &package, &openai_account] {
             std::fs::create_dir_all(directory).expect("create a directory");
         }
-        std::fs::write(package.join("problem.md"), PROBLEM).expect("write the problem");
+        std::fs::write(package.join("brief.md"), PROBLEM).expect("write the brief");
         std::fs::write(
             openai_account.join("auth.json"),
             r#"{"provider":"openai-responses","api_key":"sk-test-default"}"#,
@@ -163,7 +153,6 @@ impl Swarm {
             "minutes": MINUTES,
             "budget_dollars": BUDGET_DOLLARS,
             "sandbox": "none",
-            "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
             "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60,
@@ -173,6 +162,7 @@ impl Swarm {
             run,
             package,
             config,
+            judge_concurrency_val: 1,
             test_agent_program: Some(program),
             test_continue_wait_seconds: Some("0".to_owned()),
         }
@@ -210,52 +200,191 @@ impl Swarm {
     }
 
     pub(crate) fn judge(self, seconds: u64, direction: &str) -> Self {
-        self.judge_json(json!({
-            "sandbox": "none",
-            "command": JUDGE,
+        let concurrency = self.judge_concurrency_val;
+        self.manifest_json(json!({
             "objective": {
                 "kind": "single-direction",
                 "direction": direction,
             },
-            "time_limit_seconds": seconds,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": JUDGE,
+                "concurrency": concurrency,
+                "time_limit_seconds": seconds,
+                "memory_bytes": 67108864,
+            },
         }))
     }
 
-    pub(crate) fn judge_json(self, value: Value) -> Self {
-        std::fs::write(self.package.join("judge.json"), value.to_string())
-            .expect("write the judge");
+    pub(crate) fn manifest_json(self, mut value: Value) -> Self {
+        if self.judge_concurrency_val != 1
+            && let Some(judge_obj) = value.get_mut("judge").and_then(Value::as_object_mut)
+            && !judge_obj.contains_key("concurrency")
+        {
+            judge_obj.insert("concurrency".to_owned(), json!(self.judge_concurrency_val));
+        }
+        std::fs::write(self.package.join("manifest.json"), value.to_string())
+            .expect("write the manifest");
         self
     }
 
+    pub(crate) fn judge_json(self, value: Value) -> Self {
+        if let Some(obj) = value.as_object() {
+            if obj.contains_key("judge") && obj["judge"].is_object() {
+                return self.manifest_json(value);
+            }
+            let mut manifest = serde_json::Map::new();
+            let mut judge_map = serde_json::Map::new();
+            for (k, v) in obj {
+                if k == "objective" || k == "roles" || k == "requires" || k == "referee" {
+                    manifest.insert(k.clone(), v.clone());
+                } else {
+                    judge_map.insert(k.clone(), v.clone());
+                }
+            }
+            if self.judge_concurrency_val != 1 && !judge_map.contains_key("concurrency") {
+                judge_map.insert("concurrency".to_owned(), json!(self.judge_concurrency_val));
+            }
+            manifest.insert("judge".to_owned(), Value::Object(judge_map));
+            return self.manifest_json(Value::Object(manifest));
+        }
+        self.manifest_json(value)
+    }
+
+    pub(crate) fn judge_concurrency(mut self, concurrency: u32) -> Self {
+        self.judge_concurrency_val = concurrency;
+        let path = self.package.join("manifest.json");
+        if path.is_file()
+            && let Ok(mut manifest) = serde_json::from_str::<Value>(&read(&path))
+            && let Some(judge_obj) = manifest.get_mut("judge").and_then(Value::as_object_mut)
+        {
+            judge_obj.insert("concurrency".to_owned(), json!(concurrency));
+            std::fs::write(&path, manifest.to_string()).expect("update manifest concurrency");
+        }
+        self
+    }
+
+    pub(crate) fn enable_judge_limit(self) -> Self {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge limit mock");
+        let port = listener.local_addr().expect("judge limit addr").port();
+        let pkg = self.package.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let pkg = pkg.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = trimmed.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut discard = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut discard);
+                    }
+                    let limit_file = pkg.join("judge-limit");
+                    let (status, reason, body) =
+                        if let Ok(raw) = std::fs::read_to_string(&limit_file) {
+                            let last = raw
+                                .lines()
+                                .rev()
+                                .map(str::trim)
+                                .find(|l| !l.is_empty())
+                                .unwrap_or("");
+                            let err_body = if last.is_empty() {
+                                String::new()
+                            } else {
+                                json!({"error": {"message": last}}).to_string()
+                            };
+                            (402, "Payment Required", err_body)
+                        } else {
+                            (200, "OK", "{}".to_owned())
+                        };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut writer = stream;
+                    let _ = writer.write_all(resp.as_bytes());
+                    let _ = writer.flush();
+                });
+            }
+        });
+        self.with(
+            "judge_model",
+            json!({
+                "model": "judge-limit-mock",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "prices": { "input": 0.0, "cached_input": 0.0, "output": 0.0 },
+            }),
+        )
+        .with("judge_budget_dollars", json!(10.0))
+    }
+
     pub(crate) fn judge_metrics(self, metrics: Value) -> Self {
-        self.judge_json(json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
+        let concurrency = self.judge_concurrency_val;
+        self.manifest_json(json!({
             "objective": {
                 "kind": "pareto-frontier",
                 "metrics": metrics,
             },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": FRONTIER_JUDGE,
+                "concurrency": concurrency,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": 67108864,
+            },
         }))
     }
 
     pub(crate) fn judge_collection(self) -> Self {
-        self.judge_json(json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
+        let concurrency = self.judge_concurrency_val;
+        self.manifest_json(json!({
             "objective": {
                 "kind": "catalog",
             },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": FRONTIER_JUDGE,
+                "concurrency": concurrency,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": 67108864,
+            },
         }))
     }
 
     pub(crate) fn with(mut self, key: &str, value: Value) -> Self {
+        if key == "sandbox" && value == "bwrap" {
+            std::fs::create_dir_all(self.package.join("public")).expect("create public dir");
+        }
         self.config[key] = value;
         self
+    }
+
+    pub(crate) fn public_gate(&self, name: &str, contents: &str) {
+        std::fs::write(self.package.join(name), contents).expect("write package gate");
+        let pub_dir = self.package.join("public");
+        if pub_dir.is_dir() {
+            std::fs::write(pub_dir.join(name), contents).expect("write public gate");
+        }
     }
 
     pub(crate) fn built_in_agent(mut self) -> Self {
@@ -264,8 +393,8 @@ impl Swarm {
     }
 
     pub(crate) fn starting_record(self, answer: &str) -> Self {
-        std::fs::create_dir_all(self.package.join("record")).expect("create the record");
-        std::fs::write(self.package.join("record/answer"), answer).expect("write the record");
+        std::fs::create_dir_all(self.package.join("baseline")).expect("create the baseline");
+        std::fs::write(self.package.join("baseline/answer"), answer).expect("write the baseline");
         self
     }
 
@@ -509,7 +638,7 @@ pub(crate) fn valid_leg(
         "files": ["answer"],
         "verdict": "valid",
         "measure": measure,
-        "notes": "ok",
+        "feedback": "ok",
     })
 }
 
@@ -522,11 +651,31 @@ pub(crate) fn valid(number: u64, agent: Value, measure: f64) -> Value {
     valid_leg(number, agent, leg, leg_number, measure)
 }
 
-pub(crate) fn invalid_notes(result: &Value) -> &str {
-    assert_eq!(result["verdict"], "invalid");
-    assert!(result.get("measure").is_none());
-    result["notes"].as_str().expect("notes")
+pub(crate) fn valid_withdrawing(
+    number: u64,
+    agent: Value,
+    measure: f64,
+    withdraws: &[u64],
+) -> Value {
+    let mut val = valid(number, agent, measure);
+    val["withdraws"] = json!(withdraws);
+    val
 }
+
+pub(crate) fn invalid_notes(result: &Value) -> &str {
+    assert_eq!(result["verdict"], "invalid", "{result}");
+    assert!(result.get("measure").is_none(), "{result}");
+    result["feedback"].as_str().expect("feedback")
+}
+
+pub(crate) fn fault_notes(result: &Value, expected_fault: &str) -> String {
+    assert_eq!(result["verdict"], "judge_fault", "{result}");
+    assert_eq!(result["fault"], expected_fault, "{result}");
+    assert!(result.get("measure").is_none(), "{result}");
+    result["feedback"].as_str().expect("feedback").to_owned()
+}
+
+pub(crate) const MODEL_CALL: &str = r#"echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl""#;
 
 pub(crate) fn withdrawn(number: u64, agent: Value, measure: f64, withdrawn_by: u64) -> Value {
     let (leg, leg_number) = if agent.is_null() {
@@ -540,9 +689,9 @@ pub(crate) fn withdrawn(number: u64, agent: Value, measure: f64, withdrawn_by: u
         "leg": leg,
         "leg_number": leg_number,
         "files": ["answer"],
-        "verdict": "withdrawn",
+        "verdict": "valid",
         "measure": measure,
-        "notes": "ok",
+        "feedback": "ok",
         "withdrawn_by": withdrawn_by,
     })
 }
@@ -583,8 +732,6 @@ pub(crate) fn inbox_names(swarm: &Swarm, agent: u32) -> Vec<String> {
         .collect()
 }
 
-pub(crate) const MODEL_CALL: &str = r#"echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl""#;
-
 pub(crate) fn valid_metrics_leg(
     number: u64,
     agent: Value,
@@ -601,7 +748,7 @@ pub(crate) fn valid_metrics_leg(
         "files": ["answer"],
         "verdict": "valid",
         "metrics": metrics,
-        "notes": notes,
+        "feedback": notes,
     })
 }
 
@@ -632,9 +779,9 @@ pub(crate) fn withdrawn_metrics(
         "leg": leg,
         "leg_number": leg_number,
         "files": ["answer"],
-        "verdict": "withdrawn",
+        "verdict": "valid",
         "metrics": metrics,
-        "notes": notes,
+        "feedback": notes,
         "withdrawn_by": withdrawn_by,
     })
 }
@@ -675,21 +822,4 @@ pub(crate) fn control_roundtrip(socket_path: &Path, payload: &[u8]) -> Value {
         .expect("read control reply");
     serde_json::from_str(&line)
         .unwrap_or_else(|error| panic!("invalid JSON reply {line:?}: {error}"))
-}
-
-pub(crate) fn assert_judge_dir_empty(swarm: &Swarm) {
-    let entries: Vec<String> = std::fs::read_dir(swarm.run.join("judge"))
-        .expect("read judge directory")
-        .map(|entry| {
-            entry
-                .expect("judge entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    assert!(
-        entries.is_empty(),
-        "judge scratch directory must be empty after run ends: {entries:?}"
-    );
 }

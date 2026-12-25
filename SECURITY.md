@@ -6,10 +6,10 @@ Security reports cover flaws that break `smenos` isolation boundaries when
 `"sandbox": "bwrap"` is active:
 
 - Escaping `bubblewrap` filesystem, PID, or `--unshare-net` confinement from an
-  agent or sandboxed judge stage.
+  agent, sandboxed judge, or sandboxed custom referee stage.
 - Exposing host `auth_file` credentials, `<run>/config.json`,
-  `<run>/control.sock`, or masked `/package/judge` and `/package/judge.json`
-  entries inside an agent sandbox.
+  `<run>/control.sock`, or masked `/package/judge`, `/package/referee`, and
+  `/package/manifest.json` entries inside an agent sandbox.
 - Bypassing host reverse-proxy URL/path restrictions or cross-agent submission
   spool isolation (`<run>/submit/<agent>/` and `<run>/submit-work/`).
 
@@ -23,5 +23,5 @@ privately through GitHub Security Advisories:
 
 <https://github.com/vitsalis/smenos/security/advisories/new>
 
-Include a minimal reproduction (`config.json`, `judge.json`, and command
+Include a minimal reproduction (`config.json`, `manifest.json`, and command
 output) showing the boundary violation.

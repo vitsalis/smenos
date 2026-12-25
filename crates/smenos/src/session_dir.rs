@@ -1,7 +1,7 @@
 use crate::config::{
-    AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME,
-    JOURNAL_FILE_NAME, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, SUBMIT_DIRECTORY_NAME,
-    clean_absolute_path, directory_create, files_copy,
+    AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, BatonMode, CONFIG_FILE_NAME,
+    CONTROL_SOCKET_FILE_NAME, JOURNAL_FILE_NAME, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME,
+    REJECTED_FILE_NAME, SUBMIT_DIRECTORY_NAME, clean_absolute_path, directory_create, files_copy,
 };
 use crate::events::{Journal, since_epoch};
 use crate::fs_safe::{
@@ -32,6 +32,7 @@ pub const TRACES_DIRECTORY_NAME: &str = "traces";
 pub const PROMPT_FILE_NAME: &str = "prompt.md";
 pub const TASK_FILE_NAME: &str = "task.md";
 pub const BATON_STAGING_NAME: &str = "baton.tmp";
+pub const AGENT_OVERLAY_DIRECTORY_NAME: &str = "agent-overlay";
 
 const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
 const SESSION_LEG_UNSEEDED: &str = "unseeded";
@@ -229,6 +230,10 @@ pub(crate) fn reset_agent_spool_directory(run: &Path, agent: u32) -> Result<(), 
 pub(crate) fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
     remove_proxy_usage_file(run, agent)?;
     remove_agent_tmp_directory(run, agent)?;
+    remove_dir_all_safe(
+        &run.join(AGENT_OVERLAY_DIRECTORY_NAME)
+            .join(agent.to_string()),
+    )?;
     let agents_dir = run.join(AGENTS_DIRECTORY_NAME);
     match std::fs::symlink_metadata(&agents_dir) {
         Ok(_) => {}
@@ -302,6 +307,7 @@ pub(crate) fn finish_disk_leg_retirement(
 pub(crate) fn sweep_run_quarantines(run: &Path) -> Result<bool, String> {
     let has_agents = sweep_quarantined_children(&run.join(AGENTS_DIRECTORY_NAME))?;
     let _ = sweep_quarantined_children(&run.join(SUBMIT_DIRECTORY_NAME))?;
+    let _ = sweep_quarantined_children(&run.join(AGENT_OVERLAY_DIRECTORY_NAME))?;
     sweep_agent_tmp_quarantines(run)?;
     Ok(has_agents)
 }
@@ -466,7 +472,13 @@ pub(crate) fn sweep_inbox_atomic_temp_files(session: &Path) {
     }
 }
 
-pub(crate) fn read_existing_task_hints(session: &Path) -> Result<LegTaskHints, String> {
+pub(crate) fn read_existing_task_hints(
+    session: &Path,
+    baton_mode: BatonMode,
+) -> Result<LegTaskHints, String> {
+    if baton_mode != BatonMode::Seed {
+        return Ok(LegTaskHints::default());
+    }
     let Ok(session_dir) = open_dir_nofollow(session) else {
         return Ok(LegTaskHints::default());
     };
@@ -797,7 +809,9 @@ pub(crate) fn sync_record_baton_fs(
     let Some((kept_dir, best_files, meta_bytes)) = best else {
         for entry in std::fs::read_dir(&record_dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
-            remove_dir_all_safe(&entry.path())?;
+            if entry.file_name() != REJECTED_FILE_NAME {
+                remove_dir_all_safe(&entry.path())?;
+            }
         }
         return Ok(());
     };
@@ -815,6 +829,7 @@ pub(crate) fn sync_record_baton_fs(
         let entry = entry.map_err(failed)?;
         let file_name = entry.file_name();
         if file_name != RECORD_FILE_NAME
+            && file_name != REJECTED_FILE_NAME
             && !best_files.iter().any(|name| file_name == name.as_str())
         {
             remove_dir_all_safe(&entry.path())?;
@@ -854,7 +869,10 @@ pub(crate) fn sync_entry_dir_baton_fs(
     for dir_entry in std::fs::read_dir(&baton_dir).map_err(failed)? {
         let dir_entry = dir_entry.map_err(failed)?;
         let name = dir_entry.file_name();
-        if name != meta_file_name && !name.to_str().is_some_and(|text| active_ids.contains(text)) {
+        if name != meta_file_name
+            && name != REJECTED_FILE_NAME
+            && !name.to_str().is_some_and(|text| active_ids.contains(text))
+        {
             remove_dir_all_safe(&dir_entry.path())?;
         }
     }

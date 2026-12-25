@@ -17,12 +17,13 @@ mod supervise;
 
 use cli::{
     AGENT_COMMAND, AGENT_USAGE, AUTH_COMMAND, AUTH_LIST_USAGE, AUTH_LOGIN_USAGE, AUTH_REMOVE_USAGE,
-    AUTH_USAGE, CONTINUE_COMMAND, CONTINUE_USAGE, DRAIN_COMMAND, DRAIN_USAGE, EXIT_FAILED,
-    EXIT_USAGE, EXTEND_COMMAND, EXTEND_USAGE, INIT_COMMAND, INIT_PACKAGE_COMMAND,
-    INIT_PACKAGE_USAGE, INIT_RUN_USAGE, MODIFY_COMMAND, MODIFY_USAGE, REPLACE_COMMAND,
-    REPLACE_USAGE, RESULTS_USAGE, RUN_COMMAND, RUN_USAGE, STATUS_COMMAND, STATUS_USAGE,
-    STOP_COMMAND, STOP_USAGE, SUPERVISE_COMMAND, TEST_JUDGE_COMMAND, TEST_JUDGE_USAGE, USAGE,
-    has_help_flag, is_help_flag, leading_dash_error, print_help, usage_error,
+    AUTH_USAGE, CHECK_COMMAND, CHECK_USAGE, CONTINUE_COMMAND, CONTINUE_USAGE, DRAIN_COMMAND,
+    DRAIN_USAGE, EXIT_FAILED, EXIT_USAGE, EXTEND_COMMAND, EXTEND_USAGE, INIT_COMMAND,
+    INIT_PACKAGE_COMMAND, INIT_PACKAGE_USAGE, INIT_RUN_USAGE, MODIFY_COMMAND, MODIFY_USAGE,
+    REPLACE_COMMAND, REPLACE_USAGE, RESULTS_USAGE, RUN_COMMAND, RUN_USAGE, STATUS_COMMAND,
+    STATUS_USAGE, STOP_COMMAND, STOP_USAGE, SUPERVISE_COMMAND, TEST_JUDGE_COMMAND,
+    TEST_JUDGE_USAGE, USAGE, has_help_flag, is_help_flag, leading_dash_error, print_help,
+    usage_error,
 };
 use config::{RESULTS_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
 use std::os::unix::process::CommandExt;
@@ -217,6 +218,20 @@ fn main() -> ExitCode {
                 [] => return usage_error(INIT_RUN_USAGE),
             }
         }
+        (_, [command, arguments @ ..]) if command == CHECK_COMMAND => {
+            if arguments.iter().any(|arg| is_help_flag(arg)) {
+                return print_help(CHECK_USAGE);
+            }
+            match arguments {
+                [target, flags @ ..] => {
+                    if target.starts_with('-') {
+                        return leading_dash_error(target, "<package-or-run>", CHECK_USAGE);
+                    }
+                    scaffold::check_cli(target, flags)
+                }
+                [] => return usage_error(CHECK_USAGE),
+            }
+        }
         (_, [command, arguments @ ..]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
             let usage = if command == RUN_COMMAND {
                 RUN_USAGE
@@ -362,7 +377,11 @@ fn main() -> ExitCode {
         (_, [command, arguments @ ..]) if command == EXTEND_COMMAND => {
             if has_help_flag(
                 arguments,
-                &["--add-minutes", "--budget-dollars", "--judge-concurrency"],
+                &[
+                    "--add-minutes",
+                    "--budget-dollars",
+                    "--judge-budget-dollars",
+                ],
             ) {
                 return print_help(EXTEND_USAGE);
             }
@@ -405,7 +424,7 @@ fn main() -> ExitCode {
             }
         }
         (_, [command, arguments @ ..]) if command == TEST_JUDGE_COMMAND => {
-            if has_help_flag(arguments, &["--proxy"]) {
+            if has_help_flag(arguments, &["--model"]) {
                 return print_help(TEST_JUDGE_USAGE);
             }
             match arguments {

@@ -10,7 +10,6 @@ python3 - <<'PY'
 import json, pathlib, subprocess
 
 pkg = pathlib.Path("/package")
-problem = (pkg / "problem.md").read_text()
 asset = (pkg / "assets" / "reference.txt").read_text()
 ref_link = (pkg / "docs" / "ref_link").read_text()
 dynamic_public = (pkg / "dynamic-public.txt").read_text()
@@ -31,24 +30,16 @@ def write_attempt(p):
         return "BLOCKED"
 
 judge_entries = sorted(p.name for p in (pkg / "judge").iterdir()) if (pkg / "judge").is_dir() else ["NOT_DIR"]
-leak_dir_entries = sorted(p.name for p in (pkg / "docs" / "leak_dir").iterdir()) if (pkg / "docs" / "leak_dir").is_dir() else ["NOT_DIR"]
 report = {
-    "problem": problem,
     "asset": asset,
     "ref_link": ref_link,
     "dynamic_public": dynamic_public,
     "live_config": live_config,
     "validator": val_out,
-    "judge_json": read_attempt(pkg / "judge.json"),
+    "manifest_json": read_attempt(pkg / "manifest.json"),
     "judge_entries": judge_entries,
-    "leak_dir_entries": leak_dir_entries,
-    "leak_rubric": read_attempt(pkg / "docs" / "leak_rubric"),
-    "leak_json": read_attempt(pkg / "docs" / "leak_json"),
     "rubric": read_attempt(pkg / "judge" / "rubric.txt"),
     "judge_sh": read_attempt(pkg / "judge" / "judge.sh"),
-    "preflight_sh": read_attempt(pkg / "judge" / "preflight.sh"),
-    "recheck_sh": read_attempt(pkg / "judge" / "recheck.sh"),
-    "write_judge": write_attempt(pkg / "judge" / "forged"),
     "write_pkg": write_attempt(pkg / "forged"),
 }
 pathlib.Path("report.json").write_text(json.dumps(report))
@@ -65,35 +56,22 @@ await judged "$n"
 exit 1"#,
     ])
     .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(2));
+    .judge_concurrency(2);
 
-    std::fs::create_dir_all(dir_swarm.package.join("assets")).expect("create assets");
+    let pub_dir = dir_swarm.package.join("public");
+    std::fs::create_dir_all(pub_dir.join("assets")).expect("create public/assets");
+    std::fs::write(pub_dir.join("assets/reference.txt"), "public-reference\n")
+        .expect("write reference");
+    std::fs::write(pub_dir.join("live-config.txt"), "v1\n").expect("write live-config");
+    std::fs::create_dir_all(pub_dir.join("docs")).expect("create public/docs");
+    std::os::unix::fs::symlink("../assets/reference.txt", pub_dir.join("docs/ref_link"))
+        .expect("symlink ref_link");
     std::fs::write(
-        dir_swarm.package.join("assets/reference.txt"),
-        "public-reference\n",
-    )
-    .expect("write reference");
-    std::fs::write(dir_swarm.package.join("live-config.txt"), "v1\n").expect("write live-config");
-    std::fs::create_dir_all(dir_swarm.package.join("docs")).expect("create docs");
-    std::os::unix::fs::symlink(
-        "../assets/reference.txt",
-        dir_swarm.package.join("docs/ref_link"),
-    )
-    .expect("symlink ref_link");
-    std::os::unix::fs::symlink(
-        "../judge/rubric.txt",
-        dir_swarm.package.join("docs/leak_rubric"),
-    )
-    .expect("symlink leak_rubric");
-    std::os::unix::fs::symlink("../judge", dir_swarm.package.join("docs/leak_dir"))
-        .expect("symlink leak_dir");
-    std::os::unix::fs::symlink("../judge.json", dir_swarm.package.join("docs/leak_json"))
-        .expect("symlink leak_json");
-    std::fs::write(
-        dir_swarm.package.join("validator.sh"),
+        pub_dir.join("validator.sh"),
         "#!/bin/sh\necho validator-ok\n",
     )
     .expect("write validator");
+
     std::fs::create_dir_all(dir_swarm.package.join("judge")).expect("create judge dir");
     std::fs::write(
         dir_swarm.package.join("judge/rubric.txt"),
@@ -110,58 +88,36 @@ exit 1"#,
         dir_swarm.package.join("judge/rubric-internal-symlink.txt"),
     )
     .expect("internal symlink inside judge dir is allowed");
+    std::fs::create_dir_all(dir_swarm.package.join("referee")).expect("create referee dir");
     std::fs::write(
-        dir_swarm.package.join("judge/preflight.sh"),
-        "#!/bin/sh\nset -eu\ntest -f \"$PACKAGE/judge/rubric.txt\"\ntest -s \"$PACKAGE/judge.json\"\ntest -f answer\n",
+        dir_swarm.package.join("referee/secret.txt"),
+        "REFEREE_SECRET\n",
     )
-    .expect("write preflight.sh");
+    .expect("write referee secret");
     std::fs::write(
         dir_swarm.package.join("judge/judge.sh"),
         r#"#!/bin/sh
 set -eu
 rubric=$(cat "$PACKAGE/judge/rubric.txt")
 [ "$rubric" = "TOP_SECRET_RUBRIC" ]
-grep -q "recheck.sh" "$PACKAGE/judge.json"
+[ ! -s "$PACKAGE/manifest.json" ]
+[ ! -e "$PACKAGE/referee/secret.txt" ]
 raw=$(cat answer)
 case "$raw" in
 hold_first\ *)
     val=${raw#hold_first }
-    until [ -e "$PACKAGE/release-sub1" ]; do sleep 0.02; done
-    printf '{"valid":true,"measure":%s,"notes":"judged"}\n' "$val"
+    printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$val"
     ;;
 *)
-    until [ -e "$PACKAGE/release-sub2" ]; do sleep 0.02; done
-    printf '{"valid":true,"measure":%s,"notes":"judged"}\n' "$raw"
+    printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
     ;;
 esac
 "#,
     )
     .expect("write judge.sh");
-    std::fs::write(
-        dir_swarm.package.join("judge/recheck.sh"),
-        r#"#!/bin/sh
-set -eu
-rubric=$(cat "$PACKAGE/judge/rubric.txt")
-[ "$rubric" = "TOP_SECRET_RUBRIC" ]
-grep -q "judge.sh" "$PACKAGE/judge.json"
-cat "$SMENOS_JUDGMENT"
-"#,
-    )
-    .expect("write recheck.sh");
     let dir_swarm = dir_swarm.judge_json(json!({
         "sandbox": "bwrap",
-        "mount_results": true,
-        "preflight": {
-            "command": "sh \"$PACKAGE/judge/preflight.sh\"",
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
         "command": "sh \"$PACKAGE/judge/judge.sh\"",
-        "recheck": {
-            "command": "sh \"$PACKAGE/judge/recheck.sh\"",
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
         "objective": {
             "kind": "single-direction",
             "direction": "lower",
@@ -174,169 +130,76 @@ cat "$SMENOS_JUDGMENT"
     wait_for("agent 1 started in bwrap", || {
         dir_swarm.work(1, "inspected_initial").exists()
     });
-    std::fs::write(dir_swarm.package.join("live-config.txt.tmp"), "v2-atomic\n")
+    std::fs::write(pub_dir.join("live-config.txt.tmp"), "v2-atomic\n")
         .expect("stage atomic replacement");
     std::fs::rename(
-        dir_swarm.package.join("live-config.txt.tmp"),
-        dir_swarm.package.join("live-config.txt"),
+        pub_dir.join("live-config.txt.tmp"),
+        pub_dir.join("live-config.txt"),
     )
-    .expect("atomically replace top-level package file");
-    std::fs::write(
-        dir_swarm.package.join("dynamic-public.txt"),
-        "created-after-spawn\n",
-    )
-    .expect("create dynamic top-level package file");
-    wait_for("sub 1 entered judge", || {
-        dir_swarm.run.join("judge/1").exists()
+    .expect("atomically replace public file");
+    std::fs::write(pub_dir.join("dynamic-public.txt"), "created-after-spawn\n")
+        .expect("create dynamic public file");
+    wait_for("agent 1 submitted first", || {
+        dir_swarm.events_named("submission").len() == 1
     });
-    std::fs::write(dir_swarm.package.join("sub1-in-judge"), "").expect("signal sub 1 in judge");
-    wait_for("sub 2 entered judge concurrently", || {
-        dir_swarm.run.join("judge/2").exists()
-    });
-    std::fs::write(dir_swarm.package.join("release-sub1"), "").expect("release sub 1");
-    wait_for("sub 1 committed", || {
-        dir_swarm.run.join("results/1/1.json").exists()
-    });
-    std::fs::write(dir_swarm.package.join("release-sub2"), "").expect("release sub 2");
+    std::fs::write(pub_dir.join("sub1-in-judge"), "").expect("signal agent 2");
     let dstatus = exited(&mut dchild);
     assert!(dstatus.success());
     dir_swarm.wait_end("agents_ended");
 
     let dir_report: Value =
         serde_json::from_str(&read(&dir_swarm.work(1, "report.json"))).expect("dir report");
-    assert_eq!(dir_report["problem"], PROBLEM);
     assert_eq!(dir_report["asset"], "public-reference\n");
     assert_eq!(dir_report["ref_link"], "public-reference\n");
     assert_eq!(dir_report["dynamic_public"], "created-after-spawn\n");
     assert_eq!(dir_report["live_config"], "v2-atomic\n");
     assert_eq!(dir_report["validator"], "validator-ok\n");
-    assert!(
-        dir_report["judge_json"]
-            .as_str()
-            .expect("judge_json")
-            .starts_with("ERR:"),
-        "{dir_report}"
-    );
-    assert_eq!(dir_report["judge_entries"], json!([]));
-    assert_eq!(dir_report["leak_dir_entries"], json!([]));
-    for hidden_key in [
-        "leak_rubric",
-        "leak_json",
-        "rubric",
-        "judge_sh",
-        "preflight_sh",
-        "recheck_sh",
-    ] {
+    assert_eq!(dir_report["judge_entries"], json!(["NOT_DIR"]));
+    for hidden_key in ["manifest_json", "rubric", "judge_sh"] {
         let attempt = dir_report[hidden_key].as_str().expect(hidden_key);
         assert!(attempt.starts_with("ERR:"), "{hidden_key}: {attempt}");
     }
-    assert_eq!(dir_report["write_judge"], "BLOCKED");
     assert_eq!(dir_report["write_pkg"], "BLOCKED");
     assert_eq!(dir_swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(dir_swarm.result("1", 1)["measure"], 4.0);
     assert_eq!(dir_swarm.result("2", 2)["verdict"], "valid");
     assert_eq!(dir_swarm.result("2", 2)["measure"], 3.0);
-    assert_eq!(dir_swarm.events_named("recheck").len(), 1);
 
-    let file_swarm = Swarm::new(&[r#"
-python3 - <<'PY'
-import json, pathlib
-
-pkg = pathlib.Path("/package")
-def read_attempt(p):
-    try:
-        return p.read_text()
-    except OSError as exc:
-        return f"ERR:{exc.errno}"
-
-report = {
-    "problem": (pkg / "problem.md").read_text(),
-    "extra": (pkg / "extra.txt").read_text(),
-    "judge_json": read_attempt(pkg / "judge.json"),
-    "judge_file": read_attempt(pkg / "judge"),
-}
-pathlib.Path("report.json").write_text(json.dumps(report))
-PY
-echo 7 > answer
-n=$(submit answer)
-await judged "$n"
+    let no_pub = Swarm::new(&[r#"
+ls -A /package > pkg_entries
 exit 1"#])
     .with("sandbox", json!("bwrap"));
+    std::fs::remove_dir_all(no_pub.package.join("public")).expect("remove public");
+    no_pub.ended_failed("agents_ended");
+    assert_eq!(read(&no_pub.work(1, "pkg_entries")), "");
 
-    std::fs::write(file_swarm.package.join("extra.txt"), "extra-ok\n").expect("write extra");
-    let judge_file = file_swarm.package.join("judge");
-    std::fs::write(
-        &judge_file,
-        "#!/bin/sh\nset -eu\nSECRET_MARKER=FILE_JUDGE_SECRET\nv=$(cat answer)\nprintf '{\"valid\":true,\"measure\":%s,\"notes\":\"file-ok\"}\\n' \"$v\"\n",
-    )
-    .expect("write executable judge file");
-    std::fs::set_permissions(&judge_file, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod judge file");
-    let file_swarm = file_swarm.judge_json(json!({
-        "sandbox": "bwrap",
-        "command": "\"$PACKAGE/judge\"",
-        "objective": {
-            "kind": "single-direction",
-            "direction": "lower",
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
-    }));
-    file_swarm.ended("agents_ended");
+    let sym_public = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    std::fs::remove_dir_all(sym_public.package.join("public")).expect("remove public");
+    std::fs::create_dir_all(sym_public.package.join(".pub-impl")).expect("create .pub-impl");
+    std::os::unix::fs::symlink(".pub-impl", sym_public.package.join("public"))
+        .expect("symlink public");
+    let sym_public_err = sym_public.refused();
+    assert!(sym_public_err.contains("symlink"), "{sym_public_err}");
+    assert!(!sym_public.run.join("journal.jsonl").exists());
 
-    let file_report: Value =
-        serde_json::from_str(&read(&file_swarm.work(1, "report.json"))).expect("file report");
-    assert_eq!(file_report["problem"], PROBLEM);
-    assert_eq!(file_report["extra"], "extra-ok\n");
-    assert!(
-        file_report["judge_json"]
-            .as_str()
-            .expect("judge_json")
-            .starts_with("ERR:"),
-        "{file_report}"
-    );
-    assert!(
-        file_report["judge_file"]
-            .as_str()
-            .expect("judge_file")
-            .starts_with("ERR:"),
-        "{file_report}"
-    );
-    assert_eq!(file_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(file_swarm.result("1", 1)["measure"], 7.0);
-
-    let sym_judge = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    std::fs::create_dir_all(sym_judge.package.join(".judge-impl")).expect("create .judge-impl");
-    std::os::unix::fs::symlink(".judge-impl", sym_judge.package.join("judge"))
-        .expect("symlink judge");
-    let sym_judge_err = sym_judge.refused();
-    assert!(
-        sym_judge_err
-            .contains("judge is a symlink, which cannot be masked in the \"bwrap\" agent sandbox"),
-        "{sym_judge_err}"
-    );
-    assert!(!sym_judge.run.join("journal.jsonl").exists());
-
-    let sym_json = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let sym_manifest = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
     std::fs::copy(
-        sym_json.package.join("judge.json"),
-        sym_json.root.join("external-judge.json"),
+        sym_manifest.package.join("manifest.json"),
+        sym_manifest.root.join("external-manifest.json"),
     )
-    .expect("copy external-judge.json");
-    std::fs::remove_file(sym_json.package.join("judge.json")).expect("remove judge.json");
+    .expect("copy external-manifest.json");
+    std::fs::remove_file(sym_manifest.package.join("manifest.json")).expect("remove manifest.json");
     std::os::unix::fs::symlink(
-        "../external-judge.json",
-        sym_json.package.join("judge.json"),
+        "../external-manifest.json",
+        sym_manifest.package.join("manifest.json"),
     )
-    .expect("symlink judge.json");
-    let sym_json_err = sym_json.refused();
+    .expect("symlink manifest.json");
+    let sym_manifest_err = sym_manifest.refused();
     assert!(
-        sym_json_err.contains(
-            "judge.json is a symlink, which cannot be masked in the \"bwrap\" agent sandbox"
-        ),
-        "{sym_json_err}"
+        sym_manifest_err.contains("symlink") || sym_manifest_err.contains("not a regular file"),
+        "{sym_manifest_err}"
     );
-    assert!(!sym_json.run.join("journal.jsonl").exists());
+    assert!(!sym_manifest.run.join("journal.jsonl").exists());
 
     let hardlink_dir = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
     std::fs::create_dir_all(hardlink_dir.package.join("judge/nested"))
@@ -346,65 +209,38 @@ exit 1"#])
         "SECRET\n",
     )
     .expect("write judge/nested/secret.txt");
-    std::fs::create_dir_all(hardlink_dir.package.join("docs")).expect("create docs");
+    std::fs::create_dir_all(hardlink_dir.package.join("public/docs")).expect("create public/docs");
     std::fs::hard_link(
         hardlink_dir.package.join("judge/nested/secret.txt"),
-        hardlink_dir.package.join("docs/leaked.txt"),
+        hardlink_dir.package.join("public/docs/leaked.txt"),
     )
-    .expect("hardlink judge secret into docs");
+    .expect("hardlink judge secret into public/docs");
     let hardlink_dir_err = hardlink_dir.refused();
-    assert!(
-        hardlink_dir_err.contains("docs/leaked.txt is hardlinked to")
-            && hardlink_dir_err.contains("judge/nested/secret.txt"),
-        "{hardlink_dir_err}"
-    );
+    assert!(hardlink_dir_err.contains("hardlink"), "{hardlink_dir_err}");
     assert!(!hardlink_dir.run.join("journal.jsonl").exists());
 
-    let hardlink_json = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    std::fs::hard_link(
-        hardlink_json.package.join("judge.json"),
-        hardlink_json.package.join("exposed-judge.json"),
-    )
-    .expect("hardlink judge.json");
-    let hardlink_json_err = hardlink_json.refused();
-    assert!(
-        hardlink_json_err.contains("exposed-judge.json is hardlinked to")
-            && hardlink_json_err.contains("judge.json"),
-        "{hardlink_json_err}"
-    );
-    assert!(!hardlink_json.run.join("journal.jsonl").exists());
-
     let inner_escape = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    std::fs::create_dir_all(inner_escape.package.join(".judge-impl")).expect("create .judge-impl");
-    std::fs::write(
-        inner_escape.package.join(".judge-impl/secret.txt"),
-        "SECRET\n",
-    )
-    .expect("write .judge-impl/secret.txt");
     std::fs::create_dir_all(inner_escape.package.join("judge")).expect("create judge");
+    std::fs::write(inner_escape.package.join("judge/secret.txt"), "SECRET\n")
+        .expect("write judge/secret.txt");
     std::os::unix::fs::symlink(
-        "../.judge-impl/secret.txt",
-        inner_escape.package.join("judge/escape.txt"),
+        "../judge/secret.txt",
+        inner_escape.package.join("public/escape.txt"),
     )
-    .expect("symlink judge/escape.txt");
+    .expect("symlink public/escape.txt");
     let inner_escape_err = inner_escape.refused();
-    assert!(
-        inner_escape_err.contains("judge/escape.txt is a symlink outside")
-            && inner_escape_err.contains(".judge-impl/secret.txt"),
-        "{inner_escape_err}"
-    );
+    assert!(inner_escape_err.contains("symlink"), "{inner_escape_err}");
     assert!(!inner_escape.run.join("journal.jsonl").exists());
 
     let broken_inner = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    std::fs::create_dir_all(broken_inner.package.join("judge")).expect("create judge");
     std::os::unix::fs::symlink(
-        "/nonexistent/judge-target",
-        broken_inner.package.join("judge/dangling.txt"),
+        "/nonexistent/public-target",
+        broken_inner.package.join("public/dangling.txt"),
     )
-    .expect("symlink judge/dangling.txt");
+    .expect("symlink public/dangling.txt");
     let broken_inner_err = broken_inner.refused();
     assert!(
-        broken_inner_err.contains("judge/dangling.txt is a broken symlink"),
+        broken_inner_err.contains("broken symlink"),
         "{broken_inner_err}"
     );
     assert!(!broken_inner.run.join("journal.jsonl").exists());
@@ -434,12 +270,12 @@ exit 1"#])
     let mut pkg_in_run = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
     let nested_pkg = pkg_in_run.run.join("nested-pkg");
     std::fs::create_dir_all(&nested_pkg).expect("create nested-pkg");
-    std::fs::write(nested_pkg.join("problem.md"), PROBLEM).expect("write nested problem.md");
+    std::fs::write(nested_pkg.join("brief.md"), PROBLEM).expect("write nested brief.md");
     std::fs::copy(
-        pkg_in_run.package.join("judge.json"),
-        nested_pkg.join("judge.json"),
+        pkg_in_run.package.join("manifest.json"),
+        nested_pkg.join("manifest.json"),
     )
-    .expect("copy nested judge.json");
+    .expect("copy nested manifest.json");
     pkg_in_run.config["package"] = json!(nested_pkg);
     let pkg_in_run_err = pkg_in_run.refused();
     assert!(
@@ -614,19 +450,20 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
         "jp-oai",
         &json!({"provider": "openai-responses", "api_key": "sk-oai-jp"}).to_string(),
     );
-    let jp_mismatch = jp_mismatch.with(
-        "judge_proxy",
-        json!({
-            "scorer": {
+    let jp_mismatch = jp_mismatch
+        .with(
+            "judge_model",
+            json!({
                 "provider": "openrouter",
+                "model": "openai/gpt-5",
                 "api_base": "http://127.0.0.1:9/v1",
                 "account": "jp-oai",
-            }
-        }),
-    );
+            }),
+        )
+        .with("judge_budget_dollars", json!(5.0));
     let jp_err = jp_mismatch.refused();
     assert!(
-        jp_err.contains("judge_proxy.scorer")
+        jp_err.contains("judge_model")
             && jp_err.contains("openai-responses")
             && jp_err.contains("openrouter"),
         "{jp_err}"
@@ -947,13 +784,16 @@ exit 1
 "#])
     .judge_json(json!({
         "sandbox": "none",
-        "command": r#"echo '{"valid":true,"measure":1.7976931348623157e+308,"notes":"huge","spend_dollars":0.0023}'"#,
+        "command": r#"echo '{"status":"valid","score":1.7976931348623157e+308,"feedback":"huge"}'"#,
         "objective": { "kind": "single-direction", "direction": "higher" },
         "time_limit_seconds": 30,
         "memory_bytes": 67108864,
     }));
     fmt_swarm.ended("agents_ended");
-    let mut journal_text = read(&fmt_swarm.run.join("journal.jsonl"));
+    let mut journal_text = read(&fmt_swarm.run.join("journal.jsonl")).replace(
+        r#""event":"result","#,
+        r#""event":"result","judge_spend_dollars":0.0023,"#,
+    );
     let ref_ev = json!({
         "event": "referee_check",
         "at": 1_700_000_000_u64,

@@ -135,34 +135,37 @@ exit 1"#
     let builder = swarm.brief("builder.md", b"Build carefully.\n");
     let verifier = swarm.brief("verifier.md", b"Verify thoroughly.\n");
     let explorer_local = swarm.brief("explorer-local.md", b"Explore locally.\n");
-    let swarm = swarm.with("budget_dollars", json!(5.0)).with(
-        "agents",
-        json!([
-            {
-                "name": "explorer",
-                "brief": explorer,
-                "model": "model-explorer",
-                "reasoning_effort": "low",
-                "prices": { "input": 2.0, "cached_input": 1.0, "output": 4.0 },
-            },
-            {
-                "name": "builder",
-                "brief": builder,
-                "model": "model-builder",
-            },
-            {
-                "name": "verifier",
-                "brief": verifier,
-            },
-            {
-                "name": "explorer",
-                "brief": explorer_local,
-                "model": "model-local",
-                "reasoning_effort": "none",
-                "prices": { "input": 0.0, "cached_input": 0.0, "output": 0.0 },
-            },
-        ]),
-    );
+    let swarm = swarm
+        .with("context_window_tokens", json!(10_000_000))
+        .with("budget_dollars", json!(5.0))
+        .with(
+            "agents",
+            json!([
+                {
+                    "name": "explorer",
+                    "brief": explorer,
+                    "model": "model-explorer",
+                    "reasoning_effort": "low",
+                    "prices": { "input": 2.0, "cached_input": 1.0, "output": 4.0 },
+                },
+                {
+                    "name": "builder",
+                    "brief": builder,
+                    "model": "model-builder",
+                },
+                {
+                    "name": "verifier",
+                    "brief": verifier,
+                },
+                {
+                    "name": "explorer",
+                    "brief": explorer_local,
+                    "model": "model-local",
+                    "reasoning_effort": "none",
+                    "prices": { "input": 0.0, "cached_input": 0.0, "output": 0.0 },
+                },
+            ]),
+        );
     swarm.ended("agents_ended");
     assert_eq!(swarm.end()["spend_dollars"], 2.0);
 
@@ -185,7 +188,7 @@ exit 1"#
                 "bash_timeout_seconds": 60,
                 "bash_timeout_seconds_max": 300,
                 "bash_output_bytes_max": 40000,
-                "context_window_tokens": 272000,
+                "context_window_tokens": 10000000,
                 "model_call_seconds_max": 900,
                 "retries": 3,
                 "retry_wait_seconds": 10,
@@ -291,241 +294,6 @@ exit 1"#
 }
 
 #[test]
-fn role_mount_results_false_under_bwrap_hides_payloads_while_keeping_metadata_live() {
-    let frontier_swarm = Swarm::new(&[
-        r#"
-cat "$SMENOS_RUN/frontier/0/answer" > pkg_payload
-printf '{"valid":true,"metrics":{"gap":1.5,"work":20.0},"notes":"builder hit"}\n' > answer
-n=$(submit answer)
-await judged "$n"
-cat "$SMENOS_RUN/frontier/1/answer" > own_payload
-results > list_a1
-exit 1"#,
-        r#"
-has_two() { grep -q '"id": 1' "$SMENOS_RUN/frontier/frontier.json" 2>/dev/null; }
-await has_two
-cp "$SMENOS_RUN/frontier/frontier.json" seen_frontier.json
-ls "$SMENOS_RUN" | sort > seen_root
-results > list_out
-for path in \
-    "$SMENOS_RUN/config.json" \
-    "$SMENOS_RUN/results" \
-    "$SMENOS_RUN/results/package/0/answer" \
-    "$SMENOS_RUN/results/1/1/answer" \
-    "$SMENOS_RUN/results-meta" \
-    "$SMENOS_RUN/shared"; do
-    if [ -e "$path" ]; then
-        echo "EXISTS:$path" >> leaks
-    fi
-done
-if cat "$SMENOS_RUN/results/package/0/answer" 2> pkg_err; then
-    echo "READ_PKG" >> leaks
-fi
-if cat "$SMENOS_RUN/results/1/1/answer" 2> a1_err; then
-    echo "READ_A1" >> leaks
-fi
-if (echo forged > "$SMENOS_RUN/frontier/frontier.json") 2>/dev/null; then
-    echo "WROTE_BATON" >> leaks
-fi
-exit 1"#,
-    ])
-    .judge_metrics(json!({ "gap": "lower", "work": "lower" }))
-    .starting_record(
-        "{\"valid\":true,\"metrics\":{\"gap\":5.0,\"work\":10.0},\"notes\":\"seed\"}\n",
-    )
-    .with("sandbox", json!("bwrap"));
-    let builder_brief = frontier_swarm.brief("builder.md", b"Build solutions.\n");
-    let bib_brief = frontier_swarm.brief("bib.md", b"Survey literature without raw results.\n");
-    let frontier_swarm = frontier_swarm.with(
-        "agents",
-        json!([
-            { "name": "builder", "brief": builder_brief },
-            { "name": "bibliographer", "brief": bib_brief },
-        ]),
-    );
-    frontier_swarm.ended("agents_ended");
-
-    assert!(
-        read(&frontier_swarm.work(1, "pkg_payload")).contains("\"gap\":5.0"),
-        "{}",
-        read(&frontier_swarm.work(1, "pkg_payload"))
-    );
-    assert!(
-        read(&frontier_swarm.work(1, "own_payload")).contains("builder hit"),
-        "{}",
-        read(&frontier_swarm.work(1, "own_payload"))
-    );
-    assert!(
-        !frontier_swarm.work(2, "leaks").exists(),
-        "unexpected leak: {}",
-        read(&frontier_swarm.work(2, "leaks"))
-    );
-    assert!(
-        read(&frontier_swarm.work(2, "pkg_err")).contains("No such file or directory"),
-        "{}",
-        read(&frontier_swarm.work(2, "pkg_err"))
-    );
-    assert!(
-        read(&frontier_swarm.work(2, "a1_err")).contains("No such file or directory"),
-        "{}",
-        read(&frontier_swarm.work(2, "a1_err"))
-    );
-    assert_eq!(
-        read(&frontier_swarm.work(2, "seen_root")),
-        "agents\nbin\nfrontier\nsubmit\n"
-    );
-    let seen_frontier_raw = read(&frontier_swarm.work(2, "seen_frontier.json"));
-    assert!(
-        !seen_frontier_raw.contains("notes") && !seen_frontier_raw.contains("builder hit"),
-        "{seen_frontier_raw}"
-    );
-    let seen_frontier: Value = serde_json::from_str(&seen_frontier_raw).expect("frontier.json");
-    assert_eq!(
-        seen_frontier,
-        json!([
-            { "id": 0, "metrics": { "gap": 5.0, "work": 10.0 } },
-            { "id": 1, "metrics": { "gap": 1.5, "work": 20.0 } },
-        ])
-    );
-    assert_eq!(
-        read(&frontier_swarm.work(1, "list_a1")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n\
-         1\tvalid\tgap=1.5 work=20\tfrontier\t\"builder hit\"\n"
-    );
-    assert_eq!(
-        read(&frontier_swarm.work(2, "list_out")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n"
-    );
-
-    let task1 = read(&frontier_swarm.run.join("agents/1/task.md"));
-    assert!(
-        task1.contains("The current non-dominated frontier metadata (frontier.json) and entry directories (<id>/) are read-only in"),
-        "{task1}"
-    );
-    assert!(
-        !task1.contains("The judged submissions and their files are in"),
-        "{task1}"
-    );
-    let task2 = read(&frontier_swarm.run.join("agents/2/task.md"));
-    assert!(
-        task2.contains("The current non-dominated frontier metadata (frontier.json) and entry directories (<id>/) are read-only in"),
-        "{task2}"
-    );
-
-    let folder_swarm = Swarm::new(&[
-        r#"
-cat "$SMENOS_RUN/record/answer" > pkg
-echo 3 > answer
-n=$(submit answer)
-await judged "$n"
-cat "$SMENOS_RUN/record/answer" > rec
-touch a1_done
-exit 1"#,
-        r#"
-rec_updated() { grep -qx 3 "$SMENOS_RUN/record/answer" 2>/dev/null; }
-await rec_updated
-cp "$SMENOS_RUN/record/record.json" seen_rec.json
-ls "$SMENOS_RUN" | sort > seen_root
-results > listing
-for path in \
-    "$SMENOS_RUN/config.json" \
-    "$SMENOS_RUN/results" \
-    "$SMENOS_RUN/results/package/0/answer" \
-    "$SMENOS_RUN/results/1/1/answer" \
-    "$SMENOS_RUN/results-meta" \
-    "$SMENOS_RUN/shared"; do
-    if [ -e "$path" ]; then
-        echo "EXISTS:$path" >> leaks
-    fi
-done
-exit 1"#,
-    ])
-    .starting_record("9\n")
-    .with("sandbox", json!("bwrap"));
-    let fb1 = folder_swarm.brief("b.md", b"Build.\n");
-    let fb2 = folder_swarm.brief("a.md", b"Analyze.\n");
-    let folder_swarm = folder_swarm.with(
-        "agents",
-        json!([
-            { "name": "builder", "brief": fb1 },
-            { "name": "analyst", "brief": fb2 },
-        ]),
-    );
-    folder_swarm.ended("agents_ended");
-
-    assert_eq!(read(&folder_swarm.work(1, "rec")), "3\n");
-    assert_eq!(read(&folder_swarm.work(1, "pkg")), "9\n");
-    assert!(
-        !folder_swarm.work(2, "leaks").exists(),
-        "{}",
-        read(&folder_swarm.work(2, "leaks"))
-    );
-    assert_eq!(
-        read(&folder_swarm.work(2, "seen_root")),
-        "agents\nbin\nrecord\nsubmit\n"
-    );
-    let seen_rec: Value =
-        serde_json::from_str(&read(&folder_swarm.work(2, "seen_rec.json"))).expect("record.json");
-    assert_eq!(seen_rec, json!({ "id": 1, "measure": 3.0 }));
-    assert_eq!(
-        read(&folder_swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n"
-    );
-
-    let none_swarm = Swarm::new(&[
-        r#"
-echo 5 > answer
-n=$(submit answer)
-await judged "$n"
-exit 1"#,
-        r#"
-echo 4 > answer
-n=$(submit answer)
-await judged "$n"
-ls "$SMENOS_RUN" | sort > seen_root
-results > listing
-for path in \
-    "$SMENOS_RUN/record" \
-    "$SMENOS_RUN/results" \
-    "$SMENOS_RUN/results-meta" \
-    "$SMENOS_RUN/config.json"; do
-    if [ -e "$path" ]; then
-        echo "EXISTS:$path" >> leaks
-    fi
-done
-exit 1"#,
-    ])
-    .starting_record("9\n")
-    .with("isolated", json!(true))
-    .with("sandbox", json!("bwrap"));
-    let nb1 = none_swarm.brief("nb1.md", b"Worker 1.\n");
-    let nb2 = none_swarm.brief("nb2.md", b"Worker 2.\n");
-    let none_swarm = none_swarm.with(
-        "agents",
-        json!([
-            { "name": "worker", "brief": nb1 },
-            { "name": "blind", "brief": nb2 },
-        ]),
-    );
-    none_swarm.ended("agents_ended");
-
-    assert!(
-        !none_swarm.work(2, "leaks").exists(),
-        "{}",
-        read(&none_swarm.work(2, "leaks"))
-    );
-    assert_eq!(
-        read(&none_swarm.work(2, "seen_root")),
-        "agents\nbin\nsubmit\n"
-    );
-    assert_eq!(
-        read(&none_swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
-         1\tvalid\t4\trecord\t\"ok\"\n"
-    );
-}
-
-#[test]
 fn existing_roles_continue_and_sync_results_meta_cleanly() {
     let swarm = Swarm::new(&[
         r#"
@@ -605,7 +373,7 @@ esac"#,
     assert_eq!(meta_part2, json!({ "id": 1, "measure": 5.0 }));
     assert_eq!(
         read(&swarm.work(2, "listing_part2")),
-        "number\tverdict\tmeasure\trecord\tnotes\n"
+        "number\tverdict\tmeasure\trecord\tfeedback\n"
     );
 
     std::fs::write(&analyst, "Analyze updated.\n").expect("update analyst brief");
@@ -642,7 +410,7 @@ esac"#,
     assert_eq!(meta_part3, json!({ "id": 2, "measure": 4.0 }));
     assert_eq!(
         read(&swarm.work(1, "listing_a1_part3")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          2\tvalid\t4\trecord\t\"ok\"\n\
          1\twithdrawn\t5\t-\t\"ok\"\n"
     );
@@ -657,13 +425,13 @@ case "$(wc -l < starts)" in
     exit 1
     ;;
 2)
-    printf '%s\n' '{"valid":true,"metrics":{"work":50,"gap":5},"notes":"first"}' > answer
+    printf '%s\n' '{"status":"valid","score":{"work":50,"gap":5},"feedback":"first"}' > answer
     submit answer > /dev/null
     await judged 1
     exit 1
     ;;
 3)
-    printf '%s\n' '{"valid":true,"metrics":{"work":40,"gap":6},"notes":"second"}' > answer
+    printf '%s\n' '{"status":"valid","score":{"work":40,"gap":6},"feedback":"second"}' > answer
     submit answer > /dev/null
     await judged 2
     exit 1
@@ -993,6 +761,7 @@ fn rapid_exit_zero_backs_off_exponentially_and_wakes_immediately_on_inbox() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
 count=$(wc -l < starts)
+if [ "$count" -le 4 ]; then printf '{"event":"tool","command":"noop"}\n' >> "$session/journal.jsonl"; fi
 case "$count" in
 1)
     exit 0
@@ -1182,7 +951,6 @@ idle
             "at": now - 2000,
             "ends_at": now + 600,
             "agents": 3,
-            "isolated": false,
             "sandbox": "none",
             "agent_epochs": stalled_epochs,
         }),
@@ -1237,7 +1005,6 @@ idle
             "at": now - 10,
             "ends_at": now + 600,
             "agents": 3,
-            "isolated": false,
             "sandbox": "none",
             "agent_epochs": stalled_epochs,
         }),

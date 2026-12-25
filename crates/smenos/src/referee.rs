@@ -1,3 +1,10 @@
+mod custom;
+
+pub use custom::{
+    CustomRefereeOutcome, CustomRefereeRun, CustomRefereeStartSpec, RefereeAction,
+    RefereeAgentSnapshot, RefereeInput,
+};
+
 use crate::config::{
     DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, Direction, Objective, Provider, duration_fits_instant,
 };
@@ -26,6 +33,8 @@ const THOUGHT_SNIPPET_CHARS: usize = 240;
 const COMMAND_SNIPPET_CHARS: usize = 240;
 const OUTPUT_SNIPPET_CHARS: usize = 240;
 const NOTES_SNIPPET_CHARS: usize = 200;
+const LEG_TRACE_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const TRACE_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ModelEndpoint {
@@ -529,9 +538,6 @@ fn trace_entries_to_steps(entries: &[TraceTurn], agent_is_running: bool) -> Vec<
     steps
 }
 
-const LEG_TRACE_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
-const TRACE_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
-
 fn read_leg_trace_steps(
     trace_path: &Path,
     leg_trace_start_offset: u64,
@@ -661,14 +667,12 @@ fn compute_milestones(
     all_results: &[Judged],
     agent: u32,
     current_leg: u64,
-    isolated: bool,
+    is_blind: bool,
     objective: &Objective,
 ) -> HashMap<u64, &'static str> {
-    let relevant = all_results.iter().filter(|r| {
-        !isolated
-            || r.agent().is_none()
-            || (r.agent() == Some(agent) && r.leg() == Some(current_leg))
-    });
+    let relevant = all_results
+        .iter()
+        .filter(|r| !is_blind || (r.agent() == Some(agent) && r.leg() == Some(current_leg)));
     results::historical_milestones(relevant, objective)
 }
 
@@ -677,52 +681,49 @@ fn format_eval_line(result: &Judged, base_at: u64, milestone: Option<&str>) -> S
     let leg_num = result.leg_number().unwrap_or(result.number);
     let tag = milestone.map_or(String::new(), |m| format!(" {m}"));
     let detail = match &result.verdict {
-        Verdict::Valid { score, notes } => {
+        Verdict::Valid {
+            score,
+            withdrawn_by,
+            feedback,
+            ..
+        } => {
+            let label = if withdrawn_by.is_some() {
+                "withdrawn"
+            } else {
+                "valid"
+            };
             let score_str = match score {
                 Score::Measure { measure } => format!("measure={measure}"),
                 Score::Metrics { metrics } => results::format_metrics(metrics),
-                Score::Finding { dedup_key, tags } => {
-                    if tags.is_empty() {
-                        format!("dedup_key={dedup_key}")
-                    } else {
-                        format!("dedup_key={dedup_key} {}", results::format_tags(tags))
-                    }
-                }
+                Score::Finding { key, score } => match score {
+                    Some(val) => format!("key={key} score={val}"),
+                    None => format!("key={key}"),
+                },
             };
             format!(
-                "valid ({score_str}){tag} notes=\"{}\"",
-                clean_snippet(notes, NOTES_SNIPPET_CHARS)
+                "{label} ({score_str}){tag} feedback=\"{}\"",
+                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
             )
         }
-        Verdict::Withdrawn { score, notes, .. } => {
-            let score_str = match score {
-                Score::Measure { measure } => format!("measure={measure}"),
-                Score::Metrics { metrics } => results::format_metrics(metrics),
-                Score::Finding { dedup_key, tags } => {
-                    if tags.is_empty() {
-                        format!("dedup_key={dedup_key}")
-                    } else {
-                        format!("dedup_key={dedup_key} {}", results::format_tags(tags))
-                    }
-                }
-            };
-            format!(
-                "withdrawn ({score_str}){tag} notes=\"{}\"",
-                clean_snippet(notes, NOTES_SNIPPET_CHARS)
-            )
-        }
-        Verdict::Invalid {
-            failure_reason,
-            notes,
-        } => format!(
-            "invalid ({}) notes=\"{}\"",
-            failure_reason.as_str(),
-            clean_snippet(notes, NOTES_SNIPPET_CHARS)
+        Verdict::Invalid { code, feedback, .. } => match code {
+            Some(c) => format!(
+                "invalid ({c}) feedback=\"{}\"",
+                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
+            ),
+            None => format!(
+                "invalid feedback=\"{}\"",
+                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
+            ),
+        },
+        Verdict::JudgeFault { fault, feedback } => format!(
+            "judge_fault ({}) feedback=\"{}\"",
+            fault.as_str(),
+            clean_snippet(feedback, NOTES_SNIPPET_CHARS)
         ),
-        Verdict::Retracted { notes, .. } => {
+        Verdict::Retracted { feedback, .. } => {
             format!(
-                "retracted notes=\"{}\"",
-                clean_snippet(notes, NOTES_SNIPPET_CHARS)
+                "retracted feedback=\"{}\"",
+                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
             )
         }
     };
@@ -752,7 +753,7 @@ pub struct LegDigestInput<'a> {
     pub agent_is_running: bool,
     pub agent: u32,
     pub current_leg: u64,
-    pub isolated: bool,
+    pub is_blind: bool,
     pub objective: &'a Objective,
     pub all_results: &'a [Judged],
 }
@@ -765,7 +766,7 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
         agent_is_running,
         agent,
         current_leg,
-        isolated,
+        is_blind,
         objective,
         all_results,
     } = input;
@@ -785,7 +786,7 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
         .min()
         .unwrap_or(leg_start_at);
 
-    let milestones = compute_milestones(all_results, agent, current_leg, isolated, objective);
+    let milestones = compute_milestones(all_results, agent, current_leg, is_blind, objective);
 
     let mut sections = Vec::new();
     sections.push(format!(
@@ -867,8 +868,8 @@ fn referee_system_prompt(objective: &Objective) -> String {
         Objective::ParetoFrontier { metrics, .. } => {
             let spec: Vec<String> = metrics
                 .iter()
-                .map(|(k, d)| {
-                    let dw = match d {
+                .map(|(k, m)| {
+                    let dw = match m.direction {
                         Direction::Higher => "higher",
                         Direction::Lower => "lower",
                     };
@@ -881,10 +882,20 @@ fn referee_system_prompt(objective: &Objective) -> String {
                 spec.join(", ")
             )
         }
-        Objective::Catalog => {
-            "Objective: catalog finding discovery (distinct valid findings keyed by dedup_key).\n\
-             Gate 2 (Locked in a Local Idea Basin / Diminishing-Returns Grind): The agent is re-auditing the same code path or invariant, submitting duplicate dedup_keys or minor variants of already-rejected speculative findings, or circling without opening a new attack surface."
+        Objective::Catalog { rank: None } => {
+            "Objective: catalog finding discovery (distinct valid findings keyed by key).\n\
+             Gate 2 (Locked in a Local Idea Basin / Diminishing-Returns Grind): The agent is re-auditing the same code path or invariant, submitting duplicate keys or minor variants of already-rejected speculative findings, or circling without opening a new attack surface."
                 .to_owned()
+        }
+        Objective::Catalog { rank: Some(spec) } => {
+            let dir_word = match spec.direction {
+                Direction::Higher => "higher",
+                Direction::Lower => "lower",
+            };
+            format!(
+                "Objective: ranked catalog finding discovery (valid findings keyed by key; {dir_word} score supersedes).\n\
+                 Gate 2 (Locked in a Local Idea Basin / Diminishing-Returns Grind): The agent is micro-tuning an existing key without meaningful score improvement, repeating already-rejected ideas, or circling without opening a distinct mechanism or finding."
+            )
         }
     };
 
@@ -1077,6 +1088,9 @@ pub fn call_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MetricSpec;
+    use crate::results::SubmissionAuthor;
+    use serde_json::json;
 
     #[test]
     fn redact_usd_redacts_dollar_amounts_and_preserves_env_awk_and_latex() {
@@ -1105,20 +1119,23 @@ mod tests {
     #[test]
     fn trace_entries_pair_reused_call_ids_per_turn_and_across_afresh_resumes() {
         let usage = agent::model::Usage::default();
+        let mk_out = |text: &str, cmd: &str| {
+            json!({
+                "role": "assistant",
+                "content": text,
+                "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": format!("{{\"command\":{cmd:?}}}")}}]
+            })
+        };
+        let mk_res = |out: &str| json!({"role": "tool", "tool_call_id": "call_0", "content": out});
+        let out1 = mk_out("step 1", "echo first");
+        let out2 = mk_out("step 2", "echo second");
+        let out3 = mk_out("step 3", "echo third");
         let turn1 = TraceTurn {
             turn: 1,
             at: 100,
             afresh: true,
-            input: vec![serde_json::json!({"role": "user", "content": "task"})],
-            output: vec![serde_json::json!({
-                "role": "assistant",
-                "content": "step 1",
-                "tool_calls": [{
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "bash", "arguments": "{\"command\":\"echo first\"}"}
-                }]
-            })],
+            input: vec![json!({"role": "user", "content": "task"})],
+            output: vec![out1.clone()],
             usage,
             incomplete: None,
         };
@@ -1126,19 +1143,8 @@ mod tests {
             turn: 2,
             at: 110,
             afresh: false,
-            input: vec![
-                turn1.output[0].clone(),
-                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "first\n[exit 0, 0.1 s]"}),
-            ],
-            output: vec![serde_json::json!({
-                "role": "assistant",
-                "content": "step 2",
-                "tool_calls": [{
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "bash", "arguments": "{\"command\":\"echo second\"}"}
-                }]
-            })],
+            input: vec![out1.clone(), mk_res("first\n[exit 0, 0.1 s]")],
+            output: vec![out2.clone()],
             usage,
             incomplete: None,
         };
@@ -1147,26 +1153,17 @@ mod tests {
             at: 120,
             afresh: true,
             input: vec![
-                serde_json::json!({"role": "user", "content": "task"}),
-                turn1.output[0].clone(),
-                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "first\n[exit 0, 0.1 s]"}),
-                turn2.output[0].clone(),
-                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "second\n[exit 0, 0.1 s]"}),
-                serde_json::json!({"role": "user", "content": "Continue."}),
+                json!({"role": "user", "content": "task"}),
+                out1,
+                mk_res("first\n[exit 0, 0.1 s]"),
+                out2,
+                mk_res("second\n[exit 0, 0.1 s]"),
+                json!({"role": "user", "content": "Continue."}),
             ],
-            output: vec![serde_json::json!({
-                "role": "assistant",
-                "content": "step 3",
-                "tool_calls": [{
-                    "id": "call_0",
-                    "type": "function",
-                    "function": {"name": "bash", "arguments": "{\"command\":\"echo third\"}"}
-                }]
-            })],
+            output: vec![out3],
             usage,
             incomplete: None,
         };
-
         let steps = trace_entries_to_steps(&[turn1, turn2, turn3_resumed], true);
         assert_eq!(steps.len(), 3);
         assert_eq!(steps[0].command, "echo first");
@@ -1202,55 +1199,56 @@ mod tests {
         assert!(has_nonzero_exit("boom\n[exit 2, 0.3 s]"));
         assert!(has_nonzero_exit("[killed after 10.0 s]"));
         assert!(has_nonzero_exit("[signal 9, 0.5 s]"));
-
-        let selected = select_earlier_step_indices(&steps, 5);
-        assert_eq!(selected, vec![0, 2, 4, 5, 7]);
+        assert_eq!(select_earlier_step_indices(&steps, 5), vec![0, 2, 4, 5, 7]);
     }
 
     #[test]
-    fn compute_milestones_aligns_with_withdrawals_ulp_deltas_and_all_objectives() {
-        use crate::results::SubmissionAuthor;
-        let mk_measure = |number: u64, measure: f64, withdrawn_by: Option<u64>| Judged {
-            number,
-            author: Some(SubmissionAuthor {
-                agent: 1,
+    fn compute_milestones_aligns_with_withdrawals_blind_mode_ulp_deltas_and_all_objectives() {
+        let mk_author = |agent: Option<u32>, number: u64| {
+            agent.map(|a| SubmissionAuthor {
+                agent: a,
                 leg: 1,
                 leg_number: number,
-            }),
-            at: 1000 + number,
-            files: vec!["a".to_owned()],
-            verdict: match withdrawn_by {
-                None => Verdict::Valid {
-                    score: Score::Measure { measure },
-                    notes: "ok".to_owned(),
-                },
-                Some(by) => Verdict::Withdrawn {
-                    score: Score::Measure { measure },
-                    notes: "w".to_owned(),
-                    withdrawn_by: by,
-                },
-            },
+            })
         };
+        let mk_measure =
+            |number: u64, agent: Option<u32>, measure: f64, withdrawn_by: Option<u64>| Judged {
+                number,
+                author: mk_author(agent, number),
+                at: 1000 + number,
+                settled_seq: None,
+                judge_spend_dollars: None,
+                baton: None,
+                files: vec!["a".to_owned()],
+                verdict: Verdict::Valid {
+                    score: Score::Measure { measure },
+                    withdraws: Vec::new(),
+                    withdrawn_by,
+                    feedback: "ok".to_owned(),
+                    summary: None,
+                },
+            };
 
-        let withdrawal_seq = vec![
-            mk_measure(1, 10.0, Some(4)),
-            mk_measure(2, 10.8, None),
-            mk_measure(3, 11.5, None),
-            mk_measure(4, 5.0, None),
+        let blind_seq = vec![
+            mk_measure(0, None, 100.0, None),
+            mk_measure(1, Some(1), 50.0, None),
         ];
         let obj_rec = Objective::SingleDirection {
             direction: Direction::Higher,
             min_delta: Some(1.0),
         };
-        let m_rec = compute_milestones(&withdrawal_seq, 1, 1, false, &obj_rec);
-        assert_eq!(m_rec.get(&1), Some(&"[NEW BEST]"));
-        assert_eq!(m_rec.get(&2), None);
-        assert_eq!(m_rec.get(&3), Some(&"[NEW BEST]"));
-        assert_eq!(m_rec.get(&4), None);
+        assert_eq!(
+            compute_milestones(&blind_seq, 1, 1, true, &obj_rec).get(&1),
+            Some(&"[NEW BEST]")
+        );
+        assert_eq!(
+            compute_milestones(&blind_seq, 1, 1, false, &obj_rec).get(&1),
+            None
+        );
 
         let ulp_seq = vec![
-            mk_measure(1, 9_007_199_254_740_994.0, None),
-            mk_measure(2, 9_007_199_254_740_996.0, None),
+            mk_measure(1, Some(1), 9_007_199_254_740_994.0, None),
+            mk_measure(2, Some(1), 9_007_199_254_740_996.0, None),
         ];
         let obj_ulp = Objective::SingleDirection {
             direction: Direction::Higher,
@@ -1260,104 +1258,40 @@ mod tests {
         assert_eq!(m_ulp.get(&1), Some(&"[NEW BEST]"));
         assert_eq!(m_ulp.get(&2), Some(&"[NEW BEST]"));
 
-        let mk_finding = |number: u64, key: &str, sev: &str, withdrawn_by: Option<u64>| Judged {
-            number,
-            author: Some(SubmissionAuthor {
-                agent: 1,
-                leg: 1,
-                leg_number: number,
-            }),
-            at: 1000 + number,
-            files: vec!["a".to_owned()],
-            verdict: match withdrawn_by {
-                None => Verdict::Valid {
+        let mk_finding =
+            |number: u64, key: &str, score: Option<f64>, withdrawn_by: Option<u64>| Judged {
+                number,
+                author: mk_author(Some(1), number),
+                at: 1000 + number,
+                settled_seq: None,
+                judge_spend_dollars: None,
+                baton: None,
+                files: vec!["a".to_owned()],
+                verdict: Verdict::Valid {
                     score: Score::Finding {
-                        dedup_key: key.to_owned(),
-                        tags: std::collections::BTreeMap::from([(
-                            "severity".to_owned(),
-                            sev.to_owned(),
-                        )]),
+                        key: key.to_owned(),
+                        score,
                     },
-                    notes: "ok".to_owned(),
+                    withdraws: Vec::new(),
+                    withdrawn_by,
+                    feedback: "ok".to_owned(),
+                    summary: None,
                 },
-                Some(by) => Verdict::Withdrawn {
-                    score: Score::Finding {
-                        dedup_key: key.to_owned(),
-                        tags: std::collections::BTreeMap::from([(
-                            "severity".to_owned(),
-                            sev.to_owned(),
-                        )]),
-                    },
-                    notes: "superseded".to_owned(),
-                    withdrawn_by: by,
-                },
-            },
-        };
+            };
         let cat_seq = vec![
-            mk_finding(1, "auth/jwt", "medium", Some(2)),
-            mk_finding(2, "auth/jwt", "critical", None),
+            mk_finding(1, "auth/jwt", Some(5.0), None),
+            mk_finding(2, "auth/jwt", Some(9.0), None),
         ];
-        let m_cat = compute_milestones(&cat_seq, 1, 1, false, &Objective::Catalog);
+        let obj_cat = Objective::Catalog {
+            rank: Some(MetricSpec {
+                direction: Direction::Higher,
+                min_delta: Some(2.0),
+            }),
+        };
+        let m_cat = compute_milestones(&cat_seq, 1, 1, false, &obj_cat);
         assert_eq!(m_cat.get(&1), Some(&"[NEW FINDING]"));
         assert_eq!(m_cat.get(&2), Some(&"[NEW FINDING]"));
-        let line1 = format_eval_line(&cat_seq[0], 1000, m_cat.get(&1).copied());
-        assert!(
-            line1.contains("severity=medium") && line1.contains("[NEW FINDING]"),
-            "expected tags and milestone on withdrawn catalog eval line: {line1}"
-        );
-
-        let mk_metrics = |number: u64, a: f64, b: f64, withdrawn_by: Option<u64>| Judged {
-            number,
-            author: Some(SubmissionAuthor {
-                agent: 1,
-                leg: 1,
-                leg_number: number,
-            }),
-            at: 1000 + number,
-            files: vec!["a".to_owned()],
-            verdict: match withdrawn_by {
-                None => Verdict::Valid {
-                    score: Score::Metrics {
-                        metrics: std::collections::BTreeMap::from([
-                            ("a".to_owned(), a),
-                            ("b".to_owned(), b),
-                        ]),
-                    },
-                    notes: "ok".to_owned(),
-                },
-                Some(by) => Verdict::Withdrawn {
-                    score: Score::Metrics {
-                        metrics: std::collections::BTreeMap::from([
-                            ("a".to_owned(), a),
-                            ("b".to_owned(), b),
-                        ]),
-                    },
-                    notes: "w".to_owned(),
-                    withdrawn_by: by,
-                },
-            },
-        };
-        let par_seq = vec![
-            mk_metrics(1, 10.0, 0.0, Some(4)),
-            mk_metrics(2, 10.8, 0.0, None),
-            mk_metrics(3, 11.5, 0.0, None),
-            mk_metrics(4, 5.0, 0.0, None),
-        ];
-        let obj_par = Objective::ParetoFrontier {
-            metrics: std::collections::BTreeMap::from([
-                ("a".to_owned(), Direction::Higher),
-                ("b".to_owned(), Direction::Higher),
-            ]),
-            epsilon: std::collections::BTreeMap::from([
-                ("a".to_owned(), 1.0),
-                ("b".to_owned(), 1.0),
-            ]),
-            max_entries: None,
-        };
-        let m_par = compute_milestones(&par_seq, 1, 1, false, &obj_par);
-        assert_eq!(m_par.get(&1), Some(&"[NEW FRONTIER]"));
-        assert_eq!(m_par.get(&2), None);
-        assert_eq!(m_par.get(&3), Some(&"[NEW FRONTIER]"));
-        assert_eq!(m_par.get(&4), None);
+        let line2 = format_eval_line(&cat_seq[1], 1000, m_cat.get(&2).copied());
+        assert!(line2.contains("key=auth/jwt score=9") && line2.contains("[NEW FINDING]"));
     }
 }

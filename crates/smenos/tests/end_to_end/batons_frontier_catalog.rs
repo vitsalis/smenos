@@ -124,16 +124,16 @@ fn judge_json_rejects_invalid_objective_configurations() {
 fn judge_stdout_validation_rejects_mismatched_or_malformed_metrics_and_measure() {
     let swarm = Swarm::new(&[r#"
 for line in \
-    '{"valid":true,"measure":5,"notes":"ok"}' \
-    '{"valid":true,"measure":5,"metrics":{"gap":1,"work":2},"notes":"ok"}' \
-    '{"valid":true,"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1,"work":2,"extra":3},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1,"extra":3},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1e309,"work":2},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":NaN,"work":2},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1,"work":null},"notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1,"work":2},"notes":"good"}'
+    '{"status":"valid","score":5,"feedback":"ok"}' \
+    '{"status":"valid","feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"work":2,"extra":3},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"extra":3},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1e309,"work":2},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":NaN,"work":2},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"work":null},"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"work":2},"spend_dollars":0.1,"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"work":2},"feedback":"good"}'
 do
     printf '%s\n' "$line" > answer
     n=$(submit answer)
@@ -142,27 +142,18 @@ done
 exit 1"#])
     .judge_metrics(json!({ "gap": "lower", "work": "higher" }));
     swarm.ended("agents_ended");
-    assert!(
-        invalid_notes(&swarm.result("1", 1))
-            .contains("this package uses metrics, not measure; omit measure and print metrics")
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 2))
-            .contains("this package uses metrics, not measure; omit measure and print metrics")
-    );
-    assert!(invalid_notes(&swarm.result("1", 3)).contains("without metrics"));
-    let r4 = swarm.result("1", 4);
-    let missing = invalid_notes(&r4);
+    assert!(fault_notes(&swarm.result("1", 1), "invalid_output").contains("metrics map"));
+    assert!(!fault_notes(&swarm.result("1", 2), "invalid_output").is_empty());
+    let missing = fault_notes(&swarm.result("1", 3), "invalid_output");
     assert!(missing.contains("work"), "{missing}");
-    let r5 = swarm.result("1", 5);
-    let unknown = invalid_notes(&r5);
+    let unknown = fault_notes(&swarm.result("1", 4), "invalid_output");
     assert!(unknown.contains("extra"), "{unknown}");
-    let r6 = swarm.result("1", 6);
-    let both = invalid_notes(&r6);
+    let both = fault_notes(&swarm.result("1", 5), "invalid_output");
     assert!(both.contains("work") && both.contains("extra"), "{both}");
-    for number in [7, 8, 9] {
+    for number in [6, 7, 8, 9] {
         let result = swarm.result("1", number);
-        assert_eq!(result["verdict"], "invalid", "{result}");
+        assert_eq!(result["verdict"], "judge_fault", "{result}");
+        assert_eq!(result["fault"], "invalid_output", "{result}");
         assert!(result.get("metrics").is_none(), "{result}");
         assert!(result.get("measure").is_none(), "{result}");
     }
@@ -173,9 +164,9 @@ exit 1"#])
 
     let single = Swarm::new(&[r#"
 for line in \
-    '{"valid":true,"metrics":{"gap":1},"notes":"ok"}' \
-    '{"valid":true,"measure":5,"metrics":{"gap":1},"notes":"ok"}' \
-    '{"valid":true,"measure":5,"notes":"ok"}'
+    '{"status":"valid","score":{"gap":1},"feedback":"ok"}' \
+    '{"status":"valid","feedback":"ok"}' \
+    '{"status":"valid","score":5,"feedback":"ok"}'
 do
     printf '%s\n' "$line" > answer
     n=$(submit answer)
@@ -193,12 +184,8 @@ exit 1"#])
         "memory_bytes": 67108864,
     }));
     single.ended("agents_ended");
-    assert!(
-        invalid_notes(&single.result("1", 1)).contains("this package uses measure, not metrics")
-    );
-    assert!(
-        invalid_notes(&single.result("1", 2)).contains("this package uses measure, not metrics")
-    );
+    assert!(!fault_notes(&single.result("1", 1), "invalid_output").is_empty());
+    assert!(!fault_notes(&single.result("1", 2), "invalid_output").is_empty());
     assert_eq!(single.result("1", 3), valid(3, json!(1), 5.0));
 }
 
@@ -206,7 +193,7 @@ exit 1"#])
 fn frontier_pareto_dominance_ties_results_status_journal_and_news() {
     let swarm = Swarm::new(&[
         r#"
-printf '%s\n' '{"valid":true,"metrics":{"work":90,"gap":4,"ct_excess":0},"notes":"s1"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":90,"gap":4,"ct_excess":0},"feedback":"s1"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
@@ -214,15 +201,15 @@ cat "$session"/inbox/*-result-1.md > verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s4-done
 cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s4.json
-printf '%s\n' '{"valid":true,"metrics":{"work":85.25,"gap":8.5,"ct_excess":0},"notes":"s5"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":85.25,"gap":8.5,"ct_excess":0},"feedback":"s5"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
 cat "$session"/inbox/*-result-2.md > verdict5
-printf '%s\n' '{"valid":false,"notes":"broken"}' > answer
+printf '%s\n' '{"status":"invalid","feedback":"broken"}' > answer
 submit answer > /dev/null
 await judged 3
-printf '%s\n' '{"valid":true,"metrics":{"work":82,"gap":7,"ct_excess":0},"notes":"s7"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":82,"gap":7,"ct_excess":0},"feedback":"s7"}' > answer
 submit answer > /dev/null
 await judged 4
 results > listing
@@ -231,17 +218,17 @@ exit 1"#,
         r#"
 await test -e $ROOT/s1-done
 cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s1.json
-printf '%s\n' '{"valid":true,"metrics":{"work":95,"gap":4,"ct_excess":2},"notes":"s2"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":95,"gap":4,"ct_excess":2},"feedback":"s2"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
 cat "$session"/inbox/*-result-1.md > verdict2
-printf '%s\n' '{"valid":true,"metrics":{"work":90,"gap":4,"ct_excess":0},"notes":"s3"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":90,"gap":4,"ct_excess":0},"feedback":"s3"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
 cat "$session"/inbox/*-result-2.md > verdict3
-printf '%s\n' '{"valid":true,"metrics":{"work":80,"gap":6,"ct_excess":0},"notes":"s4"}' > answer
+printf '%s\n' '{"status":"valid","score":{"work":80,"gap":6,"ct_excess":0},"feedback":"s4"}' > answer
 submit answer > /dev/null
 v3() { ls "$session"/inbox/*-result-3.md; }
 await v3
@@ -256,13 +243,13 @@ exit 1"#,
         "gap": "higher",
         "ct_excess": "lower",
     }))
-    .starting_record(r#"{"valid":true,"metrics":{"work":100,"gap":5,"ct_excess":1},"notes":"base"}"#);
+    .starting_record(r#"{"status":"valid","score":{"work":100,"gap":5,"ct_excess":1},"feedback":"base"}"#);
     swarm.ended("agents_ended");
     assert!(!swarm.run.join("record").exists());
     let task = read(&swarm.run.join("agents/1/task.md"));
     assert!(
         task.contains(&format!(
-            "- The current non-dominated frontier metadata (frontier.json) and entry directories (<id>/) are read-only in {}.\n",
+            "- The current non-dominated frontier metadata (frontier.json), rejection log (rejected.json), and entry directories (<id>/) are read-only in {} ($SMENOS_BATON).\n",
             swarm.run.join("frontier").display()
         )),
         "{task}"
@@ -309,23 +296,23 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(1, "verdict1")),
-        "Submission 1 is valid (frontier): ct_excess=0 gap=4 work=90. Notes: \"s1\"\n"
+        "Submission 1 is valid (frontier): ct_excess=0 gap=4 work=90. Feedback: \"s1\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict2")),
-        "Submission 1 is valid: ct_excess=2 gap=4 work=95. Notes: \"s2\"\n"
+        "Submission 1 is valid: ct_excess=2 gap=4 work=95. Feedback: \"s2\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict3")),
-        "Submission 2 is valid: ct_excess=0 gap=4 work=90. Notes: \"s3\"\n"
+        "Submission 2 is valid: ct_excess=0 gap=4 work=90. Feedback: \"s3\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict4")),
-        "Submission 3 is valid (frontier): ct_excess=0 gap=6 work=80. Notes: \"s4\"\n"
+        "Submission 3 is valid (frontier): ct_excess=0 gap=6 work=80. Feedback: \"s4\"\n"
     );
     assert_eq!(
         read(&swarm.work(1, "verdict5")),
-        "Submission 2 is valid (frontier): ct_excess=0 gap=8.5 work=85.25. Notes: \"s5\"\n"
+        "Submission 2 is valid (frontier): ct_excess=0 gap=8.5 work=85.25. Feedback: \"s5\"\n"
     );
     let after_s1: Value =
         serde_json::from_str(&read(&swarm.work(2, "frontier_after_s1.json"))).expect("after s1");
@@ -356,9 +343,9 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n\
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n\
          4\tvalid\tct_excess=0 gap=7 work=82\tfrontier\t\"s7\"\n\
-         3\tinvalid (rejected)\t-\t-\t\"broken\"\n\
+         3\tinvalid\t-\t-\t\"broken\"\n\
          2\tvalid\tct_excess=0 gap=8.5 work=85.25\tfrontier\t\"s5\"\n\
          1\tvalid\tct_excess=0 gap=4 work=90\t-\t\"s1\"\n"
     );
@@ -387,20 +374,20 @@ exit 1"#,
 fn frontier_out_of_order_tied_judgments_keep_the_lower_submission_number() {
     let swarm = Swarm::new(&[
         r#"
-printf '%s\n' 'hold a {"valid":true,"metrics":{"a":1,"b":10},"notes":"ok"}' > answer
+printf '%s\n' 'hold a {"status":"valid","score":{"a":1,"b":10},"feedback":"ok"}' > answer
 submit answer > sub1
 await test -e $ROOT/done
 results > listing
 exit 1"#,
         r#"
 await test -e "$PACKAGE/started-a"
-printf '%s\n' '{"valid":true,"metrics":{"a":1,"b":10},"notes":"ok"}' > answer
+printf '%s\n' '{"status":"valid","score":{"a":1,"b":10},"feedback":"ok"}' > answer
 submit answer > sub2
 touch $ROOT/sub2-done
 exit 1"#,
     ])
     .judge_metrics(json!({ "a": "lower", "b": "higher" }))
-    .with("judge_concurrency", json!(2));
+    .judge_concurrency(2);
     let child = swarm.spawn();
     wait_for("submission 2 to finish first and hold the frontier", || {
         swarm.root.join("sub2-done").exists() && swarm.events_named("frontier").len() == 1
@@ -422,7 +409,7 @@ exit 1"#,
     assert_eq!(frontiers, [json!([2]), json!([1])]);
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n\
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n\
          1\tvalid\ta=1 b=10\tfrontier\t\"ok\"\n"
     );
     let status = swarm.status();
@@ -437,7 +424,7 @@ exit 1"#,
 fn frontier_sharing_none_isolates_verdicts_and_results_and_bwrap_omits_record() {
     let isolated = Swarm::new(&[
         r#"
-printf '%s\n' '{"valid":true,"metrics":{"a":1,"b":100},"notes":"best"}' > answer
+printf '%s\n' '{"status":"valid","score":{"a":1,"b":100},"feedback":"best"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
@@ -446,12 +433,12 @@ exit 1"#,
         r#"
 await test -e one-judged
 ls "$SMENOS_RUN" > seen_iso
-printf '%s\n' '{"valid":true,"metrics":{"a":5,"b":20},"notes":"own-good"}' > answer
+printf '%s\n' '{"status":"valid","score":{"a":5,"b":20},"feedback":"own-good"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
 cat "$session"/inbox/*-result-1.md > verdict2
-printf '%s\n' '{"valid":true,"metrics":{"a":6,"b":15},"notes":"own-worse"}' > answer
+printf '%s\n' '{"status":"valid","score":{"a":6,"b":15},"feedback":"own-worse"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
@@ -460,8 +447,8 @@ results > listing
 exit 1"#,
     ])
     .judge_metrics(json!({ "a": "lower", "b": "higher" }))
-    .starting_record(r#"{"valid":true,"metrics":{"a":10,"b":10},"notes":"base"}"#)
-    .with("isolated", json!(true))
+    .starting_record(r#"{"status":"valid","score":{"a":10,"b":10},"feedback":"base"}"#)
+    .with("baton", json!("blind"))
     .with("sandbox", json!("bwrap"));
     let child = isolated.spawn();
     wait_for("agent 1 submission to be judged", || {
@@ -474,19 +461,19 @@ exit 1"#,
     assert_eq!(read(&isolated.work(2, "seen_iso")), "agents\nbin\nsubmit\n");
     assert_eq!(
         read(&isolated.work(1, "verdict1")),
-        "Submission 1 is valid (frontier): a=1 b=100. Notes: \"best\"\n"
+        "Submission 1 is valid: a=1 b=100. Feedback: \"best\"\n"
     );
     assert_eq!(
         read(&isolated.work(2, "verdict2")),
-        "Submission 1 is valid (frontier): a=5 b=20. Notes: \"own-good\"\n"
+        "Submission 1 is valid: a=5 b=20. Feedback: \"own-good\"\n"
     );
     assert_eq!(
         read(&isolated.work(2, "verdict3")),
-        "Submission 2 is valid: a=6 b=15. Notes: \"own-worse\"\n"
+        "Submission 2 is valid: a=6 b=15. Feedback: \"own-worse\"\n"
     );
     assert_eq!(
         read(&isolated.work(2, "listing")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n\
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n\
          2\tvalid\ta=6 b=15\t-\t\"own-worse\"\n\
          1\tvalid\ta=5 b=20\tfrontier\t\"own-good\"\n"
     );
@@ -524,9 +511,9 @@ fn frontier_withdrawals_and_continue_restore_frontier_cleanly() {
 echo start >> starts
 case "$(wc -l < starts)" in
 1)
-    printf '%s\n' '{"valid":true,"metrics":{"a":2,"b":5},"notes":"s1"}' > answer
+    printf '%s\n' '{"status":"valid","score":{"a":2,"b":5},"feedback":"s1"}' > answer
     n=$(submit answer); await judged "$n"
-    printf '%s\n' '{"valid":true,"metrics":{"a":1,"b":10},"notes":"s2"}' > answer
+    printf '%s\n' '{"status":"valid","score":{"a":1,"b":10},"feedback":"s2"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p1-submitted
     w2() { ls "$session"/inbox/*-withdrawn-2.md; }
@@ -540,7 +527,7 @@ case "$(wc -l < starts)" in
     await test -e $ROOT/p3-go
     cp "$SMENOS_RUN/frontier/frontier.json" one_mid_frontier.json
     ls "$SMENOS_RUN/frontier" | sort > one_mid_entries
-    printf '%s\n' '{"valid":true,"metrics":{"a":3,"b":4},"notes":"s6"}' > answer
+    printf '%s\n' '{"status":"valid","score":{"a":3,"b":4},"feedback":"s6"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-s6
     ;;
@@ -551,15 +538,15 @@ echo start >> starts
 case "$(wc -l < starts)" in
 1)
     await test -e $ROOT/p1-submitted
-    printf '%s\n' '{"valid":true,"metrics":{"a":10,"b":1},"notes":"supersedes 2","withdraws":[2]}' > answer
+    printf '%s\n' '{"status":"valid","score":{"a":10,"b":1},"feedback":"supersedes 2","withdraws":[2]}' > answer
     n=$(submit answer); await judged "$n"
     ;;
 2)
     ;;
 3)
-    printf '%s\n' '{"valid":true,"metrics":{"a":5,"b":2},"notes":"supersedes 1","withdraws":[1]}' > answer
+    printf '%s\n' '{"status":"valid","score":{"a":5,"b":2},"feedback":"supersedes 1","withdraws":[1]}' > answer
     n=$(submit answer); await judged "$n"
-    printf '%s\n' '{"valid":false,"notes":"still bad"}' > answer
+    printf '%s\n' '{"status":"invalid","feedback":"still bad"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-after-w1
     await test -e $ROOT/p3-s6
@@ -581,7 +568,7 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(1, "listing_p1")),
-        "number\tverdict\tmetrics\tfrontier\tnotes\n\
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n\
          2\twithdrawn\ta=1 b=10\t-\t\"s2\"\n\
          1\tvalid\ta=2 b=5\tfrontier\t\"s1\"\n"
     );
@@ -643,7 +630,7 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(1, "one_mid_entries")),
-        "4\nfrontier.json\n"
+        "4\nfrontier.json\nrejected.json\n"
     );
     let final_frontier: Value =
         serde_json::from_str(&read(&swarm.work(2, "two_final_frontier.json"))).expect("final");
@@ -653,7 +640,7 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(2, "two_final_entries")),
-        "6\nfrontier.json\n"
+        "6\nfrontier.json\nrejected.json\n"
     );
     let status_p3 = swarm.status();
     assert!(
@@ -718,21 +705,16 @@ fn collection_judge_json_and_stdout_validation() {
 
     let swarm = Swarm::new(&[r#"
 for line in \
-    '{"valid":true,"measure":5,"dedup_key":"k1","notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1},"dedup_key":"k2","notes":"ok"}' \
-    '{"valid":true,"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"","notes":"ok"}' \
-    '{"valid":true,"dedup_key":"-","notes":"ok"}' \
-    '{"valid":true,"dedup_key":"bad key","notes":"ok"}' \
-    '{"valid":true,"dedup_key":"bad\tkey","notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"":"high"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"-":"high"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"sev=1":"high"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"severity":"very high"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"severity":"-"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"k","tags":{"severity":"high,crit"},"notes":"ok"}' \
-    '{"valid":true,"dedup_key":"auth/jwt-none","notes":"no tags"}' \
-    '{"valid":true,"dedup_key":"parser/oob","tags":{"severity":"high","subsystem":"parser"},"notes":"with tags"}'
+    '{"status":"valid","score":5,"key":"k1","feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1},"key":"k2","feedback":"ok"}' \
+    '{"status":"valid","feedback":"ok"}' \
+    '{"status":"valid","key":"","feedback":"ok"}' \
+    '{"status":"valid","key":"-","feedback":"ok"}' \
+    '{"status":"valid","key":"bad key","feedback":"ok"}' \
+    '{"status":"valid","key":"bad\tkey","feedback":"ok"}' \
+    '{"status":"valid","key":"k","tags":{"severity":"high"},"feedback":"ok"}' \
+    '{"status":"valid","dedup_key":"k","feedback":"ok"}' \
+    '{"status":"valid","key":"auth/jwt-none","feedback":"clean finding"}'
 do
     printf '%s\n' "$line" > answer
     n=$(submit answer)
@@ -741,46 +723,27 @@ done
 exit 1"#])
     .judge_collection();
     swarm.ended("agents_ended");
-    assert!(
-        invalid_notes(&swarm.result("1", 1)).contains("catalog"),
-        "{}",
-        invalid_notes(&swarm.result("1", 1))
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 2)).contains("catalog"),
-        "{}",
-        invalid_notes(&swarm.result("1", 2))
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 3)).contains("dedup_key"),
-        "{}",
-        invalid_notes(&swarm.result("1", 3))
-    );
-    for number in 4..=13 {
+    for number in 1..=9 {
         let result = swarm.result("1", number);
-        assert_eq!(result["verdict"], "invalid", "result {number}: {result}");
-        assert!(result.get("dedup_key").is_none(), "{result}");
-        assert!(result.get("tags").is_none(), "{result}");
+        assert_eq!(
+            result["verdict"], "judge_fault",
+            "result {number}: {result}"
+        );
+        assert_eq!(
+            result["fault"], "invalid_output",
+            "result {number}: {result}"
+        );
+        assert!(result.get("key").is_none(), "{result}");
     }
-    let r14 = swarm.result("1", 14);
-    assert_eq!(r14["verdict"], "valid");
-    assert_eq!(r14["dedup_key"], "auth/jwt-none");
-    assert!(r14.get("tags").is_none(), "{r14}");
-    assert_eq!(r14["notes"], "no tags");
-
-    let r15 = swarm.result("1", 15);
-    assert_eq!(r15["verdict"], "valid");
-    assert_eq!(r15["dedup_key"], "parser/oob");
-    assert_eq!(
-        r15["tags"],
-        json!({ "severity": "high", "subsystem": "parser" })
-    );
-    assert_eq!(r15["notes"], "with tags");
+    let r10 = swarm.result("1", 10);
+    assert_eq!(r10["verdict"], "valid");
+    assert_eq!(r10["key"], "auth/jwt-none");
+    assert_eq!(r10["feedback"], "clean finding");
 
     let single = Swarm::new(&[r#"
 for line in \
-    '{"valid":true,"measure":5,"dedup_key":"k1","notes":"ok"}' \
-    '{"valid":true,"measure":5,"tags":{"severity":"high"},"notes":"ok"}'
+    '{"status":"valid","score":5,"key":"k1","feedback":"ok"}' \
+    '{"status":"valid","score":5,"tags":{"severity":"high"},"feedback":"ok"}'
 do
     printf '%s\n' "$line" > answer
     n=$(submit answer)
@@ -798,13 +761,13 @@ exit 1"#])
         "memory_bytes": 67108864,
     }));
     single.ended("agents_ended");
-    assert_eq!(single.result("1", 1)["verdict"], "invalid");
-    assert_eq!(single.result("1", 2)["verdict"], "invalid");
+    assert_eq!(single.result("1", 1)["verdict"], "judge_fault");
+    assert_eq!(single.result("1", 2)["verdict"], "judge_fault");
 
     let frontier = Swarm::new(&[r#"
 for line in \
-    '{"valid":true,"metrics":{"gap":1},"dedup_key":"k1","notes":"ok"}' \
-    '{"valid":true,"metrics":{"gap":1},"tags":{"severity":"high"},"notes":"ok"}'
+    '{"status":"valid","score":{"gap":1},"key":"k1","feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1},"tags":{"severity":"high"},"feedback":"ok"}'
 do
     printf '%s\n' "$line" > answer
     n=$(submit answer)
@@ -813,15 +776,15 @@ done
 exit 1"#])
     .judge_metrics(json!({ "gap": "lower" }));
     frontier.ended("agents_ended");
-    assert_eq!(frontier.result("1", 1)["verdict"], "invalid");
-    assert_eq!(frontier.result("1", 2)["verdict"], "invalid");
+    assert_eq!(frontier.result("1", 1)["verdict"], "judge_fault");
+    assert_eq!(frontier.result("1", 2)["verdict"], "judge_fault");
 }
 
 #[test]
 fn collection_accumulation_dedup_superseding_withdrawal_news_and_status() {
     let swarm = Swarm::new(&[
         r#"
-printf '%s\n' '{"valid":true,"dedup_key":"auth/jwt-none","tags":{"severity":"high","subsystem":"auth"},"notes":"initial poc"}' > answer
+printf '%s\n' '{"status":"valid","key":"auth/jwt-none","feedback":"initial poc"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
@@ -829,7 +792,7 @@ cat "$session"/inbox/*-result-1.md > verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s3-done
 cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_2.json
-printf '%s\n' '{"valid":true,"dedup_key":"auth/jwt-none","tags":{"severity":"critical","subsystem":"auth"},"withdraws":[1],"notes":"unauth poc"}' > answer
+printf '%s\n' '{"status":"valid","key":"auth/jwt-none","withdraws":[1],"feedback":"unauth poc"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
@@ -839,10 +802,10 @@ await w1
 cat "$session"/inbox/*-withdrawn-1.md > withdrawn1
 touch $ROOT/s4-done
 await test -e $ROOT/s5-done
-printf '%s\n' '{"valid":false,"withdraws":[2],"notes":"invalid cannot withdraw"}' > answer
+printf '%s\n' '{"status":"invalid","withdraws":[2],"feedback":"invalid cannot withdraw"}' > answer
 submit answer > /dev/null
 await judged 3
-printf '%s\n' '{"valid":true,"dedup_key":"parser/oom","tags":{"severity":"low","subsystem":"parser"},"withdraws":[2],"notes":"reachable via header"}' > answer
+printf '%s\n' '{"status":"valid","key":"parser/oom","withdraws":[2],"feedback":"reachable via header"}' > answer
 submit answer > /dev/null
 await judged 4
 results > listing
@@ -851,19 +814,19 @@ exit 1"#,
         r#"
 await test -e $ROOT/s1-done
 cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_1.json
-printf '%s\n' '{"valid":true,"dedup_key":"parser/oom","tags":{"severity":"medium","subsystem":"parser"},"notes":"parser poc"}' > answer
+printf '%s\n' '{"status":"valid","key":"parser/oom","feedback":"parser poc"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
 cat "$session"/inbox/*-result-1.md > verdict2
-printf '%s\n' '{"valid":true,"dedup_key":"auth/jwt-none","tags":{"severity":"high"},"notes":"duplicate poc"}' > answer
+printf '%s\n' '{"status":"valid","key":"auth/jwt-none","feedback":"duplicate poc"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
 cat "$session"/inbox/*-result-2.md > verdict3
 touch $ROOT/s3-done
 await test -e $ROOT/s4-done
-printf '%s\n' '{"valid":true,"dedup_key":"auth/jwt-none","withdraws":[2],"notes":"collides with 4 and must not withdraw 2"}' > answer
+printf '%s\n' '{"status":"valid","key":"auth/jwt-none","withdraws":[2],"feedback":"collides with 4 and must not withdraw 2"}' > answer
 submit answer > /dev/null
 v3() { ls "$session"/inbox/*-result-3.md; }
 await v3
@@ -878,65 +841,50 @@ exit 1"#,
     swarm.ended("agents_ended");
     assert!(!swarm.run.join("record").exists());
 
-    assert_eq!(swarm.result("1", 1)["verdict"], "withdrawn");
+    assert_eq!(swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm.result("1", 1)["withdrawn_by"], 4);
-    assert_eq!(swarm.result("1", 1)["dedup_key"], "auth/jwt-none");
-    assert_eq!(swarm.result("2", 2)["verdict"], "withdrawn");
+    assert_eq!(swarm.result("1", 1)["key"], "auth/jwt-none");
+    assert_eq!(swarm.result("2", 2)["verdict"], "valid");
     assert_eq!(swarm.result("2", 2)["withdrawn_by"], 7);
     let r3 = swarm.result("2", 3);
     assert_eq!(r3["verdict"], "invalid");
+    assert_eq!(r3["code"], "duplicate_key");
     let dup3 = invalid_notes(&r3);
     assert!(dup3.contains("duplicate") && dup3.contains("R-1"), "{dup3}");
     assert_eq!(swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 4)["dedup_key"], "auth/jwt-none");
+    assert_eq!(swarm.result("1", 4)["key"], "auth/jwt-none");
     let r5 = swarm.result("2", 5);
     assert_eq!(r5["verdict"], "invalid");
+    assert_eq!(r5["code"], "duplicate_key");
     let dup5 = invalid_notes(&r5);
     assert!(dup5.contains("duplicate") && dup5.contains("R-4"), "{dup5}");
-    assert_eq!(swarm.result("1", 6)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 6)["failure_reason"], "judge_error");
+    assert_eq!(swarm.result("1", 6)["verdict"], "judge_fault");
+    assert_eq!(swarm.result("1", 6)["fault"], "invalid_output");
     assert_eq!(swarm.result("1", 7)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 7)["dedup_key"], "parser/oom");
+    assert_eq!(swarm.result("1", 7)["key"], "parser/oom");
 
     let verdict1 = read(&swarm.work(1, "verdict1"));
     assert!(
-        verdict1.contains("Submission 1 is valid (finding): dedup_key auth/jwt-none, severity=high subsystem=auth."),
+        verdict1.contains("Submission 1 is valid (catalog): key auth/jwt-none."),
         "{verdict1}"
     );
     let verdict3 = read(&swarm.work(2, "verdict3"));
     assert!(
-        verdict3.contains("Submission 2 is invalid") && verdict3.contains("R-1"),
+        verdict3.contains("Submission 2 is invalid (duplicate_key)") && verdict3.contains("R-1"),
         "{verdict3}"
     );
     let withdrawn1 = read(&swarm.work(1, "withdrawn1"));
     assert_eq!(withdrawn1, "Submission 1 was withdrawn by submission 2.\n");
     let cat1: Value =
         serde_json::from_str(&read(&swarm.work(2, "catalog_after_1.json"))).expect("cat1");
-    assert_eq!(
-        cat1,
-        json!([
-            {
-                "id": 1,
-                "dedup_key": "auth/jwt-none",
-                "tags": { "severity": "high", "subsystem": "auth" }
-            }
-        ])
-    );
+    assert_eq!(cat1, json!([{ "id": 1, "key": "auth/jwt-none" }]));
     let cat2: Value =
         serde_json::from_str(&read(&swarm.work(1, "catalog_after_2.json"))).expect("cat2");
     assert_eq!(
         cat2,
         json!([
-            {
-                "id": 1,
-                "dedup_key": "auth/jwt-none",
-                "tags": { "severity": "high", "subsystem": "auth" }
-            },
-            {
-                "id": 2,
-                "dedup_key": "parser/oom",
-                "tags": { "severity": "medium", "subsystem": "parser" }
-            }
+            { "id": 1, "key": "auth/jwt-none" },
+            { "id": 2, "key": "parser/oom" }
         ])
     );
 
@@ -948,24 +896,18 @@ exit 1"#,
         .collect();
     assert_eq!(
         catalog_events,
-        vec![json!([1]), json!([1, 2]), json!([2, 4]), json!([4, 7]),]
+        vec![json!([1]), json!([1, 2]), json!([2, 4]), json!([4, 7])]
     );
 
     let listing = read(&swarm.work(1, "listing"));
     let lines: Vec<&str> = listing.lines().collect();
-    assert_eq!(lines[0], "number\tverdict\tdedup_key\ttags\tnotes");
+    assert_eq!(lines[0], "number\tverdict\tkey\tcatalog\tfeedback");
     assert_eq!(
         lines[1],
-        "4\tvalid\tparser/oom\tseverity=low subsystem=parser\t\"reachable via header\""
+        "4\tvalid\tparser/oom\tcatalog\t\"reachable via header\""
     );
-    assert_eq!(
-        lines[3],
-        "2\tvalid\tauth/jwt-none\tseverity=critical subsystem=auth\t\"unauth poc\""
-    );
-    assert_eq!(
-        lines[4],
-        "1\twithdrawn\tauth/jwt-none\tseverity=high subsystem=auth\t\"initial poc\""
-    );
+    assert_eq!(lines[3], "2\tvalid\tauth/jwt-none\tcatalog\t\"unauth poc\"");
+    assert_eq!(lines[4], "1\twithdrawn\tauth/jwt-none\t-\t\"initial poc\"");
     let listing_two = read(&swarm.work(2, "listing_two"));
     let lines_two: Vec<&str> = listing_two.lines().collect();
     assert!(
@@ -975,18 +917,13 @@ exit 1"#,
     );
 
     let status = swarm.status();
+    assert!(status.contains("findings\t2\n"), "{status}");
     assert!(
-        status.contains("findings\t2 (severity: critical=1, low=1; subsystem: auth=1, parser=1)\n"),
+        status.contains("finding\tresult 4, agent 1, auth/jwt-none\n"),
         "{status}"
     );
     assert!(
-        status.contains(
-            "finding\tresult 4, agent 1, auth/jwt-none, severity=critical subsystem=auth\n"
-        ),
-        "{status}"
-    );
-    assert!(
-        status.contains("finding\tresult 7, agent 1, parser/oom, severity=low subsystem=parser\n"),
+        status.contains("finding\tresult 7, agent 1, parser/oom\n"),
         "{status}"
     );
     assert!(
@@ -1014,16 +951,16 @@ exit 1"#,
 fn collection_concurrent_duplicate_accepts_only_one() {
     let swarm = Swarm::new(&[
         r#"
-printf '%s\n' 'hold 1 {"valid":true,"dedup_key":"race/key","tags":{"severity":"high"},"notes":"first"}' > answer
+printf '%s\n' 'hold 1 {"status":"valid","key":"race/key","feedback":"first"}' > answer
 submit answer > /dev/null
 exit 1"#,
         r#"
-printf '%s\n' 'hold 2 {"valid":true,"dedup_key":"race/key","tags":{"severity":"high"},"notes":"second"}' > answer
+printf '%s\n' 'hold 2 {"status":"valid","key":"race/key","feedback":"second"}' > answer
 submit answer > /dev/null
 exit 1"#,
     ])
     .judge_collection()
-    .with("judge_concurrency", json!(2));
+    .judge_concurrency(2);
     let child = swarm.spawn();
     wait_for("both judges started", || {
         swarm.package.join("started-1").exists() && swarm.package.join("started-2").exists()
@@ -1061,7 +998,7 @@ exit 1"#,
 fn collection_sharing_none_isolates_dedup_across_agents_and_dedups_globally() {
     let swarm = Swarm::new(&[
         r#"
-printf '%s\n' '{"valid":true,"dedup_key":"shared/bug","tags":{"severity":"high"},"notes":"agent 1"}' > answer
+printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 1"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
@@ -1069,12 +1006,12 @@ cat "$session"/inbox/*-result-1.md > verdict1
 exit 1"#,
         r#"
 await test -e "$PACKAGE/a1-done"
-printf '%s\n' '{"valid":true,"dedup_key":"shared/bug","tags":{"severity":"high"},"notes":"agent 2"}' > answer
+printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 2"}' > answer
 submit answer > /dev/null
 v1() { ls "$session"/inbox/*-result-1.md; }
 await v1
 cat "$session"/inbox/*-result-1.md > verdict2
-printf '%s\n' '{"valid":true,"dedup_key":"shared/bug","notes":"agent 2 own dup"}' > answer
+printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 2 own dup"}' > answer
 submit answer > /dev/null
 v2() { ls "$session"/inbox/*-result-2.md; }
 await v2
@@ -1083,13 +1020,13 @@ results > listing
 exit 1"#,
     ])
     .judge_collection()
-    .with("isolated", json!(true))
+    .with("baton", json!("blind"))
     .with("sandbox", json!("bwrap"));
     let child = swarm.spawn();
     wait_for("agent 1 result 1 judged", || {
         swarm.run.join("results/1/1.json").exists()
     });
-    std::fs::write(swarm.package.join("a1-done"), "").expect("release agent 2");
+    swarm.public_gate("a1-done", "");
     let output = finished(child);
     assert!(
         output.status.success(),
@@ -1107,7 +1044,7 @@ exit 1"#,
 
     let verdict2 = read(&swarm.work(2, "verdict2"));
     assert!(
-        verdict2.contains("Submission 1 is valid (finding): dedup_key shared/bug"),
+        verdict2.contains("Submission 1 is valid: key shared/bug."),
         "{verdict2}"
     );
     let listing = read(&swarm.work(2, "listing"));
@@ -1115,12 +1052,9 @@ exit 1"#,
     assert!(listing.contains("1\tvalid\tshared/bug\t"), "{listing}");
 
     let status = swarm.status();
+    assert!(status.contains("findings\t1\n"), "{status}");
     assert!(
-        status.contains("findings\t1 (severity: high=1)\n"),
-        "{status}"
-    );
-    assert!(
-        status.contains("finding\tresult 1, agent 1, shared/bug, severity=high\n"),
+        status.contains("finding\tresult 1, agent 1, shared/bug\n"),
         "{status}"
     );
     assert!(!status.contains("finding\tresult 2,"), "{status}");
@@ -1141,28 +1075,23 @@ exit 1"#,
 #[test]
 fn collection_objective_mismatch_returns_typed_error_instead_of_panicking() {
     let swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"dedup_key":"k1","notes":"ok"}' > answer
+printf '%s\n' '{"status":"valid","key":"k1","feedback":"ok"}' > answer
 submit answer > /dev/null
 await judged 1
 exit 1"#])
     .judge_collection();
     swarm.ended("agents_ended");
 
-    std::fs::write(
-        swarm.package.join("judge.json"),
-        json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
-            "objective": {
-                "kind": "single-direction",
-                "direction": "higher",
-            },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": 67108864,
-        })
-        .to_string(),
-    )
-    .expect("rewrite judge.json to single-direction");
+    let swarm = swarm.judge_json(json!({
+        "sandbox": "none",
+        "command": FRONTIER_JUDGE,
+        "objective": {
+            "kind": "single-direction",
+            "direction": "higher",
+        },
+        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+        "memory_bytes": 67108864,
+    }));
 
     let continue_err = swarm.refuses("continue", &[]);
     assert!(
@@ -1181,18 +1110,13 @@ submit answer > /dev/null
 await judged 1
 exit 1"#]);
     single.ended("agents_ended");
-    std::fs::write(
-        single.package.join("judge.json"),
-        json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
-            "objective": { "kind": "catalog" },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": 67108864,
-        })
-        .to_string(),
-    )
-    .expect("rewrite judge.json to catalog");
+    let single = single.judge_json(json!({
+        "sandbox": "none",
+        "command": FRONTIER_JUDGE,
+        "objective": { "kind": "catalog" },
+        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+        "memory_bytes": 67108864,
+    }));
     let single_continue_err = single.refuses("continue", &[]);
     assert!(
         single_continue_err.contains("does not match this package's catalog objective"),

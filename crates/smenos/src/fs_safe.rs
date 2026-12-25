@@ -11,6 +11,7 @@ compile_error!(
 
 use crate::config::PROXY_USAGE_DIRECTORY_NAME;
 use crate::judge::POLL_PAUSE;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, ReadDir};
 use std::io::{ErrorKind, Read, Write};
@@ -29,35 +30,20 @@ const UNTRUSTED_CLEANUP_PREFIX: &str = "cleanup-";
 const SAFE_CLEANUP_PREFIX: &str = ".cleanup-";
 pub const ATOMIC_WRITE_TEMP_PREFIX: &str = ".smenos-tmp-";
 const CLEANUP_RETRIES: usize = 4;
+const STREAM_JOURNAL_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
+const METADATA_FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "arm",
     target_arch = "powerpc",
-    target_arch = "powerpc64",
+    target_arch = "powerpc64"
 ))]
-const O_DIRECTORY: i32 = 0o40_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-)))]
-const O_DIRECTORY: i32 = 0o200_000;
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64",
-)))]
-const O_NOFOLLOW: i32 = 0o400_000;
+const ARCH_O_DIR_NOFOLLOW: (i32, i32) = (0o40_000, 0o100_000);
+#[cfg(target_arch = "x86_64")]
+const ARCH_O_DIR_NOFOLLOW: (i32, i32) = (0o200_000, 0o400_000);
+const O_DIRECTORY: i32 = ARCH_O_DIR_NOFOLLOW.0;
+const O_NOFOLLOW: i32 = ARCH_O_DIR_NOFOLLOW.1;
 const O_NONBLOCK: i32 = 0o4_000;
 const O_CLOEXEC: i32 = 0o2_000_000;
 const O_PATH: i32 = 0o10_000_000;
@@ -104,9 +90,9 @@ pub(crate) fn proc_fd_child_path(dir: &File, name: &str) -> PathBuf {
 }
 
 pub(crate) fn has_control_char(value: &str) -> bool {
-    value.chars().any(|character| {
-        character.is_control() || character == '\u{2028}' || character == '\u{2029}'
-    })
+    value
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}')
 }
 
 pub(crate) fn validate_filename(name: &str) -> Result<(), String> {
@@ -115,55 +101,47 @@ pub(crate) fn validate_filename(name: &str) -> Result<(), String> {
             "file name {name:?} is empty or contains control characters"
         ));
     }
-    if name.contains('/') {
+    let mut components = Path::new(name).components();
+    if name.contains('/')
+        || !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        )
+    {
         return Err(format!(
             "file name {name:?} must be a single file name without directory separators"
         ));
     }
-    let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
-        _ => Err(format!(
-            "file name {name:?} must be a single file name without directory separators"
-        )),
-    }
+    Ok(())
 }
 
-fn open_dir_path_nofollow_io(path: &Path) -> std::io::Result<File> {
+fn open_dir_path_nofollow_io(path: &Path) -> std::io::Result<(File, u32)> {
+    let not_dir = || {
+        std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a directory", path.display()),
+        )
+    };
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ELOOP) || error.kind() == ErrorKind::NotADirectory {
-                std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("{} is not a directory", path.display()),
-                )
+        .map_err(|err| {
+            if err.raw_os_error() == Some(ELOOP) || err.kind() == ErrorKind::NotADirectory {
+                not_dir()
             } else {
-                error
+                err
             }
         })?;
     let meta = file.metadata()?;
     if !meta.file_type().is_dir() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("{} is not a directory", path.display()),
-        ));
+        return Err(not_dir());
     }
-    Ok(file)
+    Ok((file, meta.permissions().mode() & PERMISSION_MASK))
 }
 
 pub(crate) fn ensure_owner_rwx_io(path: &Path) -> std::io::Result<()> {
-    let file = open_dir_path_nofollow_io(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_dir() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("{} is not a directory", path.display()),
-        ));
-    }
-    let mode = meta.permissions().mode() & PERMISSION_MASK;
+    let (file, mode) = open_dir_path_nofollow_io(path)?;
     if mode & OWNER_RWX_MODE != OWNER_RWX_MODE {
         std::fs::set_permissions(
             proc_fd_path(&file),
@@ -173,22 +151,17 @@ pub(crate) fn ensure_owner_rwx_io(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_dir_nofollow(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(path)
+pub(crate) fn chmod_dir_nofollow(path: &Path) -> Result<(), String> {
+    let (file, mode) = open_dir_path_nofollow_io(path)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_dir() {
-        return Err(format!("{} is not a directory", path.display()));
+    if mode & OWNER_RWX_MODE != OWNER_RWX_MODE {
+        std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(OWNER_RWX_MODE))
+            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
     }
-    Ok(file)
+    Ok(())
 }
 
-fn open_dir_nofollow_optional(path: &Path) -> Result<Option<File>, String> {
+fn open_dir_nofollow_inner(path: &Path, eloop_not_dir: bool) -> Result<Option<File>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -197,43 +170,63 @@ fn open_dir_nofollow_optional(path: &Path) -> Result<Option<File>, String> {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error)
-            if error.raw_os_error() == Some(ELOOP) || error.kind() == ErrorKind::NotADirectory =>
+            if eloop_not_dir
+                && (error.raw_os_error() == Some(ELOOP)
+                    || error.kind() == ErrorKind::NotADirectory) =>
         {
             return Err(format!("{} is not a directory", path.display()));
         }
         Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
     };
-    let metadata = file
+    if !file
         .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_dir() {
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+        .file_type()
+        .is_dir()
+    {
         return Err(format!("{} is not a directory", path.display()));
     }
     Ok(Some(file))
 }
 
-pub(crate) fn chmod_dir_nofollow(path: &Path) -> Result<(), String> {
-    let file = open_dir_path_nofollow_io(path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    let mode = meta.permissions().mode() & PERMISSION_MASK;
-    if mode & OWNER_RWX_MODE != OWNER_RWX_MODE {
-        std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(OWNER_RWX_MODE))
-            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
-    }
-    Ok(())
+fn not_found_err(prefix: &str, label: &str) -> String {
+    format!(
+        "{prefix} {label}: {}",
+        std::io::Error::from(ErrorKind::NotFound)
+    )
 }
 
-pub(crate) fn ensure_dir_exists(path: &Path) -> Result<(), String> {
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<File, String> {
+    open_dir_nofollow_inner(path, false)?
+        .ok_or_else(|| not_found_err("cannot open", &path.display().to_string()))
+}
+
+fn create_owned_dir_nofollow(path: &Path, recursive: bool) -> Result<(), String> {
     DirBuilder::new()
-        .recursive(true)
+        .recursive(recursive)
         .mode(OWNER_RWX_MODE)
         .create(path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
     let _dir = open_dir_nofollow(path)?;
     Ok(())
+}
+
+fn prepare_owned_root_dir(root: &Path, recursive: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory", root.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            create_owned_dir_nofollow(root, recursive)?
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+    chmod_dir_nofollow(root)?;
+    let _root_dir = open_dir_nofollow(root)?;
+    Ok(())
+}
+
+pub(crate) fn ensure_dir_exists(path: &Path) -> Result<(), String> {
+    create_owned_dir_nofollow(path, true)
 }
 
 pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
@@ -245,10 +238,10 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn remove_proxy_usage_file(run: &Path, agent: u32) -> Result<(), String> {
-    let path = run
-        .join(PROXY_USAGE_DIRECTORY_NAME)
-        .join(format!("{agent}.json"));
-    remove_file_if_exists(&path)
+    remove_file_if_exists(
+        &run.join(PROXY_USAGE_DIRECTORY_NAME)
+            .join(format!("{agent}.json")),
+    )
 }
 
 pub(crate) fn read_dir_at(dir: &File, display_dir: &Path) -> Result<ReadDir, String> {
@@ -256,25 +249,82 @@ pub(crate) fn read_dir_at(dir: &File, display_dir: &Path) -> Result<ReadDir, Str
         .map_err(|error| format!("cannot read {}: {error}", display_dir.display()))
 }
 
+fn open_regular_nofollow_opts(
+    opts: &mut OpenOptions,
+    open_path: &Path,
+    label: &str,
+    eloop_detail: &str,
+    non_file_detail: &str,
+) -> Result<Option<(File, std::fs::Metadata)>, String> {
+    let file = match opts
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .open(open_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(ELOOP) => {
+            return Err(format!("{label} {eloop_detail}"));
+        }
+        Err(error) => return Err(format!("cannot open {label}: {error}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {label}: {error}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} {non_file_detail}"));
+    }
+    Ok(Some((file, meta)))
+}
+
+fn open_regular_nofollow_opt(
+    path: &Path,
+    symlink_detail: &str,
+) -> Result<Option<(File, u64)>, String> {
+    Ok(open_regular_nofollow_opts(
+        OpenOptions::new().read(true),
+        path,
+        &path.display().to_string(),
+        symlink_detail,
+        "is not a regular file",
+    )?
+    .map(|(f, m)| (f, m.len())))
+}
+
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, String> {
+    open_regular_nofollow_opt(path, "is not a regular file")?
+        .map(|(file, _)| file)
+        .ok_or_else(|| not_found_err("cannot open", &path.display().to_string()))
+}
+
+fn open_regular_followed(path: &Path) -> Result<(File, u64), String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .custom_flags(O_NONBLOCK | O_CLOEXEC)
         .open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ELOOP) {
-                format!("{} is not a regular file", path.display())
-            } else {
-                format!("cannot open {}: {error}", path.display())
-            }
-        })?;
-    let metadata = file
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let meta = file
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    Ok(file)
+    Ok((file, meta.len()))
+}
+
+fn read_file_bounded(file: File, len: u64, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    if len > limit {
+        return Err(format!(
+            "{label} exceeds the {limit}-byte limit ({len} bytes)"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {label}: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{label} exceeds the {limit}-byte limit"));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn open_agent_journal_nofollow(path: &Path) -> Result<Option<(File, u64)>, String> {
@@ -289,35 +339,17 @@ pub(crate) fn open_agent_journal_nofollow(path: &Path) -> Result<Option<(File, u
         ));
     };
     validate_filename(name)?;
-    let Some(dir) = open_dir_nofollow_optional(parent)? else {
+    let Some(dir) = open_dir_nofollow_inner(parent, true)? else {
         return Ok(None);
     };
-    let entry_path = proc_fd_child_path(&dir, name);
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(&entry_path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(ELOOP) => {
-            return Err(format!(
-                "{} is a symlink, not a regular file; replace the agent session with `smenos replace`",
-                path.display()
-            ));
-        }
-        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
-    };
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "{} is not a regular file; replace the agent session with `smenos replace`",
-            path.display()
-        ));
-    }
-    Ok(Some((file, metadata.len())))
+    Ok(open_regular_nofollow_opts(
+        OpenOptions::new().read(true),
+        &proc_fd_child_path(&dir, name),
+        &path.display().to_string(),
+        "is a symlink, not a regular file; replace the agent session with `smenos replace`",
+        "is not a regular file; replace the agent session with `smenos replace`",
+    )?
+    .map(|(f, m)| (f, m.len())))
 }
 
 pub(crate) fn agent_journal_len_nofollow(path: &Path) -> Result<u64, String> {
@@ -331,129 +363,38 @@ pub(crate) fn read_optional_regular_nofollow(
     let Some((file, len)) = open_agent_journal_nofollow(path)? else {
         return Ok(None);
     };
-    if len > limit {
-        return Err(format!(
-            "{} exceeds the {limit}-byte limit ({len} bytes)",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
-    }
-    Ok(Some(bytes))
+    read_file_bounded(file, len, limit, &path.display().to_string()).map(Some)
 }
 
 pub(crate) fn read_regular_nofollow(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = open_regular_nofollow(path)?;
-    let length = file
+    let len = file
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
         .len();
-    if length > limit {
-        return Err(format!(
-            "{} exceeds the {limit}-byte limit ({length} bytes)",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
-    }
-    Ok(bytes)
+    read_file_bounded(file, len, limit, &path.display().to_string())
 }
 
 pub(crate) fn read_regular_nofollow_optional(
     path: &Path,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, String> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(ELOOP) => {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    let Some((file, len)) = open_regular_nofollow_opt(path, "is not a regular file")? else {
+        return Ok(None);
     };
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let length = metadata.len();
-    if length > limit {
-        return Err(format!(
-            "{} exceeds the {limit}-byte limit ({length} bytes)",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
-    }
-    Ok(Some(bytes))
+    read_file_bounded(file, len, limit, &path.display().to_string()).map(Some)
 }
 
 pub(crate) fn read_regular_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK | O_CLOEXEC)
-        .open(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let length = metadata.len();
-    if length > limit {
-        return Err(format!(
-            "{} exceeds the {limit}-byte limit ({length} bytes)",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
-    }
-    Ok(bytes)
+    let (file, len) = open_regular_followed(path)?;
+    read_file_bounded(file, len, limit, &path.display().to_string())
 }
-
-const STREAM_JOURNAL_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 pub(crate) fn visit_regular_lines_streaming(
     path: &Path,
     mut on_line: impl FnMut(usize, &str) -> Result<(), String>,
 ) -> Result<(u64, bool), String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK | O_CLOEXEC)
-        .open(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
+    let (file, _) = open_regular_followed(path)?;
     let mut reader = std::io::BufReader::with_capacity(65_536, file);
     let mut line_buf: Vec<u8> = Vec::new();
     let mut line_no: usize = 1;
@@ -486,15 +427,14 @@ pub(crate) fn visit_regular_lines_streaming(
                 line_no = line_no.saturating_add(1);
                 pos + 1
             } else {
-                let chunk_len = chunk.len();
-                if line_buf.len().saturating_add(chunk_len) > STREAM_JOURNAL_LINE_BYTES_MAX {
+                if line_buf.len().saturating_add(chunk.len()) > STREAM_JOURNAL_LINE_BYTES_MAX {
                     return Err(format!(
                         "{} line {line_no} exceeds the {STREAM_JOURNAL_LINE_BYTES_MAX}-byte line limit",
                         path.display()
                     ));
                 }
                 line_buf.extend_from_slice(chunk);
-                chunk_len
+                chunk.len()
             }
         };
         std::io::BufRead::consume(&mut reader, consumed);
@@ -512,18 +452,15 @@ pub(crate) fn ensure_not_directory_at(
     name: &str,
 ) -> Result<(), String> {
     validate_filename(name)?;
-    let entry_path = proc_fd_child_path(dir, name);
-    match std::fs::symlink_metadata(&entry_path) {
+    match std::fs::symlink_metadata(proc_fd_child_path(dir, name)) {
         Ok(meta) if meta.file_type().is_dir() => Err(format!(
-            "{} in {} is a directory; session files must not be directories",
-            name,
+            "{name} in {} is a directory; session files must not be directories",
             display_dir.display()
         )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
-            "cannot inspect {} in {}: {error}",
-            name,
+            "cannot inspect {name} in {}: {error}",
             display_dir.display()
         )),
     }
@@ -536,43 +473,83 @@ pub(crate) fn read_regular_at_capped(
     limit: u64,
 ) -> Result<Option<Vec<u8>>, String> {
     validate_filename(name)?;
-    let entry_path = proc_fd_child_path(dir, name);
+    let label = format!("{name} in {}", display_dir.display());
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(&entry_path)
+        .open(proc_fd_child_path(dir, name))
     {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) if error.raw_os_error() == Some(ELOOP) => return Ok(None),
-        Err(error) => {
-            return Err(format!(
-                "cannot open {name} in {}: {error}",
-                display_dir.display()
-            ));
+        Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(ELOOP) => {
+            return Ok(None);
         }
+        Err(error) => return Err(format!("cannot open {label}: {error}")),
     };
-    let metadata = file.metadata().map_err(|error| {
-        format!(
-            "cannot inspect {name} in {}: {error}",
-            display_dir.display()
-        )
-    })?;
-    if !metadata.file_type().is_file() || metadata.len() > limit {
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {label}: {error}"))?;
+    if !meta.file_type().is_file() || meta.len() > limit {
         return Ok(None);
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {name} in {}: {error}", display_dir.display()))?;
-    if bytes.len() as u64 > limit {
-        return Ok(None);
-    }
-    Ok(Some(bytes))
+        .map_err(|error| format!("cannot read {label}: {error}"))?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 pub(crate) fn is_atomic_write_temp_name(name: &str) -> bool {
     name.starts_with(ATOMIC_WRITE_TEMP_PREFIX)
+}
+
+fn create_temp_file_nofollow(
+    base_dir: &Path,
+    display_dir: &Path,
+    mode: Option<u32>,
+) -> Result<(PathBuf, File), String> {
+    let pid = std::process::id();
+    loop {
+        let seq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base_dir.join(format!("{ATOMIC_WRITE_TEMP_PREFIX}{pid}-{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if let Some(bits) = mode {
+            opts.mode(bits);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot create temporary file in {}: {error}",
+                    display_dir.display()
+                ));
+            }
+        }
+    }
+}
+
+fn commit_temp_writer(
+    mut file: File,
+    tmp_path: &Path,
+    target: &Path,
+    write_fn: impl FnOnce(&mut File) -> std::io::Result<()>,
+    write_ctx: &str,
+    rename_ctx: &str,
+) -> Result<(), String> {
+    if let Err(error) = write_fn(&mut file).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!("{write_ctx}: {error}"));
+    }
+    drop(file);
+    if let Err(error) = std::fs::rename(tmp_path, target) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!("{rename_ctx}: {error}"));
+    }
+    Ok(())
 }
 
 pub fn file_write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -580,36 +557,9 @@ pub fn file_write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let pid = std::process::id();
-    let (temp, mut file) = loop {
-        let seq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!("{ATOMIC_WRITE_TEMP_PREFIX}{pid}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "cannot create temporary file in {}: {error}",
-                    parent.display()
-                ));
-            }
-        }
-    };
-    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot write {}: {error}", path.display()));
-    }
-    drop(file);
-    if let Err(error) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("cannot write {}: {error}", path.display()));
-    }
+    let (temp, file) = create_temp_file_nofollow(parent, parent, None)?;
+    let ctx = format!("cannot write {}", path.display());
+    commit_temp_writer(file, &temp, path, |f| f.write_all(contents), &ctx, &ctx)?;
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }
@@ -623,46 +573,34 @@ pub(crate) fn write_atomic_in_dir_nofollow(
     bytes: &[u8],
 ) -> Result<(), String> {
     validate_filename(name)?;
-    let pid = std::process::id();
-    let (tmp_path, mut file) = loop {
-        let seq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("{ATOMIC_WRITE_TEMP_PREFIX}{pid}-{seq}");
-        let candidate = proc_fd_child_path(dir, &tmp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "cannot create temporary file in {}: {error}",
-                    display_dir.display()
-                ));
-            }
-        }
-    };
-    let target_path = proc_fd_child_path(dir, name);
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "cannot write {name} in {}: {error}",
-            display_dir.display()
-        ));
-    }
-    drop(file);
-    if let Err(error) = std::fs::rename(&tmp_path, &target_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "cannot replace {name} in {}: {error}",
-            display_dir.display()
-        ));
-    }
+    let (tmp_path, file) = create_temp_file_nofollow(&proc_fd_path(dir), display_dir, None)?;
+    commit_temp_writer(
+        file,
+        &tmp_path,
+        &proc_fd_child_path(dir, name),
+        |f| f.write_all(bytes),
+        &format!("cannot write {name} in {}", display_dir.display()),
+        &format!("cannot replace {name} in {}", display_dir.display()),
+    )?;
     let _ = dir.sync_all();
     Ok(())
+}
+
+fn open_regular_in_dir_nofollow(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<(File, std::fs::Metadata), String> {
+    validate_filename(name)?;
+    let label = format!("{name} in {}", display_dir.display());
+    open_regular_nofollow_opts(
+        OpenOptions::new().read(true),
+        &proc_fd_child_path(dir, name),
+        &label,
+        "is not a regular file",
+        "is not a regular file",
+    )?
+    .ok_or_else(|| not_found_err("cannot open", &label))
 }
 
 pub(crate) fn open_append_regular_in_dir_nofollow(
@@ -671,32 +609,31 @@ pub(crate) fn open_append_regular_in_dir_nofollow(
     name: &str,
 ) -> Result<File, String> {
     validate_filename(name)?;
-    let entry_path = proc_fd_child_path(dir, name);
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(&entry_path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ELOOP) {
-                format!("{name} in {} is a symlink", display_dir.display())
-            } else {
-                format!("cannot open {name} in {}: {error}", display_dir.display())
-            }
-        })?;
-    let metadata = file.metadata().map_err(|error| {
-        format!(
-            "cannot inspect {name} in {}: {error}",
-            display_dir.display()
-        )
-    })?;
-    if !metadata.file_type().is_file() {
+    let label = format!("{name} in {}", display_dir.display());
+    open_regular_nofollow_opts(
+        OpenOptions::new().create(true).append(true),
+        &proc_fd_child_path(dir, name),
+        &label,
+        "is a symlink",
+        "is not a regular file",
+    )?
+    .map(|(file, _)| file)
+    .ok_or_else(|| not_found_err("cannot open", &label))
+}
+
+fn open_staged_regular_with_len(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<(File, u64), String> {
+    let (file, meta) = open_regular_in_dir_nofollow(dir, display_dir, name)?;
+    if meta.nlink() != 1 {
         return Err(format!(
-            "{name} in {} is not a regular file",
+            "{name} in {} is not a single-link regular file",
             display_dir.display()
         ));
     }
-    Ok(file)
+    Ok((file, meta.len()))
 }
 
 pub(crate) fn open_staged_regular_at(
@@ -704,38 +641,7 @@ pub(crate) fn open_staged_regular_at(
     display_dir: &Path,
     name: &str,
 ) -> Result<File, String> {
-    validate_filename(name)?;
-    let entry_path = proc_fd_child_path(dir, name);
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(&entry_path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ELOOP) {
-                format!("{name} in {} is not a regular file", display_dir.display())
-            } else {
-                format!("cannot open {name} in {}: {error}", display_dir.display())
-            }
-        })?;
-    let metadata = file.metadata().map_err(|error| {
-        format!(
-            "cannot inspect {name} in {}: {error}",
-            display_dir.display()
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "{name} in {} is not a regular file",
-            display_dir.display()
-        ));
-    }
-    if metadata.nlink() != 1 {
-        return Err(format!(
-            "{name} in {} is not a single-link regular file",
-            display_dir.display()
-        ));
-    }
-    Ok(file)
+    open_staged_regular_with_len(dir, display_dir, name).map(|(f, _)| f)
 }
 
 pub(crate) fn read_staged_regular_at(
@@ -744,34 +650,13 @@ pub(crate) fn read_staged_regular_at(
     name: &str,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let file = open_staged_regular_at(dir, display_dir, name)?;
-    let len = file
-        .metadata()
-        .map_err(|error| {
-            format!(
-                "cannot inspect {name} in {}: {error}",
-                display_dir.display()
-            )
-        })?
-        .len();
-    let limit = max_bytes as u64;
-    if len > limit {
-        return Err(format!(
-            "{name} in {} exceeds the {max_bytes}-byte limit ({len} bytes)",
-            display_dir.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {name} in {}: {error}", display_dir.display()))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "{name} in {} exceeds the {max_bytes}-byte limit",
-            display_dir.display()
-        ));
-    }
-    Ok(bytes)
+    let (file, len) = open_staged_regular_with_len(dir, display_dir, name)?;
+    read_file_bounded(
+        file,
+        len,
+        max_bytes as u64,
+        &format!("{name} in {}", display_dir.display()),
+    )
 }
 
 fn remove_tree_nofollow(
@@ -798,23 +683,9 @@ fn remove_tree_nofollow(
             remove_file_if_exists(&dir)?;
             continue;
         }
-        if let Err(chmod_err) = chmod_dir_nofollow(&dir) {
-            match std::fs::symlink_metadata(&dir) {
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Ok(changed) if !changed.file_type().is_dir() => {
-                    remove_file_if_exists(&dir)?;
-                    continue;
-                }
-                _ if retries < CLEANUP_RETRIES => {
-                    stack.push((dir, retries + 1));
-                    continue;
-                }
-                _ => return Err(chmod_err),
-            }
-        }
-        let dir_fd = match open_dir_nofollow(&dir) {
+        let dir_fd = match chmod_dir_nofollow(&dir).and_then(|()| open_dir_nofollow(&dir)) {
             Ok(fd) => fd,
-            Err(open_err) => match std::fs::symlink_metadata(&dir) {
+            Err(err) => match std::fs::symlink_metadata(&dir) {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Ok(changed) if !changed.file_type().is_dir() => {
                     remove_file_if_exists(&dir)?;
@@ -824,7 +695,7 @@ fn remove_tree_nofollow(
                     stack.push((dir, retries + 1));
                     continue;
                 }
-                _ => return Err(open_err),
+                _ => return Err(err),
             },
         };
         let entries = match read_dir_at(&dir_fd, &dir) {
@@ -1009,11 +880,11 @@ pub(crate) fn remove_dir_all_safe(path: &Path) -> Result<(), String> {
 
 pub(crate) fn read_urandom_hex(byte_len: usize) -> String {
     let mut bytes = vec![0_u8; byte_len];
-    let mut urandom = File::open(DEV_URANDOM)
-        .unwrap_or_else(|error| panic!("cannot open {DEV_URANDOM}: {error}"));
+    let mut urandom =
+        File::open(DEV_URANDOM).unwrap_or_else(|err| panic!("cannot open {DEV_URANDOM}: {err}"));
     urandom
         .read_exact(&mut bytes)
-        .unwrap_or_else(|error| panic!("cannot read {DEV_URANDOM}: {error}"));
+        .unwrap_or_else(|err| panic!("cannot read {DEV_URANDOM}: {err}"));
     let mut hex = String::with_capacity(byte_len * 2);
     for byte in bytes {
         let _ = write!(&mut hex, "{byte:02x}");
@@ -1041,36 +912,16 @@ pub(crate) fn agent_tmp_directory(run: &Path, agent: u32) -> PathBuf {
 
 pub(crate) fn prepare_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
     let root = run.join(AGENT_TMP_DIRECTORY_NAME);
-    match std::fs::symlink_metadata(&root) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a directory", root.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            DirBuilder::new()
-                .mode(OWNER_RWX_MODE)
-                .create(&root)
-                .map_err(|error| format!("cannot create {}: {error}", root.display()))?;
-        }
-        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
-    }
-    chmod_dir_nofollow(&root)?;
-    let _root_dir = open_dir_nofollow(&root)?;
+    prepare_owned_root_dir(&root, false)?;
     let slot = agent_tmp_directory(run, agent);
     remove_untrusted_dir(&root, &slot, CleanupMode::Stopped)?;
-    DirBuilder::new()
-        .mode(OWNER_RWX_MODE)
-        .create(&slot)
-        .map_err(|error| format!("cannot create {}: {error}", slot.display()))?;
-    let _slot_dir = open_dir_nofollow(&slot)?;
-    Ok(())
+    create_owned_dir_nofollow(&slot, false)
 }
 
 pub(crate) fn remove_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
     let root = run.join(AGENT_TMP_DIRECTORY_NAME);
-    match std::fs::symlink_metadata(&root) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a directory", root.display())),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    if !is_real_dir_nofollow(&root)? {
+        return Ok(());
     }
     ensure_owner_rwx_io(&root)
         .map_err(|error| format!("cannot prepare {}: {error}", root.display()))?;
@@ -1081,21 +932,39 @@ pub(crate) fn remove_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), S
     )
 }
 
+fn sweep_dir_entries(
+    parent_dir: &Path,
+    remove_non_dir_root: bool,
+    keep_filter: impl Fn(&std::ffi::OsStr) -> bool,
+) -> Result<bool, String> {
+    match std::fs::symlink_metadata(parent_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) if remove_non_dir_root => {
+            remove_file_if_exists(parent_dir)?;
+            return Ok(false);
+        }
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", parent_dir.display())),
+    }
+    ensure_owner_rwx_io(parent_dir)
+        .map_err(|error| format!("cannot prepare {}: {error}", parent_dir.display()))?;
+    for entry in std::fs::read_dir(parent_dir)
+        .map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?
+    {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
+        if keep_filter(&entry.file_name()) {
+            remove_untrusted_dir(parent_dir, &entry.path(), CleanupMode::Stopped)?;
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn clear_agent_tmp_root(run: &Path) -> Result<(), String> {
     let root = run.join(AGENT_TMP_DIRECTORY_NAME);
-    match std::fs::symlink_metadata(&root) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return remove_file_if_exists(&root),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
-    }
-    ensure_owner_rwx_io(&root)
-        .map_err(|error| format!("cannot prepare {}: {error}", root.display()))?;
-    let entries = std::fs::read_dir(&root)
-        .map_err(|error| format!("cannot read {}: {error}", root.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("cannot read {}: {error}", root.display()))?;
-        remove_untrusted_dir(&root, &entry.path(), CleanupMode::Stopped)?;
+    if !sweep_dir_entries(&root, true, |_| true)? {
+        return Ok(());
     }
     match std::fs::remove_dir(&root) {
         Ok(()) => Ok(()),
@@ -1105,26 +974,9 @@ pub(crate) fn clear_agent_tmp_root(run: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn sweep_quarantined_children(parent_dir: &Path) -> Result<bool, String> {
-    match std::fs::symlink_metadata(parent_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", parent_dir.display())),
-    }
-    ensure_owner_rwx_io(parent_dir)
-        .map_err(|error| format!("cannot prepare {}: {error}", parent_dir.display()))?;
-    let entries = std::fs::read_dir(parent_dir)
-        .map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
-        if let Ok(name) = entry.file_name().into_string()
-            && is_untrusted_cleanup_name(&name)
-        {
-            remove_untrusted_dir(parent_dir, &entry.path(), CleanupMode::Stopped)?;
-        }
-    }
-    Ok(true)
+    sweep_dir_entries(parent_dir, false, |name| {
+        name.to_str().is_some_and(is_untrusted_cleanup_name)
+    })
 }
 
 pub(crate) fn sweep_agent_tmp_quarantines(run: &Path) -> Result<(), String> {
@@ -1174,13 +1026,16 @@ pub(crate) fn canonicalize_account_auth_file(
     Ok(auth_dir.join(file_name))
 }
 
+pub(crate) fn path_exists_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 pub(crate) fn account_auth_entry_exists(auth_file: &Path) -> bool {
-    std::fs::symlink_metadata(auth_file).is_ok()
+    path_exists_nofollow(auth_file)
 }
 
 pub(crate) fn read_confined_account_auth_bytes(auth_path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let parent = auth_path.parent()?;
-    let _dir_fd = open_dir_nofollow(parent).ok()?;
+    let _dir_fd = open_dir_nofollow(auth_path.parent()?).ok()?;
     let canonical = canonicalize_account_auth_file(auth_path, "account").ok()?;
     let link_meta = std::fs::symlink_metadata(&canonical).ok()?;
     let resolved = if link_meta.file_type().is_symlink() {
@@ -1193,10 +1048,338 @@ pub(crate) fn read_confined_account_auth_bytes(auth_path: &Path, limit: u64) -> 
     read_regular_nofollow(&resolved, limit).ok()
 }
 
+pub(crate) fn symlink_metadata_nofollow(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+}
+
+pub(crate) fn canonicalize_dir_or_file(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
+pub(crate) fn read_link_nofollow(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::read_link(path)
+}
+
+pub(crate) fn proc_self_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+pub(crate) fn create_dir_all_regular(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))
+}
+
+pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::copy(src, dst).map(|_| ()).map_err(|error| {
+        format!(
+            "cannot copy {} to {}: {error}",
+            src.display(),
+            dst.display()
+        )
+    })
+}
+
+pub(crate) fn file_read_regular_nofollow(path: &Path) -> Result<Vec<u8>, String> {
+    read_regular_nofollow(path, METADATA_FILE_BYTES_MAX)
+}
+
+pub(crate) fn text_read_regular_nofollow(path: &Path) -> Result<String, String> {
+    String::from_utf8(file_read_regular_nofollow(path)?)
+        .map_err(|_| format!("{} is not UTF-8 text", path.display()))
+}
+
+pub(crate) fn read_optional_utf8_regular_nofollow(path: &Path) -> Result<Option<String>, String> {
+    let Some((file, len)) = open_regular_nofollow_opt(path, "is a symlink, not a regular file")?
+    else {
+        return Ok(None);
+    };
+    let bytes = read_file_bounded(
+        file,
+        len,
+        METADATA_FILE_BYTES_MAX,
+        &path.display().to_string(),
+    )?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{} is not UTF-8 text", path.display()))
+}
+
+pub(crate) fn is_real_dir_nofollow(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{} is a symlink, not a directory", path.display()))
+        }
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(format!("{} is not a directory", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+    }
+}
+
+pub(crate) fn chmod_executable_nofollow(path: &Path) -> Result<(), String> {
+    let file = open_regular_nofollow(path)?;
+    std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(0o755))
+        .map_err(|error| format!("cannot chmod {}: {error}", path.display()))
+}
+
+pub(crate) fn sorted_dir_children_safe(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    let dir_fd = open_dir_nofollow(directory)?;
+    let mut children = Vec::new();
+    for entry in read_dir_at(&dir_fd, directory)? {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+        children.push(directory.join(entry.file_name()));
+    }
+    children.sort();
+    Ok(children)
+}
+
+fn sorted_dir_entry_names(dir_fd: &File, display_dir: &Path) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for entry in read_dir_at(dir_fd, display_dir)? {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", display_dir.display()))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            return Err(format!(
+                "{} holds an entry whose name is not UTF-8",
+                display_dir.display()
+            ));
+        };
+        validate_filename(&name)?;
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn copy_regular_into_dir(
+    src_fd: &File,
+    cur_src: &Path,
+    dst_fd: &File,
+    cur_dst: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let src_display = cur_src.join(name);
+    let dst_child_fd = proc_fd_child_path(dst_fd, name);
+    let dst_display = cur_dst.join(name);
+    match std::fs::symlink_metadata(&dst_child_fd) {
+        Ok(existing) if existing.file_type().is_file() => {}
+        Ok(_) => return Err(format!("{} is not a regular file", dst_display.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot inspect {}: {error}", dst_display.display())),
+    }
+    let (mut src_file, src_meta) = open_regular_in_dir_nofollow(src_fd, cur_src, name)?;
+    let mode = if src_meta.permissions().mode() & ANY_EXECUTE_BITS != 0 {
+        0o755
+    } else {
+        0o644
+    };
+    let (tmp_path, tmp_file) =
+        create_temp_file_nofollow(&proc_fd_path(dst_fd), cur_dst, Some(mode))?;
+    let write_ctx = format!(
+        "cannot copy {} to {}",
+        src_display.display(),
+        dst_display.display()
+    );
+    let rename_ctx = format!("cannot replace {}", dst_display.display());
+    commit_temp_writer(
+        tmp_file,
+        &tmp_path,
+        &dst_child_fd,
+        |out| {
+            std::io::copy(&mut src_file, out).and_then(|_| {
+                std::fs::set_permissions(proc_fd_path(out), Permissions::from_mode(mode))
+            })
+        },
+        &write_ctx,
+        &rename_ctx,
+    )
+}
+
+pub fn copy_workspace_tree_nofollow(src: &Path, dst: &Path) -> Result<(), String> {
+    let _src_root = open_dir_nofollow(src)?;
+    ensure_dir_exists(dst)?;
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((cur_src, cur_dst)) = stack.pop() {
+        let src_fd = open_dir_nofollow(&cur_src)?;
+        let dst_fd = open_dir_nofollow(&cur_dst)?;
+        for name in sorted_dir_entry_names(&src_fd, &cur_src)? {
+            let src_display = cur_src.join(&name);
+            let dst_child_fd = proc_fd_child_path(&dst_fd, &name);
+            let dst_display = cur_dst.join(&name);
+            let meta = std::fs::symlink_metadata(proc_fd_child_path(&src_fd, &name))
+                .map_err(|error| format!("cannot inspect {}: {error}", src_display.display()))?;
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                return Err(format!(
+                    "{} is a symlink; workspace trees may contain only regular files and directories",
+                    src_display.display()
+                ));
+            }
+            if kind.is_dir() {
+                match std::fs::symlink_metadata(&dst_child_fd) {
+                    Ok(existing) if existing.file_type().is_dir() => {}
+                    Ok(_) => return Err(format!("{} is not a directory", dst_display.display())),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        let created = DirBuilder::new().mode(0o755).create(&dst_child_fd);
+                        created
+                            .map_err(|e| format!("cannot create {}: {e}", dst_display.display()))?;
+                    }
+                    Err(e) => return Err(format!("cannot inspect {}: {e}", dst_display.display())),
+                }
+                let _ = open_dir_nofollow(&dst_display)?;
+                stack.push((src_display, dst_display));
+            } else if kind.is_file() {
+                copy_regular_into_dir(&src_fd, &cur_src, &dst_fd, &cur_dst, &name)?;
+            } else {
+                return Err(format!(
+                    "{} is not a regular file or directory",
+                    src_display.display()
+                ));
+            }
+        }
+        let _ = dst_fd.sync_all();
+    }
+    Ok(())
+}
+
+pub fn prepare_agent_overlay_workdir(overlay_root: &Path, agent: u32) -> Result<PathBuf, String> {
+    prepare_owned_root_dir(overlay_root, true)?;
+    let slot = overlay_root.join(agent.to_string());
+    remove_untrusted_dir(overlay_root, &slot, CleanupMode::Stopped)?;
+    let work = slot.join("work");
+    create_owned_dir_nofollow(&slot, false)?;
+    create_owned_dir_nofollow(&work, false)?;
+    Ok(work)
+}
+
+pub fn collect_tree_inodes(dir: &Path) -> Result<HashSet<(u64, u64)>, String> {
+    let mut inodes = HashSet::new();
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(inodes),
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(meta) => {
+            inodes.insert((meta.dev(), meta.ino()));
+            return Ok(inodes);
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(inodes),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", dir.display())),
+    }
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let dir_fd = open_dir_nofollow(&cur)?;
+        let fd_base = proc_fd_path(&dir_fd);
+        for entry in read_dir_at(&dir_fd, &cur)? {
+            let name = entry
+                .map_err(|error| format!("cannot read {}: {error}", cur.display()))?
+                .file_name();
+            let meta = std::fs::symlink_metadata(fd_base.join(&name)).map_err(|error| {
+                format!("cannot inspect {}: {error}", cur.join(&name).display())
+            })?;
+            if meta.file_type().is_dir() {
+                stack.push(cur.join(&name));
+            } else if !meta.file_type().is_symlink() {
+                inodes.insert((meta.dev(), meta.ino()));
+            }
+        }
+    }
+    Ok(inodes)
+}
+
+fn scan_tree_impl(
+    dir: &Path,
+    forbidden_inodes: &HashSet<(u64, u64)>,
+    allow_internal_symlinks: bool,
+) -> Result<(), String> {
+    if !is_real_dir_nofollow(dir)? {
+        return Err(not_found_err("cannot inspect", &dir.display().to_string()));
+    }
+    let canonical_root = dir
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve {}: {error}", dir.display()))?;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let dir_fd = open_dir_nofollow(&cur)?;
+        for name in sorted_dir_entry_names(&dir_fd, &cur)? {
+            let child_display = cur.join(&name);
+            let meta = std::fs::symlink_metadata(proc_fd_child_path(&dir_fd, &name))
+                .map_err(|error| format!("cannot inspect {}: {error}", child_display.display()))?;
+            let kind = meta.file_type();
+            if kind.is_dir() {
+                stack.push(child_display);
+            } else if kind.is_symlink() {
+                if !allow_internal_symlinks {
+                    return Err(format!(
+                        "{} is a symlink; {} must contain only regular files and directories",
+                        child_display.display(),
+                        dir.display()
+                    ));
+                }
+                let resolved = std::fs::canonicalize(&child_display).map_err(|error| {
+                    format!(
+                        "{} is a broken symlink ({error}); place files directly inside {} or remove the broken symlink",
+                        child_display.display(),
+                        dir.display()
+                    )
+                })?;
+                if !resolved.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "{} is a symlink outside {} (resolves to {}); place files directly inside {}",
+                        child_display.display(),
+                        dir.display(),
+                        resolved.display(),
+                        dir.display()
+                    ));
+                }
+            } else if !allow_internal_symlinks && !kind.is_file() {
+                return Err(format!(
+                    "{} is not a regular file or directory",
+                    child_display.display()
+                ));
+            } else if forbidden_inodes.contains(&(meta.dev(), meta.ino())) {
+                return Err(format!(
+                    "{} is hardlinked to a protected judge or referee file, which would expose it inside the \"bwrap\" agent sandbox; remove {} if the target holds private judge or referee data, or replace the hardlink with an independent public file containing no secrets",
+                    child_display.display(),
+                    child_display.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn scan_tree_no_escaping_symlinks_or_forbidden_inodes(
+    dir: &Path,
+    forbidden_inodes: &HashSet<(u64, u64)>,
+) -> Result<(), String> {
+    scan_tree_impl(dir, forbidden_inodes, true)
+}
+
+pub(crate) fn scan_tree_regular_only_no_forbidden_inodes(
+    dir: &Path,
+    forbidden_inodes: &HashSet<(u64, u64)>,
+) -> Result<(), String> {
+    scan_tree_impl(dir, forbidden_inodes, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+
+    fn mode_bits(path: &Path) -> u32 {
+        must(std::fs::symlink_metadata(path), "meta")
+            .permissions()
+            .mode()
+            & 0o777
+    }
 
     struct TempRoot(PathBuf);
 
@@ -1207,7 +1390,7 @@ mod tests {
                 std::process::id(),
                 read_urandom_hex(6)
             ));
-            std::fs::create_dir_all(&path).expect("create temp root");
+            must(std::fs::create_dir_all(&path), "create temp root");
             Self(path)
         }
     }
@@ -1222,85 +1405,75 @@ mod tests {
     fn chmod_dir_nofollow_repairs_mode_000_without_following_symlinks() {
         let root = TempRoot::new("chmod000");
         let locked = root.0.join("locked");
-        std::fs::create_dir(&locked).expect("create locked dir");
-        std::fs::set_permissions(&locked, Permissions::from_mode(0o000)).expect("chmod 000");
-        assert_eq!(
-            std::fs::symlink_metadata(&locked)
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o000
+        must(std::fs::create_dir(&locked), "create locked dir");
+        must(
+            std::fs::set_permissions(&locked, Permissions::from_mode(0o000)),
+            "chmod 000",
         );
+        assert_eq!(mode_bits(&locked), 0o000);
 
-        chmod_dir_nofollow(&locked).expect("repair 000 directory");
-        assert_eq!(
-            std::fs::symlink_metadata(&locked)
-                .expect("meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        must(chmod_dir_nofollow(&locked), "repair 000 directory");
+        assert_eq!(mode_bits(&locked), 0o700);
 
         let target = root.0.join("victim");
-        std::fs::create_dir(&target).expect("create victim");
-        std::fs::set_permissions(&target, Permissions::from_mode(0o755)).expect("chmod 755");
-        let link = root.0.join("dir-link");
-        symlink(&target, &link).expect("create dir symlink");
-        assert!(chmod_dir_nofollow(&link).is_err());
-        assert_eq!(
-            std::fs::symlink_metadata(&target)
-                .expect("victim meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
+        must(std::fs::create_dir(&target), "create victim");
+        must(
+            std::fs::set_permissions(&target, Permissions::from_mode(0o755)),
+            "chmod 755",
         );
+        let link = root.0.join("dir-link");
+        must(symlink(&target, &link), "create dir symlink");
+        assert!(chmod_dir_nofollow(&link).is_err());
+        assert_eq!(mode_bits(&target), 0o755);
 
         let reg = root.0.join("plain.txt");
-        std::fs::write(&reg, b"data").expect("write file");
-        let err = ensure_owner_rwx_io(&reg).expect_err("non-dir rejected without panic");
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        let link_err = ensure_owner_rwx_io(&link).expect_err("symlink rejected without panic");
-        assert_eq!(link_err.kind(), ErrorKind::InvalidInput);
+        must(std::fs::write(&reg, b"data"), "write file");
+        assert!(matches!(ensure_owner_rwx_io(&reg), Err(e) if e.kind() == ErrorKind::InvalidInput));
+        assert!(
+            matches!(ensure_owner_rwx_io(&link), Err(e) if e.kind() == ErrorKind::InvalidInput)
+        );
     }
 
     #[test]
     fn remove_untrusted_dir_deletes_nested_000_trees_and_preserves_symlink_targets() {
         let root = TempRoot::new("rmtree");
         let victim = root.0.join("outside-victim");
-        std::fs::create_dir(&victim).expect("create outside victim");
-        std::fs::write(victim.join("keep.txt"), b"keep").expect("write keep");
-        std::fs::set_permissions(&victim, Permissions::from_mode(0o555)).expect("chmod 555");
+        must(std::fs::create_dir(&victim), "create outside victim");
+        must(std::fs::write(victim.join("keep.txt"), b"keep"), "write");
+        must(
+            std::fs::set_permissions(&victim, Permissions::from_mode(0o555)),
+            "chmod 555",
+        );
 
         let work = root.0.join("work");
-        std::fs::create_dir(&work).expect("create work");
+        must(std::fs::create_dir(&work), "create work");
         let untrusted = work.join("slot");
         let deep = untrusted.join("a/b/c");
-        std::fs::create_dir_all(&deep).expect("create deep tree");
-        std::fs::write(deep.join("payload"), b"x").expect("write payload");
-        symlink(&victim, untrusted.join("a/escape")).expect("create escape symlink");
-        std::fs::set_permissions(&deep, Permissions::from_mode(0o000)).expect("chmod c 000");
-        std::fs::set_permissions(untrusted.join("a/b"), Permissions::from_mode(0o000))
-            .expect("chmod b 000");
-        std::fs::set_permissions(untrusted.join("a"), Permissions::from_mode(0o000))
-            .expect("chmod a 000");
-        std::fs::set_permissions(&untrusted, Permissions::from_mode(0o000))
-            .expect("chmod slot 000");
+        must(std::fs::create_dir_all(&deep), "create deep tree");
+        must(std::fs::write(deep.join("payload"), b"x"), "write payload");
+        must(symlink(&victim, untrusted.join("a/escape")), "symlink");
+        for p in [
+            deep,
+            untrusted.join("a/b"),
+            untrusted.join("a"),
+            untrusted.clone(),
+        ] {
+            must(
+                std::fs::set_permissions(p, Permissions::from_mode(0o000)),
+                "chmod 000",
+            );
+        }
 
-        remove_untrusted_dir(&work, &untrusted, CleanupMode::Stopped)
-            .expect("remove untrusted 000 tree");
+        must(
+            remove_untrusted_dir(&work, &untrusted, CleanupMode::Stopped),
+            "remove tree",
+        );
         assert!(!untrusted.exists());
         assert!(victim.join("keep.txt").is_file());
-        assert_eq!(
-            std::fs::symlink_metadata(&victim)
-                .expect("victim meta")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o555
+        assert_eq!(mode_bits(&victim), 0o555);
+        must(
+            std::fs::set_permissions(&victim, Permissions::from_mode(0o700)),
+            "restore",
         );
-        std::fs::set_permissions(&victim, Permissions::from_mode(0o700)).expect("restore victim");
     }
 }

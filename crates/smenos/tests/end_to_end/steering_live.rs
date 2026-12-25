@@ -28,6 +28,7 @@ touch "$ROOT/agent2-ready"
 idle
 "#,
     ])
+    .with("context_window_tokens", json!(10_000_000))
     .with("minutes", json!(2.0))
     .with("budget_dollars", json!(4.0));
 
@@ -210,7 +211,8 @@ idle
     wait_for("both agents ready and result 1 judged", || {
         swarm.work(1, "ready_1").exists()
             && swarm.work(2, "a2_ready").exists()
-            && swarm.run.join("results/2/1/answer").exists()
+            && swarm.run.join("results/2/1.json").exists()
+            && swarm.run.join("record/answer").exists()
     });
 
     let a2_pid_1 = read(&swarm.work(2, "a2_pid"));
@@ -676,10 +678,11 @@ fn swarm_live_brief_rejects_symlinked_auth_dir_and_bad_paths() {
 #[test]
 fn swarm_drain_succeeds_after_live_role_override_while_continue_still_enforces_role() {
     let judge_cmd = r#"if [ -e "$PACKAGE/judge-limit" ]; then
+  python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'
   echo "quota" >&2
   exit 3
 fi
-echo '{"valid":true,"measure":7,"notes":"ok"}'"#;
+echo '{"status":"valid","score":7,"feedback":"ok"}'"#;
     let swarm = Swarm::new(&[
         r#"
 if [ ! -e second_session ]; then
@@ -703,7 +706,8 @@ idle
         "objective": {"kind": "single-direction", "direction": "higher"},
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }));
+    }))
+    .enable_judge_limit();
     let brief_a = swarm.brief("a.md", b"role a\n");
     let brief_b = swarm.brief("b.md", b"role b\n");
     let swarm = swarm.with(
@@ -776,7 +780,7 @@ idle
             "leg_number": 1,
             "verdict": "valid",
             "measure": 7.0,
-            "notes": "ok",
+            "feedback": "ok",
             "files": ["answer"],
         })
     );
@@ -881,6 +885,7 @@ else
 fi
 "#,
     ])
+    .with("context_window_tokens", json!(10_000_000))
     .with("minutes", json!(2.0))
     .with("budget_dollars", json!(50.0));
 

@@ -906,9 +906,9 @@ except OSError:
 with open("answer") as f:
     val = int(f.read().strip())
 if net_ok:
-    print(json.dumps({{"valid": False, "notes": "judge escaped unshare-net"}}))
+    print(json.dumps({{"status": "invalid", "feedback": "judge escaped unshare-net"}}))
 else:
-    print(json.dumps({{"valid": True, "measure": val, "notes": "judge-isolated"}}))
+    print(json.dumps({{"status": "valid", "score": val, "feedback": "judge-isolated"}}))
 PY"#
     );
 
@@ -1021,7 +1021,7 @@ PY"#
 
     let judged = swarm_a.result("1", 1);
     assert_eq!(judged["verdict"], "valid", "{judged}");
-    assert_eq!(judged["notes"], "judge-isolated", "{judged}");
+    assert_eq!(judged["feedback"], "judge-isolated", "{judged}");
 
     let raw_a = api_server.raw_requests();
     assert_eq!(raw_a.len(), 2);

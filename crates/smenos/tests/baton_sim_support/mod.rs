@@ -68,7 +68,7 @@ pub fn write_bytes(path: &Path, data: &[u8]) {
 }
 
 impl Harness {
-    pub fn new(agent_bodies: &[&str], judge_spec: Value) -> Self {
+    pub fn new(agent_bodies: &[&str], manifest_spec: Value) -> Self {
         let tmp_base = must(
             Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize(),
             "canonicalize CARGO_TARGET_TMPDIR",
@@ -88,14 +88,14 @@ impl Harness {
                 &format!("create {}", dir.display()),
             );
         }
-        write_bytes(&package.join("problem.md"), b"Optimize the objective.\n");
+        write_bytes(&package.join("brief.md"), b"Optimize the objective.\n");
         write_bytes(
             &openai_dir.join("auth.json"),
             br#"{"provider":"openai-responses","api_key":"sk-test-sim"}"#,
         );
         write_bytes(
-            &package.join("judge.json"),
-            judge_spec.to_string().as_bytes(),
+            &package.join("manifest.json"),
+            manifest_spec.to_string().as_bytes(),
         );
 
         let waiter = root.join("await_judged.py");
@@ -122,7 +122,7 @@ if not done():
              session=$2\n\
              cd \"$session/work\" || exit 9\n\
              await_judged() {{ python3 \"{}\" \"$1\"; }}\n\
-             trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$session\" ]; then printf '\\''{{\"event\":\"end\",\"reason\":\"failed\",\"fatal\":true}}\\n'\\'' >> \"$session/journal.jsonl\"; fi; exit \"$rc\"' EXIT\n\
+             trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$session\" ]; then printf '\\''{{\"event\":\"tool\",\"command\":\"true\",\"exit\":0}}\\n{{\"event\":\"end\",\"reason\":\"failed\",\"fatal\":true}}\\n'\\'' >> \"$session/journal.jsonl\"; fi; exit \"$rc\"' EXIT\n\
              case \"$SMENOS_AGENT\" in\n",
             waiter.display()
         );
@@ -146,10 +146,9 @@ if not done():
             "agents": agents_len,
             "model": "sim-model",
             "reasoning_effort": "high",
-            "minutes": 1.0,
-            "budget_dollars": 10.0,
+            "minutes": 5.0,
+            "budget_dollars": 25.0,
             "sandbox": "none",
-            "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
             "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60
@@ -304,19 +303,21 @@ pub fn write_snapshot_and_query_standing(
         std::fs::create_dir_all(harness.run.join("results")),
         "mkdir results",
     );
-    let judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
+    let manifest = json!({
         "objective": objective,
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
+        "judge": {
+            "sandbox": "none",
+            "command": FRONTIER_JUDGE,
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864
+        }
     });
     write_bytes(
-        &harness.package.join("judge.json"),
-        judge.to_string().as_bytes(),
+        &harness.package.join("manifest.json"),
+        manifest.to_string().as_bytes(),
     );
     let mut journal = String::from(
-        "{\"event\":\"start\",\"at\":1000,\"agents\":3,\"isolated\":false,\"sandbox\":\"none\",\"agent_epochs\":[],\"names\":[null,null,null]}\n",
+        "{\"event\":\"start\",\"at\":1000,\"agents\":3,\"sandbox\":\"none\",\"agent_epochs\":[],\"names\":[null,null,null]}\n",
     );
     for (id, agent, result_val) in entries {
         journal.push_str(&format!(

@@ -78,22 +78,24 @@ impl TempWorkspace {
             must(std::fs::create_dir_all(dir), "create workspace dir");
         }
         must(
-            std::fs::write(package.join("problem.md"), "Find the smallest number.\n"),
-            "write problem.md",
+            std::fs::write(package.join("brief.md"), "Find the smallest number.\n"),
+            "write brief.md",
         );
         must(
             std::fs::write(
-                package.join("judge.json"),
+                package.join("manifest.json"),
                 json!({
-                    "command": "n=$(cat answer); echo \"{\\\"valid\\\":true,\\\"measure\\\":$n,\\\"notes\\\":\\\"ok\\\"}\"",
-                    "sandbox": "none",
                     "objective": { "kind": "single-direction", "direction": "lower" },
-                    "time_limit_seconds": 30,
-                    "memory_bytes": 67_108_864
+                    "judge": {
+                        "command": "n=$(cat answer); echo \"{\\\"status\\\":\\\"valid\\\",\\\"score\\\":$n,\\\"feedback\\\":\\\"ok\\\"}\"",
+                        "sandbox": "none",
+                        "time_limit_seconds": 30,
+                        "memory_bytes": 67_108_864
+                    }
                 })
                 .to_string(),
             ),
-            "write judge.json",
+            "write manifest.json",
         );
         let ws = Self {
             root,

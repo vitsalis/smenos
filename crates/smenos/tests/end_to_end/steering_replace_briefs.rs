@@ -54,6 +54,7 @@ idle
 "#,
     ])
     .with("sandbox", json!("bwrap"))
+    .with("context_window_tokens", json!(10_000_000))
     .with("model", json!("model-v1"))
     .with("minutes", json!(2.0))
     .with("budget_dollars", json!(50.0))
@@ -68,7 +69,7 @@ idle
             && swarm.work(2, "a2-ready").exists()
             && swarm.run.join("control.sock").exists()
     });
-    std::fs::write(swarm.package.join("part1-live-replaced"), "").expect("mark live replaced");
+    swarm.public_gate("part1-live-replaced", "");
 
     let live_out = swarm
         .command("replace")
@@ -187,7 +188,7 @@ idle
         "{status_after_offline}"
     );
 
-    std::fs::write(swarm.package.join("part2-after-offline-replace"), "").expect("mark part 2");
+    swarm.public_gate("part2-after-offline-replace", "");
     swarm.continued("agents_ended");
     assert!(!swarm.work(1, "leaked").exists());
     assert!(!swarm.run.join("replaced").exists());
@@ -620,7 +621,7 @@ idle
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(10.0))
-        .with("judge_concurrency", json!(1))
+        .judge_concurrency(1)
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", openai_api.port)),
@@ -728,7 +729,7 @@ idle
 
     let ext_out = swarm
         .command("extend")
-        .args(["--budget-dollars", "25", "--judge-concurrency", "2"])
+        .args(["--budget-dollars", "25"])
         .output()
         .expect("extend budget and concurrency");
     assert!(
@@ -740,7 +741,6 @@ idle
     let persisted: Value =
         serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config.json");
     assert_eq!(persisted["budget_dollars"], json!(25.0));
-    assert_eq!(persisted["judge_concurrency"], json!(2));
     assert_eq!(persisted["agents"][0]["name"], json!("claude-lane"));
     assert_eq!(persisted["agents"][0]["provider"], json!("anthropic"));
     assert_eq!(persisted["agents"][0]["account"], json!("anthropic-2"));

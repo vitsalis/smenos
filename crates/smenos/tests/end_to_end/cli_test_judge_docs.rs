@@ -16,34 +16,22 @@ fn test_judge_command_bwrap_preflight_proxy_and_chunked_unix_http() {
     let pkg = root.join("pkg");
     let cfg_dir = root.join("cfg");
     std::fs::create_dir_all(pkg.join("judge")).expect("mkdir judge");
-    std::fs::create_dir_all(pkg.join("record")).expect("mkdir record");
+    std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
     std::fs::create_dir_all(cfg_dir.join("accounts/judge-acct")).expect("mkdir account");
     std::fs::write(
         cfg_dir.join("accounts/judge-acct/auth.json"),
         json!({"provider": "openai-responses", "api_key": "sk-judge-test"}).to_string(),
     )
     .expect("write auth");
-    std::fs::write(pkg.join("problem.md"), "Test package.\n").expect("write problem");
-    std::fs::write(pkg.join("record/answer"), "42\n").expect("write baseline");
+    std::fs::write(pkg.join("brief.md"), "Test package.\n").expect("write brief");
+    std::fs::write(pkg.join("baseline/answer"), "42\n").expect("write baseline");
     std::fs::write(
-        pkg.join("judge.json"),
+        pkg.join("manifest.json"),
         json!({
-            "sandbox": "bwrap",
-            "preflight": {
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "sandbox": "bwrap",
                 "command": r#"python3 - <<'PY'
-import os, sys
-if os.environ.get("SMENOS_PROXY_SOCKET") or os.environ.get("SMENOS_PROXY_SOCKETS"):
-    print("proxy leaked into preflight", file=sys.stderr)
-    sys.exit(2)
-val = open("answer").read().strip()
-if val == "bad-pre":
-    print("line1\nline2 preflight failed", file=sys.stderr)
-    sys.exit(1)
-PY"#,
-                "time_limit_seconds": 30,
-                "memory_bytes": 134217728,
-            },
-            "command": r#"python3 - <<'PY'
 import http.client, json, os, socket
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -58,7 +46,7 @@ class UnixHTTPConnection(http.client.HTTPConnection):
 
 val = open("answer").read().strip()
 if val == "reject":
-    print(json.dumps({"valid": False, "notes": "rejected value\ndetail line", "spend_dollars": 0.003}))
+    print(json.dumps({"status": "invalid", "code": "bad_value", "feedback": "rejected value\ndetail line"}))
 elif val == "crash":
     raise RuntimeError("judge boom")
 elif val == "probe-proxy":
@@ -67,24 +55,27 @@ elif val == "probe-proxy":
     conn.request("GET", "/wrong-path")
     resp = conn.getresponse()
     body = resp.read().decode("utf-8", "replace")
-    ok = (sock == "/run/smenos-proxy/default.sock") and (resp.status in (403, 404, 405))
-    print(json.dumps({"valid": ok, "measure": float(resp.status), "notes": f"proxy status={resp.status} body={body}", "spend_dollars": 0.001}))
+    ok = (sock == "/run/smenos-proxy.sock") and (resp.status in (403, 404, 405))
+    if ok:
+        print(json.dumps({"status": "valid", "score": float(resp.status), "feedback": f"proxy status={resp.status} body={body}"}))
+    else:
+        print(json.dumps({"status": "invalid", "feedback": f"sock={sock} status={resp.status}"}))
 else:
-    print(json.dumps({"valid": True, "measure": float(val), "notes": f"scored {val}", "spend_dollars": 0.0025}))
+    print(json.dumps({"status": "valid", "score": float(val), "feedback": f"scored {val}"}))
 PY"#,
-            "objective": { "kind": "single-direction", "direction": "higher" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
         })
         .to_string(),
     )
-    .expect("write judge.json");
+    .expect("write manifest.json");
 
     let base_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
         .args(["test-judge", pkg.to_str().expect("utf8")])
         .output()
-        .expect("test-judge default record");
+        .expect("test-judge default baseline");
     assert_eq!(
         base_out.status.code(),
         Some(0),
@@ -93,7 +84,6 @@ PY"#,
         String::from_utf8_lossy(&base_out.stderr)
     );
     let base_stdout = String::from_utf8(base_out.stdout).expect("utf8");
-    assert!(base_stdout.contains("preflight\tok\n"), "{base_stdout}");
     assert!(base_stdout.contains("judge\tvalid\n"), "{base_stdout}");
     assert!(base_stdout.contains("measure\t42\n"), "{base_stdout}");
     assert!(base_stdout.contains("scored 42"), "{base_stdout}");
@@ -114,39 +104,28 @@ PY"#,
     assert_eq!(rej_out.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&rej_out.stderr), "");
     let rej_json: Value = serde_json::from_slice(&rej_out.stdout).expect("parse reject json");
-    assert_eq!(rej_json["preflight"], "ok");
     assert_eq!(rej_json["judge"], "invalid");
     assert_eq!(rej_json["valid"], false);
-    assert_eq!(rej_json["failure_reason"], "rejected");
-    assert_eq!(rej_json["spend_dollars"], 0.003);
-    assert_eq!(rej_json["notes"], "rejected value\ndetail line");
+    assert_eq!(rej_json["code"], "bad_value");
+    assert_eq!(rej_json["feedback"], "rejected value\ndetail line");
 
-    let sub_pre = root.join("sub-pre");
-    std::fs::create_dir_all(&sub_pre).expect("mkdir sub-pre");
-    std::fs::write(sub_pre.join("answer"), "bad-pre\n").expect("write bad-pre");
-    let pre_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+    let sub_crash = root.join("sub-crash");
+    std::fs::create_dir_all(&sub_crash).expect("mkdir sub-crash");
+    std::fs::write(sub_crash.join("answer"), "crash\n").expect("write crash");
+    let crash_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
         .args([
             "test-judge",
             pkg.to_str().expect("utf8"),
-            sub_pre.to_str().expect("utf8"),
+            sub_crash.to_str().expect("utf8"),
             "--json",
         ])
         .output()
-        .expect("test-judge preflight fail --json");
-    assert_eq!(pre_out.status.code(), Some(1));
-    let pre_json: Value = serde_json::from_slice(&pre_out.stdout).expect("parse pre json");
-    assert_eq!(pre_json["preflight"], "failed");
-    assert_eq!(pre_json["judge"], "skipped");
-    assert_eq!(pre_json["valid"], false);
-    assert_eq!(pre_json["failure_reason"], "preflight");
-    assert!(
-        pre_json["notes"]
-            .as_str()
-            .unwrap_or("")
-            .contains("line1\nline2 preflight failed"),
-        "{pre_json}"
-    );
+        .expect("test-judge crash --json");
+    assert_eq!(crash_out.status.code(), Some(1));
+    let crash_json: Value = serde_json::from_slice(&crash_out.stdout).expect("parse crash json");
+    assert_eq!(crash_json["judge"], "judge_fault");
+    assert_eq!(crash_json["fault"], "judge_error");
 
     let sub_proxy = root.join("sub-proxy");
     std::fs::create_dir_all(&sub_proxy).expect("mkdir sub-proxy");
@@ -157,12 +136,12 @@ PY"#,
             "test-judge",
             pkg.to_str().expect("utf8"),
             sub_proxy.to_str().expect("utf8"),
-            "--proxy",
-            "default=openai:judge-acct",
+            "--model",
+            "openai:gpt-5:judge-acct",
             "--json",
         ])
         .output()
-        .expect("test-judge --proxy");
+        .expect("test-judge --model");
     assert_eq!(
         proxy_out.status.code(),
         Some(0),
@@ -171,9 +150,7 @@ PY"#,
         String::from_utf8_lossy(&proxy_out.stderr)
     );
     let proxy_json: Value = serde_json::from_slice(&proxy_out.stdout).expect("parse proxy json");
-    assert_eq!(proxy_json["preflight"], "ok");
     assert_eq!(proxy_json["valid"], true);
-    assert_eq!(proxy_json["spend_dollars"], 0.001);
 
     let bad_acct_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
@@ -181,8 +158,8 @@ PY"#,
             "test-judge",
             pkg.to_str().expect("utf8"),
             sub_proxy.to_str().expect("utf8"),
-            "--proxy",
-            "default=openai:missing-acct",
+            "--model",
+            "openai:gpt-5:missing-acct",
         ])
         .output()
         .expect("test-judge missing acct");
@@ -193,52 +170,34 @@ PY"#,
         String::from_utf8_lossy(&bad_acct_out.stderr)
     );
 
-    let collide_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_proxy.to_str().expect("utf8"),
-            "--proxy",
-            "foo-bar=openai",
-            "--proxy",
-            "foo_bar=anthropic",
-        ])
-        .output()
-        .expect("test-judge colliding proxy env");
-    assert_eq!(collide_out.status.code(), Some(1));
-    let collide_err = String::from_utf8_lossy(&collide_out.stderr);
-    assert!(
-        collide_err.contains("SMENOS_PROXY_SOCKET_FOO_BAR"),
-        "{collide_err}"
-    );
-
     let pkg_none = root.join("pkg-none");
-    std::fs::create_dir_all(pkg_none.join("record")).expect("mkdir pkg-none record");
-    std::fs::write(pkg_none.join("problem.md"), "No sandbox package.\n").expect("write problem");
-    std::fs::write(pkg_none.join("record/answer"), "1\n").expect("write record");
+    std::fs::create_dir_all(pkg_none.join("baseline")).expect("mkdir pkg-none baseline");
+    std::fs::write(pkg_none.join("brief.md"), "No sandbox package.\n").expect("write brief");
+    std::fs::write(pkg_none.join("baseline/answer"), "1\n").expect("write baseline");
     std::fs::write(
-        pkg_none.join("judge.json"),
+        pkg_none.join("manifest.json"),
         json!({
-            "sandbox": "none",
-            "command": r#"echo '{"valid":true,"measure":1,"notes":"ok"}'"#,
             "objective": { "kind": "single-direction", "direction": "higher" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
+            "judge": {
+                "sandbox": "none",
+                "command": r#"echo '{"status":"valid","score":1,"feedback":"ok"}'"#,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
         })
         .to_string(),
     )
-    .expect("write pkg-none judge.json");
+    .expect("write pkg-none manifest.json");
     let none_proxy_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
         .args([
             "test-judge",
             pkg_none.to_str().expect("utf8"),
-            "--proxy",
-            "default=openai:missing-acct",
+            "--model",
+            "openai:gpt-5:missing-acct",
         ])
         .output()
-        .expect("test-judge sandbox none --proxy");
+        .expect("test-judge sandbox none --model");
     assert_eq!(none_proxy_out.status.code(), Some(1));
     let none_proxy_err = String::from_utf8_lossy(&none_proxy_out.stderr);
     assert!(
@@ -325,7 +284,7 @@ PY"#,
                 let mut discard = vec![0_u8; content_length];
                 let _ = reader.read_exact(&mut discard);
             }
-            let part1 = r#"{"score":99.5,"#;
+            let part1 = r#"{"score":99.5,"usage":{"input_tokens":1000,"output_tokens":500},"#;
             let part2 = r#""note":"chunked-ok"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
@@ -352,15 +311,16 @@ exit 1
     );
     let chunked_swarm = chunked_swarm
         .with(
-            "judge_proxy",
+            "judge_model",
             json!({
-                "default": {
-                    "provider": "openai-responses",
-                    "api_base": format!("http://127.0.0.1:{port}/v1"),
-                    "account": "judge-acct",
-                }
+                "provider": "openai-responses",
+                "model": "gpt-5.4",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "account": "judge-acct",
+                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
             }),
         )
+        .with("judge_budget_dollars", json!(5.0))
         .judge_json(json!({
             "sandbox": "bwrap",
             "command": r#"python3 - <<'PY'
@@ -385,7 +345,7 @@ conn.request(
 )
 resp = conn.getresponse()
 data = json.loads(resp.read().decode("utf-8"))
-print(json.dumps({"valid": True, "measure": data["score"], "notes": data["note"]}))
+print(json.dumps({"status": "valid", "score": data["score"], "feedback": data["note"]}))
 PY"#,
             "objective": { "kind": "single-direction", "direction": "higher" },
             "time_limit_seconds": 30,
@@ -395,7 +355,12 @@ PY"#,
     let r1 = chunked_swarm.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "{r1}");
     assert_eq!(r1["measure"], 99.5, "{r1}");
-    assert_eq!(r1["notes"], "chunked-ok", "{r1}");
+    assert_eq!(r1["feedback"], "chunked-ok", "{r1}");
+    let chunked_status = chunked_swarm.status();
+    assert!(
+        chunked_status.contains("judge_spend\t$0.0020 / $5.00\n"),
+        "{chunked_status}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -444,7 +409,7 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
         "docs/security.md",
     ];
     let mut config_blocks_checked = 0_usize;
-    let mut judge_blocks_checked = 0_usize;
+    let mut manifest_blocks_checked = 0_usize;
     let mut readme_jsonc_checked = 0_usize;
 
     for rel_doc in doc_files {
@@ -478,11 +443,12 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
             let package_dir = workspace.join("my-problem");
             std::fs::create_dir_all(&run_dir).expect("mkdir run_dir");
             std::fs::create_dir_all(package_dir.join("judge")).expect("mkdir package judge");
-            std::fs::write(package_dir.join("problem.md"), "Solve the problem.\n")
-                .expect("write problem.md");
+            std::fs::create_dir_all(package_dir.join("public")).expect("mkdir package public");
+            std::fs::write(package_dir.join("brief.md"), "Solve the problem.\n")
+                .expect("write brief.md");
             std::fs::write(
                 package_dir.join("judge/score.py"),
-                "print('{\"valid\":true,\"measure\":1}')\n",
+                "print('{\"status\":\"valid\",\"score\":1}')\n",
             )
             .expect("write score.py");
             for focus_root in [&run_dir, &workspace] {
@@ -505,27 +471,46 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
                     run_dir.join(pkg_str)
                 };
                 if !pkg_path.exists() {
-                    std::fs::create_dir_all(&pkg_path).expect("mkdir custom package path");
-                    std::fs::write(pkg_path.join("problem.md"), "Solve the problem.\n")
-                        .expect("write custom problem.md");
+                    std::fs::create_dir_all(pkg_path.join("public"))
+                        .expect("mkdir custom package public");
+                    std::fs::write(pkg_path.join("brief.md"), "Solve the problem.\n")
+                        .expect("write custom brief.md");
                 }
-                let judge_sandbox = if obj.contains_key("judge_proxy") {
+                let mut roles_map = serde_json::Map::new();
+                roles_map.insert("worker".to_owned(), json!("seed"));
+                if let Some(agents_arr) = obj["agents"].as_array() {
+                    for entry in agents_arr {
+                        for key in ["name", "role"] {
+                            if let Some(rname) = entry.get(key).and_then(Value::as_str) {
+                                roles_map.insert(rname.to_owned(), json!("seed"));
+                            }
+                        }
+                    }
+                } else if let Some(agents_obj) = obj["agents"].as_object() {
+                    for rname in agents_obj.keys() {
+                        roles_map.insert(rname.clone(), json!("seed"));
+                    }
+                }
+                let judge_sandbox = if obj.contains_key("judge_model") {
                     "bwrap"
                 } else {
                     "none"
                 };
                 std::fs::write(
-                    pkg_path.join("judge.json"),
+                    pkg_path.join("manifest.json"),
                     json!({
-                        "command": "echo '{\"valid\":true,\"measure\":1}'",
-                        "sandbox": judge_sandbox,
+                        "roles": roles_map,
                         "objective": { "kind": "single-direction", "direction": "lower" },
-                        "time_limit_seconds": 30,
-                        "memory_bytes": 67108864,
+                        "judge": {
+                            "command": "echo '{\"status\":\"valid\",\"score\":1}'",
+                            "sandbox": judge_sandbox,
+                            "time_limit_seconds": 30,
+                            "memory_bytes": 67108864,
+                        },
                     })
                     .to_string(),
                 )
-                .expect("write fixture judge.json");
+                .expect("write fixture manifest.json");
 
                 let canon_run = run_dir.canonicalize().expect("canon run");
                 let canon_pkg = pkg_path.canonicalize().unwrap_or_else(|error| {
@@ -573,12 +558,13 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
                         }
                     }
                 }
-                if let Some(proxy_map) = obj.get("judge_proxy").and_then(Value::as_object) {
-                    for endpoint in proxy_map.values() {
-                        if let (Some(prov), Some(acct)) = (
-                            endpoint.get("provider").and_then(Value::as_str),
-                            endpoint.get("account").and_then(Value::as_str),
-                        ) {
+                for spec_key in ["judge_model", "referee_model"] {
+                    if let Some(spec_obj) = obj.get(spec_key).and_then(Value::as_object) {
+                        let prov = spec_obj
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or(top_provider);
+                        if let Some(acct) = spec_obj.get("account").and_then(Value::as_str) {
                             ensure_account(acct, prov);
                         }
                     }
@@ -624,39 +610,57 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
                 if rel_doc == "README.md" && lang == "jsonc" {
                     readme_jsonc_checked += 1;
                 }
-            } else if obj.contains_key("command") && obj.contains_key("objective") {
-                std::fs::write(package_dir.join("judge.json"), &cleaned)
-                    .expect("write doc judge.json");
+            } else if obj.contains_key("judge") && obj.contains_key("objective") {
+                std::fs::write(package_dir.join("manifest.json"), &cleaned)
+                    .expect("write doc manifest.json");
+                if let Some(roles_obj) = obj.get("roles").and_then(Value::as_object) {
+                    std::fs::create_dir_all(package_dir.join("roles")).expect("mkdir pkg roles");
+                    for rname in roles_obj.keys() {
+                        let role_md = package_dir.join("roles").join(format!("{rname}.md"));
+                        if !role_md.exists() {
+                            std::fs::write(role_md, format!("Role {rname}.\n"))
+                                .expect("write role md");
+                        }
+                    }
+                }
+                let first_role = obj
+                    .get("roles")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.keys().next())
+                    .cloned();
+                let agents_val = match first_role {
+                    Some(ref rname) if rname != "worker" => json!([{ "name": rname, "count": 1 }]),
+                    _ => json!(1),
+                };
                 let mut minimal_run = json!({
                     "package": "../../my-problem",
-                    "agents": 1,
+                    "agents": agents_val,
                     "model": "gpt-5.4",
                     "minutes": 1.0,
-                    "budget_dollars": 5.0,
-                    "sandbox": "none",
+                    "budget_dollars": 25.0,
+                    "sandbox": "bwrap",
+                    "context_window_tokens": 1_000_000,
                     "prices": { "input": 2.5, "cached_input": 0.25, "output": 15.0 },
                 });
-                if obj.get("sandbox").and_then(Value::as_str) == Some("bwrap") {
-                    minimal_run["sandbox"] = json!("bwrap");
+                if obj["judge"].get("sandbox").and_then(Value::as_str) == Some("none") {
+                    minimal_run["sandbox"] = json!("none");
                 }
                 std::fs::write(run_dir.join("config.json"), minimal_run.to_string())
-                    .expect("write minimal run config for judge block");
+                    .expect("write minimal run config for manifest block");
 
-                let run_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+                let check_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
                     .env("SMENOS_CONFIG_DIR", &config_dir)
-                    .env("SMENOS_TEST_AGENT_PROGRAM", &agent_sh)
-                    .env("SMENOS_TEST_CONTINUE_WAIT_SECONDS", "0")
                     .current_dir(&workspace)
-                    .args(["run", "./runs/run-1"])
+                    .args(["check", "./my-problem"])
                     .output()
-                    .expect("run doc judge preflight");
+                    .expect("smenos check package");
                 assert!(
-                    run_dir.join("journal.jsonl").exists(),
-                    "{rel_doc} judge block #{block_index} refused by `smenos run`: stdout={} stderr={}",
-                    String::from_utf8_lossy(&run_out.stdout),
-                    String::from_utf8_lossy(&run_out.stderr),
+                    check_out.status.success(),
+                    "{rel_doc} manifest block #{block_index} refused by `smenos check`: stdout={} stderr={}",
+                    String::from_utf8_lossy(&check_out.stdout),
+                    String::from_utf8_lossy(&check_out.stderr),
                 );
-                judge_blocks_checked += 1;
+                manifest_blocks_checked += 1;
             }
         }
     }
@@ -666,12 +670,12 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
         "expected README.md jsonc config block to be checked"
     );
     assert!(
-        config_blocks_checked >= 4,
-        "expected at least 4 config blocks checked, got {config_blocks_checked}"
+        config_blocks_checked >= 3,
+        "expected at least 3 config blocks checked, got {config_blocks_checked}"
     );
     assert!(
-        judge_blocks_checked >= 1,
-        "expected at least 1 judge block checked, got {judge_blocks_checked}"
+        manifest_blocks_checked >= 1,
+        "expected at least 1 manifest block checked, got {manifest_blocks_checked}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -634,12 +634,13 @@ class SurfaceAndMetricsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "docs").mkdir()
-            (root / "crates" / "smenos" / "src").mkdir(parents=True)
+            (root / "crates" / "smenos" / "src" / "config").mkdir(parents=True)
             (root / "crates" / "agent").mkdir(parents=True)
             for rel in [
                 "crates/smenos/src/main.rs",
                 "crates/smenos/src/cli.rs",
                 "crates/smenos/src/config.rs",
+                "crates/smenos/src/config/manifest.rs",
                 "crates/smenos/src/events.rs",
                 "crates/smenos/src/supervise.rs",
                 "crates/agent/prompt.md",
@@ -697,8 +698,8 @@ class SurfaceAndMetricsTests(unittest.TestCase):
                 config_md, encoding="utf-8"
             )
             injected = events_src.replace(
-                "    RecordNone,\n",
-                "    RecordNone,\n"
+                "pub enum RunEvent {\n",
+                "pub enum RunEvent {\n"
                 "    UndocumentedProbe { agent: u32 },\n"
                 '    #[serde(rename = "renamed_probe")]\n'
                 "    CustomProbe,\n",

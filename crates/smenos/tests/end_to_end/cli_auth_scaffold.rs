@@ -538,13 +538,16 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let judge_val: Value =
-            serde_json::from_str(&read(&root.join(sub).join("judge.json"))).expect("judge.json");
-        assert_eq!(judge_val["sandbox"], "bwrap");
-        assert_eq!(judge_val["time_limit_seconds"], 30);
-        assert_eq!(judge_val["memory_bytes"], 536_870_912_u64);
-        assert_eq!(judge_val["objective"]["kind"], expected_kind);
-        assert!(root.join(sub).join("problem.md").is_file());
+        let manifest_val: Value =
+            serde_json::from_str(&read(&root.join(sub).join("manifest.json")))
+                .expect("manifest.json");
+        assert_eq!(manifest_val["judge"]["sandbox"], "bwrap");
+        assert_eq!(manifest_val["judge"]["time_limit_seconds"], 30);
+        assert_eq!(manifest_val["judge"]["memory_bytes"], 536_870_912_u64);
+        assert_eq!(manifest_val["objective"]["kind"], expected_kind);
+        assert!(root.join(sub).join("brief.md").is_file());
+        assert!(root.join(sub).join("public").is_dir());
+        assert!(root.join(sub).join("workspace").is_dir());
         assert!(root.join(sub).join("judge/judge.py").is_file());
     }
 
@@ -880,16 +883,16 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
             "memory_bytes": 67108864,
         }))
         .with(
-            "judge_proxy",
+            "judge_model",
             json!({
-                "default": {
-                    "provider": "openai-responses",
-                    "api_base": "http://127.0.0.1:9/v1",
-                    "account": "openai",
-                    "auth_file": "/tmp/auth.json",
-                }
+                "provider": "openai-responses",
+                "model": "gpt-5",
+                "api_base": "http://127.0.0.1:9/v1",
+                "account": "openai",
+                "auth_file": "/tmp/auth.json",
             }),
         )
+        .with("judge_budget_dollars", json!(5.0))
         .refused();
     assert!(
         both_proxy.contains("unknown field `auth_file`"),
@@ -945,19 +948,22 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
     .with("minutes", json!(1.0));
     let fake_home = tilde_and_role.root.join("fake-home");
     std::fs::create_dir_all(fake_home.join("pkg")).expect("mkdir fake_home pkg");
-    std::fs::write(fake_home.join("pkg/problem.md"), PROBLEM).expect("write problem");
+    std::fs::write(fake_home.join("pkg/brief.md"), PROBLEM).expect("write brief");
     std::fs::write(
-        fake_home.join("pkg/judge.json"),
+        fake_home.join("pkg/manifest.json"),
         json!({
-            "sandbox": "none",
-            "command": JUDGE,
+            "roles": { "claude-slot": "seed" },
             "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": JUDGE,
+                "time_limit_seconds": 30,
+                "memory_bytes": 67108864,
+            }
         })
         .to_string(),
     )
-    .expect("write judge");
+    .expect("write manifest");
     std::fs::write(fake_home.join("role-brief.md"), "Focus on bounds.\n").expect("write brief");
     let cfg_dir = tilde_and_role.root.join("smenos-config");
     std::fs::create_dir_all(cfg_dir.join("anthropic")).expect("mkdir flat anthropic");
@@ -1104,13 +1110,13 @@ open("proxy_reply.json", "w").write(body)
             "sandbox": "none",
             "command": r#"v=$(cat answer)
 case "$v" in
-  *sk-acct-one*) echo '{"valid":true,"measure":10,"notes":"acct1"}' ;;
+  *sk-acct-one*) echo '{"status":"valid","score":10,"feedback":"acct1"}' ;;
   *sk-acct-two*)
     touch "$PACKAGE/acct2-judging"
     until [ -e "$PACKAGE/open-acct2" ]; do sleep 0.02; done
-    echo '{"valid":true,"measure":5,"notes":"acct2"}'
+    echo '{"status":"valid","score":5,"feedback":"acct2"}'
     ;;
-  *) echo '{"valid":false,"notes":"unexpected"}' ;;
+  *) echo '{"status":"invalid","feedback":"unexpected"}' ;;
 esac"#,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "time_limit_seconds": 60,
@@ -1253,16 +1259,22 @@ esac"#,
     assert_eq!(ended_val["submissions"]["valid"], 2);
     assert_eq!(ended_val["agents"][0]["leg"], 2);
 
-    let drain_stop = Swarm::new(&[r#"echo "3" > answer; submit answer; idle"#]).judge_json(json!({
-        "sandbox": "none",
-        "command": r#"if [ -e "$PACKAGE/judge-limit" ]; then echo quota >&2; exit 3; fi
+    let drain_stop = Swarm::new(&[r#"echo "3" > answer; submit answer; idle"#])
+        .judge_json(json!({
+            "sandbox": "none",
+            "command": r#"if [ -e "$PACKAGE/judge-limit" ]; then
+  python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'
+  echo quota >&2
+  exit 3
+fi
 touch "$PACKAGE/started-drain-gate"
 until [ -e "$PACKAGE/open-drain-gate" ]; do sleep 0.02; done
-echo '{"valid":true,"measure":3,"notes":"ok"}'"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 60,
-        "memory_bytes": 67108864,
-    }));
+echo '{"status":"valid","score":3,"feedback":"ok"}'"#,
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "time_limit_seconds": 60,
+            "memory_bytes": 67108864,
+        }))
+        .enable_judge_limit();
     std::fs::write(drain_stop.package.join("judge-limit"), "1").expect("arm judge limit");
     drain_stop.ended("judge_usage_limit");
     std::fs::remove_file(drain_stop.package.join("judge-limit")).expect("disarm judge limit");

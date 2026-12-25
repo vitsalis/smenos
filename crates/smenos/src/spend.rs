@@ -1,5 +1,5 @@
 use crate::config::{AGENTS_DIRECTORY_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Prices};
-use crate::events::{JournalRecord, RunEvent};
+use crate::events::RunEvent;
 use crate::fs_safe::{
     agent_journal_len_nofollow, open_agent_journal_nofollow, read_optional_regular_nofollow,
 };
@@ -15,9 +15,18 @@ const AGENT_JOURNAL_READ_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const AGENT_JOURNAL_LINE_BYTES_MAX: usize = 1024 * 1024;
 const AGENT_JOURNAL_REJECTED_PER_READ_MAX: usize = 1024;
 pub(crate) const PROXY_USAGE_BYTES_MAX: u64 = 64 * 1024;
+pub const JUDGE_USAGE_FILE_NAME: &str = "judge.json";
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+fn is_zero_tokens(tokens: &TokenCounts) -> bool {
+    *tokens == TokenCounts::default()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +38,25 @@ pub struct TokenCounts {
     pub output_tokens: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProxyUsageSnapshot {
     #[serde(flatten)]
     pub tokens: TokenCounts,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub peak_context_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub settled_dollars: f64,
+    #[serde(default, skip_serializing_if = "is_zero_tokens")]
+    pub priced_tokens: TokenCounts,
+}
+
+impl ProxyUsageSnapshot {
+    pub fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
+        validate_epoch_prices(current_prices, "judge_model prices")?;
+        let unpriced = self.tokens.saturating_delta_from(self.priced_tokens);
+        let unpriced_dollars = unpriced.dollars(current_prices)?;
+        add_finite_dollars(self.settled_dollars, unpriced_dollars, "judge spend")
+    }
 }
 
 impl From<agent::model::Usage> for TokenCounts {
@@ -63,6 +85,25 @@ impl TokenCounts {
             ));
         }
         Ok(())
+    }
+
+    pub fn saturating_delta_from(self, baseline: TokenCounts) -> TokenCounts {
+        let input = self.input_tokens.saturating_sub(baseline.input_tokens);
+        let cached = self
+            .cached_input_tokens
+            .saturating_sub(baseline.cached_input_tokens)
+            .min(input);
+        let cache_write = self
+            .cache_write_input_tokens
+            .saturating_sub(baseline.cache_write_input_tokens)
+            .min(input - cached);
+        let output = self.output_tokens.saturating_sub(baseline.output_tokens);
+        TokenCounts {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            cache_write_input_tokens: cache_write,
+            output_tokens: output,
+        }
     }
 
     pub fn delta_from(self, baseline: TokenCounts, agent: u32) -> Result<TokenCounts, String> {
@@ -307,15 +348,16 @@ impl AgentSpendState {
     }
 }
 
-pub fn agent_spend_state(
+pub fn agent_spend_state<E: AsRef<RunEvent>>(
     run: &Path,
-    events: &[JournalRecord],
+    events: &[E],
     agent: u32,
 ) -> Result<AgentSpendState, String> {
     assert!(agent >= 1, "agent numbers start at 1");
     let mut state = AgentSpendState::default();
-    for record in events {
-        match &record.event {
+    for item in events {
+        let event = item.as_ref();
+        match event {
             RunEvent::Start { agent_epochs, .. } => {
                 let mut seen_agents = HashSet::with_capacity(agent_epochs.len());
                 let mut matched: Option<&AgentEpoch> = None;
@@ -347,7 +389,7 @@ pub fn agent_spend_state(
                 new_epoch,
                 ..
             } if *ev_agent == agent => {
-                let event_name = record.event.event_name();
+                let event_name = event.event_name();
                 if !dollars.is_finite() || *dollars < 0.0 {
                     return Err(format!(
                         "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
@@ -378,7 +420,7 @@ pub fn agent_spend_state(
                 new_epoch,
                 ..
             } if *ev_agent == agent => {
-                let event_name = record.event.event_name();
+                let event_name = event.event_name();
                 if !dollars.is_finite() || *dollars < 0.0 {
                     return Err(format!(
                         "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
@@ -421,25 +463,60 @@ pub fn agent_spend_state(
     Ok(state)
 }
 
-pub fn referee_spend_total(run: &Path, events: &[JournalRecord]) -> Result<f64, String> {
+pub fn referee_spend_total<E: AsRef<RunEvent>>(run: &Path, events: &[E]) -> Result<f64, String> {
     let mut total = 0.0_f64;
-    for record in events {
+    for item in events {
+        let event = item.as_ref();
         if let RunEvent::RefereeCheck {
             referee_spend_dollars: dollars,
             ..
-        } = record.event
+        } = *event
         {
             if !dollars.is_finite() || dollars < 0.0 {
                 return Err(format!(
                     "{} has a {} event with invalid referee_spend_dollars {dollars}",
                     run.join(JOURNAL_FILE_NAME).display(),
-                    record.event.event_name()
+                    event.event_name()
                 ));
             }
             total = add_finite_dollars(total, dollars, "referee spend")?;
         }
     }
     Ok(total)
+}
+
+pub fn judge_spend_dollars<E: AsRef<RunEvent>>(
+    run: &Path,
+    judge_prices: Option<&Prices>,
+    events: &[E],
+) -> Result<f64, String> {
+    let mut settled_total = 0.0_f64;
+    for item in events {
+        if let RunEvent::Result {
+            judge_spend_dollars: Some(dollars),
+            ..
+        } = *item.as_ref()
+        {
+            if !dollars.is_finite() || dollars < 0.0 {
+                return Err(format!(
+                    "{} has a result event with invalid judge_spend_dollars {dollars}",
+                    run.join(JOURNAL_FILE_NAME).display()
+                ));
+            }
+            settled_total = add_finite_dollars(settled_total, dollars, "judge spend")?;
+        }
+    }
+    let usage_path = run
+        .join(PROXY_USAGE_DIRECTORY_NAME)
+        .join(JUDGE_USAGE_FILE_NAME);
+    if let Some(snapshot) = read_proxy_usage_snapshot(&usage_path)? {
+        let live_dollars = match judge_prices {
+            Some(prices) => snapshot.spent_dollars(prices)?,
+            None => snapshot.settled_dollars,
+        };
+        return Ok(settled_total.max(live_dollars));
+    }
+    Ok(settled_total)
 }
 
 fn derive_proxy_usage_path(journal_path: &Path) -> Option<PathBuf> {
@@ -470,9 +547,29 @@ pub(crate) fn read_proxy_usage_snapshot(path: &Path) -> Result<Option<ProxyUsage
     };
     let snapshot: ProxyUsageSnapshot = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not valid proxy usage JSON: {error}", path.display()))?;
+    let context = format!("proxy usage {}", path.display());
+    snapshot.tokens.validate(&context)?;
     snapshot
-        .tokens
-        .validate(&format!("proxy usage {}", path.display()))?;
+        .priced_tokens
+        .validate(&format!("{context} priced_tokens"))?;
+    if !snapshot.settled_dollars.is_finite() || snapshot.settled_dollars < 0.0 {
+        return Err(format!(
+            "{} has invalid settled_dollars ({}); spend must be finite and non-negative",
+            path.display(),
+            snapshot.settled_dollars
+        ));
+    }
+    if snapshot.priced_tokens.input_tokens > snapshot.tokens.input_tokens
+        || snapshot.priced_tokens.cached_input_tokens > snapshot.tokens.cached_input_tokens
+        || snapshot.priced_tokens.cache_write_input_tokens
+            > snapshot.tokens.cache_write_input_tokens
+        || snapshot.priced_tokens.output_tokens > snapshot.tokens.output_tokens
+    {
+        return Err(format!(
+            "{} has priced_tokens exceeding cumulative token counts",
+            path.display()
+        ));
+    }
     Ok(Some(snapshot))
 }
 
@@ -779,5 +876,69 @@ impl AgentJournal {
         }
         self.last_event = Some(record.event.as_str().to_owned());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_usage_snapshot_preserves_historical_spend_across_price_changes() {
+        let part1_prices = Prices {
+            input: 2.0,
+            cached_input: 0.2,
+            cache_write: None,
+            output: 4.0,
+        };
+        let part2_prices = Prices {
+            input: 8.0,
+            cached_input: 0.8,
+            cache_write: None,
+            output: 16.0,
+        };
+        let part1_tokens = TokenCounts {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens: 0,
+        };
+        let Ok(settled) = part1_tokens.dollars(&part1_prices) else {
+            panic!("part1 dollars");
+        };
+        let snapshot = ProxyUsageSnapshot {
+            tokens: part1_tokens,
+            peak_context_tokens: 1_000_000,
+            settled_dollars: settled,
+            priced_tokens: part1_tokens,
+        };
+        let Ok(part2_before_new) = snapshot.spent_dollars(&part2_prices) else {
+            panic!("part2 before new tokens");
+        };
+        assert!((part2_before_new - 2.0).abs() < 1e-12);
+
+        let with_new_unpriced = ProxyUsageSnapshot {
+            tokens: TokenCounts {
+                input_tokens: 1_500_000,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 0,
+            },
+            ..snapshot
+        };
+        let Ok(part2_after_new) = with_new_unpriced.spent_dollars(&part2_prices) else {
+            panic!("part2 after new tokens");
+        };
+        assert!((part2_after_new - 6.0).abs() < 1e-12);
+
+        let Ok(legacy) = serde_json::from_str::<ProxyUsageSnapshot>(
+            r#"{"input_tokens":500000,"cached_input_tokens":0,"output_tokens":0}"#,
+        ) else {
+            panic!("parse legacy snapshot");
+        };
+        let Ok(legacy_spent) = legacy.spent_dollars(&part2_prices) else {
+            panic!("legacy spent");
+        };
+        assert!((legacy_spent - 4.0).abs() < 1e-12);
     }
 }

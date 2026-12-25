@@ -143,7 +143,7 @@ submit answer > sub3 || exit 2
 touch "$ROOT/submitted-all"
 await test -e "$ROOT/release-agent"
 exit 1"#])
-    .with("judge_concurrency", json!(1));
+    .judge_concurrency(1);
     let child = swarm.spawn();
     wait_for("three submissions accepted with two pending", || {
         swarm.root.join("submitted-all").exists()
@@ -211,7 +211,8 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
   idle
 fi
 await judged 1
-exit 1"#]);
+exit 1"#])
+    .enable_judge_limit();
     std::fs::write(limit_swarm.package.join("judge-limit"), "limit hit\n")
         .expect("set judge limit");
     limit_swarm.ended("judge_usage_limit");
@@ -243,7 +244,8 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
   idle
 fi
 await judged 1
-exit 1"#]);
+exit 1"#])
+    .enable_judge_limit();
     std::fs::write(swarm.package.join("judge-limit"), "limit\n").expect("set judge limit");
     swarm.ended("judge_usage_limit");
 

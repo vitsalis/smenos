@@ -1,26 +1,29 @@
 use super::{
-    CommitDelta, JUDGE_BWRAP_RESERVED_PATHS, JudgeRuntime, Judging, JudgingOutcome, Outcome,
-    PreflightOutcome, Preflighting, Rechecking, SubmissionFiles, combine_recheck_spend,
-    withdraws_wrong,
+    BATON_STAGE_NAME, JUDGE_BWRAP_RESERVED_PATHS, JudgeInput, JudgeRuntime, Judging, Judgment,
+    Outcome, SUBMISSION_STAGE_NAME, duplicate_finding_for_mode, withdraws_wrong,
 };
 use crate::auth::{
-    default_account_for_provider, resolve_account_auth_file, validate_account_name,
-    validate_and_canonicalize_account_auth,
+    default_account_for_provider, login_command_hint, resolve_account_auth_file,
+    validate_account_name,
 };
 use crate::cli::{TEST_JUDGE_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{
-    JudgeProxy, Objective, PROXY_SOCKET_PREFIX, Package, Provider, RECORD_FILE_NAME,
-    RESULTS_DIRECTORY_NAME, SandboxMode, directory_create, files_regular,
-    is_valid_judge_proxy_name, judge_proxy_env_suffix, resolve_cli_path,
+    BASELINE_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
+    DEFAULT_REASONING_EFFORT, FRONTIER_FILE_NAME, ModelSpec, Objective, Package, Prices, Provider,
+    RECORD_FILE_NAME, REJECTED_FILE_NAME, SandboxMode, directory_create, file_write_atomic,
+    files_copy, files_regular, resolve_cli_path,
 };
-use crate::fs_safe::{remove_dir_all_safe, validate_filename};
+use crate::fs_safe::{is_regular_file, open_dir_nofollow, remove_dir_all_safe, validate_filename};
 use crate::proxy::Proxy;
-use crate::results::{self, Judged, Score, Verdict, format_tags};
+use crate::results::{self, FaultKind, Judged, Score};
 use crate::sandbox::{
-    Bwrap, MemoryLimit, OomPolicy, is_bwrap_reserved_path, package_binds_for_agent,
+    Bwrap, OomPolicy, ResourceLimit, is_bwrap_reserved_path, package_binds_for_judge,
     resolve_via_existing_ancestor,
 };
-use crate::status::{format_measure, format_sub_cent_dollars};
+use crate::spend::TokenCounts;
+use crate::status::{collapse_single_line, format_measure, format_sub_cent_dollars};
+use agent::auth::validate_auth_file_for_provider;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::DirBuilder;
@@ -31,8 +34,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const TEST_JUDGE_SCRATCH_PREFIX: &str = "smenos-test-judge";
+const BASELINE_STAGE_NAME: &str = "baseline-submission";
 const TEST_JUDGE_DIR_MODE: u32 = 0o700;
 const VAR_TMP_DIRECTORY: &str = "/var/tmp";
+const DEFAULT_TEST_JUDGE_BUDGET_DOLLARS: f64 = 5.0;
+const MAX_BASELINE_ATTEMPTS: u8 = 3;
+
 static TEST_JUDGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct ScratchGuard {
@@ -48,32 +55,103 @@ impl Drop for ScratchGuard {
 fn parse_provider_cli(raw: &str) -> Result<Provider, String> {
     parse_provider_shorthand(raw).ok_or_else(|| {
         format!(
-            "unknown provider {raw:?} in --proxy; expected openai, openai-responses, anthropic or openrouter"
+            "unknown provider {raw:?} in --model; expected openai, openai-responses, anthropic or openrouter"
         )
     })
 }
 
-fn parse_proxy_spec(raw: &str) -> Result<(String, Provider, String), String> {
-    let Some((name, target)) = raw.split_once('=') else {
+fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
+    let Some((provider_raw, rest)) = raw.split_once(':') else {
         return Err(format!(
-            "invalid --proxy value {raw:?}; use <name>=<provider>[:<account>]"
+            "invalid --model value {raw:?}; use <provider>:<model>[:<account>]"
         ));
     };
-    if !is_valid_judge_proxy_name(name) {
+    if rest.is_empty() {
         return Err(format!(
-            "invalid --proxy endpoint name {name:?}; start with [a-z0-9] and use only [a-z0-9_-] up to 64 characters"
+            "invalid --model value {raw:?}; use <provider>:<model>[:<account>]"
         ));
     }
-    let (provider_raw, account) = match target.split_once(':') {
-        Some((prov, acct)) => {
-            validate_account_name(acct)?;
-            (prov, Some(acct.to_owned()))
-        }
-        None => (target, None),
-    };
     let provider = parse_provider_cli(provider_raw)?;
-    let account = account.unwrap_or_else(|| default_account_for_provider(provider).to_owned());
-    Ok((name.to_owned(), provider, account))
+    let (model_str, account_opt) = match provider {
+        Provider::OpenAiResponses | Provider::Anthropic => match rest.split_once(':') {
+            Some((model_part, account_part)) => (model_part, Some(account_part)),
+            None => (rest, None),
+        },
+        Provider::OpenRouter => match rest.rsplit_once(':') {
+            Some((model_part, suffix)) => {
+                let is_variant_tag = !model_part.contains(':')
+                    && matches!(
+                        suffix,
+                        "free" | "extended" | "thinking" | "nitro" | "floor" | "online" | "exacto"
+                    )
+                    && !resolve_account_auth_file(suffix).is_ok_and(|p| is_regular_file(&p));
+                if is_variant_tag {
+                    (rest, None)
+                } else {
+                    (model_part, Some(suffix))
+                }
+            }
+            None => (rest, None),
+        },
+    };
+    let model = model_str.trim();
+    if model.is_empty() {
+        return Err(format!(
+            "invalid --model value {raw:?}; model name cannot be empty"
+        ));
+    }
+    let account = match account_opt {
+        Some(acct) => {
+            validate_account_name(acct)?;
+            acct.to_owned()
+        }
+        None => default_account_for_provider(provider).to_owned(),
+    };
+    let auth_file = resolve_account_auth_file(&account)?;
+    if !is_regular_file(&auth_file) {
+        return Err(format!(
+            "account {account:?} for --model is not signed in ({}); run `{}`",
+            auth_file.display(),
+            login_command_hint(provider, &account)
+        ));
+    }
+    validate_auth_file_for_provider(&auth_file, provider).map_err(|error| {
+        format!(
+            "account {account:?} for --model failed validation: {error}; run `{}`",
+            login_command_hint(provider, &account)
+        )
+    })?;
+    let cap_prices_raw = match provider {
+        Provider::Anthropic => Prices {
+            input: 5.0,
+            cached_input: 0.5,
+            cache_write: None,
+            output: 25.0,
+        },
+        Provider::OpenAiResponses | Provider::OpenRouter => Prices {
+            input: 2.5,
+            cached_input: 0.25,
+            cache_write: None,
+            output: 15.0,
+        },
+    };
+    let cap_prices = cap_prices_raw.resolved_for_provider(provider);
+    Ok(ModelSpec {
+        provider,
+        configured_provider: Some(provider),
+        model: model.to_owned(),
+        reasoning_effort: DEFAULT_REASONING_EFFORT.to_owned(),
+        api_base: provider.default_api_base().to_owned(),
+        api_base_configured: false,
+        account,
+        account_configured: true,
+        auth_file,
+        max_output_tokens: (provider == Provider::Anthropic)
+            .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        prices: cap_prices,
+        prices_raw: cap_prices_raw,
+        timeout_seconds: None,
+    })
 }
 
 fn is_forbidden_bwrap_scratch(path: &Path, package_dir: &Path, bwrap: &Bwrap) -> bool {
@@ -130,10 +208,6 @@ fn try_create_scratch_under(
                     let _ = remove_dir_all_safe(&candidate);
                     return None;
                 }
-                if directory_create(&resolved.join(RESULTS_DIRECTORY_NAME)).is_err() {
-                    let _ = remove_dir_all_safe(&resolved);
-                    return None;
-                }
                 return Some(ScratchGuard { path: resolved });
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
@@ -181,157 +255,490 @@ fn create_test_judge_scratch(
     )
 }
 
-#[derive(Clone, Copy)]
-enum PreflightStageResult {
-    NotConfigured,
-    Ok,
-    Failed,
+fn prepare_empty_baton_dir(baton_dir: &Path, objective: &Objective) -> Result<(), String> {
+    directory_create(baton_dir)?;
+    file_write_atomic(&baton_dir.join(REJECTED_FILE_NAME), b"[]\n")?;
+    match objective {
+        Objective::SingleDirection { .. } => {}
+        Objective::ParetoFrontier { .. } => {
+            file_write_atomic(&baton_dir.join(FRONTIER_FILE_NAME), b"[]\n")?;
+        }
+        Objective::Catalog { .. } => {
+            file_write_atomic(&baton_dir.join(CATALOG_FILE_NAME), b"[]\n")?;
+        }
+    }
+    Ok(())
 }
 
-impl PreflightStageResult {
-    fn json(self) -> Value {
-        match self {
-            PreflightStageResult::NotConfigured => Value::Null,
-            PreflightStageResult::Ok => json!("ok"),
-            PreflightStageResult::Failed => json!("failed"),
+#[derive(Serialize)]
+struct TestRecordBatonMeta {
+    id: u64,
+    measure: f64,
+}
+
+#[derive(Serialize)]
+struct TestFrontierBatonEntry<'a> {
+    id: u64,
+    metrics: &'a BTreeMap<String, f64>,
+}
+
+#[derive(Serialize)]
+struct TestCatalogBatonEntry<'a> {
+    id: u64,
+    key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
+}
+
+fn check_submission_filenames(
+    dir: &Path,
+    files: &[String],
+    objective: &Objective,
+) -> Result<(), String> {
+    for name in files {
+        validate_filename(name)?;
+    }
+    if matches!(objective, Objective::SingleDirection { .. }) {
+        if files.iter().any(|name| name == RECORD_FILE_NAME) {
+            return Err(format!(
+                "{} cannot contain {RECORD_FILE_NAME} on a single-direction package because {RECORD_FILE_NAME} is reserved for record metadata; rename that file",
+                dir.display()
+            ));
         }
+        if files.iter().any(|name| name == REJECTED_FILE_NAME) {
+            return Err(format!(
+                "{} cannot contain {REJECTED_FILE_NAME} on a single-direction package because {REJECTED_FILE_NAME} is reserved for rejected metadata; rename that file",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn settle_test_judgment(
+    results: &[Judged],
+    number: u64,
+    baton_mode: BatonMode,
+    objective: &Objective,
+    judgment: Judgment,
+) -> Judgment {
+    let spend_dollars = judgment.spend_dollars();
+    if let Judgment::Valid {
+        score, withdraws, ..
+    } = &judgment
+    {
+        if let Err(why) = results::withdrawable(results, number, withdraws) {
+            return withdraws_wrong(&why, spend_dollars);
+        }
+        if matches!(objective, Objective::Catalog { rank: None })
+            && let Score::Finding { key, .. } = score
+            && let Some(existing) = results::duplicate_key(results.iter(), key, withdraws)
+        {
+            return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
+        }
+    }
+    judgment
+}
+
+fn stage_valid_baseline_into_baton(
+    staged_baseline: &Path,
+    baseline_files: &[String],
+    baton_dir: &Path,
+    objective: &Objective,
+    baseline_judged: &Judged,
+) -> Result<(), String> {
+    match objective {
+        Objective::SingleDirection { .. } => {
+            let Some(measure) = baseline_judged.measure() else {
+                unreachable!("valid single-direction baseline has measure");
+            };
+            files_copy(staged_baseline, baseline_files, baton_dir)?;
+            let meta = TestRecordBatonMeta { id: 0, measure };
+            let Ok(mut meta_bytes) = serde_json::to_vec_pretty(&meta) else {
+                unreachable!("record baton metadata serializes");
+            };
+            meta_bytes.push(b'\n');
+            file_write_atomic(&baton_dir.join(RECORD_FILE_NAME), &meta_bytes)?;
+        }
+        Objective::ParetoFrontier { .. } => {
+            let Some(metrics) = baseline_judged.metrics() else {
+                unreachable!("valid pareto-frontier baseline has metrics");
+            };
+            let entry_dir = baton_dir.join("0");
+            directory_create(&entry_dir)?;
+            files_copy(staged_baseline, baseline_files, &entry_dir)?;
+            let meta = [TestFrontierBatonEntry { id: 0, metrics }];
+            let Ok(mut meta_bytes) = serde_json::to_vec_pretty(&meta) else {
+                unreachable!("frontier baton metadata serializes");
+            };
+            meta_bytes.push(b'\n');
+            file_write_atomic(&baton_dir.join(FRONTIER_FILE_NAME), &meta_bytes)?;
+        }
+        Objective::Catalog { .. } => {
+            let Some((key, score)) = baseline_judged.finding() else {
+                unreachable!("valid catalog baseline has finding");
+            };
+            let entry_dir = baton_dir.join("0");
+            directory_create(&entry_dir)?;
+            files_copy(staged_baseline, baseline_files, &entry_dir)?;
+            let meta = [TestCatalogBatonEntry { id: 0, key, score }];
+            let Ok(mut meta_bytes) = serde_json::to_vec_pretty(&meta) else {
+                unreachable!("catalog baton metadata serializes");
+            };
+            meta_bytes.push(b'\n');
+            file_write_atomic(&baton_dir.join(CATALOG_FILE_NAME), &meta_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn evaluate_package_baseline_for_submission(
+    scratch_root: &Path,
+    package: &Package,
+    baton_dir: &Path,
+    runtime: &JudgeRuntime<'_>,
+    interrupted: &AtomicBool,
+) -> Result<Vec<Judged>, String> {
+    let Some(baseline_files) = &package.baseline else {
+        return Ok(Vec::new());
+    };
+    let baseline_dir = package.directory.join(BASELINE_DIRECTORY_NAME);
+    let _ = open_dir_nofollow(&baseline_dir)
+        .map_err(|error| format!("cannot use {}: {error}", baseline_dir.display()))?;
+    check_submission_filenames(&baseline_dir, baseline_files, &package.manifest.objective)?;
+    let staged_baseline = scratch_root.join(BASELINE_STAGE_NAME);
+    directory_create(&staged_baseline)?;
+    files_copy(&baseline_dir, baseline_files, &staged_baseline)?;
+    let mut raw_judgment: Option<Judgment> = None;
+    for attempt in 1..=MAX_BASELINE_ATTEMPTS {
+        let input = JudgeInput {
+            submission_id: 0,
+            agent: None,
+            role: None,
+            leg: None,
+        };
+        let outcome = Judging::start(
+            scratch_root,
+            package,
+            input,
+            &staged_baseline,
+            baton_dir,
+            0,
+            runtime,
+        )?
+        .wait_interruptible(runtime, interrupted)?;
+        match outcome {
+            Outcome::Settled(judgment) => {
+                raw_judgment = Some(judgment);
+                break;
+            }
+            Outcome::Retry { feedback } => {
+                if attempt == MAX_BASELINE_ATTEMPTS {
+                    raw_judgment = Some(Judgment::JudgeFault {
+                        fault: FaultKind::JudgeError,
+                        feedback: format!(
+                            "judge requested retry {MAX_BASELINE_ATTEMPTS} times: {feedback}"
+                        ),
+                        spend_dollars: None,
+                    });
+                    break;
+                }
+            }
+            Outcome::UsageLimit(detail) => {
+                return Err(format!(
+                    "the judge reached its usage limit on the package's baseline ({detail}); try again later"
+                ));
+            }
+        }
+    }
+    let Some(raw_judgment) = raw_judgment else {
+        unreachable!("baseline loop produces a judgment");
+    };
+    let settled = settle_test_judgment(
+        &[],
+        0,
+        BatonMode::Observe,
+        &package.manifest.objective,
+        raw_judgment,
+    );
+    match settled {
+        Judgment::Valid { .. } => {
+            let (verdict, _, _) = settled.into_verdict();
+            let baseline_judged = Judged {
+                number: 0,
+                author: None,
+                at: 0,
+                settled_seq: Some(0),
+                judge_spend_dollars: None,
+                baton: None,
+                files: baseline_files.clone(),
+                verdict,
+            };
+            stage_valid_baseline_into_baton(
+                &staged_baseline,
+                baseline_files,
+                baton_dir,
+                &package.manifest.objective,
+                &baseline_judged,
+            )?;
+            Ok(vec![baseline_judged])
+        }
+        Judgment::Invalid { code, feedback, .. } => {
+            let suffix = code
+                .as_deref()
+                .map_or_else(String::new, |c| format!(" (code: {c})"));
+            Err(format!(
+                "the judge does not accept the package's baseline ({feedback}); fix {} or remove it{suffix}",
+                baseline_dir.display(),
+            ))
+        }
+        Judgment::JudgeFault {
+            fault, feedback, ..
+        } => Err(format!(
+            "the judge faulted on the package's baseline ({feedback}); fix {} or the judge ({})",
+            baseline_dir.display(),
+            fault.as_str(),
+        )),
     }
 }
 
-struct TestJudgeReport<'a> {
+fn emit_test_judge_output(
     json_mode: bool,
-    package_dir: &'a Path,
-    submission_dir: &'a Path,
-    files: &'a [String],
-    preflight: PreflightStageResult,
-    judge_stage: &'a str,
-    verdict: Option<&'a Verdict>,
-    withdraws: &'a [u64],
-    spend_dollars: Option<f64>,
-    extra_notes: Option<&'a str>,
-}
-
-fn emit_test_judge_output(report: TestJudgeReport<'_>) {
-    let valid = matches!(report.verdict, Some(Verdict::Valid { .. }));
-    let failure_reason = match report.verdict {
-        Some(Verdict::Invalid { failure_reason, .. }) => Some(failure_reason.as_str()),
-        _ => None,
+    package_dir: &Path,
+    submission_dir: &Path,
+    files: &[String],
+    outcome: &Outcome,
+    metered_tokens: Option<TokenCounts>,
+) {
+    let status = match outcome {
+        Outcome::Settled(Judgment::Valid { .. }) => "valid",
+        Outcome::Settled(Judgment::Invalid { .. }) => "invalid",
+        Outcome::Settled(Judgment::JudgeFault { .. }) => "judge_fault",
+        Outcome::Retry { .. } => "retry",
+        Outcome::UsageLimit(_) => "usage_limit",
     };
-    let notes = match report.verdict {
-        Some(Verdict::Valid { notes, .. })
-        | Some(Verdict::Invalid { notes, .. })
-        | Some(Verdict::Withdrawn { notes, .. })
-        | Some(Verdict::Retracted { notes, .. }) => notes.as_str(),
-        None => report.extra_notes.unwrap_or(""),
-    };
-    if report.json_mode {
+    let is_valid = matches!(outcome, Outcome::Settled(Judgment::Valid { .. }));
+    if json_mode {
         let mut root = Map::new();
         root.insert(
             "package".to_owned(),
-            json!(report.package_dir.display().to_string()),
+            json!(package_dir.display().to_string()),
         );
         root.insert(
             "submission_dir".to_owned(),
-            json!(report.submission_dir.display().to_string()),
+            json!(submission_dir.display().to_string()),
         );
-        root.insert("files".to_owned(), json!(report.files));
-        root.insert("preflight".to_owned(), report.preflight.json());
-        root.insert("judge".to_owned(), json!(report.judge_stage));
-        root.insert("valid".to_owned(), json!(valid));
-        root.insert("failure_reason".to_owned(), json!(failure_reason));
-        if let Some(Verdict::Valid { score, .. }) = report.verdict {
-            match score {
-                Score::Measure { measure } => {
-                    root.insert("measure".to_owned(), json!(measure));
+        root.insert("files".to_owned(), json!(files));
+        root.insert("status".to_owned(), json!(status));
+        root.insert("judge".to_owned(), json!(status));
+        root.insert("valid".to_owned(), json!(is_valid));
+        match outcome {
+            Outcome::Settled(Judgment::Valid {
+                score,
+                withdraws,
+                feedback,
+                summary,
+                spend_dollars,
+            }) => {
+                match score {
+                    Score::Measure { measure } => {
+                        root.insert("measure".to_owned(), json!(measure));
+                        root.insert("score".to_owned(), json!(measure));
+                    }
+                    Score::Metrics { metrics } => {
+                        root.insert("metrics".to_owned(), json!(metrics));
+                        root.insert("score".to_owned(), json!(metrics));
+                    }
+                    Score::Finding { key, score } => {
+                        root.insert("key".to_owned(), json!(key));
+                        if let Some(val) = score {
+                            root.insert("score".to_owned(), json!(val));
+                        }
+                    }
                 }
-                Score::Metrics { metrics } => {
-                    root.insert("metrics".to_owned(), json!(metrics));
-                }
-                Score::Finding { dedup_key, tags } => {
-                    root.insert("dedup_key".to_owned(), json!(dedup_key));
-                    root.insert("tags".to_owned(), json!(tags));
-                }
+                root.insert("withdraws".to_owned(), json!(withdraws));
+                root.insert("spend_dollars".to_owned(), json!(spend_dollars));
+                root.insert("summary".to_owned(), json!(summary));
+                root.insert("feedback".to_owned(), json!(feedback));
+            }
+            Outcome::Settled(Judgment::Invalid {
+                code,
+                feedback,
+                summary,
+                spend_dollars,
+            }) => {
+                root.insert("code".to_owned(), json!(code));
+                root.insert("spend_dollars".to_owned(), json!(spend_dollars));
+                root.insert("summary".to_owned(), json!(summary));
+                root.insert("feedback".to_owned(), json!(feedback));
+            }
+            Outcome::Settled(Judgment::JudgeFault {
+                fault,
+                feedback,
+                spend_dollars,
+            }) => {
+                root.insert("fault".to_owned(), json!(fault.as_str()));
+                root.insert("spend_dollars".to_owned(), json!(spend_dollars));
+                root.insert("feedback".to_owned(), json!(feedback));
+            }
+            Outcome::Retry { feedback } => {
+                root.insert("feedback".to_owned(), json!(feedback));
+            }
+            Outcome::UsageLimit(message) => {
+                root.insert("feedback".to_owned(), json!(message));
             }
         }
-        root.insert("withdraws".to_owned(), json!(report.withdraws));
-        root.insert("spend_dollars".to_owned(), json!(report.spend_dollars));
-        root.insert("notes".to_owned(), json!(notes));
+        if let Some(tokens) = metered_tokens {
+            root.insert("input_tokens".to_owned(), json!(tokens.input_tokens));
+            root.insert(
+                "cached_input_tokens".to_owned(),
+                json!(tokens.cached_input_tokens),
+            );
+            if tokens.cache_write_input_tokens > 0 {
+                root.insert(
+                    "cache_write_input_tokens".to_owned(),
+                    json!(tokens.cache_write_input_tokens),
+                );
+            }
+            root.insert("output_tokens".to_owned(), json!(tokens.output_tokens));
+        }
         let Ok(rendered) = serde_json::to_string(&Value::Object(root)) else {
             unreachable!("test-judge JSON object serializes");
         };
         println!("{rendered}");
         return;
     }
-    match report.preflight {
-        PreflightStageResult::NotConfigured => {}
-        PreflightStageResult::Ok => println!("preflight\tok"),
-        PreflightStageResult::Failed => println!("preflight\tfailed"),
-    }
-    match failure_reason {
-        Some(reason) => println!("judge\t{} ({reason})", report.judge_stage),
-        None => println!("judge\t{}", report.judge_stage),
-    }
-    if let Some(Verdict::Valid { score, .. }) = report.verdict {
-        match score {
-            Score::Measure { measure } => {
-                println!("measure\t{}", format_measure(*measure));
-            }
-            Score::Metrics { metrics } => {
-                let formatted = metrics
-                    .iter()
-                    .map(|(name, value)| format!("{name}={}", format_measure(*value)))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                println!("metrics\t{formatted}");
-            }
-            Score::Finding { dedup_key, tags } => {
-                println!("dedup_key\t{dedup_key}");
-                if !tags.is_empty() {
-                    println!("tags\t{}", format_tags(tags));
+    match outcome {
+        Outcome::Settled(Judgment::Valid {
+            score,
+            withdraws,
+            feedback,
+            summary,
+            spend_dollars,
+        }) => {
+            println!("judge\tvalid");
+            match score {
+                Score::Measure { measure } => {
+                    println!("measure\t{}", format_measure(*measure));
                 }
+                Score::Metrics { metrics } => {
+                    let formatted = metrics
+                        .iter()
+                        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!("metrics\t{formatted}");
+                }
+                Score::Finding { key, score } => {
+                    println!("key\t{key}");
+                    if let Some(val) = score {
+                        println!("score\t{}", format_measure(*val));
+                    }
+                }
+            }
+            if !withdraws.is_empty() {
+                let list = withdraws
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("withdraws\t{list}");
+            }
+            if let Some(spend) = spend_dollars {
+                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
+            }
+            if let Some(tokens) = metered_tokens {
+                println!(
+                    "tokens\tin={} cached={} out={}",
+                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+                );
+            }
+            if let Some(sum) = summary
+                && !sum.is_empty()
+            {
+                println!("summary\t{}", collapse_single_line(sum));
+            }
+            if !feedback.is_empty() {
+                println!("feedback:");
+                println!("{feedback}");
+            }
+        }
+        Outcome::Settled(Judgment::Invalid {
+            code,
+            feedback,
+            summary,
+            spend_dollars,
+        }) => {
+            match code {
+                Some(c) => println!("judge\tinvalid ({c})"),
+                None => println!("judge\tinvalid"),
+            }
+            if let Some(spend) = spend_dollars {
+                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
+            }
+            if let Some(tokens) = metered_tokens {
+                println!(
+                    "tokens\tin={} cached={} out={}",
+                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+                );
+            }
+            if let Some(sum) = summary
+                && !sum.is_empty()
+            {
+                println!("summary\t{}", collapse_single_line(sum));
+            }
+            if !feedback.is_empty() {
+                println!("feedback:");
+                println!("{feedback}");
+            }
+        }
+        Outcome::Settled(Judgment::JudgeFault {
+            fault,
+            feedback,
+            spend_dollars,
+        }) => {
+            println!("judge\tjudge_fault ({})", fault.as_str());
+            if let Some(spend) = spend_dollars {
+                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
+            }
+            if let Some(tokens) = metered_tokens {
+                println!(
+                    "tokens\tin={} cached={} out={}",
+                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+                );
+            }
+            if !feedback.is_empty() {
+                println!("feedback:");
+                println!("{feedback}");
+            }
+        }
+        Outcome::Retry { feedback } => {
+            println!("judge\tretry");
+            if let Some(tokens) = metered_tokens {
+                println!(
+                    "tokens\tin={} cached={} out={}",
+                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+                );
+            }
+            if !feedback.is_empty() {
+                println!("feedback:");
+                println!("{feedback}");
+            }
+        }
+        Outcome::UsageLimit(message) => {
+            println!("judge\tusage_limit");
+            if let Some(tokens) = metered_tokens {
+                println!(
+                    "tokens\tin={} cached={} out={}",
+                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+                );
+            }
+            if !message.is_empty() {
+                println!("feedback:");
+                println!("{message}");
             }
         }
     }
-    if !report.withdraws.is_empty() {
-        let list = report
-            .withdraws
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("withdraws\t{list}");
-    }
-    if let Some(spend) = report.spend_dollars {
-        println!("spend_dollars\t{}", format_sub_cent_dollars(spend));
-    }
-    if !notes.is_empty() {
-        println!("notes:");
-        println!("{notes}");
-    }
-}
-
-fn baseline_record_placeholder(package: &Package) -> Option<Judged> {
-    let record_files = package.record.as_ref()?;
-    let score = match &package.judge.objective {
-        Objective::SingleDirection { .. } => Score::Measure { measure: 0.0 },
-        Objective::ParetoFrontier { metrics, .. } => Score::Metrics {
-            metrics: metrics.keys().map(|name| (name.clone(), 0.0)).collect(),
-        },
-        Objective::Catalog => Score::Finding {
-            dedup_key: "package-record-baseline".to_owned(),
-            tags: BTreeMap::new(),
-        },
-    };
-    Some(Judged {
-        number: 0,
-        author: None,
-        at: 0,
-        files: record_files.clone(),
-        verdict: Verdict::Valid {
-            score,
-            notes: String::new(),
-        },
-    })
 }
 
 pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, String> {
@@ -351,7 +758,7 @@ fn test_judge_cli_with_interrupt(
 ) -> Result<bool, String> {
     let package_path = resolve_cli_path(package_raw, "package directory")?;
     let mut submission_raw: Option<String> = None;
-    let mut proxy_specs: Vec<String> = Vec::new();
+    let mut model_raw: Option<String> = None;
     let mut json_mode = false;
     let mut index = 0;
     while index < arguments.len() {
@@ -368,14 +775,17 @@ fn test_judge_cli_with_interrupt(
                     }
                     json_mode = true;
                 }
-                "--proxy" => {
+                "--model" => {
+                    if model_raw.is_some() {
+                        return Err("--model was given more than once".to_owned());
+                    }
                     let value =
                         take_flag_value(flag, inline, arguments, &mut index).map_err(|_| {
                             format!(
-                                "--proxy requires <name>=<provider>[:<account>]; use `{TEST_JUDGE_USAGE}`"
+                                "--model requires <provider>:<model>[:<account>]; use `{TEST_JUDGE_USAGE}`"
                             )
                         })?;
-                    proxy_specs.push(value.to_owned());
+                    model_raw = Some(value.to_owned());
                 }
                 _ => {
                     return Err(format!("unknown flag {arg:?}; use `{TEST_JUDGE_USAGE}`"));
@@ -393,98 +803,47 @@ fn test_judge_cli_with_interrupt(
     }
 
     let package = Package::read(&package_path)?;
-    let _ = package_binds_for_agent(&package.directory)?;
+    let _ = package_binds_for_judge(&package.directory)?;
 
-    let (submission_dir, testing_package_record) = match submission_raw {
+    let (user_submission_dir, testing_package_baseline) = match submission_raw {
         Some(raw) => {
             let resolved = resolve_cli_path(&raw, "submission directory")?;
-            if !resolved.is_dir() {
-                if resolved.exists() {
-                    return Err(format!(
-                        "submission path {} is not a directory",
-                        resolved.display()
-                    ));
-                }
-                return Err(format!(
-                    "cannot use submission directory {}: directory does not exist",
+            let _ = open_dir_nofollow(&resolved).map_err(|error| {
+                format!(
+                    "cannot use submission directory {}: {error}",
                     resolved.display()
-                ));
-            }
+                )
+            })?;
             (resolved, false)
         }
         None => {
-            let record_dir = package.record_directory();
-            if !record_dir.exists() {
+            let baseline_dir = package.directory.join(BASELINE_DIRECTORY_NAME);
+            if package.baseline.is_none() {
                 return Err(format!(
-                    "no <submission-dir> was given and package {} has no starting record directory {}; create {} with baseline submission files or pass a directory containing candidate submission files: `smenos test-judge {} <submission-dir>`",
-                    package.directory.display(),
-                    record_dir.display(),
-                    record_dir.display(),
-                    package.directory.display()
+                    "no submission directory was given and {} does not exist; pass <submission-dir>: `{TEST_JUDGE_USAGE}`",
+                    baseline_dir.display()
                 ));
             }
-            if !record_dir.is_dir() {
-                return Err(format!("{} is not a directory", record_dir.display()));
-            }
-            (record_dir, true)
+            let _ = open_dir_nofollow(&baseline_dir)
+                .map_err(|error| format!("cannot use {}: {error}", baseline_dir.display()))?;
+            (baseline_dir, true)
         }
     };
-    let files = files_regular(&submission_dir)?;
-    for name in &files {
-        validate_filename(name)?;
-    }
-    if matches!(package.judge.objective, Objective::SingleDirection { .. })
-        && files.iter().any(|name| name == RECORD_FILE_NAME)
-    {
-        return Err(format!(
-            "{} cannot contain {RECORD_FILE_NAME} on a single-direction package because {RECORD_FILE_NAME} is reserved for record metadata; rename that file",
-            submission_dir.display()
-        ));
-    }
+    let files = files_regular(&user_submission_dir)?;
+    check_submission_filenames(&user_submission_dir, &files, &package.manifest.objective)?;
 
-    if !proxy_specs.is_empty() && package.judge.sandbox != SandboxMode::Bwrap {
+    if model_raw.is_some() && package.manifest.judge.sandbox != SandboxMode::Bwrap {
         return Err(
-            "--proxy requires judge sandbox \"bwrap\" in judge.json; set sandbox to \"bwrap\" or omit --proxy"
+            "--model requires judge sandbox \"bwrap\" in manifest.json; set sandbox to \"bwrap\" or omit --model"
                 .to_owned(),
         );
     }
+    let judge_model_spec = match &model_raw {
+        Some(raw) => Some(parse_test_judge_model_spec(raw)?),
+        None => None,
+    };
 
-    let mut parsed_proxies: Vec<(String, Provider, String)> = Vec::with_capacity(proxy_specs.len());
-    let mut env_suffixes: BTreeMap<String, String> = BTreeMap::new();
-    for spec in &proxy_specs {
-        let (name, provider, account) = parse_proxy_spec(spec)?;
-        if parsed_proxies.iter().any(|(seen, _, _)| seen == &name) {
-            return Err(format!(
-                "--proxy endpoint {name:?} was given more than once"
-            ));
-        }
-        let suffix = judge_proxy_env_suffix(&name);
-        if let Some(previous) = env_suffixes.insert(suffix.clone(), name.clone()) {
-            return Err(format!(
-                "--proxy endpoints \"{previous}\" and \"{name}\" both map to {PROXY_SOCKET_PREFIX}{suffix}; rename one so their environment variables are distinct"
-            ));
-        }
-        parsed_proxies.push((name, provider, account));
-    }
-
-    let mut judge_proxies: BTreeMap<String, JudgeProxy> = BTreeMap::new();
-    for (name, provider, account) in parsed_proxies {
-        let auth_file = resolve_account_auth_file(&account)?;
-        let canonical = validate_and_canonicalize_account_auth(&auth_file, &account, provider)
-            .map_err(|error| format!("--proxy {name}: {error}"))?;
-        judge_proxies.insert(
-            name,
-            JudgeProxy {
-                provider,
-                api_base: provider.default_api_base().to_owned(),
-                auth_account: account,
-                auth_file: canonical,
-                timeout_seconds: None,
-            },
-        );
-    }
-
-    let bwrap = if package.judge.needs_bwrap() {
+    let bwrap = if package.manifest.judge.needs_bwrap() {
         Some(Bwrap::find()?)
     } else {
         None
@@ -497,178 +856,107 @@ fn test_judge_cli_with_interrupt(
             package.directory.display()
         ));
     }
-    let judge_memory = MemoryLimit::probe(
-        package.judge.limits.memory_bytes,
-        "memory_bytes",
+    let judge_memory = ResourceLimit::new(
+        Some(package.manifest.judge.memory_bytes),
+        None,
         OomPolicy::Kill,
     )?;
-    let preflight_memory = match &package.judge.preflight {
-        Some(preflight) => Some(MemoryLimit::probe(
-            preflight.memory_bytes,
-            "preflight.memory_bytes",
-            OomPolicy::Kill,
-        )?),
-        None => None,
-    };
-    let recheck_memory = match &package.judge.recheck {
-        Some(recheck) => Some(MemoryLimit::probe(
-            recheck.memory_bytes,
-            "recheck.memory_bytes",
-            OomPolicy::Kill,
-        )?),
-        None => None,
-    };
 
     let scratch = create_test_judge_scratch(&package.directory, bwrap.as_ref())?;
-    let proxy_timeout = package.judge.limits.time_limit_seconds.max(
-        package
-            .judge
-            .recheck
-            .as_ref()
-            .map_or(0, |recheck| recheck.time_limit_seconds),
-    );
-    let proxy = if !judge_proxies.is_empty() {
-        Some(Proxy::start_judge_only(&judge_proxies, proxy_timeout)?)
-    } else {
-        None
+    let staged_submission = scratch.path.join(SUBMISSION_STAGE_NAME);
+    directory_create(&staged_submission)?;
+    files_copy(&user_submission_dir, &files, &staged_submission)?;
+    let baton_dir = scratch.path.join(BATON_STAGE_NAME);
+    prepare_empty_baton_dir(&baton_dir, &package.manifest.objective)?;
+
+    let proxy = match &judge_model_spec {
+        Some(spec) => Some(Proxy::start_judge_only(
+            spec,
+            1,
+            DEFAULT_TEST_JUDGE_BUDGET_DOLLARS,
+            package.manifest.judge.time_limit_seconds,
+        )?),
+        None => None,
     };
     let runtime = JudgeRuntime {
         bwrap: bwrap.as_ref(),
-        judge_proxy_sockets: proxy.as_ref().map(Proxy::judge_sockets),
-        judge_memory: &judge_memory,
-        preflight_memory: preflight_memory.as_ref(),
-        recheck_memory: recheck_memory.as_ref(),
+        proxy: proxy.as_ref(),
+        judge_model: judge_model_spec.as_ref(),
+        judge_prices: None,
+        judge_memory: judge_memory.as_ref(),
     };
-
-    let sub_number: u64 = if testing_package_record { 0 } else { 1 };
-    let baseline_results: Vec<Judged> = if testing_package_record {
-        Vec::new()
+    let (sub_number, input, baton_mode, prior_results) = if testing_package_baseline {
+        (
+            0_u64,
+            JudgeInput {
+                submission_id: 0,
+                agent: None,
+                role: None,
+                leg: None,
+            },
+            BatonMode::Observe,
+            Vec::new(),
+        )
     } else {
-        baseline_record_placeholder(&package).into_iter().collect()
+        let prior = evaluate_package_baseline_for_submission(
+            &scratch.path,
+            &package,
+            &baton_dir,
+            &runtime,
+            interrupted,
+        )?;
+        let first_role = package.manifest.roles.first();
+        let role_name = first_role.map(|(r, _)| r.as_str());
+        let role_baton = first_role.map_or(BatonMode::Observe, |(_, mode)| *mode);
+        (
+            1_u64,
+            JudgeInput {
+                submission_id: 1,
+                agent: Some(1),
+                role: role_name,
+                leg: Some(1),
+            },
+            role_baton,
+            prior,
+        )
     };
-
-    let sub_files = SubmissionFiles {
-        number: sub_number,
-        directory: &submission_dir,
-        names: &files,
-    };
-    let preflight_result = if package.judge.preflight.is_some() {
-        match Preflighting::start(&scratch.path, &package, sub_files, &runtime)?
-            .wait_interruptible(&runtime, interrupted)?
-        {
-            PreflightOutcome::Passed => PreflightStageResult::Ok,
-            PreflightOutcome::Rejected(judgment) => {
-                emit_test_judge_output(TestJudgeReport {
-                    json_mode,
-                    package_dir: &package.directory,
-                    submission_dir: &submission_dir,
-                    files: &files,
-                    preflight: PreflightStageResult::Failed,
-                    judge_stage: "skipped",
-                    verdict: Some(&judgment.verdict),
-                    withdraws: &judgment.withdraws,
-                    spend_dollars: judgment.spend_dollars,
-                    extra_notes: None,
-                });
-                return Ok(false);
-            }
-        }
-    } else {
-        PreflightStageResult::NotConfigured
-    };
-
-    let keep_recheck_scratch = package.judge.recheck.is_some();
-    let outcome = Judging::start(
+    let mut outcome = Judging::start(
         &scratch.path,
         &package,
-        sub_files,
-        keep_recheck_scratch,
+        input,
+        &staged_submission,
+        &baton_dir,
+        0,
         &runtime,
     )?
-    .wait_outcome_interruptible(&runtime, interrupted)?;
-    match outcome {
-        JudgingOutcome::Judged {
-            mut judgment,
-            recheck_scratch,
-        } => {
-            if let Some(recheck_scratch) = recheck_scratch {
-                let delta = CommitDelta {
-                    snapshot_version: 0,
-                    current_version: 0,
-                    committed: Vec::new(),
-                    withdrawn: Vec::new(),
-                };
-                match Rechecking::start(
-                    &scratch.path,
-                    &package,
-                    sub_files,
-                    recheck_scratch,
-                    (&judgment, &delta),
-                    &runtime,
-                )?
-                .wait_interruptible(&runtime, interrupted)?
-                {
-                    Outcome::Judged(recheck_judgment) => {
-                        judgment = combine_recheck_spend(judgment.spend_dollars, recheck_judgment);
-                    }
-                    Outcome::UsageLimit(line) => {
-                        emit_test_judge_output(TestJudgeReport {
-                            json_mode,
-                            package_dir: &package.directory,
-                            submission_dir: &submission_dir,
-                            files: &files,
-                            preflight: preflight_result,
-                            judge_stage: "usage_limit",
-                            verdict: None,
-                            withdraws: &[],
-                            spend_dollars: judgment.spend_dollars,
-                            extra_notes: line.as_deref(),
-                        });
-                        return Ok(false);
-                    }
-                }
-            }
-            if let Err(why) = results::withdrawable(
-                &baseline_results,
-                sub_number,
-                (!testing_package_record).then_some(1),
-                false,
-                &judgment.withdraws,
-            ) {
-                judgment = withdraws_wrong(&why, judgment.spend_dollars);
-            }
-            let valid = matches!(judgment.verdict, Verdict::Valid { .. });
-            let stage = if valid { "valid" } else { "invalid" };
-            emit_test_judge_output(TestJudgeReport {
-                json_mode,
-                package_dir: &package.directory,
-                submission_dir: &submission_dir,
-                files: &files,
-                preflight: preflight_result,
-                judge_stage: stage,
-                verdict: Some(&judgment.verdict),
-                withdraws: &judgment.withdraws,
-                spend_dollars: judgment.spend_dollars,
-                extra_notes: None,
-            });
-            Ok(valid)
-        }
-        JudgingOutcome::UsageLimit(line) => {
-            emit_test_judge_output(TestJudgeReport {
-                json_mode,
-                package_dir: &package.directory,
-                submission_dir: &submission_dir,
-                files: &files,
-                preflight: preflight_result,
-                judge_stage: "usage_limit",
-                verdict: None,
-                withdraws: &[],
-                spend_dollars: None,
-                extra_notes: line.as_deref(),
-            });
-            Ok(false)
-        }
+    .wait_interruptible(&runtime, interrupted)?;
+    if let Outcome::Settled(judgment) = outcome {
+        outcome = Outcome::Settled(settle_test_judgment(
+            &prior_results,
+            sub_number,
+            baton_mode,
+            &package.manifest.objective,
+            judgment,
+        ));
     }
+    let metered_tokens = match &proxy {
+        Some(active_proxy) => {
+            let _ = active_proxy.judge_spent_dollars()?;
+            let _ = active_proxy.judge_total_tokens();
+            Some(active_proxy.latest_judge_slot_tokens(0))
+        }
+        None => None,
+    };
+    let is_valid = matches!(outcome, Outcome::Settled(Judgment::Valid { .. }));
+    emit_test_judge_output(
+        json_mode,
+        &package.directory,
+        &user_submission_dir,
+        &files,
+        &outcome,
+        metered_tokens,
+    );
+    Ok(is_valid)
 }
 
 #[cfg(test)]
@@ -684,13 +972,12 @@ mod tests {
         for blocked in [
             "/tmp",
             "/tmp/sub",
-            "/results",
-            "/results/sub",
-            "/run/smenos-proxy",
-            "/run/smenos-proxy/sub",
+            "/submission",
+            "/submission/sub",
+            "/baton",
+            "/baton/sub",
+            "/run/smenos-proxy.sock",
             "/run/smenos-stage.sh",
-            "/run/smenos-recheck",
-            "/run/smenos-recheck/sub",
             "/run",
             "/dev",
             "/dev/shm",

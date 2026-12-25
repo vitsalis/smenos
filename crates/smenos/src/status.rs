@@ -2,18 +2,20 @@ use crate::cli::STATUS_USAGE;
 use crate::config::{
     AGENTS_DIRECTORY_NAME, Config, DEFAULT_MODEL_CALL_SECONDS_MAX, DEFAULT_RESTARTS_MAX, Direction,
     JOURNAL_FILE_NAME, MIN_BASH_TIMEOUT_SECONDS_MAX, Objective, Package, RESTART_WINDOW,
+    RefereeSpec,
 };
 use crate::events::{
-    EVENT_AGENT_QUIESCED, EVENT_JUDGE_COMMAND, EVENT_RECHECK, EVENT_RESULT, EXIT_CONTINUE,
-    EXIT_ENDED, EXIT_FINISHED, EXIT_JUDGE_USAGE_LIMIT, EXIT_REJECTED, EXIT_RESTART,
-    EXIT_USAGE_LIMIT, JournalRecord, RunEvent, SESSION_FAULT_REASON, part_last,
-    read_events_streaming, since_epoch, validate_submission_event,
+    EVENT_AGENT_QUIESCED, EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_JUDGE_USAGE_LIMIT,
+    EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT, JournalRecord, RunEvent, SESSION_FAULT_REASON,
+    part_last, read_events_streaming, since_epoch, validate_submission_event,
 };
 use crate::results::{self, Judged, Verdict, author};
 use crate::session_dir::{
     AGENT_JOURNAL_FILE_NAME, SessionLegMarker, read_session_leg, try_shared_lock,
 };
-use crate::spend::{AgentJournal, add_finite_dollars, agent_spend_state, referee_spend_total};
+use crate::spend::{
+    AgentJournal, add_finite_dollars, agent_spend_state, judge_spend_dollars, referee_spend_total,
+};
 use crate::supervise::canonicalize_run_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -187,7 +189,7 @@ pub fn frontier_movement(
                 part_last_at = None;
             }
             RunEvent::Record { .. }
-            | RunEvent::RecordNone
+            | RunEvent::RecordNone { .. }
             | RunEvent::Frontier { .. }
             | RunEvent::Catalog { .. } => {
                 if let Some(start) = part_start {
@@ -301,13 +303,14 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
         if leg_changed {
             continue;
         }
-        let judged = results::read_all(run)?;
+        let mut judged = results::read_all(run)?;
         let (bytes_after, events_after) = read_events_streaming(run)?;
         if bytes_after == bytes_before {
             if supervisor_alive && has_unflushed_result_event(&judged, &events) {
                 let (_, reread_events) = read_events_streaming(run)?;
                 events = reread_events;
             }
+            results::hydrate_from_events(&mut judged, &events);
             return Ok(StatusSnapshot {
                 events,
                 supervisor_alive,
@@ -316,6 +319,7 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
                 journal_errors,
             });
         }
+        results::hydrate_from_events(&mut judged, &events_after);
         last_snapshot = Some(StatusSnapshot {
             events: events_after,
             supervisor_alive,
@@ -349,15 +353,17 @@ pub(crate) fn read_results_snapshot(
             drop(shared_lock);
             supervisor_alive = false;
         }
-        let judged = results::read_all(run)?;
+        let mut judged = results::read_all(run)?;
         let (bytes_after, events_after) = read_events_streaming(run)?;
         if bytes_after == bytes_before {
             if supervisor_alive && has_unflushed_result_event(&judged, &events) {
                 let (_, reread_events) = read_events_streaming(run)?;
                 events = reread_events;
             }
+            results::hydrate_from_events(&mut judged, &events);
             return Ok((events, supervisor_alive, judged));
         }
+        results::hydrate_from_events(&mut judged, &events_after);
         last_snapshot = Some((events_after, supervisor_alive, judged));
     }
     if let Some(snapshot) = last_snapshot {
@@ -368,111 +374,6 @@ pub(crate) fn read_results_snapshot(
         run.join(JOURNAL_FILE_NAME).display(),
         run.display()
     ))
-}
-
-pub(crate) fn fold_judge_spend(
-    run: &Path,
-    events: &[JournalRecord],
-    judged: &[Judged],
-) -> Result<(Option<f64>, BTreeMap<u64, f64>), String> {
-    let journal_path = run.join(JOURNAL_FILE_NAME);
-    let mut total: Option<f64> = None;
-    let mut by_id: BTreeMap<u64, f64> = BTreeMap::new();
-    let mut pending_cmd: BTreeMap<u64, f64> = BTreeMap::new();
-    let mut logged_results: HashSet<u64> = HashSet::new();
-
-    let mut commit_spend =
-        |number: Option<u64>, dollars: f64, ev_name: &str| -> Result<(), String> {
-            if !dollars.is_finite() || dollars < 0.0 {
-                return Err(format!(
-                    "{} has a {ev_name} event with invalid judge_spend_dollars {dollars}",
-                    journal_path.display()
-                ));
-            }
-            let next = total.unwrap_or(0.0) + dollars;
-            if !next.is_finite() {
-                return Err(format!(
-                    "{} has overflowing judge_spend_dollars total",
-                    journal_path.display()
-                ));
-            }
-            total = Some(next);
-            if let Some(id) = number {
-                let entry = by_id.entry(id).or_insert(0.0);
-                let next_id = *entry + dollars;
-                if !next_id.is_finite() {
-                    return Err(format!(
-                        "{} has overflowing judge_spend_dollars for submission {id}",
-                        journal_path.display()
-                    ));
-                }
-                *entry = next_id;
-            }
-            Ok(())
-        };
-
-    for rec in events {
-        match &rec.event {
-            RunEvent::Start { .. } => {
-                for (id, dollars) in std::mem::take(&mut pending_cmd) {
-                    commit_spend(Some(id), dollars, EVENT_JUDGE_COMMAND)?;
-                }
-            }
-            RunEvent::JudgeCommand {
-                number,
-                judge_spend_dollars: dollars,
-            } => {
-                if !dollars.is_finite() || *dollars < 0.0 {
-                    return Err(format!(
-                        "{} has a {EVENT_JUDGE_COMMAND} event with invalid judge_spend_dollars {dollars}",
-                        journal_path.display()
-                    ));
-                }
-                pending_cmd.insert(*number, *dollars);
-            }
-            RunEvent::Recheck {
-                number,
-                command_spend_dollars: Some(dollars),
-                ..
-            } => {
-                if !dollars.is_finite() || *dollars < 0.0 {
-                    return Err(format!(
-                        "{} has a {EVENT_RECHECK} event with invalid command_spend_dollars {dollars}",
-                        journal_path.display()
-                    ));
-                }
-                pending_cmd.entry(*number).or_insert(*dollars);
-            }
-            RunEvent::Result {
-                number,
-                judge_spend_dollars,
-                ..
-            } => {
-                logged_results.insert(*number);
-                pending_cmd.remove(number);
-                if let Some(dollars) = judge_spend_dollars {
-                    commit_spend(Some(*number), *dollars, EVENT_RESULT)?;
-                }
-            }
-            RunEvent::Retracted { number, .. } => {
-                logged_results.insert(*number);
-            }
-            _ => {}
-        }
-    }
-    for res in judged {
-        if !logged_results.contains(&res.number)
-            && let Some(dollars) =
-                results::read_unlogged_result_spend(run, res.agent(), res.number)?
-        {
-            pending_cmd.remove(&res.number);
-            commit_spend(Some(res.number), dollars, EVENT_RESULT)?;
-        }
-    }
-    for (id, dollars) in pending_cmd {
-        commit_spend(Some(id), dollars, EVENT_JUDGE_COMMAND)?;
-    }
-    Ok((total, by_id))
 }
 
 pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
@@ -496,6 +397,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
 fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let config = Config::read(run)?;
     let package = Package::read(&config.package)?;
+    let objective = &package.manifest.objective;
     let StatusSnapshot {
         events,
         supervisor_alive,
@@ -504,7 +406,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         journal_errors,
     } = consistent_snapshot(run, config.agents)?;
     let journal_path = run.join(JOURNAL_FILE_NAME);
-    results::check_objective(&judged, &package.judge.objective)?;
+    results::check_objective(&judged, objective)?;
     let Some(start_index) = events
         .iter()
         .rposition(|rec| matches!(rec.event, RunEvent::Start { .. }))
@@ -517,6 +419,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         part: started_part,
         ends_at: started_ends_at,
         budget_dollars: started_budget,
+        judge_budget_dollars: started_judge_budget,
         drain: started_drain,
         ..
     } = &latest_part[0].event
@@ -554,19 +457,23 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let is_live = matches!(run_state, RunState::Running | RunState::Draining);
     let mut effective_ends_at = *started_ends_at;
     let mut effective_budget = *started_budget;
+    let mut effective_judge_budget = (*started_judge_budget).or(config.judge_budget_dollars);
     for rec in &latest_part[1..] {
         match &rec.event {
             RunEvent::End { .. } => break,
             RunEvent::RunExtended {
                 ends_at,
                 budget_dollars,
-                ..
+                judge_budget_dollars,
             } => {
                 if let Some(ends_at) = ends_at {
                     effective_ends_at = Some(*ends_at);
                 }
                 if let Some(budget) = budget_dollars {
                     effective_budget = Some(*budget);
+                }
+                if let Some(jbudget) = judge_budget_dollars {
+                    effective_judge_budget = Some(*jbudget);
                 }
             }
             _ => {}
@@ -837,12 +744,14 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let judged_numbers: HashSet<u64> = judged.iter().map(|result| result.number).collect();
     let mut seen_submissions: HashSet<u64> = HashSet::new();
     let mut pending: usize = 0;
+    let mut pending_by_agent: Vec<u64> = vec![0; config.agents as usize];
     for rec in &events {
         if let RunEvent::Submission {
             number,
             agent,
             leg,
             leg_number,
+            ..
         } = rec.event
         {
             validate_submission_event(
@@ -855,31 +764,43 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             )?;
             if !judged_numbers.contains(&number) {
                 pending += 1;
+                if let Some(slot) = agent
+                    .checked_sub(1)
+                    .and_then(|idx| pending_by_agent.get_mut(idx as usize))
+                {
+                    *slot += 1;
+                }
             }
         }
     }
-    let global_frontier = results::frontier(&judged, &package.judge.objective);
+    let global_frontier = results::frontier(&judged, objective);
     let stall_threshold = config
         .bash_timeout_seconds
         .max(MIN_BASH_TIMEOUT_SECONDS_MAX)
         .saturating_add(DEFAULT_MODEL_CALL_SECONDS_MAX);
-    let (judge_spend_total, _) = fold_judge_spend(run, &events, &judged)?;
+    let judge_spend = judge_spend_dollars(
+        run,
+        config.judge_model.as_ref().map(|spec| &spec.prices),
+        &events,
+    )?;
     let referee_spend = referee_spend_total(run, &events)?;
     let mut spend_total = referee_spend;
     let mut submissions = 0;
     let mut valid_count = 0;
     let mut withdrawn_count = 0;
     let mut invalid_count = 0;
+    let mut judge_fault_count = 0;
     let mut retracted_count = 0;
-    let mut failure_reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let header = match &package.judge.objective {
+    let mut invalid_codes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut judge_faults: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let header = match objective {
         Objective::SingleDirection { .. } => {
             "agent\tname\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput"
         }
         Objective::ParetoFrontier { .. } => {
             "agent\tname\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfrontier\tidle\toutput"
         }
-        Objective::Catalog => {
+        Objective::Catalog { .. } => {
             "agent\tname\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tfindings\tidle\toutput"
         }
     };
@@ -901,15 +822,24 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         submissions += own.len();
         let mut own_valid = 0_usize;
         for result in &own {
-            match result.verdict {
+            if result.is_withdrawn() {
+                withdrawn_count += 1;
+                continue;
+            }
+            match &result.verdict {
                 Verdict::Valid { .. } => {
                     valid_count += 1;
                     own_valid += 1;
                 }
-                Verdict::Withdrawn { .. } => withdrawn_count += 1,
-                Verdict::Invalid { failure_reason, .. } => {
+                Verdict::Invalid { code, .. } => {
                     invalid_count += 1;
-                    *failure_reasons.entry(failure_reason.as_str()).or_insert(0) += 1;
+                    if let Some(code) = code {
+                        *invalid_codes.entry(code.clone()).or_insert(0) += 1;
+                    }
+                }
+                Verdict::JudgeFault { fault, .. } => {
+                    judge_fault_count += 1;
+                    *judge_faults.entry(fault.as_str()).or_insert(0) += 1;
                 }
                 Verdict::Retracted { .. } => retracted_count += 1,
             }
@@ -974,7 +904,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 .rfind(|rec| rec.event.agent() == Some(number))
                 .map(|rec| rec.event.event_name().to_owned())
         });
-        let (standing, standing_json) = match &package.judge.objective {
+        let (standing, standing_json) = match objective {
             Objective::SingleDirection {
                 direction,
                 min_delta,
@@ -983,7 +913,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     .and_then(|result| result.measure());
                 (best.map_or("-".to_owned(), format_measure), json!(best))
             }
-            Objective::ParetoFrontier { .. } | Objective::Catalog => {
+            Objective::ParetoFrontier { .. } | Objective::Catalog { .. } => {
                 let count = global_frontier
                     .iter()
                     .filter(|result| result.agent() == Some(number))
@@ -1003,6 +933,10 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             Some(err_disp) => err_disp,
             None => output_display,
         };
+        let own_pending = pending_by_agent
+            .get(number as usize - 1)
+            .copied()
+            .unwrap_or(0);
         if json_mode {
             json_agents.push(json!({
                 "id": number,
@@ -1013,6 +947,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 "calls": journal.tool_calls,
                 "spend_dollars": spend,
                 "submissions": own.len(),
+                "pending_submissions": own_pending,
                 "valid": own_valid,
                 "standing": standing_json,
                 "idle_seconds": idle_seconds_opt,
@@ -1031,9 +966,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         }
     }
     assert_eq!(
-        valid_count + withdrawn_count + invalid_count + retracted_count,
+        valid_count + withdrawn_count + invalid_count + judge_fault_count + retracted_count,
         submissions,
-        "settled agent submissions partition into valid, withdrawn, invalid and retracted"
+        "settled agent submissions partition into valid, withdrawn, invalid, judge_fault and retracted"
     );
     let part_num = started_part.unwrap_or_else(|| {
         events
@@ -1075,7 +1010,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             ),
             RunState::Crashed => ("crashed", None, None),
         };
-        let objective_json = match &package.judge.objective {
+        let objective_json = match objective {
             Objective::SingleDirection { direction, .. } => {
                 let dir_label = match direction {
                     Direction::Higher => "higher",
@@ -1113,18 +1048,20 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     "frontier": entries,
                 })
             }
-            Objective::Catalog => {
+            Objective::Catalog { .. } => {
                 let entries: Vec<Value> = global_frontier
                     .iter()
                     .map(|result| {
-                        let Some((dedup_key, tags)) = result.finding() else {
+                        let Some((key, score)) = result.finding() else {
                             unreachable!("a catalog result has a finding");
                         };
-                        json!({
-                            "id": result.number,
-                            "dedup_key": dedup_key,
-                            "tags": tags,
-                        })
+                        let mut entry = Map::new();
+                        entry.insert("id".to_owned(), json!(result.number));
+                        entry.insert("key".to_owned(), json!(key));
+                        if let Some(value) = score {
+                            entry.insert("score".to_owned(), json!(value));
+                        }
+                        Value::Object(entry)
                     })
                     .collect();
                 json!({
@@ -1156,10 +1093,10 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         root.insert("spend_dollars".to_owned(), json!(spend_total));
         root.insert("budget_dollars".to_owned(), json!(effective_budget));
         root.insert("referee_spend_dollars".to_owned(), json!(referee_spend));
-        root.insert(
-            "judge_spend_dollars".to_owned(),
-            json!(judge_spend_total.unwrap_or(0.0)),
-        );
+        root.insert("judge_spend_dollars".to_owned(), json!(judge_spend));
+        if let Some(jbudget) = effective_judge_budget {
+            root.insert("judge_budget_dollars".to_owned(), json!(jbudget));
+        }
         root.insert("objective".to_owned(), objective_json);
         root.insert(
             "submissions".to_owned(),
@@ -1169,9 +1106,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 "pending": pending,
                 "valid": valid_count,
                 "invalid": invalid_count,
+                "judge_fault": judge_fault_count,
                 "withdrawn": withdrawn_count,
                 "retracted": retracted_count,
-                "failure_reasons": failure_reasons,
+                "invalid_codes": invalid_codes,
+                "judge_faults": judge_faults,
             }),
         );
         root.insert("agents".to_owned(), Value::Array(json_agents));
@@ -1220,14 +1159,26 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         );
     }
     println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
-    if let Some(judge_spend) = judge_spend_total {
-        println!("judge_spend\t{}", format_sub_cent_dollars(judge_spend));
+    if config.judge_model.is_some() || judge_spend > 0.0 {
+        match effective_judge_budget {
+            Some(jbudget) => println!(
+                "judge_spend\t{} / ${jbudget:.2}",
+                format_sub_cent_dollars(judge_spend)
+            ),
+            None => println!("judge_spend\t{}", format_sub_cent_dollars(judge_spend)),
+        }
     }
     if referee_spend > 0.0 {
         println!("referee_spend\t{}", format_sub_cent_dollars(referee_spend));
     }
     let total_leg_resets: u64 = rows.iter().map(|row| row.leg_resets).sum();
-    if config.relay.is_some() || total_leg_resets > 0 {
+    let has_leg_policy = config.leg_dollars.is_some()
+        || config
+            .groups
+            .iter()
+            .any(|group| group.slot.leg_dollars.is_some())
+        || !matches!(config.effective_referee(&package), RefereeSpec::Relay);
+    if has_leg_policy || total_leg_resets > 0 {
         let per_agent: Vec<String> = (1..=config.agents)
             .zip(&rows)
             .map(|(number, row)| format!("agent {number}: leg {}", row.leg))
@@ -1274,17 +1225,17 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     if retracted_count > 0 {
         summary_parts.push(format!("{retracted_count} retracted"));
     }
-    if let Some(failures) = results::format_non_rejected_failures(
-        judged.iter().filter(|result| result.agent().is_some()),
-    ) {
-        summary_parts.push(failures);
+    if let Some(faults) =
+        results::format_fault_counts(judged.iter().filter(|result| result.agent().is_some()))
+    {
+        summary_parts.push(faults);
     }
     if summary_parts.is_empty() {
         println!("submissions\t{submissions}");
     } else {
         println!("submissions\t{submissions} ({})", summary_parts.join("; "));
     }
-    match &package.judge.objective {
+    match objective {
         Objective::SingleDirection { .. } => {
             let record = match global_frontier.first() {
                 Some(result) => format!(
@@ -1318,34 +1269,30 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 }
             }
         }
-        Objective::Catalog => {
+        Objective::Catalog { .. } => {
             if global_frontier.is_empty() {
                 println!("findings\tnone");
             } else {
-                match results::format_tag_counts(global_frontier.iter().copied()) {
-                    Some(summary) => println!("findings\t{} ({summary})", global_frontier.len()),
-                    None => println!("findings\t{}", global_frontier.len()),
-                }
+                println!("findings\t{}", global_frontier.len());
                 let older = global_frontier
                     .len()
                     .saturating_sub(results::DEFAULT_STATUS_FINDINGS);
                 for result in &global_frontier[older..] {
-                    let Some((dedup_key, tags)) = result.finding() else {
+                    let Some((key, score)) = result.finding() else {
                         unreachable!("a catalog result has a finding");
                     };
-                    if tags.is_empty() {
-                        println!(
-                            "finding\tresult {}, agent {}, {dedup_key}",
+                    match score {
+                        Some(val) => println!(
+                            "finding\tresult {}, agent {}, {key} (score {})",
                             result.number,
                             author(result.agent()),
-                        );
-                    } else {
-                        println!(
-                            "finding\tresult {}, agent {}, {dedup_key}, {}",
+                            format_measure(val),
+                        ),
+                        None => println!(
+                            "finding\tresult {}, agent {}, {key}",
                             result.number,
                             author(result.agent()),
-                            results::format_tags(tags),
-                        );
+                        ),
                     }
                 }
                 if older > 0 {

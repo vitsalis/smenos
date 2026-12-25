@@ -19,8 +19,7 @@ use crate::config::{
 use crate::events::{EXIT_USAGE_LIMIT, RunEvent};
 use crate::fs_safe::has_control_char;
 use crate::session_dir::{
-    SessionLegMarker, prepare_session_for_modify, resolve_auth_file_identity,
-    validate_live_brief_file, write_session_leg,
+    prepare_session_for_modify, resolve_auth_file_identity, validate_live_brief_file,
 };
 use crate::spend::{AgentEpoch, TokenCounts};
 use std::time::{Duration, Instant};
@@ -32,7 +31,7 @@ impl Supervisor {
         &mut self,
         add_minutes: Option<f64>,
         budget_dollars: Option<f64>,
-        judge_concurrency: Option<u32>,
+        judge_budget_dollars: Option<f64>,
     ) -> Result<ControlReply, String> {
         if self.phase == Phase::Ending {
             return Ok(ControlReply::Error {
@@ -43,9 +42,9 @@ impl Supervisor {
                 ),
             });
         }
-        if add_minutes.is_none() && budget_dollars.is_none() && judge_concurrency.is_none() {
+        if add_minutes.is_none() && budget_dollars.is_none() && judge_budget_dollars.is_none() {
             return Ok(ControlReply::Error {
-                error: "give at least one of add_minutes, budget_dollars or judge_concurrency"
+                error: "give at least one of add_minutes, budget_dollars or judge_budget_dollars"
                     .to_owned(),
             });
         }
@@ -54,7 +53,7 @@ impl Supervisor {
         {
             return Ok(ControlReply::Error {
                 error: format!(
-                    "run {} is already ending (only --judge-concurrency can be changed while judging drains); wait for it to finish, edit {} and run `smenos continue` instead",
+                    "run {} is already ending (only --judge-budget-dollars can be changed while judging drains); wait for it to finish, edit {} and run `smenos continue` instead",
                     self.setup.run.display(),
                     self.setup.run.join(CONFIG_FILE_NAME).display()
                 ),
@@ -94,33 +93,50 @@ impl Supervisor {
             }
             None => self.budget_dollars,
         };
-        let new_judge_concurrency = match judge_concurrency {
-            Some(value) => match self.setup.package.judge.check_concurrency(value) {
-                Ok(()) => value,
-                Err(error) => return Ok(ControlReply::Error { error }),
-            },
-            None => self.judge_concurrency,
+        let new_judge_budget = match judge_budget_dollars {
+            Some(jbudget) => {
+                let Some(current_jbudget) = self.judge_budget_dollars else {
+                    return Ok(ControlReply::Error {
+                        error: format!(
+                            "judge_model is not configured in {}; configure judge_model and judge_budget_dollars before extending --judge-budget-dollars",
+                            self.setup.run.join(CONFIG_FILE_NAME).display()
+                        ),
+                    });
+                };
+                if !jbudget.is_finite() || jbudget <= current_jbudget {
+                    return Ok(ControlReply::Error {
+                        error: format!(
+                            "judge_budget_dollars {jbudget} must be greater than the current judge budget ${current_jbudget:.2}; give a higher finite amount"
+                        ),
+                    });
+                }
+                Some(jbudget)
+            }
+            None => self.judge_budget_dollars,
         };
-        assert!(
-            new_judge_concurrency > 0,
-            "validated judge_concurrency is at least one"
-        );
-        self.journal.event(&RunEvent::RunExtended {
-            ends_at: (!self.is_drain).then_some(new_ends_at.as_secs()),
-            budget_dollars: Some(new_budget),
-            judge_concurrency: Some(new_judge_concurrency),
-        })?;
+        if budget_dollars.is_some() || judge_budget_dollars.is_some() {
+            let mut next_config = self.setup.config.clone();
+            next_config.set_extended_limits(
+                budget_dollars.map(|_| new_budget),
+                judge_budget_dollars.and(new_judge_budget),
+            );
+            if let Err(error) = next_config.write_to_run(&self.setup.run) {
+                return Ok(ControlReply::Error { error });
+            }
+            self.setup.config = next_config;
+        }
         self.deadline = new_deadline;
         self.ends_at = new_ends_at;
         self.budget_dollars = new_budget;
-        self.judge_concurrency = new_judge_concurrency;
-        if budget_dollars.is_some() || judge_concurrency.is_some() {
-            self.setup.config.set_extended_limits(
-                budget_dollars.map(|_| new_budget),
-                judge_concurrency.map(|_| new_judge_concurrency),
-            );
-            self.setup.config.write_to_run(&self.setup.run)?;
+        self.judge_budget_dollars = new_judge_budget;
+        if let (Some(proxy), Some(jbudget)) = (&self.setup.proxy, new_judge_budget) {
+            proxy.set_judge_budget_dollars(jbudget);
         }
+        self.journal.event(&RunEvent::RunExtended {
+            ends_at: (!self.is_drain).then_some(new_ends_at.as_secs()),
+            budget_dollars: Some(new_budget),
+            judge_budget_dollars: new_judge_budget,
+        })?;
         let now = Instant::now();
         let remaining = match self.phase {
             Phase::Running => self.deadline.saturating_duration_since(now),
@@ -135,7 +151,7 @@ impl Supervisor {
             remaining_minutes,
             part_minutes,
             budget_dollars: self.budget_dollars,
-            judge_concurrency: self.judge_concurrency,
+            judge_budget_dollars: self.judge_budget_dollars,
         })
     }
 
@@ -223,68 +239,84 @@ impl Supervisor {
                 target_provider.as_str()
             ));
         }
-        let resolved_auth =
-            if switched_provider || update.provider.is_some() || update.account.is_some() {
-                let top_provider = self.setup.config.provider.unwrap_or_default();
-                let matches_top_provider = target_provider == top_provider;
-                let top_account = self
-                    .setup
-                    .config
-                    .account
-                    .as_deref()
-                    .unwrap_or_else(|| default_account_for_provider(top_provider));
-                let account = match update.account.as_deref() {
-                    Some(account) => {
-                        validate_account_name(account)?;
-                        account.to_owned()
-                    }
-                    None if !switched_provider => current.account.clone(),
-                    None if matches_top_provider => top_account.to_owned(),
-                    None => default_account_for_provider(target_provider).to_owned(),
-                };
-                let auth_file = resolve_account_auth_file(&account)?;
-                let canonical =
-                    validate_and_canonicalize_account_auth(&auth_file, &account, target_provider)?;
-                let api_base = if switched_provider {
-                    if matches_top_provider {
-                        self.setup.config.api_base.clone()
-                    } else {
-                        target_provider.default_api_base().to_owned()
-                    }
-                } else {
-                    current.api_base.clone()
-                };
-                let max_output_tokens = if switched_provider {
-                    if matches_top_provider {
-                        self.setup.config.max_output_tokens
-                    } else if target_provider == Provider::Anthropic {
-                        Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-                    } else {
-                        None
-                    }
-                } else {
-                    current.max_output_tokens
-                };
-                let context_window_tokens = if switched_provider {
-                    self.setup
-                        .config
-                        .context_window_tokens_override
-                        .unwrap_or_else(|| default_context_window_tokens(target_provider))
-                } else {
-                    current.context_window_tokens
-                };
-                Some(ResolvedAuthUpdate {
-                    provider: target_provider,
-                    account,
-                    api_base,
-                    max_output_tokens,
-                    context_window_tokens,
-                    auth_file: canonical,
-                    switched_provider,
-                })
-            } else {
-                None
+        let resolved_auth = if switched_provider
+            || update.provider.is_some()
+            || update.account.is_some()
+        {
+            let top_provider = self.setup.config.provider.unwrap_or_default();
+            let matches_top_provider = target_provider == top_provider;
+            let top_account = self
+                .setup
+                .config
+                .account
+                .as_deref()
+                .unwrap_or_else(|| default_account_for_provider(top_provider));
+            let account = match update.account.as_deref() {
+                Some(account) => {
+                    validate_account_name(account)?;
+                    account.to_owned()
+                }
+                None if !switched_provider => current.account.clone(),
+                None if matches_top_provider => top_account.to_owned(),
+                None => default_account_for_provider(target_provider).to_owned(),
             };
+            let auth_file = resolve_account_auth_file(&account)?;
+            let canonical =
+                validate_and_canonicalize_account_auth(&auth_file, &account, target_provider)?;
+            let api_base = if switched_provider {
+                if matches_top_provider {
+                    self.setup.config.api_base.clone()
+                } else {
+                    target_provider.default_api_base().to_owned()
+                }
+            } else {
+                current.api_base.clone()
+            };
+            let max_output_tokens = if switched_provider {
+                if matches_top_provider {
+                    self.setup.config.max_output_tokens
+                } else if target_provider == Provider::Anthropic {
+                    Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+                } else {
+                    None
+                }
+            } else {
+                current.max_output_tokens
+            };
+            let context_window_tokens = if switched_provider {
+                self.setup
+                    .config
+                    .context_window_tokens_override
+                    .unwrap_or_else(|| default_context_window_tokens(target_provider))
+            } else {
+                current.context_window_tokens
+            };
+            if let Some(min_ctx) = self
+                .setup
+                .package
+                .manifest
+                .requires
+                .as_ref()
+                .and_then(|req| req.context_tokens)
+                && context_window_tokens < min_ctx
+            {
+                return Err(format!(
+                    "agent {} context_window_tokens ({context_window_tokens}) is below package requires.context_tokens ({min_ctx})",
+                    update.agent
+                ));
+            }
+            Some(ResolvedAuthUpdate {
+                provider: target_provider,
+                account,
+                api_base,
+                max_output_tokens,
+                context_window_tokens,
+                auth_file: canonical,
+                switched_provider,
+            })
+        } else {
+            None
+        };
         if let Some(message) = update.message.as_deref()
             && message.trim().is_empty()
         {
@@ -447,6 +479,11 @@ impl Supervisor {
 
         if endpoint_changed {
             self.agents[index].referee_disabled = false;
+            if agent == 1 && self.setup.config.referee_model.is_none() {
+                for slot_agent in &mut self.agents {
+                    slot_agent.referee_disabled = false;
+                }
+            }
         }
         Ok(())
     }
@@ -516,21 +553,7 @@ impl Supervisor {
         let quiesced_by = self.quiesced_triggered_by(self.agents[index].credential.as_ref());
 
         let prepare_result = (|| -> Result<(), String> {
-            if self.setup.config.relay.is_some() {
-                self.setup.session_create_dirs(agent)?;
-                self.seed_leg_workspace(index)?;
-                self.setup
-                    .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)?;
-            } else {
-                self.setup
-                    .session_create_with_hints(agent, &self.agents[index].leg.task_hints)?;
-            }
-            write_session_leg(
-                &self.setup.run,
-                agent,
-                SessionLegMarker::Leg(snapshot.new_leg),
-            )?;
-            self.agents[index].has_session = true;
+            self.prepare_fresh_leg_session(index, snapshot.new_leg)?;
             if !initial_notice.is_empty() {
                 inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &initial_notice)?;
             }
@@ -635,7 +658,8 @@ impl Supervisor {
         }
         let saved_config = self.setup.config.clone();
         let saved_brief_override = self.setup.brief_overrides.get(&agent).cloned();
-        let saved_referee_disabled = self.agents[index].referee_disabled;
+        let saved_referee_disabled: Vec<bool> =
+            self.agents.iter().map(|a| a.referee_disabled).collect();
         let saved_credential = self.agents[index].credential.clone();
         if let Err(error) = self.apply_slot_updates(update, brief_update, None) {
             return Ok(ControlReply::Error { error });
@@ -655,7 +679,9 @@ impl Supervisor {
                         self.setup.brief_overrides.remove(&agent);
                     }
                 }
-                self.agents[index].referee_disabled = saved_referee_disabled;
+                for (ag, prev) in self.agents.iter_mut().zip(saved_referee_disabled) {
+                    ag.referee_disabled = prev;
+                }
                 self.agents[index].credential = saved_credential;
                 self.setup.restore_session_config(agent);
                 return Ok(ControlReply::Error { error });
@@ -687,7 +713,9 @@ impl Supervisor {
                     self.setup.brief_overrides.remove(&agent);
                 }
             }
-            self.agents[index].referee_disabled = saved_referee_disabled;
+            for (ag, prev) in self.agents.iter_mut().zip(saved_referee_disabled) {
+                ag.referee_disabled = prev;
+            }
             self.agents[index].credential = saved_credential;
             self.setup.restore_session_config(agent);
             let _ = self
@@ -696,10 +724,9 @@ impl Supervisor {
             return Ok(ControlReply::Error { error });
         }
 
+        self.agents[index].leg.quiesced_idle = false;
         if need_restart || task_changed || !notice.is_empty() {
             self.cancel_in_flight_referee(index);
-            self.agents[index].leg.pending_referee_reset = None;
-            self.agents[index].leg.last_referee_at = Instant::now();
             self.agents[index].leg.last_referee_tool_calls = self.agents[index].journal.tool_calls;
         }
 
@@ -715,13 +742,6 @@ impl Supervisor {
             self.agent_journal_read(index)?;
             waiting
         } else {
-            if (task_changed || !notice.is_empty())
-                && matches!(self.agents[index].life, Life::WaitingRefereeContinue { .. })
-            {
-                self.agents[index].life = Life::WaitingContinue {
-                    after: Instant::now(),
-                };
-            }
             None
         };
 
