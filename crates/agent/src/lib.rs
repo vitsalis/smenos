@@ -9,8 +9,8 @@ use model::{Failure, RetryKind, Target, ToolArguments, ToolCall};
 use serde::Deserialize;
 use serde_json::json;
 pub use session::{
-    EndReason, JournalEvent, JournalRecord, Provider, RejectAction, TraceTurn, file_write_atomic,
-    tool_output_message, unix_seconds, user_message,
+    Config as SessionConfig, Credentials, EndReason, JournalEvent, JournalRecord, Provider,
+    RejectAction, TraceTurn, file_write_atomic, tool_output_message, unix_seconds, user_message,
 };
 use session::{Session, Stop};
 use sha2::{Digest, Sha256};
@@ -121,12 +121,12 @@ fn run(session: &mut Session) -> Result<(), Stop> {
         .http_status_as_error(false)
         .max_redirects(0)
         .max_redirects_will_error(false);
-    let http = match &session.config.proxy_socket {
-        Some(socket) => {
+    let http = match &session.config.credentials {
+        Credentials::ProxySocket(socket) => {
             http_config = http_config.proxy(None);
             proxy::agent(http_config.build(), socket).map_err(Stop::Failed)?
         }
-        None => ureq::Agent::new_with_config(http_config.build()),
+        Credentials::AuthFile(_) => ureq::Agent::new_with_config(http_config.build()),
     };
     session.resume()?;
     let mut refusals = 0;
@@ -189,20 +189,16 @@ fn model_call(
     let mut tries = 0;
     let mut retries = 0;
     loop {
-        let attempt = if session.config.proxy_socket.is_some() {
-            model::call(
+        let attempt = match &session.config.credentials {
+            Credentials::ProxySocket(_) => model::call(
                 http,
                 session,
                 Target::Proxy {
                     base_url: proxy::BASE_URL,
                 },
-            )
-        } else {
-            let Some(auth_file) = &session.config.auth_file else {
-                unreachable!("auth_file was validated when proxy_socket is unset");
-            };
-            auth::token(http, &session.config, auth_file)
-                .and_then(|token| model::call(http, session, Target::Direct { token: &token }))
+            ),
+            Credentials::AuthFile(auth_file) => auth::token(http, &session.config, auth_file)
+                .and_then(|token| model::call(http, session, Target::Direct { token: &token })),
         };
         let failure = match attempt {
             Ok(reply) => return Ok(reply),

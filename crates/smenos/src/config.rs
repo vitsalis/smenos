@@ -1,16 +1,16 @@
 mod validation;
 
 use crate::auth::{default_account_for_provider, resolve_account_auth_file, validate_account_name};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 pub(crate) use validation::duration_fits_instant;
 use validation::validate_judge_proxy_name;
 pub use validation::{
-    clean_absolute_path, parse_prices_flag, prices_check, relative_package_hint,
-    relative_path_between, resolve_cli_path, resolve_config_path, validate_agent_name,
+    clean_absolute_path, prices_check, relative_package_hint, relative_path_between,
+    resolve_cli_path, resolve_config_path, validate_agent_name,
 };
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
@@ -53,7 +53,8 @@ pub const DEFAULT_REASONING_EFFORT: &str = "high";
 pub const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 32_768;
 pub const ANTHROPIC_DEFAULT_CACHE_WRITE_MULTIPLIER: f64 = 1.25;
 pub const DEFAULT_RESTARTS_MAX: u32 = 3;
-pub const DEFAULT_RESTART_WINDOW_MINUTES: f64 = 60.0;
+pub const DEFAULT_RESTART_WINDOW_SECONDS: u64 = 3_600;
+pub const RESTART_WINDOW: Duration = Duration::from_secs(DEFAULT_RESTART_WINDOW_SECONDS);
 pub const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
 pub const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
 pub const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
@@ -84,14 +85,14 @@ pub fn default_context_window_tokens(provider: Provider) -> u64 {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     Bwrap,
     None,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
     Higher,
@@ -164,36 +165,74 @@ pub struct NativeRunner<'a> {
     pub allow_host_network: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawAgentSpec {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    count: Option<u32>,
-    #[serde(default)]
-    provider: Option<Provider>,
-    #[serde(default)]
-    account: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    prices: Option<Prices>,
-    #[serde(default)]
-    reasoning_effort: Option<String>,
-    #[serde(default)]
-    api_base: Option<String>,
-    #[serde(default)]
-    max_output_tokens: Option<u64>,
-    #[serde(default)]
-    allow_host_network: Option<bool>,
-    #[serde(default)]
-    brief: Option<PathBuf>,
+pub(crate) struct RawAgentSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prices: Option<Prices>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allow_host_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) brief: Option<PathBuf>,
 }
 
+impl RawAgentSpec {
+    fn is_empty_fields(&self) -> bool {
+        self.name.is_none()
+            && self.provider.is_none()
+            && self.account.is_none()
+            && self.model.is_none()
+            && self.prices.is_none()
+            && self.reasoning_effort.is_none()
+            && self.api_base.is_none()
+            && self.max_output_tokens.is_none()
+            && self.allow_host_network.is_none()
+            && self.brief.is_none()
+    }
+
+    fn same_fields(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.provider == other.provider
+            && self.account == other.account
+            && self.model == other.model
+            && self.prices == other.prices
+            && self.reasoning_effort == other.reasoning_effort
+            && self.api_base == other.api_base
+            && self.max_output_tokens == other.max_output_tokens
+            && self.allow_host_network == other.allow_host_network
+            && self.brief == other.brief
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum RawAgents {
     Count(u32),
     Specs(Vec<RawAgentSpec>),
+}
+
+impl Serialize for RawAgents {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            RawAgents::Count(count) => count.serialize(serializer),
+            RawAgents::Specs(specs) => specs.serialize(serializer),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for RawAgents {
@@ -224,7 +263,6 @@ impl<'de> Deserialize<'de> for RawAgents {
 pub struct AgentSlot {
     pub name: Option<String>,
     pub brief: Option<PathBuf>,
-    pub brief_raw: Option<PathBuf>,
     pub provider: Provider,
     pub configured_provider: Option<Provider>,
     pub model: String,
@@ -245,16 +283,16 @@ pub struct AgentGroup {
     pub count: u32,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawJudgeProxy {
     #[serde(default)]
     provider: Provider,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_base: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_seconds: Option<u64>,
 }
 
@@ -262,9 +300,7 @@ struct RawJudgeProxy {
 pub struct JudgeProxy {
     pub provider: Provider,
     pub api_base: String,
-    pub api_base_configured: bool,
     pub auth_account: String,
-    pub account_configured: bool,
     pub auth_file: PathBuf,
     pub timeout_seconds: Option<u64>,
 }
@@ -273,120 +309,98 @@ fn default_referee_interval_seconds() -> u64 {
     DEFAULT_REFEREE_INTERVAL_SECONDS
 }
 
+fn is_default_referee_interval_seconds(value: &u64) -> bool {
+    *value == DEFAULT_REFEREE_INTERVAL_SECONDS
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Relay {
     pub leg_budget_dollars: f64,
-    #[serde(default = "default_referee_interval_seconds")]
+    #[serde(
+        default = "default_referee_interval_seconds",
+        skip_serializing_if = "is_default_referee_interval_seconds"
+    )]
     pub referee_interval_seconds: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
     package: PathBuf,
     agents: RawAgents,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<Provider>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     api_base: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
     minutes: f64,
     budget_dollars: f64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     isolated: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox: Option<SandboxMode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     allow_host_network: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     judge_concurrency: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_submission_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_submission_files: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     prices: Option<Prices>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_memory_bytes: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     judge_proxy: Option<BTreeMap<String, RawJudgeProxy>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     relay: Option<Relay>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     bash_timeout_seconds: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     context_window_tokens: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct Config {
+    raw: RawConfig,
+    raw_agents_was_list: bool,
     pub package: PathBuf,
-    pub package_raw: PathBuf,
     pub agents: u32,
-    pub agents_is_list: bool,
     pub groups: Vec<AgentGroup>,
     pub provider: Option<Provider>,
     pub model: Option<String>,
     pub reasoning_effort: String,
-    pub reasoning_effort_configured: bool,
     pub api_base: String,
-    pub api_base_configured: bool,
     pub account: Option<String>,
     pub max_output_tokens: Option<u64>,
-    pub max_output_tokens_configured: bool,
     pub minutes: f64,
     pub budget_dollars: f64,
     pub isolated: bool,
     pub sandbox: SandboxMode,
     pub allow_host_network: Option<bool>,
-    pub restarts_max: u32,
     pub judge_concurrency: u32,
     pub max_submission_bytes: u64,
-    pub max_submission_bytes_configured: bool,
     pub max_submission_files: usize,
-    pub max_submission_files_configured: bool,
     pub prices: Option<Prices>,
     pub agent_memory_bytes: Option<u64>,
     pub judge_proxy: Option<BTreeMap<String, JudgeProxy>>,
     pub relay: Option<Relay>,
     pub bash_timeout_seconds: u64,
-    pub bash_timeout_seconds_configured: bool,
     pub context_window_tokens_override: Option<u64>,
-    pub agent: Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawPreflight {
-    command: String,
-    time_limit_seconds: u64,
-    memory_bytes: u64,
-}
-
-#[derive(Clone)]
-pub struct Preflight {
-    pub command: String,
-    pub time_limit_seconds: u64,
-    pub memory_bytes: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRecheck {
-    command: String,
-    time_limit_seconds: u64,
-    memory_bytes: u64,
-}
-
-#[derive(Clone)]
-pub struct Recheck {
+pub struct StageLimits {
     pub command: String,
     pub time_limit_seconds: u64,
     pub memory_bytes: u64,
@@ -423,9 +437,9 @@ struct RawJudge {
     #[serde(default)]
     mount_results: bool,
     #[serde(default)]
-    preflight: Option<RawPreflight>,
+    preflight: Option<StageLimits>,
     #[serde(default)]
-    recheck: Option<RawRecheck>,
+    recheck: Option<StageLimits>,
     objective: RawObjective,
     time_limit_seconds: u64,
     memory_bytes: u64,
@@ -433,14 +447,12 @@ struct RawJudge {
 
 #[derive(Clone)]
 pub struct Judge {
-    pub command: String,
+    pub limits: StageLimits,
     pub sandbox: SandboxMode,
     pub mount_results: bool,
-    pub preflight: Option<Preflight>,
-    pub recheck: Option<Recheck>,
+    pub preflight: Option<StageLimits>,
+    pub recheck: Option<StageLimits>,
     pub objective: Objective,
-    pub time_limit_seconds: u64,
-    pub memory_bytes: u64,
 }
 
 impl Judge {
@@ -565,33 +577,6 @@ pub fn scrub_proxy_env(command: &mut std::process::Command) {
     }
 }
 
-fn build_agent_passthrough_map(bash_timeout_seconds: u64) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert(
-        "bash_timeout_seconds".to_owned(),
-        Value::from(bash_timeout_seconds),
-    );
-    map.insert(
-        "bash_timeout_seconds_max".to_owned(),
-        Value::from(bash_timeout_seconds.max(MIN_BASH_TIMEOUT_SECONDS_MAX)),
-    );
-    map.insert(
-        "bash_output_bytes_max".to_owned(),
-        Value::from(DEFAULT_BASH_OUTPUT_BYTES_MAX),
-    );
-    map.insert(
-        "model_call_seconds_max".to_owned(),
-        Value::from(DEFAULT_MODEL_CALL_SECONDS_MAX),
-    );
-    map.insert("retries".to_owned(), Value::from(DEFAULT_RETRIES));
-    map.insert(
-        "retry_wait_seconds".to_owned(),
-        Value::from(DEFAULT_RETRY_WAIT_SECONDS),
-    );
-    map.insert("refusals_max".to_owned(), Value::from(DEFAULT_REFUSALS_MAX));
-    map
-}
-
 impl Config {
     pub fn read(run: &Path) -> Result<Self, String> {
         let resolved_run = if run.is_absolute() {
@@ -617,18 +602,15 @@ impl Config {
     }
 
     fn from_raw(raw: RawConfig, run: &Path) -> Result<Self, String> {
+        let saved_raw = raw.clone();
         let top_provider = raw.provider.unwrap_or_default();
-        let package_raw = raw.package.clone();
         let package = resolve_config_path(&raw.package, run, "package")?;
-        let reasoning_effort_configured = raw.reasoning_effort.is_some();
         let reasoning_effort = raw
             .reasoning_effort
             .unwrap_or_else(|| DEFAULT_REASONING_EFFORT.to_owned());
-        let api_base_configured = raw.api_base.is_some();
         let api_base = raw
             .api_base
             .unwrap_or_else(|| top_provider.default_api_base().to_owned());
-        let max_output_tokens_configured = raw.max_output_tokens.is_some();
         let max_output_tokens = match raw.max_output_tokens {
             Some(tokens) => Some(tokens),
             None if top_provider == Provider::Anthropic => {
@@ -638,15 +620,12 @@ impl Config {
         };
         let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
         let judge_concurrency = raw.judge_concurrency.unwrap_or(DEFAULT_JUDGE_CONCURRENCY);
-        let max_submission_bytes_configured = raw.max_submission_bytes.is_some();
         let max_submission_bytes = raw
             .max_submission_bytes
             .unwrap_or(DEFAULT_MAX_SUBMISSION_BYTES);
-        let max_submission_files_configured = raw.max_submission_files.is_some();
         let max_submission_files = raw
             .max_submission_files
             .unwrap_or(DEFAULT_MAX_SUBMISSION_FILES);
-        let bash_timeout_seconds_configured = raw.bash_timeout_seconds.is_some();
         let bash_timeout_seconds = raw
             .bash_timeout_seconds
             .unwrap_or(DEFAULT_BASH_TIMEOUT_SECONDS);
@@ -660,7 +639,7 @@ impl Config {
             .unwrap_or_else(|| default_account_for_provider(top_provider).to_owned());
         let top_auth_file = resolve_account_auth_file(&top_account)?;
 
-        let (agents_is_list, agents, groups) = match raw.agents {
+        let (raw_agents_was_list, agents, groups) = match raw.agents {
             RawAgents::Count(count) => {
                 if count == 0 {
                     return Err("agents is 0; give at least one agent".to_owned());
@@ -682,7 +661,6 @@ impl Config {
                 let slot = AgentSlot {
                     name: None,
                     brief: None,
-                    brief_raw: None,
                     provider: top_provider,
                     configured_provider: raw.provider,
                     model: model.clone(),
@@ -784,21 +762,17 @@ impl Config {
                         .allow_host_network
                         .or(raw.allow_host_network)
                         .unwrap_or(false);
-                    let (brief, brief_raw) = match spec.brief {
-                        Some(raw_path) => {
-                            let resolved = resolve_config_path(
-                                &raw_path,
-                                run,
-                                &format!("the brief of {label}"),
-                            )?;
-                            (Some(resolved), Some(raw_path))
-                        }
-                        None => (None, None),
+                    let brief = match spec.brief {
+                        Some(raw_path) => Some(resolve_config_path(
+                            &raw_path,
+                            run,
+                            &format!("the brief of {label}"),
+                        )?),
+                        None => None,
                     };
                     let slot = AgentSlot {
                         name: spec.name,
                         brief,
-                        brief_raw,
                         provider: spec_provider,
                         configured_provider,
                         model,
@@ -823,7 +797,6 @@ impl Config {
                 let mut endpoints = BTreeMap::new();
                 for (name, raw_ep) in raw_endpoints {
                     validate_judge_proxy_name(&name)?;
-                    let account_configured = raw_ep.account.is_some();
                     let ep_account = match raw_ep.account {
                         Some(account) => {
                             validate_account_name(&account)
@@ -833,7 +806,6 @@ impl Config {
                         None => default_account_for_provider(raw_ep.provider).to_owned(),
                     };
                     let ep_auth_file = resolve_account_auth_file(&ep_account)?;
-                    let api_base_configured = raw_ep.api_base.is_some();
                     let ep_api_base = raw_ep
                         .api_base
                         .unwrap_or_else(|| raw_ep.provider.default_api_base().to_owned());
@@ -842,9 +814,7 @@ impl Config {
                         JudgeProxy {
                             provider: raw_ep.provider,
                             api_base: ep_api_base,
-                            api_base_configured,
                             auth_account: ep_account,
-                            account_configured,
                             auth_file: ep_auth_file,
                             timeout_seconds: raw_ep.timeout_seconds,
                         },
@@ -855,43 +825,37 @@ impl Config {
             None => None,
         };
 
-        let agent = build_agent_passthrough_map(bash_timeout_seconds);
-
         Ok(Self {
+            raw: saved_raw,
+            raw_agents_was_list,
             package,
-            package_raw,
             agents,
-            agents_is_list,
             groups,
             provider: raw.provider,
             model: raw.model,
             reasoning_effort,
-            reasoning_effort_configured,
             api_base,
-            api_base_configured,
             account: raw.account,
             max_output_tokens,
-            max_output_tokens_configured,
             minutes: raw.minutes,
             budget_dollars: raw.budget_dollars,
             isolated: raw.isolated,
             sandbox,
             allow_host_network: raw.allow_host_network,
-            restarts_max: DEFAULT_RESTARTS_MAX,
             judge_concurrency,
             max_submission_bytes,
-            max_submission_bytes_configured,
             max_submission_files,
-            max_submission_files_configured,
             prices: raw.prices,
             agent_memory_bytes: raw.agent_memory_bytes,
             judge_proxy,
             relay: raw.relay,
             bash_timeout_seconds,
-            bash_timeout_seconds_configured,
             context_window_tokens_override,
-            agent,
         })
+    }
+
+    pub fn package_raw(&self) -> &Path {
+        &self.raw.package
     }
 
     pub fn agent_count(&self) -> u32 {
@@ -915,7 +879,7 @@ impl Config {
         unreachable!("agent {agent} must fall within validated groups");
     }
 
-    pub fn slot_mut(&mut self, agent: u32) -> &mut AgentSlot {
+    pub(crate) fn slot_mut(&mut self, agent: u32) -> &mut AgentSlot {
         assert!(
             agent >= 1 && agent <= self.agents,
             "agent {agent} is out of range 1..={}",
@@ -960,22 +924,148 @@ impl Config {
         &mut self.groups[index + target_offset].slot
     }
 
+    pub(crate) fn set_extended_limits(
+        &mut self,
+        budget_dollars: Option<f64>,
+        judge_concurrency: Option<u32>,
+    ) {
+        if let Some(budget) = budget_dollars {
+            self.budget_dollars = budget;
+            self.raw.budget_dollars = budget;
+        }
+        if let Some(concurrency) = judge_concurrency {
+            self.judge_concurrency = concurrency;
+            self.raw.judge_concurrency =
+                (concurrency != DEFAULT_JUDGE_CONCURRENCY).then_some(concurrency);
+        }
+    }
+
+    pub(crate) fn update_raw_slot(&mut self, agent: u32, f: impl FnOnce(&mut RawAgentSpec)) {
+        assert!(
+            agent >= 1 && agent <= self.agents,
+            "agent {agent} is out of range 1..={}",
+            self.agents
+        );
+        if let RawAgents::Count(total) = self.raw.agents {
+            let mut specs = Vec::with_capacity(3);
+            let before = agent - 1;
+            let after = total - agent;
+            if before > 0 {
+                specs.push(RawAgentSpec {
+                    count: (before > 1).then_some(before),
+                    ..RawAgentSpec::default()
+                });
+            }
+            let target_idx = specs.len();
+            specs.push(RawAgentSpec::default());
+            if after > 0 {
+                specs.push(RawAgentSpec {
+                    count: (after > 1).then_some(after),
+                    ..RawAgentSpec::default()
+                });
+            }
+            f(&mut specs[target_idx]);
+            self.raw.agents = RawAgents::Specs(specs);
+            self.coalesce_raw_and_groups();
+            return;
+        }
+        let RawAgents::Specs(specs) = &mut self.raw.agents else {
+            unreachable!("Count handled above");
+        };
+        let mut remaining = agent - 1;
+        let mut found = None;
+        for (index, spec) in specs.iter().enumerate() {
+            let count = spec.count.unwrap_or(1);
+            assert!(count >= 1, "raw agent spec count must be at least 1");
+            if remaining < count {
+                found = Some((index, remaining, count));
+                break;
+            }
+            remaining -= count;
+        }
+        let Some((index, offset, total)) = found else {
+            unreachable!("agent {agent} must fall within validated raw specs");
+        };
+        let target_idx = if total == 1 {
+            index
+        } else {
+            let before = offset;
+            let after = total - offset - 1;
+            let mut base = specs[index].clone();
+            base.count = None;
+            let mut replacement = Vec::with_capacity(3);
+            if before > 0 {
+                let mut head = base.clone();
+                head.count = (before > 1).then_some(before);
+                replacement.push(head);
+            }
+            let target_offset = replacement.len();
+            replacement.push(base.clone());
+            if after > 0 {
+                let mut tail = base;
+                tail.count = (after > 1).then_some(after);
+                replacement.push(tail);
+            }
+            specs.splice(index..=index, replacement);
+            index + target_offset
+        };
+        f(&mut specs[target_idx]);
+        self.coalesce_raw_and_groups();
+    }
+
+    fn coalesce_raw_and_groups(&mut self) {
+        let mut merged_groups: Vec<AgentGroup> = Vec::with_capacity(self.groups.len());
+        for group in self.groups.drain(..) {
+            if let Some(last) = merged_groups.last_mut()
+                && last.slot == group.slot
+            {
+                let Some(next) = last.count.checked_add(group.count) else {
+                    unreachable!("coalesced agent group counts must not overflow");
+                };
+                last.count = next;
+            } else {
+                merged_groups.push(group);
+            }
+        }
+        self.groups = merged_groups;
+
+        let RawAgents::Specs(specs) = &mut self.raw.agents else {
+            return;
+        };
+        let mut merged: Vec<RawAgentSpec> = Vec::with_capacity(specs.len());
+        for spec in specs.drain(..) {
+            let count = spec.count.unwrap_or(1);
+            if let Some(last) = merged.last_mut()
+                && last.same_fields(&spec)
+            {
+                let prev_count = last.count.unwrap_or(1);
+                let Some(next) = prev_count.checked_add(count) else {
+                    unreachable!("coalesced raw agent spec counts must not overflow");
+                };
+                last.count = (next > 1).then_some(next);
+            } else {
+                merged.push(spec);
+            }
+        }
+        if !self.raw_agents_was_list && merged.len() == 1 && merged[0].is_empty_fields() {
+            self.raw.agents = RawAgents::Count(self.agents);
+        } else {
+            *specs = merged;
+        }
+    }
+
     pub fn slot_name(&self, agent: u32) -> Option<&str> {
         self.slot(agent).name.as_deref()
     }
 
-    pub fn role_names(&self) -> Option<Vec<String>> {
-        if self.groups.iter().all(|group| group.slot.name.is_none()) {
-            return None;
-        }
+    pub fn agent_names(&self) -> Vec<Option<String>> {
         let mut names = Vec::with_capacity(self.agents as usize);
         for group in &self.groups {
-            let name = group.slot.name.as_deref().unwrap_or("-");
             for _ in 0..group.count {
-                names.push(name.to_owned());
+                names.push(group.slot.name.clone());
             }
         }
-        Some(names)
+        names
     }
 
     pub fn briefs_read(&self) -> Result<BTreeMap<PathBuf, String>, String> {
@@ -1019,16 +1109,6 @@ impl Config {
         Ok(texts)
     }
 
-    pub fn restart_window(&self) -> Duration {
-        let Ok(duration) =
-            Duration::try_from_secs_f64(DEFAULT_RESTART_WINDOW_MINUTES * SECONDS_PER_MINUTE)
-        else {
-            unreachable!("validated restart_window_minutes converts to Duration");
-        };
-        assert!(!duration.is_zero(), "validated restart_window is non-zero");
-        duration
-    }
-
     pub fn continue_min(&self) -> Duration {
         Duration::from_secs_f64(DEFAULT_CONTINUE_MINUTES_MIN * SECONDS_PER_MINUTE)
     }
@@ -1069,52 +1149,47 @@ impl Config {
         self.slot(agent).context_window_tokens
     }
 
-    pub fn agent_config(&self, native: &NativeRunner<'_>, proxy_socket: Option<&Path>) -> Value {
-        let mut config = self.agent.clone();
-        config.insert(
-            "context_window_tokens".to_owned(),
-            Value::from(native.context_window_tokens),
-        );
-        if let Some(provider) = native.configured_provider {
-            config.insert("provider".to_owned(), Value::from(provider.as_str()));
-        } else if native.provider != Provider::OpenAiResponses {
-            config.insert("provider".to_owned(), Value::from(native.provider.as_str()));
+    pub fn agent_config(
+        &self,
+        native: &NativeRunner<'_>,
+        proxy_socket: Option<&Path>,
+    ) -> agent::SessionConfig {
+        let configured_provider = native
+            .configured_provider
+            .or_else(|| (native.provider != Provider::OpenAiResponses).then_some(native.provider));
+        let credentials = match proxy_socket {
+            Some(socket) => agent::Credentials::ProxySocket(socket.to_path_buf()),
+            None => agent::Credentials::AuthFile(native.auth_file.to_path_buf()),
+        };
+        agent::SessionConfig {
+            configured_provider,
+            provider: native.provider,
+            model: native.model.to_owned(),
+            reasoning_effort: native.reasoning_effort.to_owned(),
+            max_output_tokens: native.max_output_tokens,
+            workdir: PathBuf::from(crate::supervise::WORK_DIRECTORY_NAME),
+            api_base: native.api_base.to_owned(),
+            credentials,
+            bash_timeout_seconds: self.bash_timeout_seconds,
+            bash_timeout_seconds_max: self.bash_timeout_seconds.max(MIN_BASH_TIMEOUT_SECONDS_MAX),
+            bash_output_bytes_max: DEFAULT_BASH_OUTPUT_BYTES_MAX,
+            context_window_tokens: native.context_window_tokens,
+            model_call_seconds_max: DEFAULT_MODEL_CALL_SECONDS_MAX,
+            retries: DEFAULT_RETRIES,
+            retry_wait_seconds: DEFAULT_RETRY_WAIT_SECONDS,
+            refusals_max: DEFAULT_REFUSALS_MAX,
         }
-        config.insert("model".to_owned(), Value::from(native.model.to_owned()));
-        config.insert(
-            "reasoning_effort".to_owned(),
-            Value::from(native.reasoning_effort.to_owned()),
-        );
-        config.insert(
-            "api_base".to_owned(),
-            Value::from(native.api_base.to_owned()),
-        );
-        if let Some(max_output_tokens) = native.max_output_tokens {
-            config.insert(
-                "max_output_tokens".to_owned(),
-                Value::from(max_output_tokens),
-            );
-        }
-        config.insert(
-            "workdir".to_owned(),
-            Value::from(crate::supervise::WORK_DIRECTORY_NAME),
-        );
-        if let Some(socket) = proxy_socket {
-            config.insert(
-                "proxy_socket".to_owned(),
-                Value::from(socket.display().to_string()),
-            );
-        } else {
-            config.insert(
-                "auth_file".to_owned(),
-                Value::from(native.auth_file.display().to_string()),
-            );
-        }
-        Value::Object(config)
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        let Ok(value) = serde_json::to_value(&self.raw) else {
+            unreachable!("validated RawConfig serializes to JSON");
+        };
+        value
     }
 
     pub fn write_to_run(&self, run: &Path) -> Result<(), String> {
-        let value = self.to_json_value(run);
+        let value = self.to_json_value();
         let Ok(mut bytes) = serde_json::to_vec_pretty(&value) else {
             unreachable!("validated run config serializes to JSON");
         };
@@ -1149,28 +1224,7 @@ impl Package {
                 judge_path.display()
             )
         })?;
-        let judge = raw_judge
-            .into_judge()
-            .map_err(|error| format!("{}: {error}", judge_path.display()))?;
-        if judge.command.trim().is_empty() {
-            return Err(format!(
-                "{} has an empty command; give the shell command that judges a submission",
-                judge_path.display()
-            ));
-        }
-        if judge.time_limit_seconds == 0 || judge.memory_bytes == 0 {
-            return Err(format!(
-                "{} has a zero time_limit_seconds or memory_bytes; give both above zero",
-                judge_path.display()
-            ));
-        }
-        if !duration_fits_instant(Duration::from_secs(judge.time_limit_seconds)) {
-            return Err(format!(
-                "{}: time_limit_seconds is {}, which is too large to time; give fewer",
-                judge_path.display(),
-                judge.time_limit_seconds
-            ));
-        }
+        let judge = raw_judge.into_judge(&judge_path)?;
         let record_directory = directory.join(RECORD_DIRECTORY_NAME);
         let record = if record_directory.exists() {
             Some(files_regular(&record_directory)?)

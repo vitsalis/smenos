@@ -1,31 +1,15 @@
 {
   "untrusted_fs": {
-    "crates/smenos/src/auth.rs": 9,
-    "crates/smenos/src/config.rs": 5,
-    "crates/smenos/src/judge.rs": 8,
+    "crates/smenos/src/auth.rs": 8,
+    "crates/smenos/src/config.rs": 2,
+    "crates/smenos/src/judge.rs": 5,
     "crates/smenos/src/proxy.rs": 6,
-    "crates/smenos/src/referee.rs": 1,
-    "crates/smenos/src/sandbox.rs": 7,
+    "crates/smenos/src/sandbox.rs": 6,
     "crates/smenos/src/scaffold.rs": 4,
-    "crates/smenos/src/spend.rs": 2,
-    "crates/smenos/src/spool.rs": 30,
-    "crates/smenos/src/status.rs": 1,
-    "crates/smenos/src/supervise.rs": 40
+    "crates/smenos/src/spool.rs": 29
   },
-  "direct_command_spawn": {
-    "crates/smenos/src/supervise.rs": 1
-  },
-  "allow_attributes": {
-    "crates/smenos/src/judge.rs": 4,
-    "crates/smenos/src/referee.rs": 1,
-    "crates/smenos/src/sandbox.rs": 1
-  },
+  "direct_command_spawn": {},
+  "allow_attributes": {},
   "file_lines_max": 1500,
-  "file_lines_ceiling": {
-    "crates/agent/tests/end_to_end/main.rs": 5854,
-    "crates/smenos/src/config.rs": 2076,
-    "crates/smenos/src/judge.rs": 2047,
-    "crates/smenos/src/supervise.rs": 7009,
-    "crates/smenos/tests/end_to_end/main.rs": 27300
-  }
+  "file_lines_ceiling": {}
 }

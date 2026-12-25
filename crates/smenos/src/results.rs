@@ -1,12 +1,14 @@
 mod pareto;
 
+use crate::cli::{RESULTS_USAGE, split_flag, take_flag_value};
 use crate::config::{
     Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package, RESULTS_DIRECTORY_NAME,
     directory_create, file_read, file_write_atomic,
 };
+use crate::events::{RunEvent, part_last, validate_submission_event};
 use crate::fs_safe::{read_regular_nofollow_optional, remove_file_if_exists};
 use crate::status::{self, collapse_single_line, format_measure, format_sub_cent_dollars};
-use crate::supervise::{EVENT_SUBMISSION, canonicalize_run_cli};
+use crate::supervise::canonicalize_run_cli;
 use pareto::canonical_zero;
 pub use pareto::{frontier, frontier_by_crowding, historical_milestones, record};
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,6 @@ pub const PACKAGE_AUTHOR: &str = "package";
 pub const DEFAULT_STATUS_FINDINGS: usize = 12;
 const RESULT_EXTENSION: &str = "json";
 const PENDING_SPEND_FILE_PREFIX: &str = ".commit-";
-const RESULTS_USAGE: &str = "smenos results <run> [--valid | --invalid | --id <n> | --json]";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -37,10 +38,9 @@ pub enum Score {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
-    #[default]
     Rejected,
     JudgeError,
     JudgeTimeout,
@@ -84,7 +84,6 @@ pub enum Verdict {
         notes: String,
     },
     Invalid {
-        #[serde(default)]
         failure_reason: FailureReason,
         notes: String,
     },
@@ -114,12 +113,74 @@ impl Verdict {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubmissionAuthor {
+    pub agent: u32,
+    pub leg: u64,
+    pub leg_number: u64,
+}
+
+pub(crate) mod author_serde {
+    use super::SubmissionAuthor;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct RawAuthor {
+        agent: Option<u32>,
+        leg: Option<u64>,
+        leg_number: Option<u64>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        author: &Option<SubmissionAuthor>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let raw = match author {
+            Some(author) => RawAuthor {
+                agent: Some(author.agent),
+                leg: Some(author.leg),
+                leg_number: Some(author.leg_number),
+            },
+            None => RawAuthor {
+                agent: None,
+                leg: None,
+                leg_number: None,
+            },
+        };
+        raw.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SubmissionAuthor>, D::Error> {
+        let raw = RawAuthor::deserialize(deserializer)?;
+        match (raw.agent, raw.leg, raw.leg_number) {
+            (None, None, None) => Ok(None),
+            (Some(agent), Some(leg), Some(leg_number)) => {
+                if agent == 0 {
+                    return Err(serde::de::Error::custom("agent numbers start at 1"));
+                }
+                if leg == 0 || leg_number == 0 {
+                    return Err(serde::de::Error::custom("leg and leg_number start at 1"));
+                }
+                Ok(Some(SubmissionAuthor {
+                    agent,
+                    leg,
+                    leg_number,
+                }))
+            }
+            _ => Err(serde::de::Error::custom(
+                "agent, leg and leg_number must either all be set or all be null",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Judged {
     pub number: u64,
-    pub agent: Option<u32>,
-    pub leg: Option<u64>,
-    pub leg_number: Option<u64>,
+    #[serde(flatten, with = "author_serde")]
+    pub author: Option<SubmissionAuthor>,
     pub at: u64,
     pub files: Vec<String>,
     #[serde(flatten)]
@@ -206,6 +267,18 @@ pub(crate) fn read_unlogged_result_spend(
 }
 
 impl Judged {
+    pub fn agent(&self) -> Option<u32> {
+        self.author.map(|a| a.agent)
+    }
+
+    pub fn leg(&self) -> Option<u64> {
+        self.author.map(|a| a.leg)
+    }
+
+    pub fn leg_number(&self) -> Option<u64> {
+        self.author.map(|a| a.leg_number)
+    }
+
     pub fn measure(&self) -> Option<f64> {
         match self.verdict {
             Verdict::Valid {
@@ -291,23 +364,10 @@ impl Judged {
     }
 
     pub fn to_json_value(&self) -> serde_json::Value {
-        assert_eq!(
-            self.agent.is_some(),
-            self.leg.is_some(),
-            "result {} agent and leg presence must match",
-            self.number
-        );
-        assert_eq!(
-            self.agent.is_some(),
-            self.leg_number.is_some(),
-            "result {} agent and leg_number presence must match",
-            self.number
-        );
-        if self.agent.is_some() {
+        if let Some(author) = self.author {
             assert!(
-                self.leg.is_some_and(|leg| leg >= 1)
-                    && self.leg_number.is_some_and(|leg_number| leg_number >= 1),
-                "agent result {} must have positive leg and leg_number",
+                author.agent >= 1 && author.leg >= 1 && author.leg_number >= 1,
+                "agent result {} must have positive agent, leg and leg_number",
                 self.number
             );
         }
@@ -332,7 +392,7 @@ impl Judged {
             }
             Verdict::Retracted { replaced_by, .. } => {
                 assert!(
-                    self.agent.is_some(),
+                    self.author.is_some(),
                     "retracted result always belongs to an agent"
                 );
                 assert!(
@@ -360,7 +420,7 @@ impl Judged {
         let Ok(bytes) = serde_json::to_vec(&value) else {
             unreachable!("a result serializes");
         };
-        file_write_atomic(&path(run, self.agent, self.number), &bytes)
+        file_write_atomic(&path(run, self.agent(), self.number), &bytes)
     }
 
     pub fn write_with_pending_withdraws(
@@ -382,7 +442,7 @@ impl Judged {
         let Ok(bytes) = serde_json::to_vec(&value) else {
             unreachable!("a result serializes");
         };
-        file_write_atomic(&path(run, self.agent, self.number), &bytes)
+        file_write_atomic(&path(run, self.agent(), self.number), &bytes)
     }
 }
 
@@ -403,7 +463,7 @@ pub fn withdrawable(
         let Some(result) = results.iter().find(|result| result.number == *withdrawn) else {
             return Err(format!("there is no result {withdrawn}"));
         };
-        if isolated && (author.is_none() || result.agent != author) {
+        if isolated && (author.is_none() || result.agent() != author) {
             return Err(format!(
                 "result {withdrawn} belongs to another author and cannot be withdrawn when isolated is true"
             ));
@@ -590,20 +650,6 @@ fn read_with_pending_withdrawals(
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
             let mut result: Judged = serde_json::from_value(raw.clone())
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
-            if result.agent.is_some() != result.leg.is_some()
-                || result.agent.is_some() != result.leg_number.is_some()
-            {
-                return Err(format!(
-                    "{} is not a result: agent, leg and leg_number must either all be set or all be null",
-                    path.display()
-                ));
-            }
-            if result.agent.is_some() && (result.leg == Some(0) || result.leg_number == Some(0)) {
-                return Err(format!(
-                    "{} is not a result: leg and leg_number start at 1",
-                    path.display()
-                ));
-            }
             if !matches!(result.verdict, Verdict::Invalid { .. })
                 && raw.get("failure_reason").is_some()
             {
@@ -643,7 +689,7 @@ fn read_with_pending_withdrawals(
                 }
             }
             if let Verdict::Retracted { replaced_by, .. } = result.verdict {
-                if result.agent.is_none() {
+                if result.author.is_none() {
                     return Err(format!(
                         "{} is not a result: retracted result must have an agent",
                         path.display()
@@ -743,7 +789,7 @@ pub fn read_all_and_reconcile(
     let (mut results, pending_withdraws) = read_with_pending_withdrawals(&directories)?;
     let mut unlogged_spends = BTreeMap::new();
     for res in &results {
-        if let Some(d) = read_unlogged_result_spend(run, res.agent, res.number)? {
+        if let Some(d) = read_unlogged_result_spend(run, res.agent(), res.number)? {
             unlogged_spends.insert(res.number, d);
         }
     }
@@ -811,28 +857,28 @@ struct HostEntry {
 impl HostEntry {
     fn author(&self) -> String {
         match &self.kind {
-            HostEntryKind::Settled(judged) => author(judged.agent),
+            HostEntryKind::Settled(judged) => author(judged.agent()),
             HostEntryKind::Pending { agent, .. } => agent.to_string(),
         }
     }
 
     fn agent(&self) -> Option<u32> {
         match &self.kind {
-            HostEntryKind::Settled(judged) => judged.agent,
+            HostEntryKind::Settled(judged) => judged.agent(),
             HostEntryKind::Pending { agent, .. } => Some(*agent),
         }
     }
 
     fn leg(&self) -> Option<u64> {
         match &self.kind {
-            HostEntryKind::Settled(judged) => judged.leg,
+            HostEntryKind::Settled(judged) => judged.leg(),
             HostEntryKind::Pending { leg, .. } => Some(*leg),
         }
     }
 
     fn leg_number(&self) -> Option<u64> {
         match &self.kind {
-            HostEntryKind::Settled(judged) => judged.leg_number,
+            HostEntryKind::Settled(judged) => judged.leg_number(),
             HostEntryKind::Pending { leg_number, .. } => Some(*leg_number),
         }
     }
@@ -1008,41 +1054,50 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let mut index = 0;
     while index < arguments.len() {
         let arg = arguments[index].as_str();
-        if arg == "--valid" {
-            if valid_flag {
-                return Err("--valid was given more than once".to_owned());
+        index += 1;
+        if let Some((flag, inline)) = split_flag(arg) {
+            match flag {
+                "--valid" => {
+                    if inline.is_some() {
+                        return Err("--valid does not take a value".to_owned());
+                    }
+                    if valid_flag {
+                        return Err("--valid was given more than once".to_owned());
+                    }
+                    valid_flag = true;
+                }
+                "--invalid" => {
+                    if inline.is_some() {
+                        return Err("--invalid does not take a value".to_owned());
+                    }
+                    if invalid_flag {
+                        return Err("--invalid was given more than once".to_owned());
+                    }
+                    invalid_flag = true;
+                }
+                "--json" => {
+                    if inline.is_some() {
+                        return Err("--json does not take a value".to_owned());
+                    }
+                    if json_mode {
+                        return Err("--json was given more than once".to_owned());
+                    }
+                    json_mode = true;
+                }
+                "--id" => {
+                    let value =
+                        take_flag_value(flag, inline, arguments, &mut index).map_err(|_| {
+                            format!("--id requires a submission number; use `{RESULTS_USAGE}`")
+                        })?;
+                    if id_flag.is_some() {
+                        return Err("--id was given more than once".to_owned());
+                    }
+                    id_flag = Some(parse_submission_id(value)?);
+                }
+                _ => {
+                    return Err(format!("unknown flag {arg:?}; use `{RESULTS_USAGE}`"));
+                }
             }
-            valid_flag = true;
-            index += 1;
-        } else if arg == "--invalid" {
-            if invalid_flag {
-                return Err("--invalid was given more than once".to_owned());
-            }
-            invalid_flag = true;
-            index += 1;
-        } else if arg == "--json" {
-            if json_mode {
-                return Err("--json was given more than once".to_owned());
-            }
-            json_mode = true;
-            index += 1;
-        } else if arg == "--id" {
-            if id_flag.is_some() {
-                return Err("--id was given more than once".to_owned());
-            }
-            let Some(value) = arguments.get(index + 1) else {
-                return Err(format!(
-                    "--id requires a submission number; use `{RESULTS_USAGE}`"
-                ));
-            };
-            id_flag = Some(parse_submission_id(value)?);
-            index += 2;
-        } else if let Some(value) = arg.strip_prefix("--id=") {
-            if id_flag.is_some() {
-                return Err("--id was given more than once".to_owned());
-            }
-            id_flag = Some(parse_submission_id(value)?);
-            index += 1;
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg:?}; use `{RESULTS_USAGE}`"));
         } else {
@@ -1071,7 +1126,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let package = Package::read(&config.package)?;
     let (events, supervisor_alive, judged) = status::read_results_snapshot(&run)?;
     check_objective(&judged, &package.judge.objective)?;
-    let is_live = matches!(status::part_last(&events), Some((_, None))) && supervisor_alive;
+    let is_live = matches!(part_last(&events), Some((_, None))) && supervisor_alive;
     let journal_path = run.join(JOURNAL_FILE_NAME);
     let (_, spend_by_id) = status::fold_judge_spend(&run, &events, &judged)?;
     let active_baton: HashSet<u64> = frontier(&judged, &package.judge.objective)
@@ -1093,7 +1148,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             names.sort();
             names
         } else {
-            let dir = files_directory(&run, result.agent, id);
+            let dir = files_directory(&run, result.agent(), id);
             read_submission_files_list(&dir, &result.files)
         };
         let spend_dollars = spend_by_id.get(&id).copied();
@@ -1108,40 +1163,24 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     }
     let mut seen_submissions: HashSet<u64> = HashSet::new();
     let judge_root = run.join(JUDGE_DIRECTORY_NAME);
-    for event in &events {
-        if event.event != EVENT_SUBMISSION {
+    for record in &events {
+        let RunEvent::Submission {
+            number,
+            agent,
+            leg,
+            leg_number,
+        } = record.event
+        else {
             continue;
-        }
-        let (Some(number), Some(agent)) = (event.number, event.agent) else {
-            return Err(format!(
-                "{} has a submission event without a number or an agent",
-                journal_path.display()
-            ));
         };
-        if number == 0 {
-            return Err(format!(
-                "{} has a submission event with number 0; submission numbers start at 1",
-                journal_path.display()
-            ));
-        }
-        if !seen_submissions.insert(number) {
-            return Err(format!(
-                "{} has duplicate submission event for number {number}; remove the duplicate event",
-                journal_path.display()
-            ));
-        }
-        let (Some(leg), Some(leg_number)) = (event.leg, event.leg_number) else {
-            return Err(format!(
-                "{} has a submission event for number {number} without leg or leg_number",
-                journal_path.display()
-            ));
-        };
-        if leg == 0 || leg_number == 0 {
-            return Err(format!(
-                "{} has a submission event for number {number} with zero leg or leg_number; leg and leg_number start at 1",
-                journal_path.display()
-            ));
-        }
+        validate_submission_event(
+            &journal_path,
+            &mut seen_submissions,
+            number,
+            agent,
+            leg,
+            leg_number,
+        )?;
         if settled_ids.contains(&number) {
             continue;
         }
@@ -1156,7 +1195,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 agent,
                 leg,
                 leg_number,
-                at: event.at,
+                at: record.at,
                 judging,
             },
             files,

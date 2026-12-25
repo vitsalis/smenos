@@ -1,4 +1,6 @@
-use crate::config::{Direction, Objective, Provider, duration_fits_instant};
+use crate::config::{
+    DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, Direction, Objective, Provider, duration_fits_instant,
+};
 use crate::fs_safe::open_regular_nofollow;
 use crate::results::{self, Judged, Score, Verdict};
 use crate::spend::TokenCounts;
@@ -14,7 +16,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_ANTHROPIC_MAX_TOKENS: u64 = 4096;
 const SECONDS_PER_MINUTE: u64 = 60;
 const PROBLEM_SUMMARY_CHARS: usize = 1500;
 const MAX_SAMPLED_EARLIER_MILESTONES: usize = 8;
@@ -664,14 +665,16 @@ fn compute_milestones(
     objective: &Objective,
 ) -> HashMap<u64, &'static str> {
     let relevant = all_results.iter().filter(|r| {
-        !isolated || r.agent.is_none() || (r.agent == Some(agent) && r.leg == Some(current_leg))
+        !isolated
+            || r.agent().is_none()
+            || (r.agent() == Some(agent) && r.leg() == Some(current_leg))
     });
     results::historical_milestones(relevant, objective)
 }
 
 fn format_eval_line(result: &Judged, base_at: u64, milestone: Option<&str>) -> String {
     let mins = result.at.saturating_sub(base_at) / SECONDS_PER_MINUTE;
-    let leg_num = result.leg_number.unwrap_or(result.number);
+    let leg_num = result.leg_number().unwrap_or(result.number);
     let tag = milestone.map_or(String::new(), |m| format!(" {m}"));
     let detail = match &result.verdict {
         Verdict::Valid { score, notes } => {
@@ -742,22 +745,34 @@ fn format_step_line(index: usize, step: &DigestStep, base_at: u64) -> String {
     line
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_leg_digest(
-    trace_path: &Path,
-    leg_trace_start_offset: u64,
-    leg_start_at: u64,
-    agent_is_running: bool,
-    agent: u32,
-    current_leg: u64,
-    isolated: bool,
-    objective: &Objective,
-    all_results: &[Judged],
-) -> String {
+pub struct LegDigestInput<'a> {
+    pub trace_path: &'a Path,
+    pub leg_trace_start_offset: u64,
+    pub leg_start_at: u64,
+    pub agent_is_running: bool,
+    pub agent: u32,
+    pub current_leg: u64,
+    pub isolated: bool,
+    pub objective: &'a Objective,
+    pub all_results: &'a [Judged],
+}
+
+pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
+    let LegDigestInput {
+        trace_path,
+        leg_trace_start_offset,
+        leg_start_at,
+        agent_is_running,
+        agent,
+        current_leg,
+        isolated,
+        objective,
+        all_results,
+    } = input;
     let steps = read_leg_trace_steps(trace_path, leg_trace_start_offset, agent_is_running);
     let mut leg_evals: Vec<&Judged> = all_results
         .iter()
-        .filter(|r| r.agent == Some(agent) && r.leg == Some(current_leg))
+        .filter(|r| r.agent() == Some(agent) && r.leg() == Some(current_leg))
         .collect();
     leg_evals.sort_by_key(|r| r.number);
 
@@ -1009,7 +1024,7 @@ pub fn call_model(
     )?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
     let max_output_tokens = match (endpoint.provider, endpoint.max_output_tokens) {
-        (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
+        (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
         (_, other) => other,
     };
     let request = Request {
@@ -1194,11 +1209,14 @@ mod tests {
 
     #[test]
     fn compute_milestones_aligns_with_withdrawals_ulp_deltas_and_all_objectives() {
+        use crate::results::SubmissionAuthor;
         let mk_measure = |number: u64, measure: f64, withdrawn_by: Option<u64>| Judged {
             number,
-            agent: Some(1),
-            leg: Some(1),
-            leg_number: Some(number),
+            author: Some(SubmissionAuthor {
+                agent: 1,
+                leg: 1,
+                leg_number: number,
+            }),
             at: 1000 + number,
             files: vec!["a".to_owned()],
             verdict: match withdrawn_by {
@@ -1244,9 +1262,11 @@ mod tests {
 
         let mk_finding = |number: u64, key: &str, sev: &str, withdrawn_by: Option<u64>| Judged {
             number,
-            agent: Some(1),
-            leg: Some(1),
-            leg_number: Some(number),
+            author: Some(SubmissionAuthor {
+                agent: 1,
+                leg: 1,
+                leg_number: number,
+            }),
             at: 1000 + number,
             files: vec!["a".to_owned()],
             verdict: match withdrawn_by {
@@ -1288,9 +1308,11 @@ mod tests {
 
         let mk_metrics = |number: u64, a: f64, b: f64, withdrawn_by: Option<u64>| Judged {
             number,
-            agent: Some(1),
-            leg: Some(1),
-            leg_number: Some(number),
+            author: Some(SubmissionAuthor {
+                agent: 1,
+                leg: 1,
+                leg_number: number,
+            }),
             at: 1000 + number,
             files: vec!["a".to_owned()],
             verdict: match withdrawn_by {

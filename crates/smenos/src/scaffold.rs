@@ -1,7 +1,11 @@
 use crate::auth::validate_account_name;
+use crate::cli::{
+    INIT_PACKAGE_USAGE, INIT_RUN_USAGE, parse_positive_f64, parse_positive_u32, parse_prices_flag,
+    parse_provider_flag, split_flag, take_flag_value,
+};
 use crate::config::{
     CONFIG_FILE_NAME, Config, JUDGE_DIRECTORY_NAME, JUDGE_FILE_NAME, PROBLEM_FILE_NAME, Package,
-    Prices, Provider, directory_create, duration_fits_instant, file_write_atomic, prices_check,
+    Prices, Provider, directory_create, duration_fits_instant, file_write_atomic,
     relative_path_between, resolve_cli_path,
 };
 use crate::sandbox::{is_bwrap_reserved_path, resolve_via_existing_ancestor};
@@ -11,9 +15,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-const INIT_PACKAGE_USAGE: &str =
-    "smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]";
-const INIT_RUN_USAGE: &str = "smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]";
 const JUDGE_SCRIPT_FILE_NAME: &str = "judge.py";
 const DEFAULT_JUDGE_TIME_LIMIT_SECONDS: u64 = 30;
 const DEFAULT_JUDGE_MEMORY_BYTES: u64 = 536_870_912;
@@ -27,59 +28,6 @@ enum ScaffoldObjective {
     SingleDirection,
     ParetoFrontier,
     Catalog,
-}
-
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    if !arg.starts_with("--") || arg == "--" {
-        return None;
-    }
-    match arg.split_once('=') {
-        Some((flag, value)) => Some((flag, Some(value))),
-        None => Some((arg, None)),
-    }
-}
-
-fn take_flag_value<'a>(
-    flag: &str,
-    inline: Option<&'a str>,
-    args: &'a [String],
-    index: &mut usize,
-) -> Result<&'a str, String> {
-    if let Some(value) = inline {
-        if value.is_empty() {
-            return Err(format!("{flag} requires a value"));
-        }
-        return Ok(value);
-    }
-    let Some(value) = args.get(*index) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *index += 1;
-    Ok(value.as_str())
-}
-
-fn parse_prices_flag(raw: &str) -> Result<Prices, String> {
-    let parts: Vec<&str> = raw.split(',').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "--prices expects three comma-separated numbers <input,cached_input,output>, got {raw:?}"
-        ));
-    }
-    let parse_one = |label: &str, value: &str| -> Result<f64, String> {
-        value.trim().parse::<f64>().map_err(|_| {
-            format!(
-                "--prices {label} value {value:?} is not a number; give dollars per million tokens"
-            )
-        })
-    };
-    let prices = Prices {
-        input: parse_one("input", parts[0])?,
-        cached_input: parse_one("cached_input", parts[1])?,
-        cache_write: None,
-        output: parse_one("output", parts[2])?,
-    };
-    prices_check(&prices, None)?;
-    Ok(prices)
 }
 
 fn problem_template(objective: ScaffoldObjective) -> &'static str {
@@ -212,17 +160,6 @@ pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_init_provider(raw: &str) -> Result<Provider, String> {
-    match raw {
-        "openai" | "openai-responses" => Ok(Provider::OpenAiResponses),
-        "anthropic" => Ok(Provider::Anthropic),
-        "openrouter" => Ok(Provider::OpenRouter),
-        _ => Err(format!(
-            "unknown --provider {raw:?}; use openai-responses, anthropic or openrouter"
-        )),
-    }
-}
-
 fn default_model_and_prices(provider: Provider) -> (&'static str, Prices) {
     match provider {
         Provider::Anthropic => (
@@ -292,7 +229,7 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 if provider.is_some() {
                     return Err("--provider was given more than once".to_owned());
                 }
-                provider = Some(parse_init_provider(raw)?);
+                provider = Some(parse_provider_flag(raw)?);
             }
             "--model" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
@@ -317,32 +254,14 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 if agents.is_some() {
                     return Err("--agents was given more than once".to_owned());
                 }
-                if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return Err(format!(
-                        "--agents is {raw:?}; give an integer of at least 1"
-                    ));
-                }
-                let parsed: u32 = raw
-                    .parse()
-                    .map_err(|_| format!("--agents is {raw:?}; give an integer of at least 1"))?;
-                if parsed == 0 {
-                    return Err("--agents is 0; give at least one agent".to_owned());
-                }
-                agents = Some(parsed);
+                agents = Some(parse_positive_u32("--agents", raw)?);
             }
             "--minutes" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
                 if minutes.is_some() {
                     return Err("--minutes was given more than once".to_owned());
                 }
-                let parsed: f64 = raw.parse().map_err(|_| {
-                    format!("--minutes is {raw:?}; give a finite number above zero")
-                })?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err(format!(
-                        "--minutes is {raw}; give a finite number above zero"
-                    ));
-                }
+                let parsed = parse_positive_f64("--minutes", raw)?;
                 if Duration::try_from_secs_f64(parsed * SECONDS_PER_MINUTE)
                     .ok()
                     .filter(|dur| duration_fits_instant(*dur))
@@ -359,15 +278,7 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 if budget_dollars.is_some() {
                     return Err("--budget-dollars was given more than once".to_owned());
                 }
-                let parsed: f64 = raw.parse().map_err(|_| {
-                    format!("--budget-dollars is {raw:?}; give a finite number above zero")
-                })?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return Err(format!(
-                        "--budget-dollars is {raw}; give a finite number above zero"
-                    ));
-                }
-                budget_dollars = Some(parsed);
+                budget_dollars = Some(parse_positive_f64("--budget-dollars", raw)?);
             }
             "--prices" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;

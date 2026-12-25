@@ -638,7 +638,9 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             (root / "crates" / "agent").mkdir(parents=True)
             for rel in [
                 "crates/smenos/src/main.rs",
+                "crates/smenos/src/cli.rs",
                 "crates/smenos/src/config.rs",
+                "crates/smenos/src/events.rs",
                 "crates/smenos/src/supervise.rs",
                 "crates/agent/prompt.md",
                 "docs/configuration.md",
@@ -679,6 +681,66 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             )
             self.assertTrue(any("80" in err for err in errs))
             self.assertTrue(any("bogus_key" in err for err in errs))
+
+    def test_surface_rejects_undocumented_run_event_variant_without_const(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "crates" / "smenos" / "src").mkdir(parents=True)
+            events_src = (
+                REPO_ROOT / "crates" / "smenos" / "src" / "events.rs"
+            ).read_text(encoding="utf-8")
+            config_md = (REPO_ROOT / "docs" / "configuration.md").read_text(
+                encoding="utf-8"
+            )
+            (root / "docs" / "configuration.md").write_text(
+                config_md, encoding="utf-8"
+            )
+            injected = events_src.replace(
+                "    RecordNone,\n",
+                "    RecordNone,\n"
+                "    UndocumentedProbe { agent: u32 },\n"
+                '    #[serde(rename = "renamed_probe")]\n'
+                "    CustomProbe,\n",
+                1,
+            )
+            self.assertNotEqual(injected, events_src)
+            (root / "crates" / "smenos" / "src" / "events.rs").write_text(
+                injected, encoding="utf-8"
+            )
+            errs = check_surface.check_journal_events(root)
+            self.assertTrue(
+                any(
+                    "RunEvent variant `undocumented_probe` has no matching EVENT_* constant"
+                    in err
+                    for err in errs
+                ),
+                errs,
+            )
+            self.assertTrue(
+                any(
+                    "supervisor journal event `undocumented_probe` is not documented"
+                    in err
+                    for err in errs
+                ),
+                errs,
+            )
+            self.assertTrue(
+                any(
+                    "RunEvent variant `renamed_probe` has no matching EVENT_* constant"
+                    in err
+                    for err in errs
+                ),
+                errs,
+            )
+            self.assertTrue(
+                any(
+                    "supervisor journal event `renamed_probe` is not documented"
+                    in err
+                    for err in errs
+                ),
+                errs,
+            )
 
     def test_metrics_release_check_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

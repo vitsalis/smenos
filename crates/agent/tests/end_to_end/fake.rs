@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -165,22 +166,44 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
     }
 }
 
-fn newest_source_mtime(path: &Path) -> SystemTime {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return UNIX_EPOCH;
+fn collect_build_artifacts(
+    dir: &Path,
+    search_dirs: &mut BTreeSet<PathBuf>,
+    agent_rlibs: &mut Vec<(SystemTime, PathBuf)>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-    let mut newest = meta.modified().unwrap_or(UNIX_EPOCH);
-    if meta.is_dir()
-        && let Ok(entries) = std::fs::read_dir(path)
-    {
-        for entry in entries.flatten() {
-            newest = newest.max(newest_source_mtime(&entry.path()));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_build_artifacts(&path, search_dirs, agent_rlibs);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        if matches!(ext, Some("rlib" | "rmeta" | "so" | "a")) {
+            if let Some(parent) = path.parent() {
+                search_dirs.insert(parent.to_path_buf());
+            }
+            let is_agent_rlib = ext == Some("rlib")
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("libagent"));
+            if is_agent_rlib {
+                agent_rlibs.push((meta.modified().unwrap_or(UNIX_EPOCH), path));
+            }
         }
     }
-    newest
 }
 
-pub fn smenos_binary() -> &'static Path {
+pub fn agent_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
         .get_or_init(|| {
@@ -193,72 +216,67 @@ pub fn smenos_binary() -> &'static Path {
                         Some("debug" | "release")
                     )
                 })
+                .or_else(|| test_exe.parent())
                 .expect("target profile directory");
-            let profile_name = profile_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("profile directory name");
-            let target_dir = profile_dir.parent().expect("target directory");
-            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root");
-            let source_mtime = [
-                workspace_root.join("Cargo.toml"),
-                workspace_root.join("Cargo.lock"),
-                workspace_root.join("crates/agent/Cargo.toml"),
-                workspace_root.join("crates/agent/src"),
-                workspace_root.join("crates/smenos/Cargo.toml"),
-                workspace_root.join("crates/smenos/src"),
-            ]
-            .iter()
-            .map(|path| newest_source_mtime(path))
-            .max()
-            .unwrap_or(UNIX_EPOCH);
-            let is_fresh = |candidate: &Path| {
-                std::fs::metadata(candidate)
-                    .ok()
-                    .filter(|meta| meta.is_file())
-                    .and_then(|meta| meta.modified().ok())
-                    .is_some_and(|mtime| mtime >= source_mtime)
-            };
-            let shared_binary = profile_dir.join("smenos");
-            if is_fresh(&shared_binary) {
-                return shared_binary;
+            let mut search_dirs = BTreeSet::new();
+            let mut agent_rlibs = Vec::new();
+            for sub in ["deps", "build"] {
+                collect_build_artifacts(&profile_dir.join(sub), &mut search_dirs, &mut agent_rlibs);
             }
-            let isolated_target = target_dir.join("agent-test-bin");
-            let isolated_binary = isolated_target.join(profile_name).join("smenos");
-            if is_fresh(&isolated_binary) {
-                return isolated_binary;
-            }
-            if let Some(cargo) = std::env::var_os("CARGO") {
-                let mut build = Command::new(cargo);
-                build
-                    .current_dir(workspace_root)
-                    .env("CARGO_TARGET_DIR", &isolated_target)
-                    .args([
-                        "build", "--quiet", "--locked", "-p", "smenos", "--bin", "smenos",
-                    ]);
-                if profile_name == "release" {
-                    build.arg("--release");
-                }
-                let status = build
-                    .status()
-                    .expect("build smenos binary for agent end-to-end tests");
-                assert!(status.success(), "cargo build -p smenos failed");
-                assert!(
-                    isolated_binary.is_file(),
-                    "smenos binary missing at {}",
-                    isolated_binary.display()
-                );
-                return isolated_binary;
-            }
+            collect_build_artifacts(profile_dir, &mut search_dirs, &mut agent_rlibs);
+            agent_rlibs.sort_by(|left, right| right.cmp(left));
             assert!(
-                shared_binary.is_file(),
-                "smenos binary missing at {}",
-                shared_binary.display()
+                !agent_rlibs.is_empty(),
+                "no compiled libagent rlib found under {}",
+                profile_dir.display()
             );
-            shared_binary
+            let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("agent-cli-driver-{}", std::process::id()));
+            std::fs::create_dir_all(&out_dir).expect("create agent driver directory");
+            let src_path = out_dir.join("driver.rs");
+            let bin_path = out_dir.join("smenos-agent-driver");
+            std::fs::write(
+                &src_path,
+                concat!(
+                    "use std::path::Path;\n",
+                    "use std::process::ExitCode;\n",
+                    "fn main() -> ExitCode {\n",
+                    "    let args: Vec<String> = std::env::args().collect();\n",
+                    "    match args.as_slice() {\n",
+                    "        [_, cmd, sub, session] if cmd == \"agent\" && sub == \"run\" => {\n",
+                    "            agent::run_session_cli(Path::new(session))\n",
+                    "        }\n",
+                    "        _ => {\n",
+                    "            eprintln!(\"usage: smenos agent run <session>\");\n",
+                    "            ExitCode::from(2)\n",
+                    "        }\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            )
+            .expect("write agent driver source");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let mut last_stderr = String::new();
+            for (_, rlib) in &agent_rlibs {
+                let mut cmd = Command::new(&rustc);
+                cmd.arg("--edition")
+                    .arg("2024")
+                    .arg("--extern")
+                    .arg(format!("agent={}", rlib.display()))
+                    .arg("-o")
+                    .arg(&bin_path)
+                    .arg(&src_path);
+                for dir in &search_dirs {
+                    cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+                    cmd.arg("-L").arg(format!("native={}", dir.display()));
+                }
+                let output = cmd.output().expect("compile agent test driver with rustc");
+                if output.status.success() && bin_path.is_file() {
+                    return bin_path;
+                }
+                last_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            }
+            panic!("rustc failed to link agent test driver: {last_stderr}");
         })
         .as_path()
 }

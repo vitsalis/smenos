@@ -605,3 +605,85 @@ exit 0
     assert_eq!(ref_evs[0]["referee_spend_dollars"], 0.0);
     drop(held_streams);
 }
+
+#[test]
+fn name_schema_null_slots_and_status_json_timing_keys() {
+    let harness = Harness::new(&[
+        r#"
+printf '1\n' > "$ROOT/a1_ready"
+read _ < "$ROOT/a1_submit.fifo"
+echo 12 > answer
+submit answer > /dev/null || exit 2
+idle
+"#,
+        r#"
+printf '1\n' > "$ROOT/a2_ready"
+idle
+"#,
+    ])
+    .with("sandbox", json!("none"))
+    .with("agents", json!([{ "name": "scout" }, {}]));
+    let a1_submit = harness.root.join("a1_submit.fifo");
+    mkfifo(&a1_submit);
+    let child = harness.spawn();
+    wait_for("both slots ready", || {
+        harness.root.join("a1_ready").exists() && harness.root.join("a2_ready").exists()
+    });
+    let starts = harness.events_named("start");
+    assert_eq!(starts[0]["names"], json!(["scout", null]));
+    assert!(starts[0].get("roles").is_none());
+
+    let pre_move = harness.status_json_on(&harness.run);
+    assert!(pre_move.get("elapsed_seconds").is_none());
+    assert!(pre_move["part_elapsed_seconds"].is_u64());
+    assert!(pre_move["last_move_seconds"].is_null());
+    assert!(pre_move["agents"][0].get("role").is_none());
+    assert_eq!(pre_move["agents"][0]["name"], json!("scout"));
+    assert_eq!(pre_move["agents"][1]["name"], Value::Null);
+
+    let mod_unnamed = must(
+        harness
+            .command("modify")
+            .args(["2", "--message", "stay unnamed"])
+            .output(),
+        "modify unnamed slot 2",
+    );
+    assert!(mod_unnamed.status.success());
+    let rep_unnamed = must(
+        harness
+            .command("replace")
+            .args(["2", "--message", "fresh unnamed"])
+            .output(),
+        "replace unnamed slot 2",
+    );
+    assert!(rep_unnamed.status.success());
+    assert_eq!(
+        harness.events_named("agent_modified")[0]["name"],
+        Value::Null
+    );
+    assert!(
+        harness.events_named("agent_modified")[0]
+            .get("role")
+            .is_none()
+    );
+    assert_eq!(
+        harness.events_named("agent_replaced")[0]["name"],
+        Value::Null
+    );
+    assert!(
+        harness.events_named("agent_replaced")[0]
+            .get("role")
+            .is_none()
+    );
+
+    let join = release_fifo_async(&a1_submit);
+    wait_for("record move settled", || {
+        !harness.events_named("record").is_empty()
+    });
+    let _ = join.join();
+    let post_move = harness.status_json_on(&harness.run);
+    assert!(post_move.get("elapsed_seconds").is_none());
+    assert!(post_move["last_move_seconds"].is_u64());
+    let _ = must(harness.command("stop").output(), "stop harness");
+    let _ = finished(child);
+}

@@ -295,13 +295,13 @@ smenos --version | -V
   `draining`, `ended`, or `crashed`), elapsed/remaining time, worker spend,
   `referee_spend`, `judge_spend`, baton state and last movement, per-slot
   leg/restart counts, and judgment counts. `--json` emits `state`, optional
-  `ended_reason` and `last_error`, `part`, timing fields (`elapsed_seconds`,
-  `part_elapsed_seconds`, `total_elapsed_seconds`, `part_limit_seconds`, and
-  live `remaining_seconds`), spend fields (`spend_dollars`, `budget_dollars`,
-  `referee_spend_dollars`, `judge_spend_dollars`), `objective`, `submissions`,
-  and per-slot `agents` objects (`id`, `role`, `model`, `state`, `leg`, `calls`,
-  `spend_dollars`, `submissions`, `valid`, `standing`, `idle_seconds`,
-  `restarts`, `last_event`, `output`).
+  `ended_reason` and `last_error`, `part`, timing fields
+  (`part_elapsed_seconds`, `total_elapsed_seconds`, `part_limit_seconds`, live
+  `remaining_seconds`, and `last_move_seconds`), spend fields (`spend_dollars`,
+  `budget_dollars`, `referee_spend_dollars`, `judge_spend_dollars`),
+  `objective`, `submissions`, and per-slot `agents` objects (`id`, `name`,
+  `model`, `state`, `leg`, `calls`, `spend_dollars`, `submissions`, `valid`,
+  `standing`, `idle_seconds`, `restarts`, `last_event`, `output`).
 - **`smenos results <run> [--valid | --invalid | --id <n> | --json]`**: Reads
   run files directly to list settled and pending submissions across `"package"`
   and worker slots. `--valid` and `--invalid` filter the table; `--id <n>`

@@ -1,5 +1,9 @@
+use crate::cli::{AUTH_LOGIN_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{Provider, clean_absolute_path};
-use crate::fs_safe::{chmod_dir_nofollow, read_confined_account_auth_bytes, remove_dir_all_safe};
+use crate::fs_safe::{
+    account_auth_entry_exists, canonicalize_account_auth_file, chmod_dir_nofollow,
+    read_confined_account_auth_bytes, remove_dir_all_safe,
+};
 use crate::proxy::validate_base_url;
 use agent::auth::{
     OPENAI_AUTH_BASE_DEFAULT, OPENAI_REFRESH_RESOURCE, classify_account_fields,
@@ -26,7 +30,6 @@ const OAUTH_CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const OAUTH_TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
 const CALLBACK_HEAD_BYTES_MAX: usize = 16 * 1024;
 const AUTH_FILE_BYTES_MAX: u64 = 1024 * 1024;
-const LOGIN_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]";
 
 pub fn is_valid_account_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -65,23 +68,31 @@ pub fn default_account_for_provider(provider: Provider) -> &'static str {
     }
 }
 
-pub fn login_provider_arg(provider: Provider) -> &'static str {
-    match provider {
-        Provider::OpenAiResponses => "openai",
-        Provider::Anthropic => "anthropic",
-        Provider::OpenRouter => "openrouter",
+pub fn login_command_hint(provider: Provider, account: &str) -> String {
+    let provider_arg = default_account_for_provider(provider);
+    if account == provider_arg {
+        format!("smenos auth login {provider_arg}")
+    } else {
+        format!("smenos auth login {provider_arg} --account {account}")
     }
 }
 
-pub fn login_command_hint(provider: Provider, account: &str) -> String {
-    if account == default_account_for_provider(provider) {
-        format!("smenos auth login {}", login_provider_arg(provider))
-    } else {
-        format!(
-            "smenos auth login {} --account {account}",
-            login_provider_arg(provider)
-        )
+pub fn validate_and_canonicalize_account_auth(
+    auth_file: &Path,
+    account: &str,
+    provider: Provider,
+) -> Result<PathBuf, String> {
+    if !account_auth_entry_exists(auth_file) {
+        return Err(format!(
+            "account {account:?} has no login file at {}; run `{}`",
+            auth_file.display(),
+            login_command_hint(provider, account)
+        ));
     }
+    let canonical = canonicalize_account_auth_file(auth_file, account)?;
+    agent::auth::validate_auth_file_for_provider(&canonical, provider)
+        .map_err(|error| format!("account {account:?}: {error}"))?;
+    Ok(canonical)
 }
 
 fn normalize_clean_abs(path: &Path) -> PathBuf {
@@ -102,7 +113,7 @@ pub fn home_dir() -> Result<PathBuf, String> {
         .ok()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "HOME is not set; set HOME or SMENOS_CONFIG_DIR".to_owned())?;
-    clean_absolute_path(Path::new(&raw), "HOME", false)?;
+    clean_absolute_path(Path::new(&raw), "HOME")?;
     Ok(normalize_clean_abs(Path::new(&raw)))
 }
 
@@ -110,13 +121,13 @@ pub fn config_root() -> Result<PathBuf, String> {
     if let Ok(raw) = std::env::var("SMENOS_CONFIG_DIR")
         && !raw.is_empty()
     {
-        clean_absolute_path(Path::new(&raw), "SMENOS_CONFIG_DIR", false)?;
+        clean_absolute_path(Path::new(&raw), "SMENOS_CONFIG_DIR")?;
         return Ok(normalize_clean_abs(Path::new(&raw)));
     }
     if let Ok(raw) = std::env::var("XDG_CONFIG_HOME")
         && !raw.is_empty()
     {
-        clean_absolute_path(Path::new(&raw), "XDG_CONFIG_HOME", false)?;
+        clean_absolute_path(Path::new(&raw), "XDG_CONFIG_HOME")?;
         return Ok(normalize_clean_abs(Path::new(&raw)).join("smenos"));
     }
     Ok(home_dir()?.join(".config").join("smenos"))
@@ -146,44 +157,11 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot set permissions on {}: {error}", path.display()))
 }
 
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    if !arg.starts_with("--") || arg == "--" {
-        return None;
-    }
-    match arg.split_once('=') {
-        Some((flag, value)) => Some((flag, Some(value))),
-        None => Some((arg, None)),
-    }
-}
-
-fn take_flag_value<'a>(
-    flag: &str,
-    inline: Option<&'a str>,
-    args: &'a [String],
-    index: &mut usize,
-) -> Result<&'a str, String> {
-    if let Some(value) = inline {
-        if value.is_empty() {
-            return Err(format!("{flag} requires a value"));
-        }
-        return Ok(value);
-    }
-    let Some(value) = args.get(*index) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *index += 1;
-    Ok(value.as_str())
-}
-
 fn parse_login_provider(raw: &str) -> Result<(Provider, &'static str), String> {
-    match raw {
-        "openai" | "openai-responses" => Ok((Provider::OpenAiResponses, "openai")),
-        "anthropic" => Ok((Provider::Anthropic, "anthropic")),
-        "openrouter" => Ok((Provider::OpenRouter, "openrouter")),
-        _ => Err(format!(
-            "unknown provider {raw:?}; use openai, openai-responses, anthropic or openrouter"
-        )),
-    }
+    let provider = parse_provider_shorthand(raw).ok_or_else(|| {
+        format!("unknown provider {raw:?}; use openai, openai-responses, anthropic or openrouter")
+    })?;
+    Ok((provider, default_account_for_provider(provider)))
 }
 
 struct TtyEchoGuard(Option<File>);
@@ -627,7 +605,9 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
         let arg = &arguments[index];
         index += 1;
         let Some((flag, inline)) = split_flag(arg) else {
-            return Err(format!("unexpected argument {arg:?}; use `{LOGIN_USAGE}`"));
+            return Err(format!(
+                "unexpected argument {arg:?}; use `{AUTH_LOGIN_USAGE}`"
+            ));
         };
         match flag {
             "--account" => {
@@ -670,7 +650,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
                 auth_base = Some(raw.to_owned());
             }
             _ => {
-                return Err(format!("unknown flag {flag:?}; use `{LOGIN_USAGE}`"));
+                return Err(format!("unknown flag {flag:?}; use `{AUTH_LOGIN_USAGE}`"));
             }
         }
     }

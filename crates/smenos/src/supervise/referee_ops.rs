@@ -1,20 +1,20 @@
 use super::{
-    EVENT_AGENT_FINISHED, EVENT_AGENT_WAITING_CAP, EVENT_LEG_RESET, EVENT_REFEREE_CHECK,
-    EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE, INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF,
-    INBOX_MODIFY_KIND, LegResetReason, LegTaskHints, Life, Phase, Reason, STARTING_RECORD_NUMBER,
-    Supervisor, TRACES_DIRECTORY_NAME, WORK_DIRECTORY_NAME, reset_agent_spool_directory,
-    retire_session_directory, session_directory, since_epoch, stop_running_agent, trace_file_len,
-    write_session_leg, write_session_leg_unseeded,
+    INBOX_CONTINUE_IMMEDIATE, INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, INBOX_MODIFY_KIND,
+    LegResetReason, Life, Phase, Reason, Supervisor,
+    lifecycle::{inbox_put_to, stop_running_agent},
+    reached_budget_cap,
 };
 use crate::config::{
-    Objective, Prices, RECORD_FILE_NAME, RELAY_MIN_TOOL_CALLS, RELAY_PLATEAU_THRESHOLD,
-    RELAY_REFEREE_REASONING_EFFORT, files_copy,
+    DEFAULT_MODEL_CALL_SECONDS_MAX, Prices, RELAY_MIN_TOOL_CALLS, RELAY_PLATEAU_THRESHOLD,
+    RELAY_REFEREE_REASONING_EFFORT,
 };
+use crate::events::{EXIT_CONTINUE, RunEvent};
 use crate::judge::POLL_PAUSE;
-use crate::referee::{self, ModelEndpoint, RefereeDecision, RefereeError, RefereeVerdict};
-use crate::results::{self, files_directory};
-use crate::spend::{AgentEpoch, AgentJournal, TokenCounts, add_finite_dollars};
-use serde_json::{Value, json};
+use crate::referee::{
+    self, LegDigestInput, ModelEndpoint, RefereeDecision, RefereeError, RefereeVerdict,
+};
+use crate::session_dir::{SessionLegMarker, TRACES_DIRECTORY_NAME, write_session_leg};
+use crate::spend::{AgentEpoch, TokenCounts, add_finite_dollars};
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,7 +59,7 @@ pub(super) struct PendingRefereeReset {
 
 impl Supervisor {
     pub(super) fn cancel_in_flight_referee(&mut self, index: usize) {
-        if let Some(inflight) = self.agents[index].in_flight_referee.take() {
+        if let Some(inflight) = self.agents[index].leg.in_flight_referee.take() {
             self.draining_referees.push(DrainingReferee {
                 agent: self.agents[index].number,
                 leg: inflight.leg,
@@ -129,19 +129,23 @@ impl Supervisor {
                 )?;
             } else {
                 drop(item.handle);
-                self.journal.event(json!({
-                    "event": EVENT_REFEREE_CHECK,
-                    "agent": item.agent,
-                    "leg": item.leg,
-                    "trigger": item.trigger.as_str(),
-                    "status": "cancelled",
-                    "verdict": "cancelled",
-                    "cancelled": true,
-                    "input_tokens": 0,
-                    "cached_input_tokens": 0,
-                    "output_tokens": 0,
-                    "referee_spend_dollars": 0.0,
-                }))?;
+                self.journal.event(&RunEvent::RefereeCheck {
+                    agent: item.agent,
+                    leg: item.leg,
+                    trigger: item.trigger.as_str().to_owned(),
+                    status: "cancelled".to_owned(),
+                    cancelled: true,
+                    verdict: Some("cancelled".to_owned()),
+                    decision: None,
+                    plateau_score: None,
+                    diagnosis: None,
+                    error: None,
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 0,
+                    referee_spend_dollars: 0.0,
+                })?;
             }
         }
         Ok(interrupted_during_grace)
@@ -159,77 +163,91 @@ impl Supervisor {
             Ok(verdict) => {
                 let call_dollars =
                     self.record_referee_tokens_with_prices(agent, prices, verdict.usage)?;
-                self.journal.event(json!({
-                    "event": EVENT_REFEREE_CHECK,
-                    "agent": agent,
-                    "leg": leg,
-                    "trigger": trigger.as_str(),
-                    "status": "ok",
-                    "cancelled": true,
-                    "decision": verdict.decision.as_str(),
-                    "plateau_score": verdict.plateau_score,
-                    "diagnosis": verdict.diagnosis,
-                    "input_tokens": verdict.usage.input_tokens,
-                    "cached_input_tokens": verdict.usage.cached_input_tokens,
-                    "output_tokens": verdict.usage.output_tokens,
-                    "referee_spend_dollars": call_dollars,
-                }))?;
+                self.journal.event(&RunEvent::RefereeCheck {
+                    agent,
+                    leg,
+                    trigger: trigger.as_str().to_owned(),
+                    status: "ok".to_owned(),
+                    cancelled: true,
+                    verdict: None,
+                    decision: Some(verdict.decision.as_str().to_owned()),
+                    plateau_score: Some(verdict.plateau_score),
+                    diagnosis: Some(verdict.diagnosis),
+                    error: None,
+                    input_tokens: verdict.usage.input_tokens,
+                    cached_input_tokens: verdict.usage.cached_input_tokens,
+                    cache_write_input_tokens: verdict.usage.cache_write_input_tokens,
+                    output_tokens: verdict.usage.output_tokens,
+                    referee_spend_dollars: call_dollars,
+                })?;
             }
             Err(RefereeError::Transient { detail, usage }) => {
                 let tokens = usage.unwrap_or_default();
                 let call_dollars = self.record_referee_tokens_with_prices(agent, prices, tokens)?;
-                self.journal.event(json!({
-                    "event": EVENT_REFEREE_CHECK,
-                    "agent": agent,
-                    "leg": leg,
-                    "trigger": trigger.as_str(),
-                    "status": "transient_error",
-                    "cancelled": true,
-                    "error": detail,
-                    "input_tokens": tokens.input_tokens,
-                    "cached_input_tokens": tokens.cached_input_tokens,
-                    "output_tokens": tokens.output_tokens,
-                    "referee_spend_dollars": call_dollars,
-                }))?;
+                self.journal.event(&RunEvent::RefereeCheck {
+                    agent,
+                    leg,
+                    trigger: trigger.as_str().to_owned(),
+                    status: "transient_error".to_owned(),
+                    cancelled: true,
+                    verdict: None,
+                    decision: None,
+                    plateau_score: None,
+                    diagnosis: None,
+                    error: Some(detail),
+                    input_tokens: tokens.input_tokens,
+                    cached_input_tokens: tokens.cached_input_tokens,
+                    cache_write_input_tokens: tokens.cache_write_input_tokens,
+                    output_tokens: tokens.output_tokens,
+                    referee_spend_dollars: call_dollars,
+                })?;
             }
             Err(RefereeError::Fatal { detail, usage }) => {
                 let tokens = usage.unwrap_or_default();
                 let call_dollars = self.record_referee_tokens_with_prices(agent, prices, tokens)?;
-                self.journal.event(json!({
-                    "event": EVENT_REFEREE_CHECK,
-                    "agent": agent,
-                    "leg": leg,
-                    "trigger": trigger.as_str(),
-                    "status": "fatal_error",
-                    "cancelled": true,
-                    "error": detail,
-                    "input_tokens": tokens.input_tokens,
-                    "cached_input_tokens": tokens.cached_input_tokens,
-                    "output_tokens": tokens.output_tokens,
-                    "referee_spend_dollars": call_dollars,
-                }))?;
+                self.journal.event(&RunEvent::RefereeCheck {
+                    agent,
+                    leg,
+                    trigger: trigger.as_str().to_owned(),
+                    status: "fatal_error".to_owned(),
+                    cancelled: true,
+                    verdict: None,
+                    decision: None,
+                    plateau_score: None,
+                    diagnosis: None,
+                    error: Some(detail),
+                    input_tokens: tokens.input_tokens,
+                    cached_input_tokens: tokens.cached_input_tokens,
+                    cache_write_input_tokens: tokens.cache_write_input_tokens,
+                    output_tokens: tokens.output_tokens,
+                    referee_spend_dollars: call_dollars,
+                })?;
             }
             Err(RefereeError::UsageLimit(detail)) => {
-                self.journal.event(json!({
-                    "event": EVENT_REFEREE_CHECK,
-                    "agent": agent,
-                    "leg": leg,
-                    "trigger": trigger.as_str(),
-                    "status": "usage_limit",
-                    "cancelled": true,
-                    "error": detail,
-                    "input_tokens": 0,
-                    "cached_input_tokens": 0,
-                    "output_tokens": 0,
-                    "referee_spend_dollars": 0.0,
-                }))?;
+                self.journal.event(&RunEvent::RefereeCheck {
+                    agent,
+                    leg,
+                    trigger: trigger.as_str().to_owned(),
+                    status: "usage_limit".to_owned(),
+                    cancelled: true,
+                    verdict: None,
+                    decision: None,
+                    plateau_score: None,
+                    diagnosis: None,
+                    error: Some(detail),
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 0,
+                    referee_spend_dollars: 0.0,
+                })?;
             }
         }
         Ok(())
     }
 
     pub(super) fn model_endpoint_for_referee(&self, agent: u32) -> ModelEndpoint {
-        let native = self.setup.effective_runner(agent);
+        let native = self.setup.runner(agent);
         let effort = if self.setup.config.relay.is_some() {
             let trimmed = native.reasoning_effort.trim();
             if trimmed.eq_ignore_ascii_case("none")
@@ -244,14 +262,6 @@ impl Supervisor {
         } else {
             native.reasoning_effort
         };
-        let timeout_secs = self
-            .setup
-            .config
-            .agent
-            .get("model_call_seconds_max")
-            .and_then(Value::as_u64)
-            .filter(|&secs| secs > 0)
-            .unwrap_or(600);
         ModelEndpoint {
             provider: native.provider,
             model: native.model.to_owned(),
@@ -259,7 +269,7 @@ impl Supervisor {
             api_base: native.api_base.to_owned(),
             auth_file: native.auth_file.to_path_buf(),
             max_output_tokens: native.max_output_tokens,
-            timeout: Duration::from_secs(timeout_secs),
+            timeout: Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX),
         }
     }
 
@@ -275,36 +285,6 @@ impl Supervisor {
         Ok(call_dollars)
     }
 
-    pub(super) fn has_unsettled_submission(&self, agent: u32, leg: u64) -> bool {
-        self.preflight_pending
-            .iter()
-            .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .preflighting
-                .iter()
-                .any(|item| item.accepted.agent == agent && item.accepted.leg == leg)
-            || self
-                .pending
-                .values()
-                .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .judging
-                .iter()
-                .any(|item| item.accepted.agent == agent && item.accepted.leg == leg)
-            || self
-                .ready
-                .values()
-                .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .rechecking
-                .as_ref()
-                .is_some_and(|active| active.agent == agent && active.leg == leg)
-            || self
-                .usage_limited
-                .iter()
-                .any(|&(_, owner, sub_leg, _)| owner == agent && sub_leg == leg)
-    }
-
     pub(super) fn hard_leg_cap_reason(
         &mut self,
         index: usize,
@@ -316,11 +296,11 @@ impl Supervisor {
         self.agent_journal_read(index)?;
         let number = self.agents[index].number;
         let tokens = self.agents[index].journal.tokens();
-        let prices = self.setup.effective_prices(number);
+        let prices = self.setup.config.prices_for_agent(number);
         let leg_dollars = self.agents[index]
             .spend_state
             .current_session_dollars(tokens, prices, number)?;
-        if super::reached_budget_cap(leg_dollars, leg_budget_dollars) {
+        if reached_budget_cap(leg_dollars, leg_budget_dollars) {
             return Ok(Some(LegResetReason::LegBudget));
         }
         let window = self.setup.config.context_window_for_agent(number);
@@ -337,9 +317,9 @@ impl Supervisor {
         initial_modify_notice: Option<String>,
     ) -> Result<Option<Reason>, String> {
         let agent = self.agents[index].number;
-        let current_leg = self.agents[index].current_leg;
+        let current_leg = self.agents[index].leg.current;
         self.cancel_in_flight_referee(index);
-        self.agents[index].pending_referee_reset = None;
+        self.agents[index].leg.pending_referee_reset = None;
         if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
         {
             stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
@@ -366,12 +346,11 @@ impl Supervisor {
                 reason,
                 notice: initial_modify_notice,
             };
-            self.journal.event(json!({
-                "event": EVENT_AGENT_WAITING_CAP,
-                "agent": agent,
-                "leg": current_leg,
-                "reason": reason_str,
-            }))?;
+            self.journal.event(&RunEvent::AgentWaitingCap {
+                agent,
+                leg: current_leg,
+                reason: reason_str,
+            })?;
             return Ok(None);
         }
         self.reset_agent_leg_with_notice(index, reason, initial_modify_notice.as_deref())?;
@@ -384,24 +363,24 @@ impl Supervisor {
         }
         let agent = &self.agents[index];
         !agent.referee_disabled
-            && agent.in_flight_referee.is_none()
-            && agent.pending_referee_reset.is_none()
+            && agent.leg.in_flight_referee.is_none()
+            && agent.leg.pending_referee_reset.is_none()
             && agent.journal.tool_calls >= RELAY_MIN_TOOL_CALLS
-            && !self.has_unsettled_submission(agent.number, agent.current_leg)
+            && !self.has_unsettled_submission(agent.number, agent.leg.current)
     }
 
     pub(super) fn spawn_referee_check(&mut self, index: usize, trigger: RefereeTrigger) {
         assert!(
-            self.agents[index].in_flight_referee.is_none(),
+            self.agents[index].leg.in_flight_referee.is_none(),
             "at most one referee check in flight per agent"
         );
         let agent = self.agents[index].number;
-        let current_leg = self.agents[index].current_leg;
-        let leg_trace_start_offset = self.agents[index].leg_trace_start_offset;
-        let leg_start_at = self.agents[index].leg_start_at;
+        let current_leg = self.agents[index].leg.current;
+        let leg_trace_start_offset = self.agents[index].leg.trace_start_offset;
+        let leg_start_at = self.agents[index].leg.start_at;
         let agent_is_running = matches!(self.agents[index].life, Life::Running(_));
         let tool_calls_at_trigger = self.agents[index].journal.tool_calls;
-        let prices = self.setup.effective_prices(agent).clone();
+        let prices = self.setup.config.prices_for_agent(agent).clone();
         let trace_path = self
             .setup
             .run
@@ -414,21 +393,21 @@ impl Supervisor {
         let endpoint = self.model_endpoint_for_referee(agent);
 
         let handle = std::thread::spawn(move || {
-            let digest = referee::build_leg_digest(
-                &trace_path,
+            let digest = referee::build_leg_digest(LegDigestInput {
+                trace_path: &trace_path,
                 leg_trace_start_offset,
                 leg_start_at,
                 agent_is_running,
                 agent,
                 current_leg,
                 isolated,
-                &objective,
-                &all_results,
-            );
+                objective: &objective,
+                all_results: &all_results,
+            });
             referee::evaluate_referee(&endpoint, &problem, &objective, &digest)
         });
 
-        self.agents[index].in_flight_referee = Some(InFlightReferee {
+        self.agents[index].leg.in_flight_referee = Some(InFlightReferee {
             leg: current_leg,
             trigger,
             tool_calls_at_trigger,
@@ -453,10 +432,8 @@ impl Supervisor {
         if left < self.setup.config.continue_min() {
             self.agents[index].life = Life::Finished;
             self.agents[index].continue_streak = 0;
-            self.journal.event(json!({
-                "event": EVENT_AGENT_FINISHED,
-                "agent": number,
-            }))?;
+            self.journal
+                .event(&RunEvent::AgentFinished { agent: number })?;
             return Ok(None);
         }
         if let Some(after) = after
@@ -474,122 +451,11 @@ impl Supervisor {
                 INBOX_CONTINUE_IMMEDIATE
             };
             if self.put_inbox_or_fault(index, EXIT_CONTINUE, text)? {
-                self.agents[index].leg_resumed = true;
+                self.agents[index].leg.resumed = true;
                 self.agent_start(index)?;
             }
         }
         Ok(None)
-    }
-
-    pub(super) fn seed_leg_workspace(&mut self, index: usize) -> Result<(), String> {
-        let agent = self.agents[index].number;
-        let new_leg = self.agents[index].current_leg;
-        let work_dir = session_directory(&self.setup.run, agent).join(WORK_DIRECTORY_NAME);
-        if self.setup.config.isolated {
-            if let Some(seed) = self.results.iter().find(|result| {
-                result.number == STARTING_RECORD_NUMBER
-                    && result.agent.is_none()
-                    && result.is_valid()
-            }) {
-                let names: Vec<String> = seed
-                    .files
-                    .iter()
-                    .filter(|name| {
-                        !matches!(
-                            self.setup.package.judge.objective,
-                            Objective::SingleDirection { .. }
-                        ) || name.as_str() != RECORD_FILE_NAME
-                    })
-                    .cloned()
-                    .collect();
-                if !names.is_empty() {
-                    files_copy(
-                        &files_directory(&self.setup.run, None, STARTING_RECORD_NUMBER),
-                        &names,
-                        &work_dir,
-                    )?;
-                    match &self.setup.package.judge.objective {
-                        Objective::SingleDirection { .. } => {
-                            let Some(measure) = seed.measure() else {
-                                unreachable!(
-                                    "valid single-direction starting record has a measure"
-                                );
-                            };
-                            self.agents[index].task_hints.seeded_line = Some(format!(
-                                "- Your working directory was seeded with the starting record files (measure: {measure})."
-                            ));
-                        }
-                        Objective::ParetoFrontier { .. } => {
-                            let Some(metrics) = seed.metrics() else {
-                                unreachable!("valid pareto-frontier starting record has metrics");
-                            };
-                            let formatted = results::format_metrics(metrics);
-                            self.agents[index].task_hints.seeded_line = Some(format!(
-                                "- Your working directory was seeded with the starting record files ({formatted})."
-                            ));
-                        }
-                        Objective::Catalog => {}
-                    }
-                }
-            }
-            return Ok(());
-        }
-        match &self.setup.package.judge.objective {
-            Objective::SingleDirection {
-                direction,
-                min_delta,
-            } => {
-                if let Some(best) = results::record(&self.results, *direction, *min_delta) {
-                    let Some(measure) = best.measure() else {
-                        unreachable!(
-                            "valid single-direction record {} has a measure",
-                            best.number
-                        );
-                    };
-                    let names: Vec<String> = best
-                        .files
-                        .iter()
-                        .filter(|name| name.as_str() != RECORD_FILE_NAME)
-                        .cloned()
-                        .collect();
-                    if !names.is_empty() {
-                        files_copy(
-                            &files_directory(&self.setup.run, best.agent, best.number),
-                            &names,
-                            &work_dir,
-                        )?;
-                        self.agents[index].task_hints.seeded_line = Some(format!(
-                            "- Your working directory was seeded with the current record files (measure: {measure})."
-                        ));
-                    }
-                }
-            }
-            Objective::ParetoFrontier { .. } => {
-                let ordered = results::frontier_by_crowding(
-                    &self.results,
-                    &self.setup.package.judge.objective,
-                );
-                if !ordered.is_empty() {
-                    let pick = ((agent as usize - 1) + (new_leg as usize - 1)) % ordered.len();
-                    let chosen = ordered[pick];
-                    let Some(metrics) = chosen.metrics() else {
-                        unreachable!("valid frontier result {} has metrics", chosen.number);
-                    };
-                    let formatted = results::format_metrics(metrics);
-                    files_copy(
-                        &files_directory(&self.setup.run, chosen.agent, chosen.number),
-                        &chosen.files,
-                        &work_dir,
-                    )?;
-                    self.agents[index].task_hints.seeded_line = Some(format!(
-                        "- Your working directory was seeded with the files of frontier entry {} ({formatted}).",
-                        chosen.number
-                    ));
-                }
-            }
-            Objective::Catalog => {}
-        }
-        Ok(())
     }
 
     pub(super) fn reset_agent_leg(
@@ -606,104 +472,55 @@ impl Supervisor {
         reason: LegResetReason,
         initial_modify_notice: Option<&str>,
     ) -> Result<(), String> {
-        let agent = self.agents[index].number;
-        let old_leg = self.agents[index].current_leg;
-        let Some(new_leg) = old_leg.checked_add(1) else {
-            return Err("agent leg counter reached maximum value".to_owned());
-        };
-        self.cancel_in_flight_referee(index);
-        self.agents[index].pending_referee_reset = None;
-        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
-        {
-            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-        }
-        self.agent_journal_read(index)?;
-        self.spool_accept()?;
-        reset_agent_spool_directory(&self.setup.run, agent)?;
-        self.agents[index].leg_resumed = false;
-        let tokens = self.agents[index].journal.tokens();
-        let prices = self.setup.effective_prices(agent).clone();
-        let fallback_model = self.setup.effective_model(agent).to_owned();
-        let session_dollars = self.agents[index]
-            .spend_state
-            .current_session_dollars(tokens, &prices, agent)?;
-        let (active_model, active_prices) = match self.agents[index].spend_state.active_epoch() {
-            Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
-            None => (fallback_model.clone(), prices.clone()),
-        };
-        let session = session_directory(&self.setup.run, agent);
-        write_session_leg(&self.setup.run, agent, old_leg)?;
-        let trace_offset = trace_file_len(&self.setup.run, agent);
+        let snapshot = self.stop_and_drain_for_leg_retirement(index)?;
+        let agent = snapshot.agent;
         let new_epoch = AgentEpoch {
             agent,
-            model: fallback_model,
-            prices,
+            model: self.setup.config.model_for_agent(agent).to_owned(),
+            prices: self.setup.config.prices_for_agent(agent).clone(),
             tokens: TokenCounts::default(),
         };
-        if self.agents[index].journal.tool_calls > 0
-            || self.agents[index].leg_submissions > 0
-            || self.agents[index].journal.tokens() != TokenCounts::default()
-        {
-            self.agents[index].had_prior_activity = true;
-        }
-        self.agents[index].current_leg = new_leg;
-        self.agents[index].leg_submissions = 0;
-        self.agents[index].leg_trace_start_offset = trace_offset;
-        self.agents[index].leg_start_at = since_epoch().as_secs();
-        self.agents[index].last_referee_tool_calls = 0;
-        self.agents[index].last_referee_at = Instant::now();
-        self.agents[index].task_hints = LegTaskHints::default();
-        self.agents[index].journal =
-            AgentJournal::new(session.join(super::AGENT_JOURNAL_FILE_NAME));
-        self.agents[index].last_journal_error = None;
-        self.agents[index].journal_rejections_this_start = 0;
-        self.agents[index]
-            .spend_state
-            .apply_replaced(session_dollars, Some(&new_epoch), agent)?;
-        self.agents[index].has_session = false;
-        self.agents[index].restart_times.clear();
-        self.agents[index].continue_streak = 0;
-        self.agents[index].unhealthy_streak = 0;
-
-        let mut event = json!({
-            "event": EVENT_LEG_RESET,
-            "agent": agent,
-            "from_leg": old_leg,
-            "leg": new_leg,
-            "reason": reason.as_str(),
-            "model": active_model,
-            "prices": active_prices,
-            "input_tokens": tokens.input_tokens,
-            "cached_input_tokens": tokens.cached_input_tokens,
-            "output_tokens": tokens.output_tokens,
-            "dollars": session_dollars,
-            "new_epoch": new_epoch,
-            "trace_offset": trace_offset,
-        });
-        if let LegResetReason::Referee {
+        let (plateau_score, diagnosis) = match &reason {
+            LegResetReason::Referee {
+                plateau_score,
+                diagnosis,
+            } => (Some(*plateau_score), Some(diagnosis.clone())),
+            LegResetReason::LegBudget
+            | LegResetReason::ContextWindow
+            | LegResetReason::IdleTurn => (None, None),
+        };
+        self.journal.event(&RunEvent::LegReset {
+            agent,
+            from_leg: snapshot.old_leg,
+            leg: snapshot.new_leg,
+            reason: reason.as_str().to_owned(),
             plateau_score,
             diagnosis,
-        } = &reason
-        {
-            event["plateau_score"] = json!(plateau_score);
-            event["diagnosis"] = json!(diagnosis);
-        }
-        self.journal.event(event)?;
-        retire_session_directory(&self.setup.run, agent)?;
-        if let Some(proxy) = &self.setup.proxy {
-            proxy.reset_agent_usage(agent)?;
-        }
-        write_session_leg_unseeded(&self.setup.run, agent)?;
+            model: snapshot.active_model.clone(),
+            prices: snapshot.active_prices.clone(),
+            input_tokens: snapshot.tokens.input_tokens,
+            cached_input_tokens: snapshot.tokens.cached_input_tokens,
+            cache_write_input_tokens: snapshot.tokens.cache_write_input_tokens,
+            output_tokens: snapshot.tokens.output_tokens,
+            dollars: snapshot.session_dollars,
+            new_epoch: new_epoch.clone(),
+            trace_offset: snapshot.trace_offset,
+        })?;
+        self.complete_live_leg_retirement(index, &snapshot, &new_epoch)?;
 
         let post_commit = (|| -> Result<(), String> {
             self.setup.session_create_dirs(agent)?;
             self.seed_leg_workspace(index)?;
             self.setup
-                .session_refresh_with_hints(agent, &self.agents[index].task_hints)?;
-            write_session_leg(&self.setup.run, agent, new_leg)?;
+                .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)?;
+            write_session_leg(
+                &self.setup.run,
+                agent,
+                SessionLegMarker::Leg(snapshot.new_leg),
+            )?;
             self.agents[index].has_session = true;
             if let Some(notice) = initial_modify_notice {
-                super::inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
+                inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
             }
             Ok(())
         })();
@@ -723,11 +540,12 @@ impl Supervisor {
         };
         for index in 0..self.agents.len() {
             let finished_ref = self.agents[index]
+                .leg
                 .in_flight_referee
                 .as_ref()
                 .is_some_and(|inflight| inflight.handle.is_finished());
             if finished_ref {
-                let Some(inflight) = self.agents[index].in_flight_referee.take() else {
+                let Some(inflight) = self.agents[index].leg.in_flight_referee.take() else {
                     unreachable!("checked in_flight_referee");
                 };
                 let number = self.agents[index].number;
@@ -743,27 +561,30 @@ impl Supervisor {
                             &inflight.prices,
                             verdict.usage,
                         )?;
-                        self.journal.event(json!({
-                            "event": EVENT_REFEREE_CHECK,
-                            "agent": number,
-                            "leg": inflight.leg,
-                            "trigger": inflight.trigger.as_str(),
-                            "status": "ok",
-                            "decision": verdict.decision.as_str(),
-                            "plateau_score": verdict.plateau_score,
-                            "diagnosis": verdict.diagnosis,
-                            "input_tokens": verdict.usage.input_tokens,
-                            "cached_input_tokens": verdict.usage.cached_input_tokens,
-                            "output_tokens": verdict.usage.output_tokens,
-                            "referee_spend_dollars": call_dollars,
-                        }))?;
+                        self.journal.event(&RunEvent::RefereeCheck {
+                            agent: number,
+                            leg: inflight.leg,
+                            trigger: inflight.trigger.as_str().to_owned(),
+                            status: "ok".to_owned(),
+                            cancelled: false,
+                            verdict: None,
+                            decision: Some(verdict.decision.as_str().to_owned()),
+                            plateau_score: Some(verdict.plateau_score),
+                            diagnosis: Some(verdict.diagnosis.clone()),
+                            error: None,
+                            input_tokens: verdict.usage.input_tokens,
+                            cached_input_tokens: verdict.usage.cached_input_tokens,
+                            cache_write_input_tokens: verdict.usage.cache_write_input_tokens,
+                            output_tokens: verdict.usage.output_tokens,
+                            referee_spend_dollars: call_dollars,
+                        })?;
                         if self.spend()? >= self.budget_dollars {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
                             return Ok(Some(Reason::Time));
                         }
-                        if self.agents[index].current_leg != inflight.leg
+                        if self.agents[index].leg.current != inflight.leg
                             || !self.agents[index].is_active()
                         {
                             continue;
@@ -782,17 +603,19 @@ impl Supervisor {
                                 )?;
                                 continue;
                             }
-                            self.agents[index].pending_referee_reset = Some(PendingRefereeReset {
-                                plateau_score: verdict.plateau_score,
-                                diagnosis: verdict.diagnosis,
-                            });
-                            self.agents[index].last_referee_tool_calls =
+                            self.agents[index].leg.pending_referee_reset =
+                                Some(PendingRefereeReset {
+                                    plateau_score: verdict.plateau_score,
+                                    diagnosis: verdict.diagnosis,
+                                });
+                            self.agents[index].leg.last_referee_tool_calls =
                                 inflight.tool_calls_at_trigger;
-                            self.agents[index].last_referee_at = Instant::now();
+                            self.agents[index].leg.last_referee_at = Instant::now();
                             continue;
                         }
-                        self.agents[index].last_referee_tool_calls = inflight.tool_calls_at_trigger;
-                        self.agents[index].last_referee_at = Instant::now();
+                        self.agents[index].leg.last_referee_tool_calls =
+                            inflight.tool_calls_at_trigger;
+                        self.agents[index].leg.last_referee_at = Instant::now();
                         if let Some(reason) = self.resume_after_referee_continue(index)? {
                             return Ok(Some(reason));
                         }
@@ -810,30 +633,35 @@ impl Supervisor {
                             &inflight.prices,
                             tokens,
                         )?;
-                        self.journal.event(json!({
-                            "event": EVENT_REFEREE_CHECK,
-                            "agent": number,
-                            "leg": inflight.leg,
-                            "trigger": inflight.trigger.as_str(),
-                            "status": "transient_error",
-                            "error": detail,
-                            "input_tokens": tokens.input_tokens,
-                            "cached_input_tokens": tokens.cached_input_tokens,
-                            "output_tokens": tokens.output_tokens,
-                            "referee_spend_dollars": call_dollars,
-                        }))?;
+                        self.journal.event(&RunEvent::RefereeCheck {
+                            agent: number,
+                            leg: inflight.leg,
+                            trigger: inflight.trigger.as_str().to_owned(),
+                            status: "transient_error".to_owned(),
+                            cancelled: false,
+                            verdict: None,
+                            decision: None,
+                            plateau_score: None,
+                            diagnosis: None,
+                            error: Some(detail),
+                            input_tokens: tokens.input_tokens,
+                            cached_input_tokens: tokens.cached_input_tokens,
+                            cache_write_input_tokens: tokens.cache_write_input_tokens,
+                            output_tokens: tokens.output_tokens,
+                            referee_spend_dollars: call_dollars,
+                        })?;
                         if self.spend()? >= self.budget_dollars {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
                             return Ok(Some(Reason::Time));
                         }
-                        if self.agents[index].current_leg == inflight.leg
+                        if self.agents[index].leg.current == inflight.leg
                             && self.agents[index].is_active()
                         {
-                            self.agents[index].last_referee_tool_calls =
+                            self.agents[index].leg.last_referee_tool_calls =
                                 inflight.tool_calls_at_trigger;
-                            self.agents[index].last_referee_at = Instant::now();
+                            self.agents[index].leg.last_referee_at = Instant::now();
                             if let Some(reason) = self.resume_after_referee_continue(index)? {
                                 return Ok(Some(reason));
                             }
@@ -846,31 +674,36 @@ impl Supervisor {
                             &inflight.prices,
                             tokens,
                         )?;
-                        self.journal.event(json!({
-                            "event": EVENT_REFEREE_CHECK,
-                            "agent": number,
-                            "leg": inflight.leg,
-                            "trigger": inflight.trigger.as_str(),
-                            "status": "fatal_error",
-                            "error": detail,
-                            "input_tokens": tokens.input_tokens,
-                            "cached_input_tokens": tokens.cached_input_tokens,
-                            "output_tokens": tokens.output_tokens,
-                            "referee_spend_dollars": call_dollars,
-                        }))?;
+                        self.journal.event(&RunEvent::RefereeCheck {
+                            agent: number,
+                            leg: inflight.leg,
+                            trigger: inflight.trigger.as_str().to_owned(),
+                            status: "fatal_error".to_owned(),
+                            cancelled: false,
+                            verdict: None,
+                            decision: None,
+                            plateau_score: None,
+                            diagnosis: None,
+                            error: Some(detail),
+                            input_tokens: tokens.input_tokens,
+                            cached_input_tokens: tokens.cached_input_tokens,
+                            cache_write_input_tokens: tokens.cache_write_input_tokens,
+                            output_tokens: tokens.output_tokens,
+                            referee_spend_dollars: call_dollars,
+                        })?;
                         if self.spend()? >= self.budget_dollars {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
                             return Ok(Some(Reason::Time));
                         }
-                        if self.agents[index].current_leg == inflight.leg
+                        if self.agents[index].leg.current == inflight.leg
                             && self.agents[index].is_active()
                         {
                             self.agents[index].referee_disabled = true;
-                            self.agents[index].last_referee_tool_calls =
+                            self.agents[index].leg.last_referee_tool_calls =
                                 inflight.tool_calls_at_trigger;
-                            self.agents[index].last_referee_at = Instant::now();
+                            self.agents[index].leg.last_referee_at = Instant::now();
                             if let Some(reason) = self.resume_after_referee_continue(index)? {
                                 return Ok(Some(reason));
                             }
@@ -885,7 +718,7 @@ impl Supervisor {
 
             if matches!(self.agents[index].life, Life::WaitingCapReset { .. }) {
                 let number = self.agents[index].number;
-                let current_leg = self.agents[index].current_leg;
+                let current_leg = self.agents[index].leg.current;
                 if !self.has_unsettled_submission(number, current_leg) {
                     if self.spend()? >= self.budget_dollars {
                         return Ok(Some(Reason::Budget));
@@ -893,7 +726,7 @@ impl Supervisor {
                     if Instant::now() >= self.deadline {
                         return Ok(Some(Reason::Time));
                     }
-                    self.agents[index].pending_referee_reset = None;
+                    self.agents[index].leg.pending_referee_reset = None;
                     let Life::WaitingCapReset { reason, notice } =
                         std::mem::replace(&mut self.agents[index].life, Life::Ended)
                     else {
@@ -904,9 +737,9 @@ impl Supervisor {
                 continue;
             }
 
-            if self.agents[index].pending_referee_reset.is_some() {
+            if self.agents[index].leg.pending_referee_reset.is_some() {
                 let number = self.agents[index].number;
-                let current_leg = self.agents[index].current_leg;
+                let current_leg = self.agents[index].leg.current;
                 if !self.has_unsettled_submission(number, current_leg) {
                     if self.spend()? >= self.budget_dollars {
                         return Ok(Some(Reason::Budget));
@@ -914,7 +747,7 @@ impl Supervisor {
                     if Instant::now() >= self.deadline {
                         return Ok(Some(Reason::Time));
                     }
-                    let Some(pending) = self.agents[index].pending_referee_reset.take() else {
+                    let Some(pending) = self.agents[index].leg.pending_referee_reset.take() else {
                         unreachable!("checked pending_referee_reset");
                     };
                     self.reset_agent_leg(
@@ -946,11 +779,11 @@ impl Supervisor {
             }
 
             let interval_elapsed = Instant::now()
-                .saturating_duration_since(self.agents[index].last_referee_at)
+                .saturating_duration_since(self.agents[index].leg.last_referee_at)
                 >= Duration::from_secs(relay.referee_interval_seconds);
             if interval_elapsed
                 && self.agents[index].journal.tool_calls
-                    > self.agents[index].last_referee_tool_calls
+                    > self.agents[index].leg.last_referee_tool_calls
             {
                 self.spawn_referee_check(index, RefereeTrigger::Interval);
             }

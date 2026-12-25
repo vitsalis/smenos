@@ -1,13 +1,9 @@
 use super::{
-    AgentSlot, CONFIG_FILE_NAME, Config, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
-    DEFAULT_BASH_TIMEOUT_SECONDS, DEFAULT_JUDGE_CONCURRENCY, DEFAULT_MAX_SUBMISSION_BYTES,
-    DEFAULT_MAX_SUBMISSION_FILES, DEFAULT_REASONING_EFFORT, DEFAULT_REFEREE_INTERVAL_SECONDS,
-    JUDGE_PROXY_NAME_MAX_LEN, Judge, Objective, PROXY_SOCKET_PREFIX, Preflight, Prices, Provider,
-    RawJudge, RawObjective, Recheck, SECONDS_PER_MINUTE, SandboxMode, is_valid_judge_proxy_name,
-    judge_proxy_env_suffix,
+    CONFIG_FILE_NAME, Config, JUDGE_PROXY_NAME_MAX_LEN, Judge, Objective, PROXY_SOCKET_PREFIX,
+    Prices, Provider, RawJudge, RawObjective, SECONDS_PER_MINUTE, SandboxMode, StageLimits,
+    is_valid_judge_proxy_name, judge_proxy_env_suffix,
 };
-use crate::auth::{default_account_for_provider, home_dir, validate_account_name};
-use serde_json::{Map, Value, json};
+use crate::auth::{home_dir, validate_account_name};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -23,11 +19,7 @@ fn absolute(path: &Path, key: &str) -> Result<(), String> {
     ))
 }
 
-pub fn clean_absolute_path(
-    path: &Path,
-    key: &str,
-    reject_trailing_slash: bool,
-) -> Result<(), String> {
+pub fn clean_absolute_path(path: &Path, key: &str) -> Result<(), String> {
     absolute(path, key)?;
     if path
         .components()
@@ -44,12 +36,6 @@ pub fn clean_absolute_path(
     {
         return Err(format!(
             "{key} is {}, which names the root directory; give a path under /",
-            path.display()
-        ));
-    }
-    if reject_trailing_slash && path.as_os_str().as_encoded_bytes().ends_with(b"/") {
-        return Err(format!(
-            "{key} is {}, which ends with '/'; give a file path, not a directory",
             path.display()
         ));
     }
@@ -149,7 +135,7 @@ pub fn resolve_cli_path(raw: &str, key: &str) -> Result<PathBuf, String> {
         }
     };
     let normalized = lexically_normalize_absolute(&joined);
-    clean_absolute_path(&normalized, key, false)?;
+    clean_absolute_path(&normalized, key)?;
     Ok(normalized)
 }
 
@@ -179,20 +165,6 @@ pub fn resolve_config_path(raw: &Path, run: &Path, key: &str) -> Result<PathBuf,
         normalized = PathBuf::from(os);
     }
     Ok(normalized)
-}
-
-fn format_config_path(resolved: &Path, raw_hint: Option<&Path>, run: &Path) -> String {
-    if let Some(raw) = raw_hint
-        && resolve_config_path(raw, run, "path").is_ok_and(|path| path == resolved)
-    {
-        return raw.display().to_string();
-    }
-    if let Some(relative) = relative_path_between(run, resolved)
-        && resolve_config_path(&relative, run, "path").is_ok_and(|path| path == resolved)
-    {
-        return relative.display().to_string();
-    }
-    resolved.display().to_string()
 }
 
 fn amount(value: f64, key: &str) -> Result<(), String> {
@@ -266,33 +238,6 @@ pub fn prices_check(prices: &Prices, label: Option<&str>) -> Result<(), String> 
     Ok(())
 }
 
-pub fn parse_prices_flag(raw: &str) -> Result<Prices, String> {
-    let parts: Vec<&str> = raw.split(',').collect();
-    if parts.len() != 3 && parts.len() != 4 {
-        return Err(format!(
-            "--prices expects three or four comma-separated numbers <input,cached_input,output[,cache_write]>, got {raw:?}"
-        ));
-    }
-    let parse_one = |label: &str, value: &str| -> Result<f64, String> {
-        value.trim().parse::<f64>().map_err(|_| {
-            format!(
-                "--prices {label} value {value:?} is not a number; give dollars per million tokens"
-            )
-        })
-    };
-    let prices = Prices {
-        input: parse_one("input", parts[0])?,
-        cached_input: parse_one("cached_input", parts[1])?,
-        cache_write: parts
-            .get(3)
-            .map(|v| parse_one("cache_write", v))
-            .transpose()?,
-        output: parse_one("output", parts[2])?,
-    };
-    prices_check(&prices, None)?;
-    Ok(prices)
-}
-
 pub fn validate_agent_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("an agent has an empty name; give a non-empty name".to_owned());
@@ -311,6 +256,51 @@ pub fn validate_agent_name(name: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+impl StageLimits {
+    fn validate_substage(&self, stage: &str, action: &str) -> Result<(), String> {
+        if self.command.trim().is_empty() {
+            return Err(format!(
+                "{stage}.command is empty; give the shell command that {action}"
+            ));
+        }
+        if self.time_limit_seconds == 0 || self.memory_bytes == 0 {
+            return Err(format!(
+                "{stage} has a zero time_limit_seconds or memory_bytes; give both above zero"
+            ));
+        }
+        if !duration_fits_instant(Duration::from_secs(self.time_limit_seconds)) {
+            return Err(format!(
+                "{stage}.time_limit_seconds is {}, which is too large to time; give fewer",
+                self.time_limit_seconds
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_primary(&self, judge_path: &Path) -> Result<(), String> {
+        if self.command.trim().is_empty() {
+            return Err(format!(
+                "{} has an empty command; give the shell command that judges a submission",
+                judge_path.display()
+            ));
+        }
+        if self.time_limit_seconds == 0 || self.memory_bytes == 0 {
+            return Err(format!(
+                "{} has a zero time_limit_seconds or memory_bytes; give both above zero",
+                judge_path.display()
+            ));
+        }
+        if !duration_fits_instant(Duration::from_secs(self.time_limit_seconds)) {
+            return Err(format!(
+                "{}: time_limit_seconds is {}, which is too large to time; give fewer",
+                judge_path.display(),
+                self.time_limit_seconds
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -490,270 +480,11 @@ impl Config {
         }
         Ok(())
     }
-
-    fn slot_matches_top_defaults(&self, slot: &AgentSlot) -> bool {
-        let top_provider = self.provider.unwrap_or_default();
-        let top_account = self
-            .account
-            .as_deref()
-            .unwrap_or_else(|| default_account_for_provider(top_provider));
-        let Some(top_model) = self.model.as_deref() else {
-            return false;
-        };
-        let Some(top_prices) = self.prices.as_ref() else {
-            return false;
-        };
-        slot.name.is_none()
-            && slot.brief.is_none()
-            && slot.provider == top_provider
-            && slot.model == top_model
-            && &slot.prices_raw == top_prices
-            && slot.account == top_account
-            && slot.reasoning_effort == self.reasoning_effort
-            && slot.api_base == self.api_base
-            && slot.max_output_tokens == self.max_output_tokens
-            && slot.allow_host_network == self.allow_host_network.unwrap_or(false)
-    }
-
-    pub fn to_json_value(&self, run: &Path) -> Value {
-        let top_provider = self.provider.unwrap_or_default();
-        let top_account = self
-            .account
-            .as_deref()
-            .unwrap_or_else(|| default_account_for_provider(top_provider));
-        let mut obj = Map::new();
-        obj.insert(
-            "package".to_owned(),
-            Value::String(format_config_path(
-                &self.package,
-                Some(&self.package_raw),
-                run,
-            )),
-        );
-        if let Some(provider) = self.provider {
-            obj.insert(
-                "provider".to_owned(),
-                Value::String(provider.as_str().to_owned()),
-            );
-        }
-        if let Some(model) = &self.model {
-            obj.insert("model".to_owned(), Value::String(model.clone()));
-        }
-        if let Some(account) = &self.account {
-            obj.insert("account".to_owned(), Value::String(account.clone()));
-        }
-        if self.reasoning_effort_configured || self.reasoning_effort != DEFAULT_REASONING_EFFORT {
-            obj.insert(
-                "reasoning_effort".to_owned(),
-                Value::String(self.reasoning_effort.clone()),
-            );
-        }
-        if self.api_base_configured || self.api_base != top_provider.default_api_base() {
-            obj.insert("api_base".to_owned(), Value::String(self.api_base.clone()));
-        }
-        if self.max_output_tokens_configured
-            && let Some(tokens) = self.max_output_tokens
-        {
-            obj.insert("max_output_tokens".to_owned(), Value::from(tokens));
-        }
-        obj.insert("minutes".to_owned(), json!(self.minutes));
-        obj.insert("budget_dollars".to_owned(), json!(self.budget_dollars));
-        if let Some(prices) = &self.prices {
-            obj.insert("prices".to_owned(), json!(prices));
-        }
-        if self.isolated {
-            obj.insert("isolated".to_owned(), Value::Bool(true));
-        }
-        if self.sandbox != SandboxMode::Bwrap {
-            obj.insert("sandbox".to_owned(), json!(self.sandbox));
-        }
-        if let Some(allow_host_network) = self.allow_host_network {
-            obj.insert(
-                "allow_host_network".to_owned(),
-                Value::Bool(allow_host_network),
-            );
-        }
-        if self.judge_concurrency != DEFAULT_JUDGE_CONCURRENCY {
-            obj.insert(
-                "judge_concurrency".to_owned(),
-                Value::from(self.judge_concurrency),
-            );
-        }
-        if self.max_submission_bytes_configured
-            || self.max_submission_bytes != DEFAULT_MAX_SUBMISSION_BYTES
-        {
-            obj.insert(
-                "max_submission_bytes".to_owned(),
-                Value::from(self.max_submission_bytes),
-            );
-        }
-        if self.max_submission_files_configured
-            || self.max_submission_files != DEFAULT_MAX_SUBMISSION_FILES
-        {
-            obj.insert(
-                "max_submission_files".to_owned(),
-                Value::from(self.max_submission_files),
-            );
-        }
-        if let Some(bytes) = self.agent_memory_bytes {
-            obj.insert("agent_memory_bytes".to_owned(), Value::from(bytes));
-        }
-        if self.bash_timeout_seconds_configured
-            || self.bash_timeout_seconds != DEFAULT_BASH_TIMEOUT_SECONDS
-        {
-            obj.insert(
-                "bash_timeout_seconds".to_owned(),
-                Value::from(self.bash_timeout_seconds),
-            );
-        }
-        if let Some(tokens) = self.context_window_tokens_override {
-            obj.insert("context_window_tokens".to_owned(), Value::from(tokens));
-        }
-
-        let keep_count = !self.agents_is_list
-            && self
-                .groups
-                .iter()
-                .all(|group| self.slot_matches_top_defaults(&group.slot));
-        if keep_count {
-            obj.insert("agents".to_owned(), Value::from(self.agents));
-        } else {
-            let mut specs: Vec<(Map<String, Value>, u32)> = Vec::new();
-            for group in &self.groups {
-                let slot = &group.slot;
-                let switched = slot.provider != top_provider;
-                let mut spec = Map::new();
-                if let Some(name) = &slot.name {
-                    spec.insert("name".to_owned(), Value::String(name.clone()));
-                }
-                if switched || slot.configured_provider.is_some() && self.provider.is_none() {
-                    spec.insert(
-                        "provider".to_owned(),
-                        Value::String(slot.provider.as_str().to_owned()),
-                    );
-                }
-                if switched || self.model.as_deref() != Some(slot.model.as_str()) {
-                    spec.insert("model".to_owned(), Value::String(slot.model.clone()));
-                }
-                let expected_account = if switched {
-                    default_account_for_provider(slot.provider)
-                } else {
-                    top_account
-                };
-                if slot.account != expected_account {
-                    spec.insert("account".to_owned(), Value::String(slot.account.clone()));
-                }
-                if self.prices.as_ref() != Some(&slot.prices_raw) {
-                    spec.insert("prices".to_owned(), json!(slot.prices_raw));
-                }
-                if slot.reasoning_effort != self.reasoning_effort {
-                    spec.insert(
-                        "reasoning_effort".to_owned(),
-                        Value::String(slot.reasoning_effort.clone()),
-                    );
-                }
-                let expected_api_base = if switched {
-                    slot.provider.default_api_base()
-                } else {
-                    self.api_base.as_str()
-                };
-                if slot.api_base != expected_api_base {
-                    spec.insert("api_base".to_owned(), Value::String(slot.api_base.clone()));
-                }
-                let expected_max_output = if switched {
-                    if slot.provider == Provider::Anthropic {
-                        Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-                    } else {
-                        None
-                    }
-                } else {
-                    self.max_output_tokens
-                };
-                if slot.max_output_tokens != expected_max_output
-                    && let Some(tokens) = slot.max_output_tokens
-                {
-                    spec.insert("max_output_tokens".to_owned(), Value::from(tokens));
-                }
-                if slot.allow_host_network != self.allow_host_network.unwrap_or(false) {
-                    spec.insert(
-                        "allow_host_network".to_owned(),
-                        Value::Bool(slot.allow_host_network),
-                    );
-                }
-                if let Some(brief) = &slot.brief {
-                    spec.insert(
-                        "brief".to_owned(),
-                        Value::String(format_config_path(brief, slot.brief_raw.as_deref(), run)),
-                    );
-                }
-                if let Some((last_spec, count)) = specs.last_mut()
-                    && last_spec == &spec
-                {
-                    let Some(next) = count.checked_add(group.count) else {
-                        unreachable!("serialized agent group counts must not overflow");
-                    };
-                    *count = next;
-                } else {
-                    specs.push((spec, group.count));
-                }
-            }
-            let rendered: Vec<Value> = specs
-                .into_iter()
-                .map(|(mut spec, count)| {
-                    if count > 1 {
-                        spec.insert("count".to_owned(), Value::from(count));
-                    }
-                    Value::Object(spec)
-                })
-                .collect();
-            obj.insert("agents".to_owned(), Value::Array(rendered));
-        }
-
-        if let Some(relay) = &self.relay {
-            let mut relay_obj = Map::new();
-            relay_obj.insert(
-                "leg_budget_dollars".to_owned(),
-                json!(relay.leg_budget_dollars),
-            );
-            if relay.referee_interval_seconds != DEFAULT_REFEREE_INTERVAL_SECONDS {
-                relay_obj.insert(
-                    "referee_interval_seconds".to_owned(),
-                    Value::from(relay.referee_interval_seconds),
-                );
-            }
-            obj.insert("relay".to_owned(), Value::Object(relay_obj));
-        }
-
-        if let Some(judge_proxy) = &self.judge_proxy {
-            let mut jp_obj = Map::new();
-            for (name, ep) in judge_proxy {
-                let mut ep_obj = Map::new();
-                ep_obj.insert(
-                    "provider".to_owned(),
-                    Value::String(ep.provider.as_str().to_owned()),
-                );
-                if ep.account_configured
-                    || ep.auth_account != default_account_for_provider(ep.provider)
-                {
-                    ep_obj.insert("account".to_owned(), Value::String(ep.auth_account.clone()));
-                }
-                if ep.api_base_configured || ep.api_base != ep.provider.default_api_base() {
-                    ep_obj.insert("api_base".to_owned(), Value::String(ep.api_base.clone()));
-                }
-                if let Some(timeout) = ep.timeout_seconds {
-                    ep_obj.insert("timeout_seconds".to_owned(), Value::from(timeout));
-                }
-                jp_obj.insert(name.clone(), Value::Object(ep_obj));
-            }
-            obj.insert("judge_proxy".to_owned(), Value::Object(jp_obj));
-        }
-
-        Value::Object(obj)
-    }
 }
 
 impl RawJudge {
-    pub(super) fn into_judge(self) -> Result<Judge, String> {
+    pub(super) fn into_judge(self, judge_path: &Path) -> Result<Judge, String> {
+        let prefix_err = |error: String| format!("{}: {error}", judge_path.display());
         let objective = match self.objective {
             RawObjective::SingleDirection {
                 direction,
@@ -762,9 +493,9 @@ impl RawJudge {
                 if let Some(delta) = min_delta
                     && (!delta.is_finite() || delta < 0.0)
                 {
-                    return Err(format!(
+                    return Err(prefix_err(format!(
                         "objective.min_delta is {delta}; give a finite number zero or more"
-                    ));
+                    )));
                 }
                 Objective::SingleDirection {
                     direction,
@@ -777,14 +508,20 @@ impl RawJudge {
                 max_entries,
             } => {
                 if metrics.is_empty() {
-                    return Err("objective.metrics is empty; give at least one metric".to_owned());
+                    return Err(prefix_err(
+                        "objective.metrics is empty; give at least one metric".to_owned(),
+                    ));
                 }
                 for name in metrics.keys() {
                     if name.is_empty() {
-                        return Err("a metric has an empty name; give a non-empty name".to_owned());
+                        return Err(prefix_err(
+                            "a metric has an empty name; give a non-empty name".to_owned(),
+                        ));
                     }
                     if name == "-" {
-                        return Err("metric name \"-\" is reserved; give another name".to_owned());
+                        return Err(prefix_err(
+                            "metric name \"-\" is reserved; give another name".to_owned(),
+                        ));
                     }
                     if name.chars().any(|character| {
                         character.is_whitespace()
@@ -792,29 +529,28 @@ impl RawJudge {
                             || character == '='
                             || character == ','
                     }) {
-                        return Err(format!(
-                            "metric name {:?} contains whitespace, control characters, '=' or ','; give a name without them",
-                            name
-                        ));
+                        return Err(prefix_err(format!(
+                            "metric name {name:?} contains whitespace, control characters, '=' or ','; give a name without them"
+                        )));
                     }
                 }
                 for (name, &value) in &epsilon {
                     if !metrics.contains_key(name) {
-                        return Err(format!(
+                        return Err(prefix_err(format!(
                             "objective.epsilon names unknown metric {name:?}; every epsilon key must appear in objective.metrics"
-                        ));
+                        )));
                     }
                     if !value.is_finite() || value < 0.0 {
-                        return Err(format!(
+                        return Err(prefix_err(format!(
                             "objective.epsilon.{name} is {value}; give a finite number zero or more"
-                        ));
+                        )));
                     }
                 }
                 if max_entries == Some(0) {
-                    return Err(
+                    return Err(prefix_err(
                         "objective.max_entries is 0; give an integer of at least 1 or omit max_entries"
                             .to_owned(),
-                    );
+                    ));
                 }
                 Objective::ParetoFrontier {
                     metrics,
@@ -824,85 +560,44 @@ impl RawJudge {
             }
             RawObjective::Catalog {} => Objective::Catalog,
         };
-        let preflight = match self.preflight {
-            Some(raw) => {
-                if raw.command.trim().is_empty() {
-                    return Err(
-                        "preflight.command is empty; give the shell command that preflights a submission"
-                            .to_owned(),
-                    );
-                }
-                if raw.time_limit_seconds == 0 || raw.memory_bytes == 0 {
-                    return Err(
-                        "preflight has a zero time_limit_seconds or memory_bytes; give both above zero"
-                            .to_owned(),
-                    );
-                }
-                if !duration_fits_instant(Duration::from_secs(raw.time_limit_seconds)) {
-                    return Err(format!(
-                        "preflight.time_limit_seconds is {}, which is too large to time; give fewer",
-                        raw.time_limit_seconds
-                    ));
-                }
-                Some(Preflight {
-                    command: raw.command,
-                    time_limit_seconds: raw.time_limit_seconds,
-                    memory_bytes: raw.memory_bytes,
-                })
-            }
-            None => None,
-        };
-        let recheck = match self.recheck {
-            Some(raw) => {
-                if raw.command.trim().is_empty() {
-                    return Err(
-                        "recheck.command is empty; give the shell command that rechecks a submission before commit"
-                            .to_owned(),
-                    );
-                }
-                if raw.time_limit_seconds == 0 || raw.memory_bytes == 0 {
-                    return Err(
-                        "recheck has a zero time_limit_seconds or memory_bytes; give both above zero"
-                            .to_owned(),
-                    );
-                }
-                if !duration_fits_instant(Duration::from_secs(raw.time_limit_seconds)) {
-                    return Err(format!(
-                        "recheck.time_limit_seconds is {}, which is too large to time; give fewer",
-                        raw.time_limit_seconds
-                    ));
-                }
-                Some(Recheck {
-                    command: raw.command,
-                    time_limit_seconds: raw.time_limit_seconds,
-                    memory_bytes: raw.memory_bytes,
-                })
-            }
-            None => None,
-        };
+        if let Some(preflight) = &self.preflight {
+            preflight
+                .validate_substage("preflight", "preflights a submission")
+                .map_err(prefix_err)?;
+        }
+        if let Some(recheck) = &self.recheck {
+            recheck
+                .validate_substage("recheck", "rechecks a submission before commit")
+                .map_err(prefix_err)?;
+        }
         if self.mount_results && self.sandbox != SandboxMode::Bwrap {
-            return Err(
+            return Err(prefix_err(
                 "mount_results: true requires judge sandbox \"bwrap\"; set sandbox to \"bwrap\" or omit mount_results"
                     .to_owned(),
-            );
+            ));
         }
-        Ok(Judge {
+        let limits = StageLimits {
             command: self.command,
-            sandbox: self.sandbox,
-            mount_results: self.mount_results,
-            preflight,
-            recheck,
-            objective,
             time_limit_seconds: self.time_limit_seconds,
             memory_bytes: self.memory_bytes,
+        };
+        limits.validate_primary(judge_path)?;
+        Ok(Judge {
+            limits,
+            sandbox: self.sandbox,
+            mount_results: self.mount_results,
+            preflight: self.preflight,
+            recheck: self.recheck,
+            objective,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::RawConfig;
+    use super::super::{DEFAULT_MAX_SUBMISSION_BYTES, DEFAULT_MAX_SUBMISSION_FILES, RawConfig};
     use super::*;
+    use serde_json::{Value, json};
 
     fn parse_config(value: Value, run: &Path) -> Result<Config, String> {
         let raw: RawConfig = serde_json::from_value(value).map_err(|error| error.to_string())?;
@@ -928,9 +623,10 @@ mod tests {
         assert_eq!(config.groups[0].count, u32::MAX);
         assert_eq!(config.slot(1).model, "model-under-test");
         assert_eq!(config.slot(u32::MAX).model, "model-under-test");
-        assert_eq!(config.to_json_value(run)["agents"], json!(u32::MAX));
+        assert_eq!(config.to_json_value()["agents"], json!(u32::MAX));
 
         config.slot_mut(2).model = "special-mid".to_owned();
+        config.update_raw_slot(2, |spec| spec.model = Some("special-mid".to_owned()));
         assert_eq!(config.groups.len(), 3);
         assert_eq!(config.groups[0].count, 1);
         assert_eq!(config.groups[1].count, 1);
@@ -941,11 +637,14 @@ mod tests {
         assert_eq!(config.slot(u32::MAX).model, "model-under-test");
 
         config.slot_mut(u32::MAX).model = "special-last".to_owned();
+        config.update_raw_slot(u32::MAX, |spec| {
+            spec.model = Some("special-last".to_owned())
+        });
         assert_eq!(config.groups.len(), 4);
         assert_eq!(config.slot(u32::MAX - 1).model, "model-under-test");
         assert_eq!(config.slot(u32::MAX).model, "special-last");
 
-        let rendered = config.to_json_value(run);
+        let rendered = config.to_json_value();
         assert_eq!(
             rendered["agents"],
             json!([
@@ -957,8 +656,39 @@ mod tests {
         );
 
         config.slot_mut(2).model = "model-under-test".to_owned();
+        config.update_raw_slot(2, |spec| spec.model = None);
         config.slot_mut(u32::MAX).model = "model-under-test".to_owned();
-        assert_eq!(config.to_json_value(run)["agents"], json!(u32::MAX));
+        config.update_raw_slot(u32::MAX, |spec| spec.model = None);
+        assert_eq!(config.groups.len(), 1);
+        assert_eq!(config.to_json_value()["agents"], json!(u32::MAX));
+    }
+
+    #[test]
+    fn explicit_slot_overrides_matching_top_defaults_are_preserved() {
+        let run = Path::new("/var/tmp/smenos-raw-preserve");
+        let cfg = parse_config(
+            json!({
+                "package": "../pkg",
+                "model": "gpt-5",
+                "reasoning_effort": "high",
+                "minutes": 10.0,
+                "budget_dollars": 5.0,
+                "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 },
+                "agents": [
+                    { "name": "scout", "model": "gpt-5", "reasoning_effort": "high" },
+                    {}
+                ]
+            }),
+            run,
+        )
+        .expect("parse explicit matching overrides");
+        let rendered = cfg.to_json_value();
+        assert_eq!(rendered["reasoning_effort"], json!("high"));
+        assert_eq!(
+            rendered["agents"][0],
+            json!({ "name": "scout", "model": "gpt-5", "reasoning_effort": "high" })
+        );
+        assert_eq!(cfg.agent_names(), vec![Some("scout".to_owned()), None]);
     }
 
     #[test]
@@ -998,7 +728,7 @@ mod tests {
         assert_eq!(config.slot_name(u32::MAX), Some("scout"));
         assert!(config.briefs_read().expect("read empty briefs").is_empty());
         assert_eq!(
-            config.to_json_value(run)["agents"],
+            config.to_json_value()["agents"],
             json!([{ "name": "scout", "count": u32::MAX }])
         );
     }
@@ -1022,7 +752,7 @@ mod tests {
         assert_eq!(ant.max_submission_bytes, DEFAULT_MAX_SUBMISSION_BYTES);
         assert_eq!(ant.max_submission_files, DEFAULT_MAX_SUBMISSION_FILES);
         assert_eq!(ant.prices_for_agent(1).cache_write, Some(5.0));
-        let rendered = ant.to_json_value(run);
+        let rendered = ant.to_json_value();
         assert!(rendered.get("max_submission_bytes").is_none());
         assert!(rendered.get("max_submission_files").is_none());
         assert!(rendered["prices"].get("cache_write").is_none());

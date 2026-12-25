@@ -1,5 +1,7 @@
 mod auth;
+mod cli;
 mod config;
+mod events;
 mod fs_safe;
 mod judge;
 mod proxy;
@@ -7,87 +9,26 @@ mod referee;
 mod results;
 mod sandbox;
 mod scaffold;
+mod session_dir;
 mod spend;
 mod spool;
 mod status;
 mod supervise;
 
+use cli::{
+    AGENT_COMMAND, AGENT_USAGE, AUTH_COMMAND, AUTH_LIST_USAGE, AUTH_LOGIN_USAGE, AUTH_REMOVE_USAGE,
+    AUTH_USAGE, CONTINUE_COMMAND, CONTINUE_USAGE, DRAIN_COMMAND, DRAIN_USAGE, EXIT_FAILED,
+    EXIT_USAGE, EXTEND_COMMAND, EXTEND_USAGE, INIT_COMMAND, INIT_PACKAGE_COMMAND,
+    INIT_PACKAGE_USAGE, INIT_RUN_USAGE, MODIFY_COMMAND, MODIFY_USAGE, REPLACE_COMMAND,
+    REPLACE_USAGE, RESULTS_USAGE, RUN_COMMAND, RUN_USAGE, STATUS_COMMAND, STATUS_USAGE,
+    STOP_COMMAND, STOP_USAGE, SUPERVISE_COMMAND, TEST_JUDGE_COMMAND, TEST_JUDGE_USAGE, USAGE,
+    has_help_flag, is_help_flag, leading_dash_error, print_help, usage_error,
+};
 use config::{RESULTS_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use supervise::Part;
-
-const EXIT_FAILED: u8 = 1;
-const EXIT_USAGE: u8 = 2;
-const SUPERVISE_COMMAND: &str = "supervise";
-const AGENT_COMMAND: &str = "agent";
-const AUTH_COMMAND: &str = "auth";
-const INIT_PACKAGE_COMMAND: &str = "init-package";
-const INIT_COMMAND: &str = "init";
-const RUN_COMMAND: &str = "run";
-const CONTINUE_COMMAND: &str = "continue";
-const DRAIN_COMMAND: &str = "drain";
-const STOP_COMMAND: &str = "stop";
-const EXTEND_COMMAND: &str = "extend";
-const REPLACE_COMMAND: &str = "replace";
-const MODIFY_COMMAND: &str = "modify";
-const STATUS_COMMAND: &str = "status";
-const TEST_JUDGE_COMMAND: &str = "test-judge";
-const AGENT_USAGE: &str = "smenos agent run <session>";
-const AUTH_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>";
-const AUTH_LOGIN_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]";
-const AUTH_LIST_USAGE: &str = "smenos auth list";
-const AUTH_REMOVE_USAGE: &str = "smenos auth remove <account>";
-const INIT_PACKAGE_USAGE: &str =
-    "smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]";
-const INIT_RUN_USAGE: &str = "smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]";
-const RUN_USAGE: &str = "smenos run <run>";
-const CONTINUE_USAGE: &str = "smenos continue <run>";
-const DRAIN_USAGE: &str = "smenos drain <run> [--max-submissions <n>]";
-const STOP_USAGE: &str = "smenos stop <run>";
-const EXTEND_USAGE: &str = "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]";
-const REPLACE_USAGE: &str = "smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]";
-const MODIFY_USAGE: &str = "smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]";
-const STATUS_USAGE: &str = "smenos status <run> [--json]";
-const RESULTS_USAGE: &str = "smenos results <run> [--valid | --invalid | --id <n> | --json]";
-const TEST_JUDGE_USAGE: &str = "smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]";
-const USAGE: &str = "usage: smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]\n       smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]\n       smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]\n       smenos auth list\n       smenos auth remove <account>\n       smenos run <run>\n       smenos continue <run>\n       smenos drain <run> [--max-submissions <n>]\n       smenos stop <run>\n       smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]\n       smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]\n       smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--message <text>] [--restart]\n       smenos status <run> [--json]\n       smenos results <run> [--valid | --invalid | --id <n> | --json]\n       smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]\n       smenos agent run <session>\n       smenos --help | -h\n       smenos --version | -V";
-
-fn is_help_flag(arg: &str) -> bool {
-    arg == "-h" || arg == "--help"
-}
-
-fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if is_help_flag(arg) {
-            return true;
-        }
-        if value_flags.contains(&arg) {
-            index += 2;
-        } else {
-            index += 1;
-        }
-    }
-    false
-}
-
-fn print_help(usage: &str) -> ExitCode {
-    println!("usage: {usage}");
-    ExitCode::SUCCESS
-}
-
-fn usage_error(usage: &str) -> ExitCode {
-    eprintln!("usage: {usage}");
-    ExitCode::from(EXIT_USAGE)
-}
-
-fn leading_dash_error(arg: &str, expected: &str, usage: &str) -> ExitCode {
-    eprintln!("smenos: unexpected flag {arg:?} where {expected} was expected\nusage: {usage}");
-    ExitCode::from(EXIT_USAGE)
-}
 
 fn run(part: &str, directory: &str, extra: &[String]) -> Result<(), String> {
     let resolved = resolve_cli_path(directory, "run directory")?;

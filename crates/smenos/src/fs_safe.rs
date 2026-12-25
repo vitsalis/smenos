@@ -1132,19 +1132,61 @@ pub(crate) fn sweep_agent_tmp_quarantines(run: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn canonicalize_account_auth_file(
+    auth_file: &Path,
+    account: &str,
+) -> Result<PathBuf, String> {
+    if auth_file.as_os_str().as_encoded_bytes().ends_with(b"/") || auth_file.is_dir() {
+        return Err(format!(
+            "account {account:?} login path {} is a directory; remove it and sign in again",
+            auth_file.display()
+        ));
+    }
+    let (Some(parent), Some(file_name)) = (auth_file.parent(), auth_file.file_name()) else {
+        return Err(format!(
+            "account {account:?} has no login file at {}",
+            auth_file.display()
+        ));
+    };
+    let auth_dir = parent.canonicalize().map_err(|error| {
+        format!(
+            "cannot resolve login directory for account {account:?} ({}): {error}",
+            auth_file.display()
+        )
+    })?;
+    if let Ok(metadata) = std::fs::symlink_metadata(auth_file)
+        && metadata.file_type().is_symlink()
+    {
+        let target = auth_file.canonicalize().map_err(|error| {
+            format!(
+                "account {account:?} login file {} is a broken symlink ({error}); sign in again",
+                auth_file.display()
+            )
+        })?;
+        if !target.starts_with(&auth_dir) {
+            return Err(format!(
+                "account {account:?} login file {} is a symlink outside its directory {}; replace it with a regular login file",
+                auth_file.display(),
+                auth_dir.display()
+            ));
+        }
+    }
+    Ok(auth_dir.join(file_name))
+}
+
+pub(crate) fn account_auth_entry_exists(auth_file: &Path) -> bool {
+    std::fs::symlink_metadata(auth_file).is_ok()
+}
+
 pub(crate) fn read_confined_account_auth_bytes(auth_path: &Path, limit: u64) -> Option<Vec<u8>> {
     let parent = auth_path.parent()?;
     let _dir_fd = open_dir_nofollow(parent).ok()?;
-    let canonical_dir = parent.canonicalize().ok()?;
-    let link_meta = std::fs::symlink_metadata(auth_path).ok()?;
+    let canonical = canonicalize_account_auth_file(auth_path, "account").ok()?;
+    let link_meta = std::fs::symlink_metadata(&canonical).ok()?;
     let resolved = if link_meta.file_type().is_symlink() {
-        let target = auth_path.canonicalize().ok()?;
-        if !target.starts_with(&canonical_dir) {
-            return None;
-        }
-        target
+        canonical.canonicalize().ok()?
     } else if link_meta.file_type().is_file() {
-        auth_path.to_path_buf()
+        canonical
     } else {
         return None;
     };

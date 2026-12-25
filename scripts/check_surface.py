@@ -15,21 +15,52 @@ from check_policy import lex_rust, list_repo_files
 CONST_STR_RE = re.compile(
     r'(?:pub\s+)?const\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
 )
+MACRO_STR_RE = re.compile(
+    r'macro_rules!\s+([a-z0-9_]+)\s*\{\s*\(\)\s*=>\s*\{\s*"((?:\\.|[^"\\])*)"\s*\}\s*;?\s*\}',
+    re.S,
+)
+CONCAT_USAGE_RE = re.compile(
+    r'(?:pub\s+)?const\s+USAGE\s*:\s*&str\s*=\s*concat!\((.*?)\)\s*;',
+    re.S,
+)
+CONCAT_PART_RE = re.compile(r'"((?:\\.|[^"\\])*)"|([a-z0-9_]+)\!\(\)')
 COMMAND_ARM_RE = re.compile(r"if\s+command\s*==\s*([A-Z0-9_]+)")
 ENV_LITERAL_RE = re.compile(r"\b(SMENOS_[A-Z0-9_]*)\b")
-EVENT_EMIT_RE = re.compile(
-    r'"event"\s*:\s*(?:"([a-z0-9_]+)"|(EVENT_[A-Z0-9_]+))'
-    r'|event\["event"\]\s*=\s*json!\(\s*(?:"([a-z0-9_]+)"|(EVENT_[A-Z0-9_]+))\s*\)'
-)
 LINK_DEF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
 FENCE_RE = re.compile(r"^(```+|~~~+)\s*([A-Za-z0-9_-]*)\s*$")
 PLACEHOLDER_RE = re.compile(r"<[A-Za-z0-9_.-]+>")
 MAX_PROSE_COLUMNS = 80
-EXPECTED_EVENT_COUNT = 21
+EXPECTED_EVENT_COUNT = 23
 TEST_HOOK_ALLOWED_FILES = {
     "crates/smenos/src/config.rs",
     "crates/smenos/src/supervise.rs",
 }
+
+
+def _extract_usage_text(source: str) -> str | None:
+    direct = re.search(
+        r'(?:pub\s+)?const\s+USAGE\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
+        source,
+        re.S,
+    )
+    if direct:
+        return direct.group(1).replace("\\n", "\n")
+    concat_match = CONCAT_USAGE_RE.search(source)
+    if not concat_match:
+        return None
+    macros = {
+        name: val.replace("\\n", "\n")
+        for name, val in MACRO_STR_RE.findall(source)
+    }
+    pieces = []
+    for str_lit, macro_name in CONCAT_PART_RE.findall(concat_match.group(1)):
+        if macro_name:
+            if macro_name not in macros:
+                return None
+            pieces.append(macros[macro_name])
+        else:
+            pieces.append(str_lit.replace("\\n", "\n"))
+    return "".join(pieces)
 
 
 def check_cli_subcommands(root: Path) -> list[str]:
@@ -37,25 +68,23 @@ def check_cli_subcommands(root: Path) -> list[str]:
     main_rs = (root / "crates" / "smenos" / "src" / "main.rs").read_text(
         encoding="utf-8"
     )
+    cli_path = root / "crates" / "smenos" / "src" / "cli.rs"
+    cli_rs = cli_path.read_text(encoding="utf-8") if cli_path.is_file() else ""
     config_rs = (root / "crates" / "smenos" / "src" / "config.rs").read_text(
         encoding="utf-8"
     )
     config_md = (root / "docs" / "configuration.md").read_text(encoding="utf-8")
 
     consts = dict(CONST_STR_RE.findall(config_rs))
+    consts.update(dict(CONST_STR_RE.findall(cli_rs)))
     consts.update(dict(CONST_STR_RE.findall(main_rs)))
 
-    usage_match = re.search(
-        r'const\s+USAGE\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
-        main_rs,
-        re.S,
-    )
-    if not usage_match:
-        return ["crates/smenos/src/main.rs: could not locate USAGE constant"]
-    usage_text = usage_match.group(1).replace("\\n", "\n")
+    usage_text = _extract_usage_text(cli_rs) or _extract_usage_text(main_rs)
+    if usage_text is None:
+        return ["crates/smenos/src/cli.rs: could not locate USAGE constant"]
 
     subcommands = set()
-    for name, val in CONST_STR_RE.findall(main_rs):
+    for name, val in CONST_STR_RE.findall(cli_rs) + CONST_STR_RE.findall(main_rs):
         if name.endswith("_COMMAND") and val != "supervise":
             subcommands.add(val)
     for const_name in COMMAND_ARM_RE.findall(main_rs):
@@ -67,7 +96,7 @@ def check_cli_subcommands(root: Path) -> list[str]:
         needle = f"smenos {cmd}"
         if needle not in usage_text:
             errors.append(
-                f"crates/smenos/src/main.rs: subcommand {cmd!r} missing from USAGE"
+                f"crates/smenos/src/cli.rs: subcommand {cmd!r} missing from USAGE"
             )
         if needle not in config_md:
             errors.append(
@@ -77,7 +106,7 @@ def check_cli_subcommands(root: Path) -> list[str]:
     for global_flag in ("--help | -h", "--version | -V"):
         if global_flag not in usage_text:
             errors.append(
-                f"crates/smenos/src/main.rs: `{global_flag}` missing from USAGE"
+                f"crates/smenos/src/cli.rs: `{global_flag}` missing from USAGE"
             )
         if global_flag not in config_md:
             errors.append(
@@ -139,32 +168,173 @@ def check_env_vars(root: Path) -> list[str]:
     return errors
 
 
+def _extract_serde_rename(attr_tokens: list[tuple[str, str]]) -> str | None:
+    if (
+        len(attr_tokens) < 4
+        or attr_tokens[0] != ("ident", "serde")
+        or attr_tokens[1] != ("punct", "(")
+        or attr_tokens[-1] != ("punct", ")")
+    ):
+        return None
+    inner = attr_tokens[2:-1]
+    depth = 0
+    i = 0
+    while i < len(inner):
+        kind, val = inner[i]
+        if kind == "punct" and val in ("(", "[", "{"):
+            depth += 1
+        elif kind == "punct" and val in (")", "]", "}"):
+            depth -= 1
+        elif (
+            depth == 0
+            and kind == "ident"
+            and val == "rename"
+            and i + 2 < len(inner)
+            and inner[i + 1] == ("punct", "=")
+            and inner[i + 2][0] == "string"
+        ):
+            raw = inner[i + 2][1]
+            if raw.startswith('"') and raw.endswith('"'):
+                return json.loads(raw)
+        i += 1
+    return None
+
+
+def _extract_run_event_variants(events_rs: str) -> list[str] | None:
+    tokens = [
+        (kind, val)
+        for kind, val, _, _ in lex_rust(events_rs)
+        if kind != "comment"
+    ]
+    n = len(tokens)
+    body_start = None
+    for idx in range(n - 2):
+        if (
+            tokens[idx] == ("ident", "enum")
+            and tokens[idx + 1] == ("ident", "RunEvent")
+            and tokens[idx + 2] == ("punct", "{")
+        ):
+            body_start = idx + 3
+            break
+    if body_start is None:
+        return None
+
+    variants = []
+    brace_depth = 1
+    paren_depth = 0
+    bracket_depth = 0
+    at_variant_start = True
+    pending_rename = None
+    i = body_start
+    while i < n and brace_depth > 0:
+        kind, val = tokens[i]
+        if (
+            brace_depth == 1
+            and paren_depth == 0
+            and bracket_depth == 0
+            and at_variant_start
+        ):
+            if (
+                kind == "punct"
+                and val == "#"
+                and i + 1 < n
+                and tokens[i + 1] == ("punct", "[")
+            ):
+                attr_depth = 1
+                j = i + 2
+                attr_tokens = []
+                while j < n and attr_depth > 0:
+                    ak, av = tokens[j]
+                    if ak == "punct" and av == "[":
+                        attr_depth += 1
+                        attr_tokens.append((ak, av))
+                    elif ak == "punct" and av == "]":
+                        attr_depth -= 1
+                        if attr_depth > 0:
+                            attr_tokens.append((ak, av))
+                    else:
+                        attr_tokens.append((ak, av))
+                    j += 1
+                rename_val = _extract_serde_rename(attr_tokens)
+                if rename_val is not None:
+                    pending_rename = rename_val
+                i = j
+                continue
+            if kind == "ident":
+                raw_ident = val[2:] if val.startswith("r#") else val
+                ev_name = (
+                    pending_rename
+                    if pending_rename is not None
+                    else re.sub(r"(?<!^)(?=[A-Z])", "_", raw_ident).lower()
+                )
+                variants.append(ev_name)
+                at_variant_start = False
+                pending_rename = None
+                i += 1
+                continue
+
+        if kind == "punct":
+            if val == "{":
+                brace_depth += 1
+            elif val == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    break
+            elif val == "(":
+                paren_depth += 1
+            elif val == ")":
+                paren_depth -= 1
+            elif val == "[":
+                bracket_depth += 1
+            elif val == "]":
+                bracket_depth -= 1
+            elif (
+                val == ","
+                and brace_depth == 1
+                and paren_depth == 0
+                and bracket_depth == 0
+            ):
+                at_variant_start = True
+                pending_rename = None
+        i += 1
+
+    return variants
+
+
 def check_journal_events(root: Path) -> list[str]:
     errors = []
-    sup_path = root / "crates" / "smenos" / "src" / "supervise.rs"
-    sup_text = sup_path.read_text(encoding="utf-8")
-    consts = {
-        name: val
-        for name, val in CONST_STR_RE.findall(sup_text)
+    events_path = root / "crates" / "smenos" / "src" / "events.rs"
+    source_rel = events_path.relative_to(root).as_posix()
+    if not events_path.is_file():
+        return [f"{source_rel}: missing journal events module"]
+    events_text = events_path.read_text(encoding="utf-8")
+    variants = _extract_run_event_variants(events_text)
+    if variants is None:
+        return [f"{source_rel}: could not locate pub enum RunEvent"]
+    variant_events = set(variants)
+    const_events = {
+        val
+        for name, val in CONST_STR_RE.findall(events_text)
         if name.startswith("EVENT_")
     }
-    emitted = set(consts.values())
-    for lit1, c1, lit2, c2 in EVENT_EMIT_RE.findall(sup_text):
-        for lit in (lit1, lit2):
-            if lit:
-                emitted.add(lit)
-        for cname in (c1, c2):
-            if cname and cname in consts:
-                emitted.add(consts[cname])
 
-    if len(emitted) < EXPECTED_EVENT_COUNT:
+    if len(variant_events) < EXPECTED_EVENT_COUNT:
         errors.append(
-            f"crates/smenos/src/supervise.rs: expected at least {EXPECTED_EVENT_COUNT} "
-            f"journal events, found {len(emitted)}"
+            f"{source_rel}: expected at least {EXPECTED_EVENT_COUNT} "
+            f"RunEvent variants, found {len(variant_events)}"
+        )
+
+    for ev in sorted(variant_events - const_events):
+        errors.append(
+            f"{source_rel}: RunEvent variant `{ev}` has no matching EVENT_* constant"
+        )
+    for ev in sorted(const_events - variant_events):
+        errors.append(
+            f"{source_rel}: EVENT_* constant `{ev}` has no matching RunEvent variant"
         )
 
     config_md = (root / "docs" / "configuration.md").read_text(encoding="utf-8")
-    for ev in sorted(emitted):
+    for ev in sorted(variant_events | const_events):
         if f"`{ev}`" not in config_md:
             errors.append(
                 f"docs/configuration.md: supervisor journal event `{ev}` is not documented"
@@ -174,7 +344,7 @@ def check_journal_events(root: Path) -> list[str]:
 
 def _extract_struct_fields(config_rs: str, struct_name: str) -> set[str]:
     pattern = re.compile(
-        rf"(?:pub\s+)?struct\s+{re.escape(struct_name)}\s*\{{([^}}]*)\}}",
+        rf"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+{re.escape(struct_name)}\s*\{{([^}}]*)\}}",
         re.S,
     )
     match = pattern.search(config_rs)
@@ -185,7 +355,9 @@ def _extract_struct_fields(config_rs: str, struct_name: str) -> set[str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#["):
             continue
-        field_match = re.match(r"(?:pub\s+)?([a-z0-9_]+)\s*:", stripped)
+        field_match = re.match(
+            r"(?:pub(?:\s*\([^)]*\))?\s+)?([a-z0-9_]+)\s*:", stripped
+        )
         if field_match:
             fields.add(field_match.group(1))
     return fields
@@ -297,8 +469,8 @@ def check_doc_json_blocks(root: Path) -> list[str]:
         "judge_proxy": _extract_struct_fields(config_rs, "RawJudgeProxy"),
         "relay": _extract_struct_fields(config_rs, "Relay"),
         "judge": _extract_struct_fields(config_rs, "RawJudge"),
-        "preflight": _extract_struct_fields(config_rs, "RawPreflight"),
-        "recheck": _extract_struct_fields(config_rs, "RawRecheck"),
+        "preflight": _extract_struct_fields(config_rs, "StageLimits"),
+        "recheck": _extract_struct_fields(config_rs, "StageLimits"),
         "objectives": _extract_objective_fields(config_rs),
     }
 
