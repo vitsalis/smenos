@@ -1,54 +1,66 @@
 use super::{
     AGENT_JOURNAL_FILE_NAME, Agent, AgentLaunch, INBOX_CONTINUES, INBOX_CONTINUES_TASK_CHANGED,
-    INBOX_PART_KIND, LegState, Life, Part, Phase, Reason, STARTING_RECORD_NUMBER, Setup, Standing,
-    Supervisor, agent_credential, control::ControlSocket, control::canonicalize_run_arg,
-    custom_agent_inside_package_error, lifecycle::inbox_deliver, pipeline::settled,
-    resolve_agent_launch,
+    INBOX_PART_KIND, JUDGE_BATON_DIRECTORY_NAME, LegState, Life, Part, Phase, Reason,
+    STARTING_RECORD_NUMBER, Setup, Standing, Supervisor, agent_credential,
+    control::{ControlSocket, canonicalize_run_arg},
+    custom_agent_inside_package_error,
+    lifecycle::inbox_deliver,
+    pipeline::{MAX_JUDGE_ATTEMPTS, settled},
+    reached_budget_cap, resolve_agent_launch,
 };
 use crate::auth::validate_and_canonicalize_account_auth;
 use crate::config::{
-    BIN_DIRECTORY_NAME, CONFIG_FILE_NAME, Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
-    Objective, PROXY_USAGE_DIRECTORY_NAME, Package, RESULTS_COMMAND, SUBMIT_COMMAND, SandboxMode,
-    directory_create, files_copy, files_regular, relative_package_hint,
+    BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONFIG_FILE_NAME, Config, FRONTIER_FILE_NAME,
+    JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, PROXY_USAGE_DIRECTORY_NAME, Package,
+    REJECTED_FILE_NAME, RESULTS_COMMAND, RefereeSpec, SUBMIT_COMMAND, SandboxMode,
+    WRAP_UP_FRACTION, directory_create, file_write_atomic, files_copy, files_regular,
+    relative_package_hint,
 };
 use crate::events::{
-    EVENT_AGENT_REPLACED, EVENT_LEG_RESET, JournalRecord, RunEvent, events, part_last, since_epoch,
-    validate_submission_event,
+    EVENT_AGENT_REPLACED, EVENT_LEG_RESET, EXIT_STALLED, JournalRecord, RunEvent, events,
+    part_last, since_epoch, validate_submission_event,
 };
-use crate::fs_safe::remove_dir_all_safe;
-use crate::judge::{Judging, Judgment, Outcome, PreflightOutcome, Preflighting, SubmissionFiles};
+use crate::fs_safe::{prepare_agent_overlay_workdir, remove_dir_all_safe};
+use crate::judge::{JudgeInput, Judging, Judgment, Outcome};
 use crate::proxy::Proxy;
-use crate::results::{self, Judged, Verdict, author_directory, files_directory};
-use crate::sandbox::{Bwrap, MemoryLimit, OomPolicy, PACKAGE_INSIDE, package_binds_for_agent};
+use crate::results::{self, FaultKind, Judged, Verdict, author_directory, files_directory};
+use crate::sandbox::{Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, package_binds_for_agent};
 use crate::session_dir::{
-    LegTaskHints, SessionLegMarker, TRACES_DIRECTORY_NAME, link_bin_command, lock_run_exclusive,
-    open_journal_append, open_journal_create_new, paths_overlap, read_existing_task_hints,
-    reset_agent_spool_directory, retire_session_directory, session_directory,
-    session_matches_expected_leg, session_provider, sweep_agents_directory,
+    AGENT_OVERLAY_DIRECTORY_NAME, LegTaskHints, SessionLegMarker, TRACES_DIRECTORY_NAME,
+    link_bin_command, lock_run_exclusive, open_journal_append, open_journal_create_new,
+    paths_overlap, read_existing_task_hints, reset_agent_spool_directory, retire_session_directory,
+    session_directory, session_matches_expected_leg, session_provider, sweep_agents_directory,
     sweep_inbox_atomic_temp_files, trace_file_len, write_session_leg,
 };
 use crate::spend::{
     AgentEpoch, AgentJournal, TokenCounts, add_finite_dollars, agent_spend_state,
-    referee_spend_total,
+    judge_spend_dollars, referee_spend_total,
 };
 use crate::spool::{self, Accepted};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 struct Prior {
     ended: bool,
+    ended_stalled: bool,
+    spend_at_last_move: f64,
+    last_move_active_secs: Option<u64>,
+    prior_active_seconds: u64,
     start_count: u64,
     agents: u32,
     effective_names: Vec<Option<String>>,
     events: Vec<JournalRecord>,
     last_event_at: Option<u64>,
     starts: Vec<u64>,
+    leg_starts: Vec<u64>,
     current_legs: Vec<u64>,
     leg_trace_offsets: Vec<u64>,
     leg_submissions: Vec<u64>,
+    last_referee_tool_calls: Vec<Option<u64>>,
     referee_spent: f64,
     submissions: u64,
     unjudged: VecDeque<Accepted>,
@@ -56,10 +68,11 @@ struct Prior {
     frontier: Vec<u64>,
     catalog: Vec<u64>,
     results: Vec<Judged>,
-    unlogged_spends: BTreeMap<u64, f64>,
 }
 
-fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
+const LEGACY_REFEREE_WATERMARK_SENTINEL: u64 = u64::MAX;
+
+fn prior(run: &Path, config: &Config, package: &Package, is_drain: bool) -> Result<Prior, String> {
     let journal = run.join(JOURNAL_FILE_NAME);
     let records = events(run)?;
     let Some((started_rec, end_rec)) = part_last(&records) else {
@@ -70,7 +83,6 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     };
     let RunEvent::Start {
         agents,
-        isolated,
         sandbox,
         names,
         ..
@@ -79,19 +91,11 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         unreachable!("part_last returned a Start event");
     };
     let agents = *agents;
-    let isolated = *isolated;
     let sandbox = *sandbox;
     if config.agents < agents {
         return Err(format!(
             "agents is {} but the run had {agents}; the results and the spend of every agent stay in the run, so agents may grow, never shrink: set it to {agents} or more",
             config.agents
-        ));
-    }
-    if config.isolated != isolated {
-        return Err(format!(
-            "isolated is {} but the run started with {}; its sessions hold the paths that value shows: set it back",
-            json!(config.isolated),
-            json!(isolated)
         ));
     }
     if config.sandbox != sandbox {
@@ -134,8 +138,18 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     }
     let mut current_legs = vec![1_u64; config.agents as usize];
     let mut leg_trace_offsets = vec![0_u64; config.agents as usize];
+    let mut leg_starts = vec![0_u64; config.agents as usize];
+    let mut last_referee_tool_calls: Vec<Option<u64>> = vec![None; config.agents as usize];
     for rec in &records {
         match &rec.event {
+            RunEvent::AgentStart { agent, .. } => {
+                if let Some(slot) = agent
+                    .checked_sub(1)
+                    .and_then(|idx| leg_starts.get_mut(idx as usize))
+                {
+                    *slot = slot.saturating_add(1);
+                }
+            }
             RunEvent::AgentReplaced {
                 agent,
                 leg,
@@ -159,7 +173,9 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                         ));
                     }
                     *slot = next;
+                    leg_starts[*agent as usize - 1] = 0;
                     leg_trace_offsets[*agent as usize - 1] = *trace_offset;
+                    last_referee_tool_calls[*agent as usize - 1] = None;
                 }
             }
             RunEvent::LegReset {
@@ -193,7 +209,37 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                         ));
                     }
                     *slot = next;
+                    leg_starts[*agent as usize - 1] = 0;
                     leg_trace_offsets[*agent as usize - 1] = *trace_offset;
+                    last_referee_tool_calls[*agent as usize - 1] = None;
+                }
+            }
+            RunEvent::AgentModified {
+                agent,
+                task_changed,
+                restarted,
+                ..
+            } => {
+                if (*task_changed || *restarted)
+                    && let Some(slot) = agent
+                        .checked_sub(1)
+                        .and_then(|idx| last_referee_tool_calls.get_mut(idx as usize))
+                {
+                    *slot = Some(LEGACY_REFEREE_WATERMARK_SENTINEL);
+                }
+            }
+            RunEvent::RefereeCheck {
+                agent: Some(agent),
+                leg: Some(leg),
+                tool_calls,
+                cancelled: false,
+                ..
+            } => {
+                if let Some(idx) = agent.checked_sub(1).map(|i| i as usize)
+                    && current_legs.get(idx) == Some(leg)
+                {
+                    last_referee_tool_calls[idx] =
+                        Some(tool_calls.unwrap_or(LEGACY_REFEREE_WATERMARK_SENTINEL));
                 }
             }
             _ => {}
@@ -254,19 +300,24 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         }
     }
     let referee_spent = referee_spend_total(run, &records)?;
-    let journal_withdrawals: Vec<(u64, u64)> = records
-        .iter()
-        .filter_map(|rec| match &rec.event {
-            RunEvent::Withdrawn {
-                number,
-                withdrawn_by,
-                ..
-            } => Some((*number, *withdrawn_by)),
-            _ => None,
-        })
-        .collect();
-    let (results, mut unlogged_spends) =
-        results::read_all_and_reconcile(run, &journal_withdrawals)?;
+    let mut results = results::read_all_reconciling(run)?;
+    results::hydrate_from_events(&mut results, &records);
+    for rec in &records {
+        if let RunEvent::Withdrawn {
+            number,
+            withdrawn_by,
+            ..
+        } = rec.event
+            && let Some(res) = results.iter_mut().find(|r| r.number == number)
+            && let Verdict::Valid {
+                withdrawn_by: slot, ..
+            } = &mut res.verdict
+            && slot.is_none()
+        {
+            *slot = Some(withdrawn_by);
+            res.write(run)?;
+        }
+    }
     let mut leg_submissions = vec![0_u64; config.agents as usize];
     let mut seen_submissions = HashSet::new();
     let mut unjudged = VecDeque::new();
@@ -274,13 +325,37 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
     let mut record = None;
     let mut frontier = Vec::new();
     let mut catalog = Vec::new();
+    let mut checkpoint_spend: f64 = 0.0;
+    let mut post_checkpoint_spend: f64 = 0.0;
+    let mut had_agent_move = false;
+    let mut spend_at_last_move: f64 = 0.0;
     for rec in &records {
         match &rec.event {
+            RunEvent::End {
+                spend_dollars: Some(dollars),
+                ..
+            } if dollars.is_finite() && *dollars >= 0.0 => {
+                checkpoint_spend = *dollars;
+                post_checkpoint_spend = 0.0;
+            }
+            RunEvent::AgentReplaced { dollars, .. } | RunEvent::LegReset { dollars, .. }
+                if dollars.is_finite() && *dollars >= 0.0 =>
+            {
+                post_checkpoint_spend += *dollars;
+            }
+            RunEvent::RefereeCheck {
+                referee_spend_dollars: dollars,
+                ..
+            } if dollars.is_finite() && *dollars >= 0.0 => {
+                post_checkpoint_spend += *dollars;
+            }
             RunEvent::Submission {
                 number,
                 agent,
                 leg,
                 leg_number,
+                role,
+                baton,
             } => {
                 validate_submission_event(
                     &journal,
@@ -297,26 +372,71 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                     leg_submissions[index] = leg_submissions[index].max(*leg_number);
                 }
                 if results.iter().all(|result| result.number != *number) {
+                    let (fallback_role, fallback_baton) = if *agent <= config.agents {
+                        config
+                            .resolved_slot_role_and_baton(package, *agent)
+                            .map_or_else(
+                                |_| ("worker".to_owned(), BatonMode::Observe),
+                                |(r, b, _)| (r.to_owned(), b),
+                            )
+                    } else {
+                        ("worker".to_owned(), BatonMode::Observe)
+                    };
                     unjudged.push_back(Accepted {
                         number: *number,
                         agent: *agent,
                         leg: *leg,
                         leg_number: *leg_number,
+                        role: role.clone().unwrap_or(fallback_role),
+                        baton: baton.unwrap_or(fallback_baton),
                         files: files_regular(&files_directory(run, Some(*agent), *number))?,
                     });
                 }
             }
-            RunEvent::Record { number, .. } => {
+            RunEvent::Record {
+                number,
+                agent,
+                spend_dollars,
+                ..
+            } => {
                 record = Some(*number);
+                if *number > STARTING_RECORD_NUMBER || agent.is_some() {
+                    had_agent_move = true;
+                    spend_at_last_move = spend_dollars
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .unwrap_or(checkpoint_spend + post_checkpoint_spend);
+                }
             }
-            RunEvent::RecordNone => {
+            RunEvent::RecordNone { spend_dollars } => {
                 record = None;
+                had_agent_move = true;
+                spend_at_last_move = spend_dollars
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .unwrap_or(checkpoint_spend + post_checkpoint_spend);
             }
-            RunEvent::Frontier { numbers } => {
+            RunEvent::Frontier {
+                numbers,
+                spend_dollars,
+            } => {
                 frontier.clone_from(numbers);
+                if numbers.as_slice() != [STARTING_RECORD_NUMBER] {
+                    had_agent_move = true;
+                    spend_at_last_move = spend_dollars
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .unwrap_or(checkpoint_spend + post_checkpoint_spend);
+                }
             }
-            RunEvent::Catalog { numbers } => {
+            RunEvent::Catalog {
+                numbers,
+                spend_dollars,
+            } => {
                 catalog.clone_from(numbers);
+                if numbers.as_slice() != [STARTING_RECORD_NUMBER] {
+                    had_agent_move = true;
+                    spend_at_last_move = spend_dollars
+                        .filter(|d| d.is_finite() && *d >= 0.0)
+                        .unwrap_or(checkpoint_spend + post_checkpoint_spend);
+                }
             }
             _ => {}
         }
@@ -341,30 +461,35 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
                 .map(|rec| rec.at)
         });
     let ended = end_rec.is_some();
+    let (prior_active_seconds, prior_last_move_secs) =
+        crate::status::frontier_movement(&records, None);
+    let ended_stalled = matches!(
+        end_rec.map(|rec| &rec.event),
+        Some(RunEvent::End { reason, .. }) if reason == EXIT_STALLED
+    );
+    let last_move_active_secs = had_agent_move.then_some(prior_last_move_secs).flatten();
     let start_count = records
         .iter()
         .filter(|rec| matches!(rec.event, RunEvent::Start { .. }))
         .count() as u64;
     assert!(start_count >= 1, "prior run has at least one start event");
-    let logged_result_ids: HashSet<u64> = records
-        .iter()
-        .filter_map(|rec| match &rec.event {
-            RunEvent::Result { number, .. } | RunEvent::Retracted { number, .. } => Some(*number),
-            _ => None,
-        })
-        .collect();
-    unlogged_spends.retain(|num, _| !logged_result_ids.contains(num));
     Ok(Prior {
         ended,
+        ended_stalled,
+        spend_at_last_move,
+        last_move_active_secs,
+        prior_active_seconds,
         start_count,
         agents,
         effective_names,
         events: records,
         last_event_at,
         starts,
+        leg_starts,
         current_legs,
         leg_trace_offsets,
         leg_submissions,
+        last_referee_tool_calls,
         referee_spent,
         submissions,
         unjudged,
@@ -372,8 +497,54 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         frontier,
         catalog,
         results,
-        unlogged_spends,
     })
+}
+
+fn judge_baseline_synchronously(
+    setup: &Setup,
+    kept: &Path,
+    baton_dir: &Path,
+    interrupted: &AtomicBool,
+) -> Result<Judgment, String> {
+    let runtime = setup.judge_runtime();
+    for attempt in 1..=MAX_JUDGE_ATTEMPTS {
+        let input = JudgeInput {
+            submission_id: STARTING_RECORD_NUMBER,
+            agent: None,
+            role: None,
+            leg: None,
+        };
+        let outcome = Judging::start(
+            &setup.run,
+            &setup.package,
+            input,
+            kept,
+            baton_dir,
+            0,
+            &runtime,
+        )?
+        .wait_interruptible(&runtime, interrupted)?;
+        match outcome {
+            Outcome::Settled(judgment) => return Ok(judgment),
+            Outcome::Retry { feedback } => {
+                if attempt == MAX_JUDGE_ATTEMPTS {
+                    return Ok(Judgment::JudgeFault {
+                        fault: FaultKind::JudgeError,
+                        feedback: format!(
+                            "judge requested retry {MAX_JUDGE_ATTEMPTS} times: {feedback}"
+                        ),
+                        spend_dollars: None,
+                    });
+                }
+            }
+            Outcome::UsageLimit(detail) => {
+                return Err(format!(
+                    "the judge reached its usage limit on the package's baseline ({detail}); try again later"
+                ));
+            }
+        }
+    }
+    unreachable!("loop returns by MAX_JUDGE_ATTEMPTS")
 }
 
 pub fn run(run: &Path, part: Part) -> Result<(), String> {
@@ -392,9 +563,22 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         Part::Next | Part::Drain { .. } => Some(open_journal_append(&run)?),
     };
     let mut config = Config::read(&run)?;
+    let package = Package::read_for_run(&config.package, config.package_raw(), &run)?;
+    if paths_overlap(&run, &package.directory) {
+        let hint = relative_package_hint(config.package_raw(), &run);
+        return Err(format!(
+            "the run directory {} and the package directory {} overlap; place the run directory outside the package directory{hint}",
+            run.display(),
+            package.directory.display()
+        ));
+    }
+    let warnings = config.validate_against_package(&package)?;
+    for warning in warnings {
+        eprintln!("smenos: warning: {warning}");
+    }
     let prior = match part {
         Part::First => None,
-        Part::Next | Part::Drain { .. } => Some(prior(&run, &config, is_drain)?),
+        Part::Next | Part::Drain { .. } => Some(prior(&run, &config, &package, is_drain)?),
     };
     let part_number = match &prior {
         None => 1,
@@ -405,18 +589,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             next
         }
     };
-    let package = Package::read_for_run(&config.package, config.package_raw(), &run)?;
-    if paths_overlap(&run, &package.directory) {
-        let hint = relative_package_hint(config.package_raw(), &run);
-        return Err(format!(
-            "the run directory {} and the package directory {} overlap; place the run directory outside the package directory{hint}",
-            run.display(),
-            package.directory.display()
-        ));
-    }
-    package.judge.check_concurrency(config.judge_concurrency)?;
     if let Some(prior) = &prior {
-        results::check_objective(&prior.results, &package.judge.objective)?;
+        results::check_objective(&prior.results, &package.manifest.objective)?;
     }
     let brief_texts = if is_drain {
         BTreeMap::new()
@@ -428,14 +602,12 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     } else {
         None
     };
-    if config.judge_proxy.is_some() && package.judge.sandbox != SandboxMode::Bwrap {
-        return Err(
-            "judge_proxy requires judge sandbox \"bwrap\" in judge.json; set sandbox to \"bwrap\" in judge.json or remove judge_proxy"
-                .to_owned(),
-        );
-    }
+    let effective_referee = config.effective_referee(&package).clone();
     let needs_agent_bwrap = !is_drain && config.sandbox == SandboxMode::Bwrap;
-    let bwrap = if needs_agent_bwrap || package.judge.needs_bwrap() {
+    let needs_referee_bwrap =
+        !is_drain && (package.manifest.referee.needs_bwrap() || effective_referee.needs_bwrap());
+    let bwrap = if needs_agent_bwrap || package.manifest.judge.needs_bwrap() || needs_referee_bwrap
+    {
         Some(Bwrap::find()?)
     } else {
         None
@@ -467,7 +639,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         {
             return Err(custom_agent_inside_package_error(program, PACKAGE_INSIDE));
         }
-        package_binds_for_agent(&package.directory)?;
+        let _ = package_binds_for_agent(&package)?;
     }
     let accounts_dir = Setup::default_accounts_dir();
     if !is_drain {
@@ -479,22 +651,24 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             )?;
             group.slot.auth_file = canonical;
         }
-    }
-    if let Some(judge_proxy) = &mut config.judge_proxy {
-        assert!(
-            !judge_proxy.is_empty(),
-            "validated judge_proxy has at least one endpoint"
-        );
-        assert!(bwrap.is_some(), "judge_proxy requires bwrap to be probed");
-        for (name, endpoint) in judge_proxy.iter_mut() {
+        if let Some(ref_spec) = &mut config.referee_model {
             let canonical = validate_and_canonicalize_account_auth(
-                &endpoint.auth_file,
-                &endpoint.auth_account,
-                endpoint.provider,
+                &ref_spec.auth_file,
+                &ref_spec.account,
+                ref_spec.provider,
             )
-            .map_err(|error| format!("judge_proxy.{name}: {error}"))?;
-            endpoint.auth_file = canonical;
+            .map_err(|error| format!("referee_model: {error}"))?;
+            ref_spec.auth_file = canonical;
         }
+    }
+    if let Some(judge_spec) = &mut config.judge_model {
+        let canonical = validate_and_canonicalize_account_auth(
+            &judge_spec.auth_file,
+            &judge_spec.account,
+            judge_spec.provider,
+        )
+        .map_err(|error| format!("judge_model: {error}"))?;
+        judge_spec.auth_file = canonical;
     }
     if !is_drain && let Some(accounts_dir) = &accounts_dir {
         let accounts_canonical = accounts_dir
@@ -537,34 +711,25 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             executable.display()
         ));
     }
-    let memory = match (is_drain, config.agent_memory_bytes) {
-        (true, _) | (false, None) => None,
-        (false, Some(bytes)) => Some(MemoryLimit::probe(
-            bytes,
-            "agent_memory_bytes",
+    let memory = if is_drain {
+        None
+    } else {
+        ResourceLimit::new(
+            config.agent_memory_bytes,
+            config.agent_cpus,
             OomPolicy::Continue,
-        )?),
+        )?
     };
-    let judge_memory = MemoryLimit::probe(
-        package.judge.limits.memory_bytes,
-        "judge.memory_bytes",
+    let judge_memory = ResourceLimit::new(
+        Some(package.manifest.judge.memory_bytes),
+        None,
         OomPolicy::Kill,
     )?;
-    let preflight_memory = match &package.judge.preflight {
-        Some(preflight) => Some(MemoryLimit::probe(
-            preflight.memory_bytes,
-            "judge.preflight.memory_bytes",
-            OomPolicy::Kill,
-        )?),
-        None => None,
-    };
-    let recheck_memory = match &package.judge.recheck {
-        Some(recheck) => Some(MemoryLimit::probe(
-            recheck.memory_bytes,
-            "judge.recheck.memory_bytes",
-            OomPolicy::Kill,
-        )?),
-        None => None,
+    let referee_memory = match (&effective_referee, is_drain) {
+        (RefereeSpec::Command { memory_bytes, .. }, false) => {
+            ResourceLimit::new(Some(*memory_bytes), None, OomPolicy::Kill)?
+        }
+        _ => None,
     };
     let prior_events: &[JournalRecord] =
         prior.as_ref().map_or(&[], |prior| prior.events.as_slice());
@@ -584,9 +749,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let prior_referee_spent = prior.as_ref().map_or(0.0, |prior| prior.referee_spent);
     let mut spent = prior_referee_spent;
     let boot_at = since_epoch().as_secs();
-    let boot_instant = Instant::now();
     for number in 1..=config.agents {
         let idx = number as usize - 1;
+        let (_, baton_mode, slot_leg_cap) =
+            config.resolved_slot_role_and_baton(&package, number)?;
         let is_grown_slot = prior.as_ref().is_some_and(|prior| number > prior.agents);
         if !is_drain && is_grown_slot {
             retire_session_directory(&run, number)?;
@@ -606,6 +772,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         let fallback_prices = config.prices_for_agent(number);
         let mut spend_state = agent_spend_state(&run, prior_events, number)?;
         let tokens = journal.tokens();
+        let leg_session_spent =
+            spend_state.current_session_dollars(tokens, fallback_prices, number)?;
         let agent_spent = spend_state.total_dollars(tokens, fallback_prices, number)?;
         spent = add_finite_dollars(spent, agent_spent, "total run spend")?;
         let (epoch_model, epoch_prices) = if is_drain {
@@ -638,7 +806,14 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             .as_ref()
             .and_then(|prior| prior.leg_submissions.get(idx).copied())
             .unwrap_or(0);
-        let leg_resumed = !fresh;
+        let leg_starts = if fresh {
+            0
+        } else {
+            prior
+                .as_ref()
+                .and_then(|prior| prior.leg_starts.get(idx).copied())
+                .unwrap_or(0)
+        };
         if !fresh && !is_drain {
             sweep_inbox_atomic_temp_files(&session);
         }
@@ -653,24 +828,48 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         let task_hints = if fresh || is_drain {
             LegTaskHints::default()
         } else {
-            read_existing_task_hints(&session)?
+            read_existing_task_hints(&session, baton_mode)?
         };
         let initial_tools = journal.tool_calls;
+        let last_referee_tool_calls = if fresh {
+            0
+        } else {
+            match prior
+                .as_ref()
+                .and_then(|prior| prior.last_referee_tool_calls.get(idx).copied().flatten())
+            {
+                None => 0,
+                Some(LEGACY_REFEREE_WATERMARK_SENTINEL) => initial_tools,
+                Some(recorded) => recorded.min(initial_tools),
+            }
+        };
+        let window = config.context_window_for_agent(number);
+        let ctx_threshold = (WRAP_UP_FRACTION * window as f64) as u64;
+        let peak_ctx = journal.peak_context_tokens();
+        let warned_context_wrap_up =
+            !fresh && !is_drain && ctx_threshold > 0 && peak_ctx >= ctx_threshold;
+        let warned_budget_wrap_up = !fresh
+            && !is_drain
+            && slot_leg_cap
+                .is_some_and(|cap| reached_budget_cap(leg_session_spent, WRAP_UP_FRACTION * cap));
         agents.push((
             Agent {
                 number,
                 leg: LegState {
                     current: current_leg,
+                    starts: leg_starts,
                     submissions: leg_submissions,
-                    resumed: leg_resumed,
                     trace_start_offset: leg_trace_start_offset,
                     start_at: boot_at,
-                    last_referee_tool_calls: initial_tools,
-                    last_referee_at: boot_instant,
+                    last_observed_tool_calls: initial_tools,
+                    last_referee_tool_calls,
+                    warned_context_wrap_up,
+                    warned_budget_wrap_up,
+                    quiesced_idle: false,
                     in_flight_referee: None,
-                    pending_referee_reset: None,
                     task_hints,
                 },
+                prior_legs_tool_calls: 0,
                 referee_disabled: false,
                 credential,
                 journal,
@@ -702,15 +901,28 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             run.join(CONFIG_FILE_NAME).display()
         ));
     }
+    if matches!(part, Part::Next | Part::Drain { .. })
+        && let (Some(jmodel), Some(jbudget)) = (&config.judge_model, config.judge_budget_dollars)
+    {
+        let prior_judge_spent = judge_spend_dollars(&run, Some(&jmodel.prices), prior_events)?;
+        if reached_budget_cap(prior_judge_spent, jbudget) {
+            return Err(format!(
+                "the judge has spent ${prior_judge_spent:.2} and judge_budget_dollars is {jbudget}; raise judge_budget_dollars in {} to continue",
+                run.join(CONFIG_FILE_NAME).display()
+            ));
+        }
+    }
     let judge = run.join(JUDGE_DIRECTORY_NAME);
     remove_dir_all_safe(&judge)?;
+    remove_dir_all_safe(&run.join(JUDGE_BATON_DIRECTORY_NAME))?;
     if matches!(part, Part::Next | Part::Drain { .. }) {
         spool::clear_work_directory(&run)?;
     }
+    let baton_dir = run.join(package.manifest.objective.baton_directory_name());
     let mut directories = vec![
         run.join(JUDGE_DIRECTORY_NAME),
         author_directory(&run, None),
-        run.join(package.judge.objective.baton_directory_name()),
+        baton_dir.clone(),
     ];
     if !is_drain {
         directories.push(run.join(BIN_DIRECTORY_NAME));
@@ -729,33 +941,71 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             link_bin_command(&run, &executable, name)?;
         }
     }
+    let overlay_root = run.join(AGENT_OVERLAY_DIRECTORY_NAME);
+    let has_no_overlay_metachar = |path: &Path| {
+        !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|&byte| byte == b',' || byte == b':')
+    };
+    let use_workspace_overlay = if let (false, SandboxMode::Bwrap, Some(bwrap_inst), Some(ws)) = (
+        is_drain,
+        config.sandbox,
+        bwrap.as_ref(),
+        package.workspace_dir.as_ref(),
+    ) {
+        if has_no_overlay_metachar(ws) && has_no_overlay_metachar(&run) {
+            directory_create(&overlay_root)?;
+            bwrap_inst.supports_overlay(&overlay_root)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let authoritative_builtin = matches!(launch, Some(AgentLaunch::BuiltIn));
     let start_agent_proxies =
         !is_drain && (config.sandbox == SandboxMode::Bwrap || authoritative_builtin);
-    let proxy = if start_agent_proxies || config.judge_proxy.is_some() {
-        let judge_timeout = package.judge.limits.time_limit_seconds.max(
-            package
-                .judge
-                .recheck
-                .as_ref()
-                .map_or(0, |recheck| recheck.time_limit_seconds),
-        );
+    let judge_proxy_spec = match (&config.judge_model, config.judge_budget_dollars) {
+        (Some(spec), Some(jbudget)) => Some((spec, package.manifest.judge.concurrency, jbudget)),
+        (None, None) => None,
+        _ => unreachable!("validated config has judge_model and judge_budget_dollars together"),
+    };
+    let proxy = if start_agent_proxies || judge_proxy_spec.is_some() {
         let seed_tokens: Vec<TokenCounts> = agent_epochs.iter().map(|e| e.tokens).collect();
-        Some(Proxy::start(
+        let usage_dir = if !is_drain || judge_proxy_spec.is_some() {
+            Some(run.join(PROXY_USAGE_DIRECTORY_NAME))
+        } else {
+            None
+        };
+        let started_proxy = Proxy::start(
             &config,
-            judge_timeout,
+            judge_proxy_spec,
+            package.manifest.judge.time_limit_seconds,
             start_agent_proxies,
-            (!is_drain).then(|| run.join(PROXY_USAGE_DIRECTORY_NAME)),
+            usage_dir,
             authoritative_builtin,
             &seed_tokens,
-        )?)
+        )?;
+        if config.judge_model.is_some() {
+            assert_eq!(
+                started_proxy.judge_slot_count(),
+                package.manifest.judge.concurrency as usize,
+                "proxy judge slot count matches manifest judge.concurrency"
+            );
+        }
+        Some(started_proxy)
     } else {
         None
     };
     let setup = Setup {
         run,
+        overlay_root,
+        use_workspace_overlay,
         config,
         package,
+        effective_referee,
         brief_texts,
         brief_overrides: BTreeMap::new(),
         accounts_dir,
@@ -763,77 +1013,58 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         proxy,
         memory,
         judge_memory,
-        preflight_memory,
-        recheck_memory,
+        referee_memory,
         executable,
         launch,
     };
-    let starting = match (&setup.package.record, part) {
+    if part == Part::First {
+        file_write_atomic(&baton_dir.join(REJECTED_FILE_NAME), b"[]\n")?;
+        match &setup.package.manifest.objective {
+            Objective::SingleDirection { .. } => {}
+            Objective::ParetoFrontier { .. } => {
+                file_write_atomic(&baton_dir.join(FRONTIER_FILE_NAME), b"[]\n")?;
+            }
+            Objective::Catalog { .. } => {
+                file_write_atomic(&baton_dir.join(CATALOG_FILE_NAME), b"[]\n")?;
+            }
+        }
+    }
+    let interrupted = Supervisor::spawn_interrupt_watcher();
+    let starting = match (&setup.package.baseline, part) {
         (Some(files), Part::First) => {
             let kept = files_directory(&setup.run, None, STARTING_RECORD_NUMBER);
             remove_dir_all_safe(&kept)?;
             let eval_starting = || -> Result<Judgment, String> {
-                files_copy(&setup.package.record_directory(), files, &kept)?;
-                let runtime = setup.judge_runtime();
-                let submission = SubmissionFiles {
-                    number: STARTING_RECORD_NUMBER,
-                    directory: &kept,
-                    names: files,
-                };
-                let preflight_rejection = if setup.package.judge.preflight.is_some() {
-                    match Preflighting::start(&setup.run, &setup.package, submission, &runtime)?
-                        .wait(&runtime)?
-                    {
-                        PreflightOutcome::Passed => None,
-                        PreflightOutcome::Rejected(judgment) => Some(judgment),
-                    }
-                } else {
-                    None
-                };
-                let judgment = match preflight_rejection {
-                    Some(judgment) => judgment,
-                    None => match Judging::start(
-                        &setup.run,
-                        &setup.package,
-                        submission,
-                        false,
-                        &runtime,
-                    )?
-                    .wait(&runtime)?
-                    {
-                        Outcome::Judged(judgment) => judgment,
-                        Outcome::UsageLimit(Some(line)) => {
-                            return Err(format!(
-                                "the judge reached its usage limit on the package's starting record ({line}); try again later"
-                            ));
-                        }
-                        Outcome::UsageLimit(None) => {
-                            return Err(
-                                "the judge reached its usage limit on the package's starting record; try again later"
-                                    .to_owned(),
-                            );
-                        }
-                    },
-                };
+                files_copy(&setup.package.baseline_directory(), files, &kept)?;
+                let raw_judgment =
+                    judge_baseline_synchronously(&setup, &kept, &baton_dir, &interrupted)?;
                 let judgment = settled(
                     &[],
                     STARTING_RECORD_NUMBER,
                     None,
-                    setup.config.isolated,
-                    judgment,
+                    BatonMode::Observe,
+                    &setup.package.manifest.objective,
+                    raw_judgment,
                 );
-                if let Verdict::Invalid {
-                    failure_reason,
-                    notes,
-                } = &judgment.verdict
-                {
-                    return Err(format!(
-                        "the judge does not accept the package's starting record ({notes}); fix {} or remove it (failure_reason: {})",
-                        setup.package.record_directory().display(),
-                        failure_reason.as_str()
-                    ));
+                match &judgment {
+                    Judgment::Valid { .. } => Ok(judgment),
+                    Judgment::Invalid { code, feedback, .. } => {
+                        let suffix = code
+                            .as_deref()
+                            .map_or_else(String::new, |c| format!(" (code: {c})"));
+                        Err(format!(
+                            "the judge does not accept the package's baseline ({feedback}); fix {} or remove it{suffix}",
+                            setup.package.baseline_directory().display(),
+                        ))
+                    }
+                    Judgment::JudgeFault {
+                        fault, feedback, ..
+                    } => Err(format!(
+                        "the judge faulted on the package's baseline ({feedback}); fix {} or the judge ({})",
+                        setup.package.baseline_directory().display(),
+                        fault.as_str(),
+                    )),
                 }
-                Ok(judgment)
             };
             match eval_starting() {
                 Ok(judgment) => Some((files.clone(), judgment)),
@@ -854,31 +1085,30 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                     retire_session_directory(&setup.run, agent.number)?;
                 }
                 write_session_leg(&setup.run, agent.number, SessionLegMarker::Unseeded)?;
-                setup.session_create_with_hints(agent.number, &agent.leg.task_hints)?;
-                if setup.config.relay.is_none() {
-                    write_session_leg(
-                        &setup.run,
-                        agent.number,
-                        SessionLegMarker::Leg(agent.leg.current),
-                    )?;
+                setup.session_create_dirs(agent.number)?;
+                if setup.config.sandbox == SandboxMode::Bwrap && setup.use_workspace_overlay {
+                    let _ = prepare_agent_overlay_workdir(&setup.overlay_root, agent.number)?;
                 }
+                setup.session_refresh_with_hints(agent.number, &agent.leg.task_hints)?;
                 None
-            } else if setup.session_refresh_with_hints(agent.number, &agent.leg.task_hints)? {
-                write_session_leg(
-                    &setup.run,
-                    agent.number,
-                    SessionLegMarker::Leg(agent.leg.current),
-                )?;
-                Some(INBOX_CONTINUES_TASK_CHANGED.to_owned())
             } else {
+                if setup.config.sandbox == SandboxMode::Bwrap && setup.use_workspace_overlay {
+                    let _ = prepare_agent_overlay_workdir(&setup.overlay_root, agent.number)?;
+                }
+                let changed =
+                    setup.session_refresh_with_hints(agent.number, &agent.leg.task_hints)?;
                 write_session_leg(
                     &setup.run,
                     agent.number,
                     SessionLegMarker::Leg(agent.leg.current),
                 )?;
-                Some(INBOX_CONTINUES.to_owned())
+                if changed {
+                    Some(INBOX_CONTINUES_TASK_CHANGED.to_owned())
+                } else {
+                    Some(INBOX_CONTINUES.to_owned())
+                }
             };
-            setup.command(agent.number, None)?;
+            let _ = setup.command(agent.number, None)?;
             notices.push(notice);
         }
     }
@@ -890,7 +1120,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         Some(journal) => journal,
         None => open_journal_create_new(&setup.run)?,
     };
-    let initial_standing = Supervisor::initial_standing(&setup.package.judge.objective);
+    let initial_standing = Supervisor::initial_standing(&setup.package.manifest.objective);
     let (deadline, ends_at, phase) = match part {
         Part::First | Part::Next => {
             let duration = setup.config.duration();
@@ -903,11 +1133,23 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         Part::Drain { .. } => (Instant::now(), start_epoch, Phase::DrainingJudges),
     };
     let budget_dollars = setup.config.budget_dollars;
-    let judge_concurrency = setup.config.judge_concurrency;
-    assert!(
-        judge_concurrency > 0,
-        "validated judge_concurrency is at least one"
-    );
+    let judge_budget_dollars = setup.config.judge_budget_dollars;
+    let prior_active_seconds = prior.as_ref().map_or(0, |p| p.prior_active_seconds);
+    let (initial_spend_at_last_move, initial_last_move_active_secs) = match &prior {
+        Some(p) if p.ended_stalled => (spent, Some(prior_active_seconds)),
+        Some(p) => (p.spend_at_last_move.min(spent), p.last_move_active_secs),
+        None => (0.0, None),
+    };
+    let next_settled_seq = prior
+        .as_ref()
+        .and_then(|p| {
+            p.results
+                .iter()
+                .filter(|r| r.number > STARTING_RECORD_NUMBER)
+                .map(|r| r.settled_seq.unwrap_or(r.number))
+                .max()
+        })
+        .map_or(1, |max_seq| max_seq.saturating_add(1));
     let mut supervisor = Supervisor {
         setup,
         is_first_part: part == Part::First,
@@ -917,20 +1159,26 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         draining_referees: Vec::new(),
         quiesced_credentials: Vec::new(),
         results: Vec::new(),
+        next_settled_seq,
         standing: initial_standing,
         submissions: STARTING_RECORD_NUMBER,
-        pipeline: BTreeMap::new(),
-        commit_version: 0,
-        result_commit_versions: BTreeMap::new(),
-        withdrawal_commit_versions: Vec::new(),
+        pending: BTreeMap::new(),
+        judging: Vec::new(),
+        usage_limited: Vec::new(),
+        in_flight_custom_referee: None,
+        last_custom_referee_swarm_tools: 0,
+        last_custom_referee_settled_results: 0,
         referee_spent: prior_referee_spent,
+        spend_at_last_move: initial_spend_at_last_move,
+        last_move_active_secs: initial_last_move_active_secs,
+        prior_active_seconds,
         budget_dollars,
-        judge_concurrency,
+        judge_budget_dollars,
         part_start_at,
         deadline,
         ends_at,
         phase,
-        interrupted: Supervisor::spawn_interrupt_watcher(),
+        interrupted,
         control: Some(control),
         _lock: lock,
     };
@@ -957,25 +1205,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 _ => None,
             })
             .collect();
-        let mut prior_cmd_spends: BTreeMap<u64, f64> = BTreeMap::new();
-        for rec in &prior.events {
-            match &rec.event {
-                RunEvent::JudgeCommand {
-                    number,
-                    judge_spend_dollars,
-                } => {
-                    prior_cmd_spends.insert(*number, *judge_spend_dollars);
-                }
-                RunEvent::Recheck {
-                    number,
-                    command_spend_dollars: Some(d),
-                    ..
-                } => {
-                    prior_cmd_spends.entry(*number).or_insert(*d);
-                }
-                _ => {}
-            }
-        }
         let mut max_reconciled_at = prior.last_event_at.unwrap_or(now_secs);
         for res in &prior.results {
             if !logged_results.contains(&res.number) {
@@ -995,31 +1224,26 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                         res.at,
                     )?;
                 } else {
-                    let spend = prior
-                        .unlogged_spends
-                        .get(&res.number)
-                        .or_else(|| prior_cmd_spends.get(&res.number))
-                        .copied();
-                    let ev = RunEvent::from_judged(res, spend);
+                    let ev = RunEvent::from_judged(res, res.judge_spend_dollars);
                     supervisor.journal.event_at(&ev, res.at)?;
                 }
             }
         }
         for res in &prior.results {
-            if let Verdict::Withdrawn { withdrawn_by, .. } = &res.verdict
-                && !logged_withdrawals.contains(&(res.number, *withdrawn_by))
+            if let Some(withdrawn_by) = res.withdrawn_by()
+                && !logged_withdrawals.contains(&(res.number, withdrawn_by))
             {
                 let w_at = prior
                     .results
                     .iter()
-                    .find(|item| item.number == *withdrawn_by)
+                    .find(|item| item.number == withdrawn_by)
                     .map_or(res.at, |item| item.at);
                 max_reconciled_at = max_reconciled_at.max(w_at);
                 supervisor.journal.event_at(
                     &RunEvent::Withdrawn {
                         number: res.number,
                         agent: res.agent(),
-                        withdrawn_by: *withdrawn_by,
+                        withdrawn_by,
                     },
                     w_at,
                 )?;
@@ -1062,8 +1286,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         part: Some(part_number),
         ends_at: (!is_drain).then_some(supervisor.ends_at.as_secs()),
         budget_dollars: Some(supervisor.budget_dollars),
+        judge_budget_dollars: supervisor.judge_budget_dollars,
         agents: start_agents,
-        isolated: supervisor.setup.config.isolated,
         sandbox: supervisor.setup.config.sandbox,
         agent_epochs: start_epochs.to_vec(),
         names: start_names,
@@ -1075,7 +1299,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     };
     supervisor.journal.event_at(&start_event, part_start_at)?;
     if let Some((files, judgment)) = starting {
-        supervisor.result_add(STARTING_RECORD_NUMBER, None, files, judgment)?;
+        supervisor.result_add(STARTING_RECORD_NUMBER, None, None, files, judgment)?;
     }
     let mut fresh_flags = Vec::with_capacity(agents.len());
     for (agent, fresh) in agents {
@@ -1084,10 +1308,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     }
     if let Some(prior) = prior {
         supervisor.results = prior.results;
-        supervisor.standing = match supervisor.setup.package.judge.objective {
+        supervisor.standing = match supervisor.setup.package.manifest.objective {
             Objective::SingleDirection { .. } => Standing::SingleDirection(prior.record),
             Objective::ParetoFrontier { .. } => Standing::ParetoFrontier(prior.frontier),
-            Objective::Catalog => Standing::Catalog(prior.catalog),
+            Objective::Catalog { .. } => Standing::Catalog(prior.catalog),
         };
         supervisor.submissions = prior.submissions;
         for accepted in prior.unjudged {
@@ -1101,10 +1325,12 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         }
     }
     supervisor.sync_baton_disk()?;
+    supervisor.last_custom_referee_swarm_tools = supervisor.total_swarm_tool_calls();
+    supervisor.last_custom_referee_settled_results = supervisor.results.len();
     match part {
         Part::First | Part::Next => {
             for (index, fresh) in fresh_flags.into_iter().enumerate() {
-                if fresh && supervisor.setup.config.relay.is_some() {
+                if fresh {
                     supervisor.seed_leg_workspace(index)?;
                     supervisor.setup.session_refresh_with_hints(
                         supervisor.agents[index].number,

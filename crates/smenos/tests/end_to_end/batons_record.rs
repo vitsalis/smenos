@@ -22,9 +22,9 @@ exit 1"#]);
     assert_eq!(records, [1, 4]);
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          4\tvalid\t3\trecord\t\"ok\"\n\
-         3\tinvalid (rejected)\t-\t-\t\"bad answer\"\n\
+         3\tinvalid\t-\t-\t\"bad answer\"\n\
          2\tvalid\t7\t-\t\"ok\"\n\
          1\tvalid\t5\t-\t\"ok\"\n"
     );
@@ -59,7 +59,7 @@ exit 1"#])
     assert_eq!(read(&swarm.run.join("record/answer")), "9\n");
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          2\tvalid\t10\t-\t\"ok\"\n\
          1\tvalid\t9\t-\t\"ok\"\n"
     );
@@ -101,11 +101,11 @@ fn a_starting_record_the_judge_rejects_refuses_the_run() {
     let swarm = Swarm::new(&["exit 1"]).starting_record("bad\n");
     let error = swarm.refused();
     assert!(
-        error.contains("the judge does not accept the package's starting record (bad answer); fix"),
+        error.contains("the judge does not accept the package's baseline (bad answer); fix"),
         "{error}"
     );
     assert!(!swarm.run.join("journal.jsonl").exists());
-    std::fs::write(swarm.package.join("record/answer"), "9\n").expect("fix the record");
+    std::fs::write(swarm.package.join("baseline/answer"), "9\n").expect("fix the record");
     swarm.ended_failed("agents_ended");
 }
 
@@ -118,19 +118,20 @@ exit 1"#])
     swarm.ended("agents_ended");
     let malformed = swarm.result("1", 1);
     assert!(
-        invalid_notes(&malformed).starts_with("the judge's last line is not a JSON line such as"),
+        fault_notes(&malformed, "invalid_output")
+            .starts_with("the judge's last line is not a valid JudgeOutput JSON line such as"),
         "{malformed}"
     );
     assert!(
-        invalid_notes(&malformed).ends_with(": nonsense"),
+        fault_notes(&malformed, "invalid_output").ends_with(": nonsense"),
         "{malformed}"
     );
     assert_eq!(
-        invalid_notes(&swarm.result("1", 2)),
-        "the judge ran past its time limit of 1 s (time_limit_seconds in judge.json)"
+        fault_notes(&swarm.result("1", 2), "judge_timeout"),
+        "the judge ran past its time limit of 1 s (judge.time_limit_seconds in manifest.json)"
     );
     assert_eq!(
-        invalid_notes(&swarm.result("1", 3)),
+        fault_notes(&swarm.result("1", 3), "judge_error"),
         "the judge exited with status 7: broken"
     );
     assert_eq!(swarm.result("1", 4), valid(4, json!(1), 6.0));
@@ -148,8 +149,14 @@ exit 1"#]);
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 5));
     assert_eq!(swarm.result("1", 2), valid(2, json!(1), 7.0));
     assert_eq!(swarm.result("1", 3), withdrawn(3, json!(1), 3.0, 4));
-    assert_eq!(swarm.result("1", 4), valid(4, json!(1), 8.0));
-    assert_eq!(swarm.result("1", 5), valid(5, json!(1), 6.0));
+    assert_eq!(
+        swarm.result("1", 4),
+        valid_withdrawing(4, json!(1), 8.0, &[3])
+    );
+    assert_eq!(
+        swarm.result("1", 5),
+        valid_withdrawing(5, json!(1), 6.0, &[1])
+    );
     let changes: Vec<Value> = swarm
         .events()
         .into_iter()
@@ -179,8 +186,8 @@ exit 1"#]);
     assert_eq!(
         read(&swarm.work(1, "listing")),
         format!(
-            "number\tverdict\tmeasure\trecord\tnotes\n\
-             6\tinvalid (rejected)\t-\t-\t\"run {} 6\"\n\
+            "number\tverdict\tmeasure\trecord\tfeedback\n\
+             6\tinvalid\t-\t-\t\"run {} 6\"\n\
              5\tvalid\t6\trecord\t\"ok\"\n\
              4\tvalid\t8\t-\t\"ok\"\n\
              3\twithdrawn\t3\t-\t\"ok\"\n\
@@ -228,9 +235,11 @@ exit 1"#,
         swarm.root.join("refute-done").exists()
     });
     assert_eq!(swarm.result("package", 0), valid(0, Value::Null, 9.0));
-    assert_eq!(swarm.result("1", 1)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 1)["failure_reason"], "judge_error");
-    assert_eq!(record_file_names(&swarm), ["answer", "record.json"]);
+    assert!(fault_notes(&swarm.result("1", 1), "invalid_output").contains("withdraws"));
+    assert_eq!(
+        record_file_names(&swarm),
+        ["answer", "record.json", "rejected.json"]
+    );
     std::fs::write(swarm.root.join("go"), "").expect("let agent 1 go on");
     finished(child);
     assert_eq!(swarm.end()["reason"], "agents_ended");
@@ -238,8 +247,14 @@ exit 1"#,
         swarm.result("package", 0),
         withdrawn(0, Value::Null, 9.0, 2)
     );
-    assert_eq!(swarm.result("1", 2), valid(2, json!(1), 12.0));
-    assert_eq!(record_file_names(&swarm), ["answer", "record.json"]);
+    assert_eq!(
+        swarm.result("1", 2),
+        valid_withdrawing(2, json!(1), 12.0, &[0])
+    );
+    assert_eq!(
+        record_file_names(&swarm),
+        ["answer", "record.json", "rejected.json"]
+    );
     assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 12 [0]\n");
     let seen_record: Value =
         serde_json::from_str(&read(&swarm.work(2, "seen_record.json"))).expect("seen record.json");
@@ -265,25 +280,28 @@ exit 1"#]);
         (4, "4 is the submission being judged"),
         (5, "result 2 is invalid"),
         (6, "it names 1 twice"),
-        (7, "1.5 is not a submission number"),
-        (8, "it is 7, which is not a list"),
         (11, "result 1 was already withdrawn by submission 10"),
     ] {
         assert_eq!(
-            invalid_notes(&swarm.result("1", number)),
+            fault_notes(&swarm.result("1", number), "invalid_withdrawal"),
             format!(
                 "the judge's `withdraws` is wrong: {why}; it lists the numbers of earlier results that are valid, each once"
             )
         );
     }
-    assert_eq!(swarm.result("1", 9)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 9)["failure_reason"], "judge_error");
+    for number in [7, 8, 9] {
+        let notes = fault_notes(&swarm.result("1", number), "invalid_output");
+        assert!(!notes.is_empty(), "{notes}");
+    }
     assert!(
-        invalid_notes(&swarm.result("1", 9)).contains("withdraws"),
+        fault_notes(&swarm.result("1", 9), "invalid_output").contains("withdraws"),
         "{}",
         swarm.result("1", 9)
     );
-    assert_eq!(swarm.result("1", 10), valid(10, json!(1), 8.0));
+    assert_eq!(
+        swarm.result("1", 10),
+        valid_withdrawing(10, json!(1), 8.0, &[1])
+    );
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 10));
     let withdrawn_by: Vec<u64> = swarm
         .events_named("withdrawn")
@@ -310,7 +328,7 @@ fn a_starting_record_that_withdraws_refuses_the_run() {
     let error = swarm.refused();
     assert!(
         error.contains(
-            "the judge does not accept the package's starting record (the judge's `withdraws` is wrong: 0 is the submission being judged; it lists"
+            "the judge faulted on the package's baseline (the judge's `withdraws` is wrong: 0 is the submission being judged; it lists"
         ),
         "{error}"
     );
@@ -340,11 +358,11 @@ exit 1"#]);
     assert_eq!(swarm.end()["reason"], "agents_ended");
     assert_eq!(
         read(&swarm.work(1, "inbox_verdict")),
-        "Submission 1 is valid (record): measure 1. Notes: \"ok\"\n"
+        "Submission 1 is valid (record): measure 1. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          1\tvalid\t1\trecord\t\"ok\"\n"
     );
 }
@@ -362,7 +380,7 @@ exit 1"#]);
     assert_eq!(read(&swarm.work(1, "submitted")), "1\n");
     assert_eq!(
         read(&swarm.work(1, "inbox_verdict")),
-        "Submission 1 is invalid (rejected). Notes: \"bad answer\"\n"
+        "Submission 1 is invalid. Feedback: \"bad answer\"\n"
     );
 }
 
@@ -383,11 +401,11 @@ exit 1"#]);
     swarm.ended("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "first")),
-        "Submission 1 is valid (record): measure 5. Notes: \"ok\"\n"
+        "Submission 1 is valid (record): measure 5. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(1, "second")),
-        "Submission 2 is valid: measure 7. Notes: \"ok\"\n"
+        "Submission 2 is valid: measure 7. Feedback: \"ok\"\n"
     );
 }
 
@@ -419,7 +437,7 @@ exit 1"#,
     );
     assert_eq!(
         read(&swarm.work(2, "verdict")),
-        "Submission 1 is valid (record): measure 7. Notes: \"ok\"\n"
+        "Submission 1 is valid (record): measure 7. Feedback: \"ok\"\n"
     );
     let two_inbox = inbox_names(&swarm, 2);
     assert!(
@@ -467,15 +485,7 @@ exit 1"#]);
         "{reply}"
     );
     assert!(!swarm.run.join("results/1/1.json").exists());
-    assert!(
-        swarm
-            .run
-            .join("record")
-            .read_dir()
-            .expect("the record")
-            .next()
-            .is_none()
-    );
+    assert_eq!(record_file_names(&swarm), ["rejected.json"]);
 }
 
 #[test]
@@ -496,15 +506,15 @@ results > listing
 touch $ROOT/two-listed
 exit 1"#,
     ])
-    .with("isolated", json!(true));
+    .with("baton", json!("blind"));
     swarm.ended("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n1\tvalid\t5\trecord\t\"ok\"\n"
+        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t5\trecord\t\"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n1\tvalid\t4\trecord\t\"ok\"\n"
+        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t4\trecord\t\"ok\"\n"
     );
     assert!(!swarm.run.join("shared").exists());
     assert_eq!(
@@ -550,19 +560,19 @@ cat "$session"/inbox/*-result-2.md > verdict2
 exit 1"#,
     ])
     .starting_record("8\n")
-    .with("isolated", json!(true));
+    .with("baton", json!("blind"));
     swarm.ended("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "verdict1")),
-        "Submission 1 is valid (record): measure 5. Notes: \"ok\"\n"
+        "Submission 1 is valid: measure 5. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict1")),
-        "Submission 1 is valid: measure 10. Notes: \"ok\"\n"
+        "Submission 1 is valid: measure 10. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict2")),
-        "Submission 2 is valid (record): measure 7. Notes: \"ok\"\n"
+        "Submission 2 is valid: measure 7. Feedback: \"ok\"\n"
     );
     assert_eq!(read(&swarm.run.join("record/answer")), "5\n");
 }
@@ -589,7 +599,7 @@ exit 1"#,
     assert_eq!(read(&swarm.work(2, "seen")), "5\n");
     assert_eq!(
         read(&swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n"
+        "number\tverdict\tmeasure\trecord\tfeedback\n"
     );
     assert!(!swarm.run.join("shared").exists());
     assert!(inbox_names(&swarm, 2).is_empty());
@@ -608,7 +618,7 @@ exit 1"#,
              {}\
              - A reply without a tool call ends your work: no message tells you to continue.\n\
              - Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n\
-             - The current record metadata (record.json) and winning files are read-only in {}.\n\
+             - The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n\
              - The machine has {} CPUs.\n",
             swarm.package.display(),
             swarm.run.join("agents/1/work").display(),
@@ -772,7 +782,7 @@ fn a_wrong_configuration_is_refused_with_what_to_do() {
         (
             "judge_concurrency",
             json!(0),
-            "judge_concurrency is 0; give at least one",
+            "unknown field `judge_concurrency`",
         ),
         (
             "minutes",
@@ -864,7 +874,7 @@ fn each_agent_gets_its_role_in_task_journal_and_status() {
         assert!(!task.contains(&format!("role: {role}")), "{task}");
         assert!(
             task.ends_with(&format!(
-                "- The current record metadata (record.json) and winning files are read-only in {}.\n- The machine has {} CPUs.\n\n## Brief\n\n{own}\n",
+                "- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n- The machine has {} CPUs.\n\n## Brief\n\n{own}\n",
                 swarm.run.join("record").display(),
                 cpus()
             )),
@@ -970,7 +980,7 @@ fn operating_principle_and_agent_prompt_are_removed_and_problem_plus_brief_are_t
     let task_one = read(&swarm.run.join("agents/1/task.md"));
     assert!(
         task_one.ends_with(&format!(
-            "- The current record metadata (record.json) and winning files are read-only in {}.\n- The machine has {} CPUs.\n\n## Brief\n\nTry primes first.\n",
+            "- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n- The machine has {} CPUs.\n\n## Brief\n\nTry primes first.\n",
             swarm.run.join("record").display(),
             cpus()
         )),

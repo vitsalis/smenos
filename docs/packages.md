@@ -1,66 +1,93 @@
-# Problem Packages and Judges
+# Packages, Judges, and Referees
 
-A problem package is a read-only directory defining the formal task given to
-workers and the executable judge that validates and scores their submissions.
-Scaffold a starter package with `smenos init-package <dir>` (passing
-`--objective single-direction`, `pareto-frontier`, or `catalog`).
+A package is a portable directory defining what the swarm solves, the roles and
+starter files given to workers, the executable **Judge** that verifies
+submissions, and the **Referee** that manages legs and stall detection.
+Packages contain zero model names, credential accounts, API URLs, or dollar
+figures. Scaffold a starter package with `smenos init-package <dir>` (passing
+`--objective single-direction`, `pareto-frontier`, or `catalog`), and validate
+any package or run directory with `smenos check <package-or-run> [--json]`.
 
-## Package Directory Structure
+## Package Directory Layout
+
+Worker sandboxes use an explicit allowlist rather than mounting the package
+root: only `<package>/public/` is mounted read-only at `/package` (or an empty
+read-only `tmpfs` when `public/` is absent), and `<package>/workspace/` seeds
+each worker's writable `work/` directory via `bwrap --overlay` (or a safe
+regular-file copy fallback).
 
 | Entry | Required | Visibility under `"bwrap"` | Purpose |
 |---|---|---|---|
-| `problem.md` | yes | Agent (`ro`) & Judge (`ro`) | Formal problem statement, domain constraints, submission file contract, and `withdraws` rules, embedded into every worker's `task.md`. |
-| `judge.json` | yes | Judge only (masked with `/dev/null` in agents) | Judge stages, resource caps, sandbox mode, and tagged `objective` specification. Unknown keys are refused. |
-| `judge/` | optional | Judge only (masked with `ro` tmpfs in agents) | Judge executables, private test suites, and scoring scripts. Must contain no symlinks resolving outside `judge/` and no hardlinks shared outside `judge/`. |
-| `record/` | optional | Agent via initial baton & Judge | Starting baseline containing one or more regular files (`record.json` is reserved on `single-direction`), judged as `result 0` before workers start. |
-| Other files/dirs | optional | Agent (`ro` at `/package/...`) & Judge (`ro`) | Public datasets, starter code, or shared schema validators callable by both workers and `preflight`. |
+| `manifest.json` | yes | Host only (never mounted in workers or judge) | Package roles, resource requirements, tagged `objective`, single-executable `judge`, and `referee`. Unknown keys are refused. |
+| `brief.md` | yes | Embedded into every worker's `task.md` | Shared problem statement, domain constraints, and submission file contract. |
+| `roles/<role>.md` | optional | Embedded into `task.md` for matching slots | Role-specific addendum layered after `brief.md` for slots assigned to `<role>`. |
+| `public/` | optional | Worker (`ro` at `/package`) & Judge (`ro` at `/package/public`) | Public datasets, simulators, and shared helpers. Must contain no symlinks escaping `public/` and no hardlinks shared with `judge/` or `referee/`. |
+| `workspace/` | optional | Worker (`rw` lower layer of `work/`) & Judge (`ro`) | Per-slot writable starter files or pre-built repositories layered under `agents/<n>/work/` via `bwrap --overlay`. Regular files and directories only. |
+| `baseline/` | optional | Judged at startup (`result 0`) & Judge (`ro`) | Initial baseline regular files (`record.json` and `rejected.json` are reserved on `single-direction`), judged as `submission_id: 0` before workers start. |
+| `judge/` | optional | Judge only (`ro` at `/package/judge`; unmounted in workers) | Judge executable, private tests, and hidden evaluation seeds. Symlinks must stay within `judge/`. |
+| `referee/` | optional | Custom referee only (`ro` at `/package/referee`; unmounted in workers & judge) | Optional custom referee executable invoked by `manifest.json` `referee.command`. Symlinks must stay within `referee/`. |
 
-## `judge.json` Schema
+## `manifest.json` Schema
 
 ```json
 {
-  "sandbox": "bwrap",
-  "mount_results": true,
-  "preflight": {
-    "command": "python3 \"$PACKAGE/judge/preflight.py\"",
-    "time_limit_seconds": 20,
-    "memory_bytes": 536870912
+  "roles": {
+    "builder": "blind",
+    "prover": "observe"
   },
-  "command": "python3 \"$PACKAGE/judge/judge.py\"",
-  "recheck": {
-    "command": "python3 \"$PACKAGE/judge/recheck.py\"",
-    "time_limit_seconds": 30,
-    "memory_bytes": 536870912
+  "requires": {
+    "cpus": 1.0,
+    "memory_bytes": 1073741824,
+    "context_tokens": 200000
   },
   "objective": {
-    "kind": "single-direction",
-    "direction": "higher",
-    "min_delta": 0.0
+    "kind": "catalog",
+    "rank": { "direction": "higher", "min_delta": 2.0 }
   },
-  "time_limit_seconds": 120,
-  "memory_bytes": 2147483648
+  "judge": {
+    "command": "python3 \"$PACKAGE/judge/judge.py\"",
+    "concurrency": 2,
+    "sandbox": "bwrap",
+    "time_limit_seconds": 120,
+    "memory_bytes": 2147483648
+  },
+  "referee": "relay"
 }
 ```
 
-| Key of `judge.json` | Default | Meaning |
+| Key of `manifest.json` | Default | Meaning |
 |---|---|---|
-| `command` | required | Non-empty shell command executed with `/bin/sh` (`"bwrap"`) or `sh` (`"none"`) in a fresh writable copy of one submission's files. |
-| `sandbox` | `"bwrap"` | `"bwrap"` runs stages inside `bubblewrap` (`--unshare-pid`, `--unshare-net`, `--clearenv`); `"none"` runs stages with host user access. |
-| `mount_results` | `false` | Requires `"sandbox": "bwrap"`. Mounts `<run>/results` read-only at `/results` (`$SMENOS_RESULTS=/results`, holding `<author>/<id>/` files and `<author>/<id>.json` metadata where `<author>` is `"package"` or `"1".."<agents>"`). Requires `recheck` whenever `judge_concurrency > 1`. |
-| `preflight` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` fast deterministic check run outside `judge_concurrency`. |
-| `recheck` | none | Optional `{ "command", "time_limit_seconds", "memory_bytes" }` serial commit-lane check run when concurrent commits land during `command`. |
-| `objective` | required | Tagged objective object: `single-direction`, `pareto-frontier`, or `catalog` (see [Objectives and Baton Directories](#objectives-and-baton-directories)). |
-| `time_limit_seconds` | required | Per-submission `command` wall-clock timeout in seconds (`> 0`); exceeding it kills the stage and settles as `invalid` (`"judge_timeout"`). |
-| `memory_bytes` | required | Per-submission `command` memory cap in bytes (`> 0`) enforced via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`, `OOMPolicy=kill`). |
+| `roles` | `{"worker": "seed"}` (`"observe"` on `catalog`) | Non-empty map of role names to default baton visibility: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`). Preserves declaration order for round-robin slot assignment. |
+| `requires` | none | Optional `{ "cpus"?, "memory_bytes"?, "context_tokens"? }` intrinsic minimums checked by `smenos check` and `smenos run`. |
+| `objective` | required | Tagged objective object: `single-direction`, `pareto-frontier`, or `catalog`. |
+| `judge` | required | `{ "command", "concurrency"?: 1..64, "sandbox"?: "bwrap", "time_limit_seconds", "memory_bytes" }` single executable specification. |
+| `referee` | `"relay"` | `"relay"`, `"plateau"`, `{"kind": "plateau", "check_every_turns"?: 25}`, or `{"command": "...", "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
+
+## Baton Visibility Modes (`"blind"`, `"observe"`, `"seed"`)
+
+Each role declares how assigned slots interact with the active baton directory
+(`record/`, `frontier/`, or `catalog/`), overridable in `config.json` per run
+or per `agents` entry:
+
+- **`"blind"`**: Omits `/baton` and `$SMENOS_BATON` from the worker sandbox and
+  `task.md`, starts `work/` strictly from `workspace/`, excludes the slot's
+  rejections from `<baton>/rejected.json`, and omits peer standings from inbox
+  notices and `results` output so independent exploration never anchors on
+  peers.
+- **`"observe"`**: Mounts the active baton directory read-only at `/baton`
+  (`$SMENOS_BATON=/baton`, including `rejected.json` from non-blind slots)
+  while starting and resetting `work/` cleanly from `workspace/`.
+- **`"seed"`**: Mounts `/baton` read-only and copies the active winning baton
+  files (`record/` or a crowding-selected `frontier/<id>/` entry) on top of
+  `work/` at the start of each leg. Forbidden on `catalog` packages.
 
 ## Objectives and Baton Directories
 
-Every objective maintains a host baton directory in `<run>/`. Unless
-`config.json` sets `"isolated": true`, the baton directory is bind-mounted
-read-only into `"bwrap"` worker sandboxes so agents inspect verified artifacts
-directly. Baton index files (`record.json`, `frontier.json`, `catalog.json`)
-omit judge `notes`, `agent`, and timestamps so judge commentary does not bias
-sibling agents.
+Baton index files (`record.json`, `frontier.json`, `catalog.json`) omit judge
+`feedback`, `summary`, `agent`, and timestamps so judge prose never anchors
+sibling workers. The most recent 128 non-blind rejections are summarized in
+`<baton>/rejected.json` (`[{"id", "code"?, "feedback"}, ...]`, with per-entry
+feedback truncated to 2 KiB while full feedback stays in `<run>/results/`).
 
 ### 1. `single-direction` (`<run>/record/`)
 
@@ -69,183 +96,162 @@ sibling agents.
 ```
 
 - `direction`: `"higher"` or `"lower"`.
-- `min_delta`: Optional finite threshold (`>= 0`, default `0`). Once a record is
-  held, a new valid submission replaces it only when it improves in `direction`
-  by strictly more than `min_delta` (`|measure - held| > min_delta`).
-- Baton layout: `<run>/record/` holds the winning submission's files plus
-  `record.json` (`{"id": <u64>, "measure": <f64>}`). Submissions and
-  `<package>/record/` on `single-direction` packages may not include a file
-  named `record.json`. When all active valid results are withdrawn, `record/` is
-  cleared or falls back to the best remaining non-withdrawn valid result.
+- `min_delta`: Optional finite threshold (`>= 0`, default `0`). A valid
+  submission replaces the active record only when it improves in `direction` by
+  strictly more than `min_delta` (`|score - held| > min_delta`).
+- Baton layout: `<run>/record/` holds the winning submission's files,
+  `record.json` (`{"id": <u64>, "measure": <f64>}`), and `rejected.json`.
+  `record.json` and `rejected.json` are reserved file names in submissions.
 
 ### 2. `pareto-frontier` (`<run>/frontier/`)
 
 ```json
 {
   "kind": "pareto-frontier",
-  "metrics": { "accuracy": "higher", "latency_ms": "lower" },
-  "epsilon": { "accuracy": 0.001, "latency_ms": 0.5 },
+  "metrics": {
+    "accuracy": { "direction": "higher", "min_delta": 0.001 },
+    "latency_ms": { "direction": "lower", "min_delta": 0.5 }
+  },
   "max_entries": 16
 }
 ```
 
-- `metrics`: Non-empty map of metric names (non-empty, not `"-"`, no whitespace,
-  control characters, `=`, or `,`) to `"higher"` or `"lower"`.
-- `epsilon`: Optional map of finite `>= 0` tolerances for keys declared in
-  `metrics`. An incoming valid submission must surpass existing frontier points
-  beyond `epsilon` on at least one axis without being dominated.
-- `max_entries`: Optional integer (`>= 1`). When active non-dominated points
-  exceed `max_entries`, `smenos` thins the set using normalized L1 NSGA-II
-  crowding distance while preserving per-metric extreme points.
+- `metrics`: Non-empty map of metric names to `"higher"`, `"lower"`, or
+  `{ "direction": "higher"|"lower", "min_delta"?: <num >= 0> }`. A candidate
+  enters the frontier only if no active entry dominates it and it surpasses any
+  otherwise-tying frontier point beyond `min_delta` on at least one axis.
+- `max_entries`: Optional integer (`>= 1`). Thins excess non-dominated points
+  via normalized L1 NSGA-II crowding distance while preserving axis extremes.
 - Baton layout: `<run>/frontier/frontier.json` (`[{"id": <u64>, "metrics":
-  {...}}, ...]`) and `<run>/frontier/<id>/` subdirectories containing each
-  active frontier point's files.
+  {...}}, ...]`), `rejected.json`, and `<run>/frontier/<id>/` file directories.
 
 ### 3. `catalog` (`<run>/catalog/`)
 
 ```json
-{ "kind": "catalog" }
+{
+  "kind": "catalog",
+  "rank": { "direction": "higher", "min_delta": 1.0 }
+}
 ```
 
-- Accumulates distinct valid findings keyed by canonical `dedup_key` (non-empty,
-  not `"-"`, and containing no whitespace anywhere or control characters) with
-  optional string `tags` (`{ "<key>": "<value>" }`, where keys and values are
-  non-empty, not `"-"`, and contain no whitespace, control characters, `=`, or
-  `,`).
-- If an incoming valid submission emits a `dedup_key` already held by an active
-  valid result (and does not withdraw that result via `withdraws`), `smenos`
-  settles the incoming submission as `invalid` with `"failure_reason":
-  "duplicate_key"`.
-- Baton layout: `<run>/catalog/catalog.json` (`[{"id": <u64>, "dedup_key":
-  "...", "tags"?: {...}}, ...]`) and `<run>/catalog/<id>/` subdirectories.
+- `rank`: Optional metric spec (`"higher"`, `"lower"`, or `{"direction",
+  "min_delta"?}`). When `rank` is omitted, each canonical `key` holds its first
+  active valid submission unless explicitly withdrawn via `withdraws`
+  (re-submitting an active `key` without withdrawing it settles as `invalid`
+  with `"code": "duplicate_key"`). When `rank` is set, every valid judgment
+  provides a numeric `score` alongside `key`; higher-ranked submissions
+  improving beyond `min_delta` automatically supersede the active entry for
+  that `key`, and withdrawing the top entry falls back to the highest-ranked
+  remaining non-withdrawn valid entry for that `key`.
+- Baton layout: `<run>/catalog/catalog.json` (`[{"id": <u64>, "key": "...",
+  "score"?: <f64>}, ...]`), `rejected.json`, and `<run>/catalog/<id>/` file
+  directories.
 
-## Tiered Judge Stages and Environment Variables
+## Single-Executable Judge Contract (`JudgeInput` -> `JudgeOutput`)
 
-1. **`preflight` (optional)**: Runs asynchronously as soon as files are staged,
-   outside `judge_concurrency`, with `$SMENOS_PREFLIGHT=1`, `--unshare-net`, a
-   read-only staged submission directory, private writable `/tmp` and `HOME`,
-   and zero `judge_proxy` sockets. Exit `0` enqueues the submission for
-   `command`. Any non-zero exit or OOM kill settles immediately as `invalid`
-   (`"preflight"`, extracting `"notes"` if the last stdout line is a JSON
-   object with a string `notes` field, otherwise capturing stderr/stdout tail);
-   exceeding `preflight.time_limit_seconds` settles as `invalid`
-   (`"judge_timeout"`).
-2. **`command`**: Runs up to `judge_concurrency` submissions in parallel inside
-   a fresh writable copy of the submitted files, with optional `judge_proxy`
-   sockets and `/results`.
-3. **`recheck` (optional)**: Serial commit-lane stage executed in arrival order
-   only when `command` returns a `"valid": true` verdict *and* at least one
-   other commit or withdrawal landed while `command` was running. `recheck` runs
-   in its own writable copy of the submitted files with read-only
-   `$SMENOS_JUDGMENT` and `$SMENOS_COMMIT_DELTA`, emitting the final judgment
-   JSON line on stdout.
+Every submission is evaluated by `manifest.json` `judge.command` (up to
+`judge.concurrency` submissions in parallel). Fast deterministic checks, build
+gates, simulations, or LLM calls compose inside that single executable.
 
-| Environment variable | Stages where set | Value |
+### Judge Environment and Standard Input
+
+`judge.command` receives a single `JudgeInput` JSON object on `stdin`:
+
+```text
+{"submission_id": 12, "agent": 2, "role": "prover", "leg": 1}
+```
+
+(`baseline/` at startup passes `{"submission_id": 0, "agent": null, "role":
+null, "leg": null}`.)
+
+| Environment variable | When set | Value |
 |---|---|---|
-| `PACKAGE` | `preflight`, `command`, `recheck` | `/package` under `"bwrap"`, or host canonical package path under `"none"`. |
-| `SMENOS_SUBMISSION` | `preflight`, `command`, `recheck` | Integer submission number (`0` for `<package>/record/`, `1+` for worker submissions). |
-| `SMENOS_PREFLIGHT` | `preflight` only | `"1"`. Unset in `command` and `recheck`. |
-| `SMENOS_RESULTS` | `preflight`, `command`, `recheck` under `"bwrap"` with `"mount_results": true`; `command`, `recheck` only under `"none"` | `/results` under `"bwrap"` when `"mount_results": true`; `<run>/results` (or `<scratch>/results` in `smenos test-judge`) in `command` and `recheck` under `"none"` (never set in `preflight` under `"sandbox": "none"`). Contains `<author>/<id>/` submission files and `<author>/<id>.json` judgment metadata (`<author>` is `"package"` for `0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
-| `SMENOS_RUN` | `command`, `recheck` (`"none"` only) | Host `<run>` directory path; never set under `"bwrap"` or in `preflight`. |
-| `SMENOS_PROXY_SOCKET_<NAME>` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | `/run/smenos-proxy/<name>.sock` for each configured `judge_proxy` endpoint (`-` mapped to `_` and uppercased). |
-| `SMENOS_PROXY_SOCKETS` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | JSON object mapping endpoint names to `/run/smenos-proxy/<name>.sock`. |
-| `SMENOS_PROXY_SOCKET` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | Default socket path when `judge_proxy` has 1 endpoint or an endpoint named `"default"`. |
-| `SMENOS_JUDGMENT` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/judgment.json` under `"bwrap"`) holding `command`'s parsed verdict with `spend_dollars` stripped. |
-| `SMENOS_COMMIT_DELTA` | `recheck` only | Read-only JSON file (`/run/smenos-recheck/delta.json` under `"bwrap"`) holding `{ "snapshot_version", "current_version", "committed": [...], "withdrawn": [{"number", "withdrawn_by"}] }`. |
+| `PACKAGE` | Always | `/package` package root under `"bwrap"` (`manifest.json`, `.git`, and `referee/` masked; note workers mount `<package>/public/` at `/package` instead), or canonical package path under `"none"`. |
+| `SMENOS_SUBMISSION` | Always | `/submission` read-only under `"bwrap"` (also current working directory; write temporary build artifacts to `/tmp`), or staged copy path under `"none"`. |
+| `SMENOS_BATON` | Always | `/baton` under `"bwrap"` (immutable point-in-time read-only snapshot of active `record/`, `frontier/`, or `catalog/`), or host baton directory under `"none"`. |
+| `SMENOS_PROXY_SOCKET` | When `config.json` sets `judge_model` | `/run/smenos-proxy.sock` (`"bwrap"`) or host Unix socket path (`"none"`), metered on the host against `judge_budget_dollars`. |
+| `SMENOS_JUDGE_MODEL` | When `config.json` sets `judge_model` | Configured judge model identifier (for example `"gpt-5.4"` or `"claude-opus-4-6"`), keeping package judges model-agnostic. |
+| `SMENOS_JUDGE_PROVIDER` | When `config.json` sets `judge_model` | Configured judge provider (`"openai-responses"`, `"anthropic"`, or `"openrouter"`), selecting `/responses`, `/messages`, or `/chat/completions`. |
+| `SMENOS_RUN` | `"sandbox": "none"` only | Host `<run>` directory path; never set under `"bwrap"`. |
 
-## Verdict JSON Schema, Spend, and Withdrawals
+### Judge Standard Output (`JudgeOutput`)
 
-The last non-blank line printed to `command`'s (or `recheck`'s) standard output
-must be a single JSON object (unknown fields or `notes` containing a NUL byte
-`\u0000` settle as `"judge_error"`):
+The last non-blank line printed to `stdout` must be one JSON object (unknown
+fields, including self-reported `spend_dollars`, are rejected as
+`invalid_output`; LLM spend is metered exclusively on the host proxy):
 
-| Exit / Last stdout line | Settled verdict & `failure_reason` |
+| Exit / Last `stdout` JSON line | Settled verdict |
 |---|---|
-| Exit `0`, `{"valid": true, "measure": 17.4, "notes"?: "..."}` | `valid` on `single-direction` (`measure` must be finite). |
-| Exit `0`, `{"valid": true, "metrics": {"a": 1.2, "b": 3.4}, "notes"?: "..."}` | `valid` on `pareto-frontier` (exact keys of `objective.metrics`, all finite). |
-| Exit `0`, `{"valid": true, "dedup_key": "k", "tags"?: {"s": "v"}, "notes"?: "..."}` | `valid` on `catalog` (or `invalid` / `"duplicate_key"` if `dedup_key` is active). |
-| Exit `0`, `{"valid": false, "failure_reason"?: "...", "notes": "..."}` | `invalid` with `"rejected"` (default), `"invalid_submission"`, or `"judge_refusal"`. |
-| Exit `3` (from `command` or `recheck`) | Provider usage limit: submission remains pending and the run stops with `judge_usage_limit`. |
-| Any other non-zero exit, OOM kill, empty stdout, malformed JSON, or NUL byte in `notes` | `invalid` with `"failure_reason": "judge_error"`. |
-| Stage exceeds `time_limit_seconds` | Process group and systemd scope killed; `invalid` with `"failure_reason": "judge_timeout"`. |
+| Exit `0`, `{"status": "valid", "score": 17.4, "withdraws"?: [...], "feedback"?: "...", "summary"?: "..."}` | `valid` on `single-direction` (`score` finite). |
+| Exit `0`, `{"status": "valid", "score": {"a": 1.2, "b": 3.4}, "withdraws"?: [...], ...}` | `valid` on `pareto-frontier` (exact keys of `objective.metrics`, all finite). |
+| Exit `0`, `{"status": "valid", "key": "k", "score"?: 9.5, "withdraws"?: [...], ...}` | `valid` on `catalog` (`score` required iff `objective.rank` is set; duplicate unranked active `key` settles as `invalid` / `"duplicate_key"`, while non-improving ranked entries remain valid fallback candidates). |
+| Exit `0`, `{"status": "invalid", "code"?: "narrow_scope", "feedback": "...", "summary"?: "..."}` | `invalid` (domain or submission rejection; `feedback` goes to the author and non-blind `rejected.json`, while `summary` stays in host metadata). |
+| Exit `0`, `{"status": "retry", "feedback"?: "device busy"}` | Re-queued automatically up to 3 total attempts; a 3rd retry settles as `judge_fault` (`judge_error`). |
+| Exit `3` or upstream `judge_model` quota response | Provider usage limit: submission stays pending and run ends with `judge_usage_limit`. |
+| Non-zero exit, OOM kill, timeout, empty `stdout`, malformed JSON, or invalid `withdraws` | `judge_fault` (`judge_error`, `judge_timeout`, `invalid_output`, or `invalid_withdrawal`), tracked separately from domain `invalid` rejections. |
 
-### Judge Spend (`spend_dollars`)
+## Composable Referee (`"relay"`, `"plateau"`, or Custom `command`)
 
-Any `command` or `recheck` judgment JSON may include `"spend_dollars": <finite
-number >= 0>`. `$SMENOS_JUDGMENT` omits `spend_dollars` so pass-through
-`recheck` scripts that echo `$SMENOS_JUDGMENT` never double-count; `smenos` sums
-`command` and `recheck` spend automatically, logs `judge_spend_dollars`, and
-reports total `judge_spend` separately from worker `budget_dollars` in
-`smenos status`.
+The referee governs leg resets and stall termination (defaulting to `"relay"`
+in `manifest.json`, overridable via `referee` in `config.json`):
 
-### Superseding Results (`withdraws`)
+1. **`"relay"` (default, `$0` LLM cost)**:
+   - Sends a one-time `85%` wrap-up warning to `$SMENOS_SESSION/inbox` when a
+     leg reaches `85%` of `context_window_tokens` or `leg_dollars`.
+   - Resets the leg at `100%` of `context_window_tokens` or `leg_dollars`,
+     pausing the slot if an unsettled submission is in flight until it settles.
+   - `exit 0` always continues in place with `work/` intact.
+   - Stops the run (`stalled`) when `stall_dollars` elapses without baton
+     movement or when all active slots quiesce (`0` tool calls on a resumed
+     turn with `0` unsettled submissions).
+2. **`"plateau"` or `{"kind": "plateau", "check_every_turns": 25}`**:
+   - Adds periodic stateless two-gate transcript checks every
+     `check_every_turns` worker tool calls (via `referee_model` or the default
+     worker model at `"medium"` reasoning effort). If a submission arrives
+     while a discretionary check is in flight, stale `"RESET"` recommendations
+     are discarded.
+3. **Custom command** (`{"command": "...", "sandbox"?: "bwrap",
+   "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`):
+   - Executes inside a `"bwrap"` sandbox by default (`PACKAGE=/package`
+     exposing `public/` and `referee/` read-only, `SMENOS_BATON=/baton`
+     read-only, `--unshare-net`, and no credentials or proxy sockets), reading
+     `RefereeInput` JSON on `stdin` (`elapsed_seconds`, `remaining_seconds`,
+     `spent_dollars`, `budget_dollars`, `stall_dollars`,
+     `dollars_since_last_move`, `seconds_since_last_move`, `total_submissions`,
+     `valid_submissions`, `active_baton_ids`, and `agents`) and parsing
+     `RefereeOutput` JSON from `stdout`:
 
-A `"valid": true` verdict may include `"withdraws": [<id>, ...]`:
+```text
+{"actions": [
+  {"kind": "warn_agent", "agent": 1, "message": "Wrap up current experiment."},
+  {"kind": "reset_leg", "agent": 2, "reason": "Stuck on dead-end branch."},
+  {"kind": "stop_run", "reason": "Target threshold reached."}
+]}
+```
 
-- Each entry must name a distinct earlier result ID (`0` included for
-  `<package>/record/`) that is currently `valid`. Naming a non-existent,
-  already-withdrawn, invalid, or duplicate ID settles the incoming submission as
-  `invalid` (`"invalid_withdrawal"`). Setting non-empty `withdraws` on any
-  `"valid": false` verdict settles as `"judge_error"`.
-- Withdrawn entries are marked `withdrawn` (`withdrawn_by: <new_id>`) and
-  removed from `record/`, `frontier/`, or `catalog/`. On `catalog` packages,
-  `withdraws` apply before checking `dedup_key`, allowing a submission to
-  supersede an active finding under the same `dedup_key`.
+## Worker Commands (`submit`, `results`) and Local Judge Testing
 
-## Worker Queue Commands (`submit`, `results`)
-
-`smenos` places two helper commands on `PATH` (via `<run>/bin/`) inside every
-worker's `work/` directory, scoped strictly to the current `(agent, leg)`:
-
-- `submit <file>...`: Stages one or more regular, single-link files (single file
-  names without `/`, `..`, or control characters) into `<run>/submit/<agent>/`,
-  from which the host moves requests into `<run>/submit-work/` for verification.
-  Each `(agent, leg)` holds at most `1` unstarted queued submission; submitting
-  while one is already queued automatically retracts the earlier unstarted
-  submission (`replaced_by`).
-- `results`: Prints settled judgments belonging to the current `(agent, leg)`,
-  including judge `notes` and `failure_reason`. From the host, run
-  `smenos results <run> [--valid | --invalid | --id <n> | --json]` to inspect
-  all settled and pending submissions across agents, including full multi-line
-  `notes` and submitted files.
-
-Workers also receive `$SMENOS_RUN`, `$SMENOS_AGENT`, `PACKAGE`, and
-`$SMENOS_SESSION` (pointing to `agents/<n>/`); files dropped into
-`$SMENOS_SESSION/inbox` arrive as user messages before the next turn.
-
-## Testing a Judge Locally (`smenos test-judge`)
-
-Test `preflight` and `command` under the package's configured sandbox before
-starting a swarm:
+Workers receive `submit` and `results` on `PATH` plus `$SMENOS_RUN`,
+`$SMENOS_AGENT`, `PACKAGE`, `$SMENOS_SESSION`, and (when not `"blind"`)
+`$SMENOS_BATON`. Test a package judge locally inside its configured sandbox
+before launching a swarm:
 
 ```sh
+smenos check <package-or-run> [--json]
 smenos test-judge <package> [<submission-dir>] \
-  [--proxy <name>=<provider>[:<account>]] [--json]
+  [--model <provider>:<model>[:<account>]] [--json]
 ```
 
-- When `<submission-dir>` is omitted, `smenos test-judge` judges
-  `<package>/record/`.
-- Validates `problem.md`, `judge.json`, `judge/` symlink and hardlink rules,
-  and regular submission files (`record.json` is rejected on `single-direction`
-  packages).
-- Runs `preflight` (if configured, with no proxy sockets) and `command` inside
-  the configured sandbox (`"bwrap"` by default) using a temporary scratch
-  directory outside `/tmp` that is removed on exit.
-- Repeatable `--proxy <name>=<provider>[:<account>]` flags (`<provider>` accepts
-  `openai` or `openai-responses`, `anthropic`, or `openrouter`) start temporary
-  host `judge_proxy` Unix sockets using signed-in accounts under
-  `~/.config/smenos/accounts/<account>/auth.json` (defaulting `<account>` from
-  `<provider>`).
-- Prints stage outcomes, scores, optional `spend_dollars`, and full untruncated
-  `notes` (or JSON with `--json`). Exits `0` when the submission settles as
-  `valid`, and `1` otherwise.
-
-### Calling `judge_proxy` Over Unix Sockets in Python
-
-The host proxy streams upstream responses using `Transfer-Encoding: chunked`.
-Avoid raw `socket.recv()` splitting on `\r\n\r\n`, which leaves chunk-length
-framing intact and triggers `JSONDecodeError`. Subclass
-`http.client.HTTPConnection` over `socket.AF_UNIX` instead:
+When `<submission-dir>` is omitted, `smenos test-judge` evaluates
+`<package>/baseline/` (exiting `0` when settled `"valid"` and `1` when settled
+`"invalid"` or `"judge_fault"`). When `<submission-dir>` is provided and the
+package has `baseline/`, `test-judge` evaluates and stages `baseline/` into a
+temporary baton before judging `<submission-dir>` with full settlement rules.
+When `--model` is supplied (requires `"bwrap"`), `smenos` starts a temporary
+host-authenticated `$SMENOS_PROXY_SOCKET` listener (capped at `$5` safety
+budget) and exports `$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`. Use
+`http.client.HTTPConnection` over `socket.AF_UNIX` in Python judges so chunked
+HTTP responses decode cleanly:
 
 ```python
 import http.client
@@ -270,9 +276,10 @@ conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
 conn.request(
     "POST",
     "/responses",
-    body=json.dumps({"model": "gpt-5.4", "input": "Score this submission."}),
+    body=json.dumps(
+        {"model": os.environ["SMENOS_JUDGE_MODEL"], "input": "Verify submission."}
+    ),
     headers={"Content-Type": "application/json"},
 )
-resp = conn.getresponse()
-data = json.loads(resp.read().decode("utf-8"))
+data = json.loads(conn.getresponse().read().decode("utf-8"))
 ```

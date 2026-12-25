@@ -30,7 +30,7 @@ LINK_DEF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
 FENCE_RE = re.compile(r"^(```+|~~~+)\s*([A-Za-z0-9_-]*)\s*$")
 PLACEHOLDER_RE = re.compile(r"<[A-Za-z0-9_.-]+>")
 MAX_PROSE_COLUMNS = 80
-EXPECTED_EVENT_COUNT = 23
+EXPECTED_EVENT_COUNT = 21
 TEST_HOOK_ALLOWED_FILES = {
     "crates/smenos/src/config.rs",
     "crates/smenos/src/supervise.rs",
@@ -462,16 +462,30 @@ def check_doc_json_blocks(root: Path) -> list[str]:
     config_rs = (root / "crates" / "smenos" / "src" / "config.rs").read_text(
         encoding="utf-8"
     )
+    manifest_rs_path = (
+        root / "crates" / "smenos" / "src" / "config" / "manifest.rs"
+    )
+    if manifest_rs_path.is_file():
+        config_sources = config_rs + "\n" + manifest_rs_path.read_text(encoding="utf-8")
+    else:
+        config_sources = config_rs
     schemas = {
-        "config": _extract_struct_fields(config_rs, "RawConfig"),
-        "agent_spec": _extract_struct_fields(config_rs, "RawAgentSpec"),
-        "prices": _extract_struct_fields(config_rs, "Prices"),
-        "judge_proxy": _extract_struct_fields(config_rs, "RawJudgeProxy"),
-        "relay": _extract_struct_fields(config_rs, "Relay"),
-        "judge": _extract_struct_fields(config_rs, "RawJudge"),
-        "preflight": _extract_struct_fields(config_rs, "StageLimits"),
-        "recheck": _extract_struct_fields(config_rs, "StageLimits"),
-        "objectives": _extract_objective_fields(config_rs),
+        "config": _extract_struct_fields(config_sources, "RawConfig"),
+        "agent_spec": _extract_struct_fields(config_sources, "RawAgentSpec"),
+        "prices": _extract_struct_fields(config_sources, "Prices"),
+        "model_spec": _extract_struct_fields(config_sources, "RawModelSpecObj"),
+        "manifest": _extract_struct_fields(config_sources, "RawManifest"),
+        "requires": _extract_struct_fields(config_sources, "Requires"),
+        "judge": _extract_struct_fields(config_sources, "RawJudge"),
+        "metric_spec": _extract_struct_fields(config_sources, "RawMetricSpecObj"),
+        "objectives": _extract_objective_fields(config_sources),
+        "referee_kind": {"kind", "check_every_turns"},
+        "referee_cmd": {
+            "command",
+            "sandbox",
+            "time_limit_seconds",
+            "memory_bytes",
+        },
     }
 
     targets = []
@@ -484,6 +498,16 @@ def check_doc_json_blocks(root: Path) -> list[str]:
     skills_dir = root / ".agents" / "skills"
     if skills_dir.is_dir():
         targets.extend(sorted(skills_dir.glob("*/SKILL.md")))
+
+    def validate_referee_obj(rel: str, lineno: int, label: str, obj: dict):
+        if "command" in obj:
+            errors.extend(
+                _validate_keys(rel, lineno, label, obj, schemas["referee_cmd"])
+            )
+        else:
+            errors.extend(
+                _validate_keys(rel, lineno, label, obj, schemas["referee_kind"])
+            )
 
     def validate_objective_obj(rel: str, lineno: int, obj: dict):
         kind = obj.get("kind")
@@ -501,6 +525,28 @@ def check_doc_json_blocks(root: Path) -> list[str]:
                 schemas["objectives"][kind],
             )
         )
+        if kind == "pareto-frontier" and isinstance(obj.get("metrics"), dict):
+            for m_name, m_val in obj["metrics"].items():
+                if isinstance(m_val, dict):
+                    errors.extend(
+                        _validate_keys(
+                            rel,
+                            lineno,
+                            f"objective.metrics.{m_name}",
+                            m_val,
+                            schemas["metric_spec"],
+                        )
+                    )
+        if kind == "catalog" and isinstance(obj.get("rank"), dict):
+            errors.extend(
+                _validate_keys(
+                    rel,
+                    lineno,
+                    "objective.rank",
+                    obj["rank"],
+                    schemas["metric_spec"],
+                )
+            )
 
     for path in targets:
         rel = path.relative_to(root).as_posix()
@@ -521,35 +567,51 @@ def check_doc_json_blocks(root: Path) -> list[str]:
 
             if "kind" in parsed and parsed.get("kind") in schemas["objectives"]:
                 validate_objective_obj(rel, lineno, parsed)
-            elif "command" in parsed and "objective" in parsed:
+            elif "judge" in parsed and "objective" in parsed:
                 errors.extend(
-                    _validate_keys(rel, lineno, "judge.json", parsed, schemas["judge"])
+                    _validate_keys(
+                        rel, lineno, "manifest.json", parsed, schemas["manifest"]
+                    )
                 )
-                if isinstance(parsed.get("preflight"), dict):
+                if isinstance(parsed.get("requires"), dict):
                     errors.extend(
                         _validate_keys(
                             rel,
                             lineno,
-                            "judge.json preflight",
-                            parsed["preflight"],
-                            schemas["preflight"],
+                            "manifest.json requires",
+                            parsed["requires"],
+                            schemas["requires"],
                         )
                     )
-                if isinstance(parsed.get("recheck"), dict):
+                if isinstance(parsed.get("judge"), dict):
                     errors.extend(
                         _validate_keys(
                             rel,
                             lineno,
-                            "judge.json recheck",
-                            parsed["recheck"],
-                            schemas["recheck"],
+                            "manifest.json judge",
+                            parsed["judge"],
+                            schemas["judge"],
                         )
                     )
                 if isinstance(parsed.get("objective"), dict):
                     validate_objective_obj(rel, lineno, parsed["objective"])
+                if isinstance(parsed.get("referee"), dict):
+                    validate_referee_obj(
+                        rel, lineno, "manifest.json referee", parsed["referee"]
+                    )
             elif any(
                 k in parsed
-                for k in ("package", "agents", "budget_dollars", "judge_proxy", "relay")
+                for k in (
+                    "package",
+                    "agents",
+                    "budget_dollars",
+                    "judge_model",
+                    "judge_budget_dollars",
+                    "leg_dollars",
+                    "stall_dollars",
+                    "judge_proxy",
+                    "relay",
+                )
             ):
                 errors.extend(
                     _validate_keys(
@@ -566,28 +628,31 @@ def check_doc_json_blocks(root: Path) -> list[str]:
                             schemas["prices"],
                         )
                     )
-                if isinstance(parsed.get("relay"), dict):
-                    errors.extend(
-                        _validate_keys(
-                            rel,
-                            lineno,
-                            "config.json relay",
-                            parsed["relay"],
-                            schemas["relay"],
+                for m_key in ("judge_model", "referee_model"):
+                    if isinstance(parsed.get(m_key), dict):
+                        errors.extend(
+                            _validate_keys(
+                                rel,
+                                lineno,
+                                f"config.json {m_key}",
+                                parsed[m_key],
+                                schemas["model_spec"],
+                            )
                         )
-                    )
-                if isinstance(parsed.get("judge_proxy"), dict):
-                    for ep_name, ep_val in parsed["judge_proxy"].items():
-                        if isinstance(ep_val, dict):
+                        if isinstance(parsed[m_key].get("prices"), dict):
                             errors.extend(
                                 _validate_keys(
                                     rel,
                                     lineno,
-                                    f"config.json judge_proxy.{ep_name}",
-                                    ep_val,
-                                    schemas["judge_proxy"],
+                                    f"config.json {m_key}.prices",
+                                    parsed[m_key]["prices"],
+                                    schemas["prices"],
                                 )
                             )
+                if isinstance(parsed.get("referee"), dict):
+                    validate_referee_obj(
+                        rel, lineno, "config.json referee", parsed["referee"]
+                    )
                 if isinstance(parsed.get("agents"), list):
                     for idx, spec in enumerate(parsed["agents"]):
                         if isinstance(spec, dict):

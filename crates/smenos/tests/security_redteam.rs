@@ -18,7 +18,7 @@ const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
 const DEFAULT_MEMORY_BYTES: u64 = 67_108_864;
 
 const JUDGE_DEFAULT: &str =
-    r#"n=$(cat answer); echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}""#;
+    r#"n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#;
 
 const SCRIPT_HEAD: &str = r#"#!/bin/sh
 session=$2
@@ -31,7 +31,7 @@ const SCRIPT_HEAD_FATAL_EXIT1: &str = r#"#!/bin/sh
 session=$2
 cd "$session/work" || exit 9
 idle() { f="$session/work/.idle.$$"; mkfifo "$f" && exec 9<>"$f" && read _ <&9; }
-trap 'rc=$?; if [ "$rc" -eq 1 ] && [ -d "$session" ]; then printf '\''{"event":"end","reason":"failed","fatal":true}\n'\'' >> "$session/journal.jsonl"; fi; exit "$rc"' EXIT
+trap 'rc=$?; if [ "$rc" -eq 1 ] && [ -d "$session" ]; then printf '\''{"event":"tool","command":"true","exit":0}\n{"event":"end","reason":"failed","fatal":true}\n'\'' >> "$session/journal.jsonl"; fi; exit "$rc"' EXIT
 case "$SMENOS_AGENT" in
 "#;
 
@@ -134,8 +134,8 @@ impl Harness {
             must(std::fs::create_dir_all(directory), "create test directory");
         }
         must(
-            std::fs::write(package.join("problem.md"), PROBLEM),
-            "write problem.md",
+            std::fs::write(package.join("brief.md"), PROBLEM),
+            "write brief.md",
         );
         must(
             std::fs::write(
@@ -161,19 +161,22 @@ impl Harness {
             std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)),
             "chmod agent.sh",
         );
-        let judge_value = json!({
-            "sandbox": "bwrap",
-            "command": JUDGE_DEFAULT,
+        let manifest_value = json!({
             "objective": {
                 "kind": "single-direction",
                 "direction": "lower",
             },
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
+            "judge": {
+                "sandbox": "bwrap",
+                "concurrency": 1,
+                "command": JUDGE_DEFAULT,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         });
         must(
-            std::fs::write(package.join("judge.json"), judge_value.to_string()),
-            "write judge.json",
+            std::fs::write(package.join("manifest.json"), manifest_value.to_string()),
+            "write manifest.json",
         );
         let config = json!({
             "package": package,
@@ -183,7 +186,6 @@ impl Harness {
             "minutes": MINUTES,
             "budget_dollars": BUDGET_DOLLARS,
             "sandbox": "bwrap",
-            "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
             "api_base": "http://127.0.0.1:9",
             "bash_timeout_seconds": 60,
@@ -212,10 +214,17 @@ impl Harness {
         self
     }
 
-    fn judge_json(self, value: Value) -> Self {
+    fn judge_spec(self, judge: Value) -> Self {
+        let manifest_val = json!({
+            "objective": {
+                "kind": "single-direction",
+                "direction": "lower",
+            },
+            "judge": judge,
+        });
         must(
-            std::fs::write(self.package.join("judge.json"), value.to_string()),
-            "write custom judge.json",
+            std::fs::write(self.package.join("manifest.json"), manifest_val.to_string()),
+            "write custom manifest.json",
         );
         self
     }
@@ -428,13 +437,7 @@ PY
     let judge_script = format!(
         r#"
 report=$({dump_proc_environ})
-printf '{{"valid":true,"measure":1,"notes":%s}}\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$report")"
-"#
-    );
-    let preflight_script = format!(
-        r#"
-report=$({dump_proc_environ})
-python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d["leaks"]==[] and d["proc1_len"]==0 else 1)' "$report"
+printf '{{"status":"valid","score":1,"feedback":%s}}\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$report")"
 "#
     );
 
@@ -447,18 +450,9 @@ submit answer > /dev/null
 exit 1
 "#
         )])
-        .judge_json(json!({
+        .judge_spec(json!({
             "sandbox": "bwrap",
-            "preflight": {
-                "command": preflight_script,
-                "time_limit_seconds": 15,
-                "memory_bytes": DEFAULT_MEMORY_BYTES,
-            },
             "command": judge_script,
-            "objective": {
-                "kind": "single-direction",
-                "direction": "lower",
-            },
             "time_limit_seconds": 15,
             "memory_bytes": DEFAULT_MEMORY_BYTES,
         }));
@@ -493,12 +487,9 @@ exit 1
             "expected 0-byte /proc/1/environ in worker bwrap (agent_memory={with_agent_memory}): {worker_report}"
         );
         let judged = harness.result("1", 1);
-        assert_eq!(
-            judged["verdict"], "valid",
-            "preflight or judge failed: {judged}"
-        );
+        assert_eq!(judged["verdict"], "valid", "judge failed: {judged}");
         let judge_report: Value = must(
-            serde_json::from_str(some(judged["notes"].as_str(), "judge notes str")),
+            serde_json::from_str(some(judged["feedback"].as_str(), "judge feedback str")),
             "parse judge report",
         );
         assert_eq!(
@@ -514,24 +505,20 @@ exit 1
 
     let none_judge_cmd = r#"
 set -u
-printf '{"valid":true,"measure":1,"notes":"%s|%s"}\n' "$HOME" "$VIRTUAL_ENV"
+printf '{"status":"valid","score":1,"feedback":"%s|%s"}\n' "$VIRTUAL_ENV" "$CUSTOM_HOST_VAR"
 "#;
     let none_harness = Harness::new(&[r#"
 set -u
-printf '%s|%s\n' "$HOME" "$VIRTUAL_ENV" > host_env_seen.txt
+printf '%s|%s|%s\n' "$HOME" "$VIRTUAL_ENV" "$CUSTOM_HOST_VAR" > host_env_seen.txt
 echo 1 > answer
 submit answer > /dev/null
 exit 1
 "#])
     .with("sandbox", json!("none"))
     .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
-    .judge_json(json!({
+    .judge_spec(json!({
         "sandbox": "none",
         "command": none_judge_cmd,
-        "objective": {
-            "kind": "single-direction",
-            "direction": "lower",
-        },
         "time_limit_seconds": 15,
         "memory_bytes": DEFAULT_MEMORY_BYTES,
     }));
@@ -545,23 +532,29 @@ exit 1
             .command("run")
             .env("HOME", &custom_home)
             .env("VIRTUAL_ENV", &custom_venv)
+            .env("CUSTOM_HOST_VAR", "host-ok-77")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn(),
         "spawn sandbox none run with host env",
     ));
-    let expected_pair = format!("{}|{}", custom_home.display(), custom_venv.display());
+    let expected_worker = format!(
+        "{}|{}|host-ok-77",
+        custom_home.display(),
+        custom_venv.display()
+    );
     assert_eq!(
         read(&none_harness.work(1, "host_env_seen.txt")).trim(),
-        expected_pair,
+        expected_worker,
         "sandbox none worker with agent_memory_bytes lost HOME or VIRTUAL_ENV"
     );
     let none_judged = none_harness.result("1", 1);
     assert_eq!(none_judged["verdict"], "valid", "{none_judged}");
     assert_eq!(
-        none_judged["notes"], expected_pair,
-        "sandbox none judge lost HOME or VIRTUAL_ENV: {none_judged}"
+        none_judged["feedback"],
+        format!("{}|host-ok-77", custom_venv.display()),
+        "sandbox none judge lost VIRTUAL_ENV or CUSTOM_HOST_VAR: {none_judged}"
     );
 }
 
@@ -605,7 +598,7 @@ PY
     let judge_cmd = format!(
         r#"
 report=$({probe_resolve})
-printf '{{"valid":true,"measure":1,"notes":%s}}\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$report")"
+printf '{{"status":"valid","score":1,"feedback":%s}}\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$report")"
 "#
     );
 
@@ -617,10 +610,9 @@ submit answer > /dev/null
 exit 1
 "#
     )])
-    .judge_json(json!({
+    .judge_spec(json!({
         "sandbox": "bwrap",
         "command": judge_cmd,
-        "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 15,
         "memory_bytes": DEFAULT_MEMORY_BYTES,
     }));
@@ -640,13 +632,13 @@ exit 1
         "isolated worker mounted entries under /run/systemd/resolve: {worker_report}"
     );
 
-    let judge_notes = some(
-        isolated.result("1", 1)["notes"].as_str(),
-        "judge notes string",
+    let judge_feedback = some(
+        isolated.result("1", 1)["feedback"].as_str(),
+        "judge feedback string",
     )
     .to_owned();
     let judge_report: Value = must(
-        serde_json::from_str(&judge_notes),
+        serde_json::from_str(&judge_feedback),
         "parse judge resolve report",
     );
     assert_eq!(
@@ -690,16 +682,17 @@ exit 1
 }
 
 #[test]
-fn redteam_s4_new_session_ipc_isolation_git_masking_hooks_symlinks_and_reserved_paths() {
+fn redteam_s4_new_session_ipc_isolation_package_allowlist_masking_and_cross_tree_hardlinks() {
     let host_ipc_ns = must(
         std::fs::read_link("/proc/self/ns/ipc"),
         "read host /proc/self/ns/ipc",
     );
 
-    let probe_ns_and_git = r#"
-python3 - <<'PY'
-import json, os
+    let probe_worker_ns_and_pkg = r#"
+python3 - "$HOST_PKG" <<'PY'
+import json, os, sys
 
+host_pkg = sys.argv[1]
 ipc = os.readlink("/proc/self/ns/ipc")
 sid = os.getsid(0)
 tty_open = False
@@ -710,47 +703,64 @@ try:
 except OSError:
     pass
 
-git_entries = None
-git_secret = None
-git_ro = False
-if os.path.isdir("/package/.git"):
-    git_entries = sorted(os.listdir("/package/.git"))
-    try:
-        with open("/package/.git/x", "w") as f:
-            f.write("x")
-    except OSError:
-        git_ro = True
-elif os.path.exists("/package/.git"):
-    git_secret = open("/package/.git", "rb").read().decode("utf-8", "replace")
-
-try:
-    git_secret = open("/package/.git/objects/secret_history", "r").read()
-except OSError:
-    pass
+pkg_entries = sorted(os.listdir("/package")) if os.path.isdir("/package") else []
+host_pkg_visible = os.path.exists(host_pkg)
+leaks = []
+for rel in ("manifest.json", "brief.md", "judge", "referee", ".git", "baseline"):
+    if os.path.exists(os.path.join("/package", rel)):
+        leaks.append(f"/package/{rel}")
+    if os.path.exists(os.path.join(host_pkg, rel)):
+        leaks.append(f"{host_pkg}/{rel}")
 
 print(json.dumps({
     "ipc": ipc,
     "sid": sid,
     "tty_open": tty_open,
-    "git_entries": git_entries,
-    "git_secret": git_secret,
-    "git_ro": git_ro,
+    "pkg_entries": pkg_entries,
+    "host_pkg_visible": host_pkg_visible,
+    "leaks": leaks,
 }))
 PY
 "#;
 
     let judge_ns_cmd = r#"
 python3 - <<'PY'
-import json, os
-info = {"ipc": os.readlink("/proc/self/ns/ipc"), "sid": os.getsid(0)}
-print(json.dumps({"valid": True, "measure": 1.0, "notes": json.dumps(info)}))
+import json, os, stat
+git_entries = sorted(os.listdir("/package/.git")) if os.path.isdir("/package/.git") else None
+ref_entries = sorted(os.listdir("/package/referee")) if os.path.isdir("/package/referee") else None
+manifest_bytes = b""
+try:
+    manifest_bytes = open("/package/manifest.json", "rb").read()
+except OSError:
+    pass
+manifest_chr = stat.S_ISCHR(os.lstat("/package/manifest.json").st_mode)
+judge_secret_ok = open("/package/judge/secret.txt").read().strip() == "JUDGE_ONLY_42"
+git_ro = False
+try:
+    with open("/package/.git/x", "w") as f:
+        f.write("x")
+except OSError:
+    git_ro = True
+info = {
+    "ipc": os.readlink("/proc/self/ns/ipc"),
+    "sid": os.getsid(0),
+    "git_entries": git_entries,
+    "ref_entries": ref_entries,
+    "manifest_empty": len(manifest_bytes) == 0,
+    "manifest_chr": manifest_chr,
+    "judge_secret_ok": judge_secret_ok,
+    "git_ro": git_ro,
+}
+print(json.dumps({"status": "valid", "score": 1.0, "feedback": json.dumps(info)}))
 PY
 "#;
 
     let harness = Harness::new(&[
         &format!(
             r#"
-({probe_ns_and_git}) > ns_git.json
+HOST_PKG="$ROOT/package"
+export HOST_PKG
+({probe_worker_ns_and_pkg}) > ns_pkg.json
 echo 1 > answer
 submit answer > /dev/null
 exit 1
@@ -758,32 +768,49 @@ exit 1
         ),
         &format!(
             r#"
-({probe_ns_and_git}) > ns_git.json
+HOST_PKG="$ROOT/package"
+export HOST_PKG
+({probe_worker_ns_and_pkg}) > ns_pkg.json
 exit 1
 "#
         ),
     ])
-    .judge_json(json!({
+    .judge_spec(json!({
         "sandbox": "bwrap",
         "command": judge_ns_cmd,
-        "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 15,
         "memory_bytes": DEFAULT_MEMORY_BYTES,
     }));
 
     let git_objects = harness.package.join(".git/objects");
     let git_hooks = harness.package.join(".git/hooks");
-    let pkg_scripts = harness.package.join("scripts");
-    for dir in [&git_objects, &git_hooks, &pkg_scripts] {
-        must(std::fs::create_dir_all(dir), "create package git/hook dirs");
+    let pkg_public = harness.package.join("public");
+    let pkg_judge = harness.package.join("judge");
+    let pkg_referee = harness.package.join("referee");
+    for dir in [
+        &git_objects,
+        &git_hooks,
+        &pkg_public,
+        &pkg_judge,
+        &pkg_referee,
+    ] {
+        must(std::fs::create_dir_all(dir), "create package subdirs");
     }
     must(
-        std::fs::write(pkg_scripts.join("hook"), "#!/bin/sh\nexit 0\n"),
-        "write scripts/hook",
+        std::fs::write(pkg_public.join("hint.txt"), "public-data\n"),
+        "write public/hint.txt",
+    );
+    must(
+        std::fs::write(pkg_judge.join("secret.txt"), "JUDGE_ONLY_42\n"),
+        "write judge/secret.txt",
+    );
+    must(
+        std::fs::write(pkg_referee.join("policy.txt"), "REFEREE_ONLY_99\n"),
+        "write referee/policy.txt",
     );
     must(
         symlink(
-            Path::new("../../scripts/hook"),
+            Path::new("../../public/hint.txt"),
             git_hooks.join("pre-commit"),
         ),
         "create .git/hooks/pre-commit relative symlink outside .git",
@@ -809,18 +836,17 @@ exit 1
 
     let _ = finished(harness.spawn());
     let a1: Value = must(
-        serde_json::from_str(&read(&harness.work(1, "ns_git.json"))),
-        "parse agent 1 ns_git.json",
+        serde_json::from_str(&read(&harness.work(1, "ns_pkg.json"))),
+        "parse agent 1 ns_pkg.json",
     );
     let a2: Value = must(
-        serde_json::from_str(&read(&harness.work(2, "ns_git.json"))),
-        "parse agent 2 ns_git.json",
+        serde_json::from_str(&read(&harness.work(2, "ns_pkg.json"))),
+        "parse agent 2 ns_pkg.json",
     );
+    let r1 = harness.result("1", 1);
+    assert_eq!(r1["verdict"], "valid", "judge result: {r1}");
     let judge_info: Value = must(
-        serde_json::from_str(some(
-            harness.result("1", 1)["notes"].as_str(),
-            "judge notes str",
-        )),
+        serde_json::from_str(some(r1["feedback"].as_str(), "judge feedback str")),
         "parse judge ns info",
     );
 
@@ -836,12 +862,18 @@ exit 1
     assert_ne!(a1["sid"], 0);
     assert_ne!(judge_info["sid"], 0);
     assert_eq!(a1["tty_open"], false);
-    assert_eq!(a1["git_secret"], Value::Null);
-    assert_eq!(a1["git_entries"], json!([]));
-    assert_eq!(a1["git_ro"], true);
+    assert_eq!(a1["pkg_entries"], json!(["hint.txt"]));
+    assert_eq!(a1["host_pkg_visible"], false);
+    assert_eq!(a1["leaks"], json!([]));
+    assert_eq!(judge_info["git_entries"], json!([]));
+    assert_eq!(judge_info["ref_entries"], json!([]));
+    assert_eq!(judge_info["manifest_empty"], true);
+    assert_eq!(judge_info["manifest_chr"], true);
+    assert_eq!(judge_info["judge_secret_ok"], true);
+    assert_eq!(judge_info["git_ro"], true);
 
-    let gitfile_harness = Harness::new(&[r#"
-(python3 - <<'PY'
+    let gitfile_judge_cmd = r#"
+python3 - <<'PY'
 import json, os, stat
 st = os.lstat("/package/.git")
 leaked = ""
@@ -849,11 +881,21 @@ try:
     leaked = open("/package/.git", "rb").read().decode("utf-8", "replace")
 except OSError:
     pass
-print(json.dumps({"is_chr": stat.S_ISCHR(st.st_mode), "leaked": leaked}))
+out = {"is_chr": stat.S_ISCHR(st.st_mode), "leaked": leaked}
+print(json.dumps({"status": "valid", "score": 1.0, "feedback": json.dumps(out)}))
 PY
-) > gitfile_check.json
+"#;
+    let gitfile_harness = Harness::new(&[r#"
+echo 1 > answer
+submit answer > /dev/null
 exit 1
-"#]);
+"#])
+    .judge_spec(json!({
+        "sandbox": "bwrap",
+        "command": gitfile_judge_cmd,
+        "time_limit_seconds": 15,
+        "memory_bytes": DEFAULT_MEMORY_BYTES,
+    }));
     must(
         std::fs::write(
             gitfile_harness.package.join(".git"),
@@ -863,8 +905,11 @@ exit 1
     );
     let _ = finished(gitfile_harness.spawn());
     let gf: Value = must(
-        serde_json::from_str(&read(&gitfile_harness.work(1, "gitfile_check.json"))),
-        "parse gitfile_check.json",
+        serde_json::from_str(some(
+            gitfile_harness.result("1", 1)["feedback"].as_str(),
+            "gitfile judge feedback",
+        )),
+        "parse gitfile judge feedback",
     );
     assert_eq!(gf["is_chr"], true);
     assert_eq!(gf["leaked"], "");
@@ -876,48 +921,85 @@ exit 1
         symlink(&outside_git, symlink_git.package.join(".git")),
         "symlink .git",
     );
-    symlink_git.config_write();
     let sym_out = must(
-        symlink_git.command("run").stdin(Stdio::null()).output(),
-        "run with symlink .git",
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .args(["check"])
+            .arg(&symlink_git.package)
+            .stdin(Stdio::null())
+            .output(),
+        "check package with symlink .git",
     );
     assert_eq!(sym_out.status.code(), Some(1));
     let sym_err = String::from_utf8_lossy(&sym_out.stderr);
     assert!(
-        sym_err.contains(".git is a symlink, which cannot be masked") && !sym_err.contains("judge"),
-        "expected .git symlink rejection without judge wording, got: {sym_err}"
+        sym_err.contains(".git is a symlink, which cannot be masked"),
+        "expected .git symlink rejection, got: {sym_err}"
     );
+
+    for (tree, forbidden_dir) in [
+        ("public", "judge"),
+        ("workspace", "judge"),
+        ("baseline", "referee"),
+    ] {
+        let hl_pkg = Harness::new(&["exit 1"]);
+        let src_dir = hl_pkg.package.join(forbidden_dir);
+        let dst_dir = hl_pkg.package.join(tree);
+        must(std::fs::create_dir_all(&src_dir), "mkdir forbidden");
+        must(std::fs::create_dir_all(&dst_dir), "mkdir exposed tree");
+        let secret_file = src_dir.join("secret_key");
+        must(std::fs::write(&secret_file, "top-secret"), "write secret");
+        must(
+            std::fs::hard_link(&secret_file, dst_dir.join("leaked")),
+            "cross-tree hardlink",
+        );
+        hl_pkg.config_write();
+        let hl_out = must(
+            hl_pkg.command("run").stdin(Stdio::null()).output(),
+            "run with cross-tree hardlink",
+        );
+        assert_eq!(hl_out.status.code(), Some(1));
+        let hl_err = String::from_utf8_lossy(&hl_out.stderr);
+        assert!(
+            hl_err.contains("hardlinked") || hl_err.contains("hardlink"),
+            "expected cross-tree hardlink rejection for {tree} -> {forbidden_dir}, got: {hl_err}"
+        );
+    }
 
     let hardlink_git = Harness::new(&["exit 1"]);
     let pack_dir = hardlink_git.package.join(".git/objects");
+    let judge_dir = hardlink_git.package.join("judge");
     must(std::fs::create_dir_all(&pack_dir), "create .git/objects");
+    must(std::fs::create_dir_all(&judge_dir), "create judge");
     let secret_obj = pack_dir.join("obj1");
     must(
         std::fs::write(&secret_obj, "secret-commit"),
         "write .git/objects/obj1",
     );
     must(
-        std::fs::hard_link(&secret_obj, hardlink_git.package.join("leaked_obj")),
-        "hardlink leaked_obj to .git/objects/obj1",
+        std::fs::hard_link(&secret_obj, judge_dir.join("leaked_obj")),
+        "hardlink judge/leaked_obj to .git/objects/obj1",
     );
-    hardlink_git.config_write();
-    let hl_out = must(
-        hardlink_git.command("run").stdin(Stdio::null()).output(),
-        "run with hardlinked .git object",
+    let hl_git_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .arg("check")
+            .arg(&hardlink_git.package)
+            .stdin(Stdio::null())
+            .output(),
+        "check package with hardlinked .git object",
     );
-    assert_eq!(hl_out.status.code(), Some(1));
-    let hl_err = String::from_utf8_lossy(&hl_out.stderr);
+    assert_eq!(hl_git_out.status.code(), Some(1));
+    let hl_git_err = String::from_utf8_lossy(&hl_git_out.stderr);
     assert!(
-        hl_err.contains("is hardlinked to") && hl_err.contains("expose .git files"),
-        "expected .git cross-tree hardlink rejection, got: {hl_err}"
+        hl_git_err.contains("is hardlinked to") && hl_git_err.contains(".git"),
+        "expected .git cross-tree hardlink rejection, got: {hl_git_err}"
     );
 
     for reserved in [
         "/dev/shm/smenos-rt-pkg",
         "/proc/smenos-rt-pkg",
-        "/results/smenos-rt-pkg",
-        "/run/smenos-proxy/smenos-rt-pkg",
-        "/run/smenos-recheck/smenos-rt-pkg",
+        "/submission/smenos-rt-pkg",
+        "/baton/smenos-rt-pkg",
+        "/package/smenos-rt-pkg",
         "/run/smenos-proxy.sock",
         "/run/smenos-stage.sh",
     ] {
@@ -966,7 +1048,7 @@ mkfifo "$PACKAGE/release_judge.fifo"
 exec 9<>"$PACKAGE/release_judge.fifo"
 touch "$PACKAGE/judge_in_scope"
 read _ <&9
-printf '{"valid":true,"measure":1,"notes":"%s"}\n' "$(printf '%s' "$cg" | tr '\n' ' ')"
+printf '{"status":"valid","score":1,"feedback":"%s"}\n' "$(printf '%s' "$cg" | tr '\n' ' ')"
 "#;
 
     let harness = Harness::new(&[r#"
@@ -977,10 +1059,9 @@ touch agent_in_scope
 idle
 "#])
     .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
-    .judge_json(json!({
+    .judge_spec(json!({
         "sandbox": "none",
         "command": judge_cgroup_cmd,
-        "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
         "memory_bytes": DEFAULT_MEMORY_BYTES,
     }));
@@ -1021,20 +1102,21 @@ idle
     assert!(stop_first.status.success());
     let _ = finished(child);
 
-    let judge_notes = some(
-        harness.result("1", 1)["notes"].as_str(),
-        "judge cgroup notes",
+    let judge_feedback = some(
+        harness.result("1", 1)["feedback"].as_str(),
+        "judge cgroup feedback",
     )
     .to_owned();
-    let judge_parsed = parse_scope_pid_and_tag(&judge_notes, "judge");
+    let judge_parsed = parse_scope_pid_and_tag(&judge_feedback, "judge");
     assert!(
         judge_parsed.is_some(),
-        "expected smenos-judge-<pid>-<16hex>-<seq>.scope, got: {judge_notes}"
+        "expected smenos-judge-<pid>-<16hex>-<seq>.scope, got: {judge_feedback}"
     );
     assert_eq!(agent_parsed, judge_parsed);
 
-    let no_systemctl =
-        Harness::new(&["exit 1"]).with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES));
+    let no_systemctl = Harness::new(&["exit 1"])
+        .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
+        .with("agent_cpus", json!(1.0));
     let synth_bin = no_systemctl.root.join("synth-bin");
     must(std::fs::create_dir_all(&synth_bin), "create synth-bin");
     let inherited_path = std::env::var("PATH").unwrap_or_default();

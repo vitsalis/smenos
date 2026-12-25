@@ -40,12 +40,7 @@ fi
     .starting_record("50\n")
     .with("sandbox", json!("bwrap"))
     .with("minutes", json!(2.0))
-    .with(
-        "relay",
-        json!({
-            "leg_budget_dollars": 10.0,
-        }),
-    );
+    .with("leg_dollars", json!(10.0));
 
     let mut child = swarm.spawn();
     wait_for("leg 1 ready and submission settled", || {
@@ -66,7 +61,7 @@ fi
         serde_json::from_str(&read(&swarm.run.join("record/record.json")))
             .expect("host record.json");
 
-    std::fs::write(swarm.package.join("after-replace"), "").expect("mark after-replace");
+    swarm.public_gate("after-replace", "");
     let rep = swarm
         .command("replace")
         .args(["1", "--message", "Fresh replaced leg"])
@@ -122,7 +117,7 @@ fi
     );
     assert!(leg2_task.contains("read-only in"), "{leg2_task}");
 
-    std::fs::write(swarm.package.join("part2-continue"), "").expect("mark part 2");
+    swarm.public_gate("part2-continue", "");
     swarm.continued("agents_ended");
     assert_eq!(
         read(&swarm.run.join("agents/1/home/part2_inbox")),
@@ -158,30 +153,25 @@ exit 1
 
     let isolated_relay = Swarm::new(&[r#"
 ls "$SMENOS_RUN" | sort > "$session/home/iso_seen_run"
-cp answer "$session/home/iso_answer"
+ls -A > "$session/home/iso_work_files"
 cp "$session/task.md" "$session/home/iso_task"
 exit 1
 "#])
     .starting_record("50\n")
     .with("sandbox", json!("bwrap"))
-    .with("isolated", json!(true))
-    .with("relay", json!({ "leg_budget_dollars": 10.0 }));
+    .with("baton", json!("blind"))
+    .with("leg_dollars", json!(10.0));
     isolated_relay.ended_failed("agents_ended");
     assert_eq!(
         read(&isolated_relay.run.join("agents/1/home/iso_seen_run")),
         "agents\nbin\nsubmit\n"
     );
     assert_eq!(
-        read(&isolated_relay.run.join("agents/1/home/iso_answer")),
-        "50\n"
+        read(&isolated_relay.run.join("agents/1/home/iso_work_files")),
+        ""
     );
     let iso_task = read(&isolated_relay.run.join("agents/1/home/iso_task"));
-    assert!(
-        iso_task.contains(
-            "- Your working directory was seeded with the starting record files (measure: 50)."
-        ),
-        "{iso_task}"
-    );
+    assert!(!iso_task.contains("seeded with"), "{iso_task}");
     assert!(!iso_task.contains("read-only in"), "{iso_task}");
 }
 
@@ -191,40 +181,11 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
 
     let calls = Arc::new(Mutex::new(0_usize));
     let calls_bg = Arc::clone(&calls);
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _| {
+    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, _| {
         let mut guard = calls_bg.lock().expect("calls");
         *guard += 1;
         let call = *guard;
         drop(guard);
-
-        let input_str = body["input"].to_string();
-        let is_leg2 = input_str.contains("seeded with the current record files (measure: 12)");
-        if is_leg2 {
-            if !input_str.contains("LEG2_VERIFIED") {
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l2_check",
-                        "ls -A | sort > ../home/leg2_files && cp answer ../home/leg2_answer && echo LEG2_VERIFIED && touch ../home/leg2_verified",
-                        200,
-                        0,
-                        50,
-                    ),
-                );
-            }
-            return (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "l2_hold",
-                    "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    200,
-                    0,
-                    50,
-                ),
-            );
-        }
 
         match call {
             1 => (
@@ -232,7 +193,7 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "l1_sub",
-                    "printf 'hold sub1 12\\n' > answer && submit answer > ../home/l1_num && echo stale > scratch.txt && until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done",
+                    "printf 'hold sub1 12\\n' > answer && submit answer > ../home/l1_num && echo keep_me > scratch.txt && until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done",
                     200,
                     0,
                     50,
@@ -248,21 +209,10 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
                 "text/event-stream",
                 openai_sse_message_with_usage("Still waiting while sub1 unsettled.", 280, 0, 30),
             ),
-            4 => (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Sub1 settled, nothing left to try.", 320, 0, 30),
-            ),
             _ => (
                 200,
                 "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "unexpected_l1",
-                    "touch ../home/unexpected_leg1_continue && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    350,
-                    0,
-                    30,
-                ),
+                openai_sse_message_with_usage("Sub1 settled, nothing left to try.", 320, 0, 30),
             ),
         }
     });
@@ -271,17 +221,12 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
         .with_continue_wait(Some(1))
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
         .with("context_window_tokens", json!(100_000))
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 50.0,
-                "referee_interval_seconds": 3600,
-            }),
-        );
+        .with("leg_dollars", json!(50.0));
     write_valid_openai_auth(&swarm);
 
-    let mut child = swarm.spawn();
+    let child = swarm.spawn();
     wait_for(
         "resumed 0-tool-call turn exited while sub1 still held in judge",
         || {
@@ -289,166 +234,31 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
                 && swarm.events_named("agent_exit").len() >= 2
         },
     );
-    let resets_while_unsettled = swarm.events_named("leg_reset").len();
+    assert!(
+        swarm.events_named("end").is_empty(),
+        "run must not end with stalled while sub1 is unsettled"
+    );
 
     std::fs::write(swarm.package.join("open-sub1"), "").expect("release sub1");
-    wait_for(
-        "leg 2 started via idle_turn or unexpected leg 1 turn",
-        || {
-            swarm.run.join("agents/1/home/leg2_verified").exists()
-                || swarm
-                    .run
-                    .join("agents/1/home/unexpected_leg1_continue")
-                    .exists()
-        },
-    );
-
-    let unexpected = swarm
-        .run
-        .join("agents/1/home/unexpected_leg1_continue")
-        .exists();
-    signal(&child, "TERM");
-    exited(&mut child);
-    swarm.wait_end("interrupted");
-
-    assert_eq!(
-        resets_while_unsettled, 0,
-        "idle_turn reset must defer while submission is unsettled"
-    );
+    let output = finished(child);
     assert!(
-        !unexpected,
-        "resumed 0-tool-call turn without unsettled submission must reset leg via idle_turn"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    let resets = swarm.events_named("leg_reset");
-    assert_eq!(resets.len(), 1);
-    assert_eq!(resets[0]["from_leg"], 1);
-    assert_eq!(resets[0]["leg"], 2);
-    assert_eq!(resets[0]["reason"], "idle_turn");
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/leg2_files")),
-        "answer\n"
+    assert_eq!(swarm.end()["reason"], "stalled");
+    assert!(
+        swarm.events_named("leg_reset").is_empty(),
+        "exit 0 must never wipe workspace via leg_reset"
     );
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/leg2_answer")),
-        "hold sub1 12\n"
-    );
-
-    let refusal_calls = Arc::new(Mutex::new(0_usize));
-    let refusal_bg = Arc::clone(&refusal_calls);
-    let (refusal_port, _rseen) = spawn_concurrent_mock_model_server(move |_body, _| {
-        let mut guard = refusal_bg.lock().expect("refusal_calls");
-        *guard += 1;
-        let c = *guard;
-        drop(guard);
-        if c <= 3 {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("I cannot assist with that request.", 100, 0, 20),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "rec_1",
-                    "touch ../home/leg2_recovered && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    100,
-                    0,
-                    20,
-                ),
-            )
-        }
-    });
-
-    let refusal_swarm = configure_real_agent(Swarm::new(&["exit 1"]), refusal_port)
-        .with_continue_wait(Some(1))
-        .with("sandbox", json!("bwrap"))
-        .with("minutes", json!(5.0))
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 50.0,
-                "referee_interval_seconds": 3600,
-            }),
-        );
-    write_valid_openai_auth(&refusal_swarm);
-
-    let mut rchild = refusal_swarm.spawn();
-    wait_for("3 zero-tool exits across idle_turn reset", || {
-        refusal_swarm.events_named("agent_exit").len() >= 3
-    });
-    signal(&rchild, "TERM");
-    exited(&mut rchild);
-    refusal_swarm.wait_end("interrupted");
-
-    let r_resets = refusal_swarm.events_named("leg_reset");
-    assert_eq!(r_resets.len(), 1);
-    assert_eq!(r_resets[0]["reason"], "idle_turn");
-    let wait_seq: Vec<u64> = refusal_swarm
+    assert_eq!(read(&swarm.work(1, "scratch.txt")), "keep_me\n");
+    let wait_seq: Vec<u64> = swarm
         .events_named("agent_exit")
         .iter()
-        .take(3)
+        .take(2)
         .map(|e| e["wait_seconds"].as_u64().expect("wait_seconds"))
         .collect();
-    assert_eq!(wait_seq, vec![1, 2, 4]);
-
-    let cont_calls = Arc::new(Mutex::new(0_usize));
-    let cont_bg = Arc::clone(&cont_calls);
-    let (cont_port, _cseen) = spawn_concurrent_mock_model_server(move |_body, _| {
-        let mut guard = cont_bg.lock().expect("cont_calls");
-        *guard += 1;
-        let c = *guard;
-        drop(guard);
-        if c == 1 {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Nothing further on continued leg.", 100, 0, 20),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "leg3_ok",
-                    "touch ../home/leg3_started && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    100,
-                    0,
-                    20,
-                ),
-            )
-        }
-    });
-    let refusal_swarm = refusal_swarm.with(
-        "api_base",
-        json!(format!("http://127.0.0.1:{cont_port}/v1")),
-    );
-    wait_for("leg 2 session exists before continue", || {
-        refusal_swarm
-            .run
-            .join("agents/1/home/leg2_recovered")
-            .exists()
-            || refusal_swarm.run.join("agents/1/task.md").exists()
-    });
-    let mut cchild = refusal_swarm.start("continue");
-    wait_for("continued mid-leg 0-tool-call turn reset to leg 3", || {
-        refusal_swarm
-            .run
-            .join("agents/1/home/leg3_started")
-            .exists()
-    });
-    signal(&cchild, "TERM");
-    exited(&mut cchild);
-    wait_for("second end event", || {
-        refusal_swarm.events_named("end").len() == 2
-    });
-
-    let all_resets = refusal_swarm.events_named("leg_reset");
-    assert_eq!(all_resets.len(), 2);
-    assert_eq!(all_resets[1]["from_leg"], 2);
-    assert_eq!(all_resets[1]["leg"], 3);
-    assert_eq!(all_resets[1]["reason"], "idle_turn");
+    assert_eq!(wait_seq, vec![1, 2]);
 }
 
 #[test]
@@ -529,7 +339,7 @@ fi
             "prices",
             json!({ "input": 2.0, "cached_input": 0.0, "output": 0.0 }),
         )
-        .with("relay", json!({ "leg_budget_dollars": 3.5 }));
+        .with("leg_dollars", json!(3.5));
 
     let mut p1 = swarm.spawn();
     wait_for("part 1 leg 1 recorded 1M tokens", || {
@@ -780,13 +590,7 @@ fi
             "prices",
             json!({ "input": 9.2, "cached_input": 0.5, "output": 2.0 }),
         )
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 0.46,
-                "referee_interval_seconds": 3600,
-            }),
-        );
+        .with("leg_dollars", json!(0.46));
 
     let mut p1 = swarm.spawn();
     wait_for(
@@ -839,13 +643,7 @@ fi
             "prices",
             json!({ "input": 0.0, "cached_input": 0.0, "output": 100.0 }),
         )
-        .with(
-            "relay",
-            json!({
-                "leg_budget_dollars": 0.01,
-                "referee_interval_seconds": 3600,
-            }),
-        );
+        .with("leg_dollars", json!(0.01));
     let mut p2 = swarm.start("continue");
     wait_for("part 2 immediately reset exceeded leg 3 into leg 4", || {
         swarm.run.join("agents/1/home/leg4_ready").exists()
@@ -869,13 +667,7 @@ fi
     )
     .expect("plant abandoned inbox temp");
     std::fs::write(swarm.package.join("part3_inbox_check"), "").expect("mark part 3");
-    let swarm = swarm.with(
-        "relay",
-        json!({
-            "leg_budget_dollars": 5.0,
-            "referee_interval_seconds": 3600,
-        }),
-    );
+    let swarm = swarm.with("leg_dollars", json!(5.0));
     swarm.continued("agents_ended");
     assert!(!orphan_agent_q.exists());
     assert!(!orphan_spool_q.exists());

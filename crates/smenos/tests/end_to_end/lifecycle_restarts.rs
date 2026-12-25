@@ -41,7 +41,7 @@ exit 1"#])
     let task = read(&swarm.run.join("agents/1/task.md"));
     assert!(
         task.contains(&format!(
-            "{END_FACT}- A reply without a tool call does not end your work: a message then tells you to continue, until the last 2 min of the run.\n- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n- The current record metadata (record.json) and winning files are read-only in"
+            "{END_FACT}- A reply without a tool call does not end your work: a message then tells you to continue, until the last 2 min of the run.\n- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in"
         )),
         "{task}"
     );
@@ -78,7 +78,7 @@ fn a_reply_inside_the_bound_is_not_continued_and_the_agent_stays_finished() {
     let task = read(&swarm.run.join("agents/1/task.md"));
     assert!(
         task.contains(&format!(
-            "{END_FACT}- A reply without a tool call ends your work: no message tells you to continue.\n- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n- The current record metadata (record.json) and winning files are read-only in"
+            "{END_FACT}- A reply without a tool call ends your work: no message tells you to continue.\n- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in"
         )),
         "{task}"
     );
@@ -318,6 +318,7 @@ touch $ROOT/half
 await test -e $ROOT/half-seen
 echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl"
 idle"#])
+    .with("context_window_tokens", json!(10_000_000))
     .with("budget_dollars", json!(1.0));
     let child = swarm.spawn();
     wait_for("the first spend", || swarm.root.join("half").exists());
@@ -416,7 +417,7 @@ fn under_bwrap_an_agent_is_confined_and_what_it_started_ends_with_the_run() {
 echo 5 > answer; submit answer; await judged 1
 echo where > answer; submit answer; await judged 2
 ls /package > package
-cat /package/problem.md > problem
+cat /package/info.txt > problem
 grep 'problem package' "$session/task.md" > fact
 for target in "$SMENOS_RUN/results/1/9.json" "$SMENOS_RUN/results/forged" "$SMENOS_RUN/record/answer" "$SMENOS_RUN/record/record.json" "$SMENOS_RUN/shared/note" "$SMENOS_RUN/agents/2/work/forged" "$ROOT/forged" "$SMENOS_RUN/forged" /forged /home/forged /dev/forged /run/forged; do
   (echo forged > "$target") 2>/dev/null && echo "$target" >> written
@@ -448,6 +449,7 @@ idle"#,
     ])
     .with("sandbox", json!("bwrap"));
     std::fs::write(swarm.root.join("secret"), "secret\n").expect("write a secret");
+    std::fs::write(swarm.package.join("public/info.txt"), PROBLEM).expect("write public info");
     let child = swarm.spawn();
     wait_for("the fifo", || swarm.work(1, "fifo").exists());
     let fifo = swarm.work(1, "fifo");
@@ -488,14 +490,14 @@ idle"#,
     assert_eq!(read(&swarm.run.join("agents/1/home/kept")), "kept\n");
     assert_eq!(read(&swarm.work(1, "segment")), "shared\n");
     assert_eq!(read(&swarm.work(1, "agents")), "1\n");
-    assert_eq!(read(&swarm.work(1, "package")), "judge.json\nproblem.md\n");
+    assert_eq!(read(&swarm.work(1, "package")), "info.txt\n");
     assert_eq!(
         read(&swarm.work(1, "fact")),
         "- The problem package is in /package.\n"
     );
     assert_eq!(read(&swarm.work(1, "problem")), PROBLEM);
     assert_eq!(
-        swarm.result("1", 2)["notes"],
+        swarm.result("1", 2)["feedback"],
         format!("from {}", swarm.package.display())
     );
     assert_eq!(read(&swarm.work(1, "secret")), "");
@@ -503,8 +505,8 @@ idle"#,
     assert_eq!(
         read(&swarm.work(1, "listing")),
         format!(
-            "number\tverdict\tmeasure\trecord\tnotes\n\
-             2\tinvalid (rejected)\t-\t-\t\"from {}\"\n\
+            "number\tverdict\tmeasure\trecord\tfeedback\n\
+             2\tinvalid\t-\t-\t\"from {}\"\n\
              1\tvalid\t5\trecord\t\"ok\"\n",
             swarm.package.display()
         )
@@ -534,11 +536,10 @@ idle"#,
              - A reply without a tool call ends your work: no message tells you to continue.\n\
              - A job you leave running in the background is stopped when you reply without a tool call.\n\
              - Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n\
-             - The current record metadata (record.json) and winning files are read-only in {}.\n\
+             - The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in /baton ($SMENOS_BATON).\n\
              - The machine has {} CPUs.\n",
             swarm.run.join("agents/2/work").display(),
             END_FACT,
-            swarm.run.join("record").display(),
             cpus()
         )
     );
@@ -559,7 +560,7 @@ touch done
 idle"#,
     ])
     .with("sandbox", json!("bwrap"))
-    .with("isolated", json!(true));
+    .with("baton", json!("blind"));
     let child = swarm.spawn();
     wait_for("both agents", || {
         swarm.run.join("agents/1/judged").exists() && swarm.work(2, "done").exists()
@@ -568,7 +569,7 @@ idle"#,
     let listing = read(&swarm.work(2, "listing"));
     assert_eq!(
         listing,
-        "number\tverdict\tmeasure\trecord\tnotes\n1\tvalid\t4\trecord\t\"ok\"\n"
+        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t4\trecord\t\"ok\"\n"
     );
     signal(&child, "TERM");
     finished(child);
@@ -839,7 +840,7 @@ case "$(wc -l < starts)" in
     await test -e "$ROOT/release-reset-2"
     exit 1
     ;;
-3) exit 0 ;;
+3) printf '{"event":"tool","at":%s,"command":"true","exit":0,"killed":false,"seconds":0}\n' "$(date +%s)" >> "$session/journal.jsonl"; exit 0 ;;
 4) exit 1 ;;
 *) exit 1 ;;
 esac"#])

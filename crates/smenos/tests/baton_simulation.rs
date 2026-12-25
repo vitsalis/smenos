@@ -10,6 +10,22 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::process::Stdio;
 
+fn manifest_with_command(objective: Value, command: &str, memory_bytes: u64) -> Value {
+    json!({
+        "objective": objective,
+        "judge": {
+            "sandbox": "none",
+            "command": command,
+            "time_limit_seconds": 30,
+            "memory_bytes": memory_bytes
+        }
+    })
+}
+
+fn manifest(objective: Value, command: &str) -> Value {
+    manifest_with_command(objective, command, 67_108_864)
+}
+
 #[test]
 fn three_metric_crowding_preserves_balanced_center_over_nadir_outlier() {
     let body = r#"
@@ -18,25 +34,22 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"metrics":{"m1":100.0,"m2":50.0,"m3":50.0},"notes":"e1"}'
-submit_json '{"valid":true,"metrics":{"m1":50.0,"m2":100.0,"m3":50.0},"notes":"e2"}'
-submit_json '{"valid":true,"metrics":{"m1":60.0,"m2":60.0,"m3":100.0},"notes":"e3"}'
-submit_json '{"valid":true,"metrics":{"m1":0.0,"m2":99.0,"m3":51.0},"notes":"nadir_m1"}'
-submit_json '{"valid":true,"metrics":{"m1":75.0,"m2":75.0,"m3":75.0},"notes":"balanced"}'
+submit_json '{"status":"valid","score":{"m1":100.0,"m2":50.0,"m3":50.0},"feedback":"e1"}'
+submit_json '{"status":"valid","score":{"m1":50.0,"m2":100.0,"m3":50.0},"feedback":"e2"}'
+submit_json '{"status":"valid","score":{"m1":60.0,"m2":60.0,"m3":100.0},"feedback":"e3"}'
+submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":51.0},"feedback":"nadir_m1"}'
+submit_json '{"status":"valid","score":{"m1":75.0,"m2":75.0,"m3":75.0},"feedback":"balanced"}'
 exit 1
 "#;
-    let judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
+    let pkg_manifest = manifest(
+        json!({
             "kind": "pareto-frontier",
             "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
             "max_entries": 4
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let harness = Harness::new(&[body], judge);
+        }),
+        FRONTIER_JUDGE,
+    );
+    let harness = Harness::new(&[body], pkg_manifest);
     harness.run_to_end("run");
 
     let frontier = read_json(&harness.run.join("frontier/frontier.json"));
@@ -59,30 +72,27 @@ if [ ! -e "$SMENOS_RUN/results/1/5.json" ]; then
         n=$(submit answer)
         await_judged "$n"
     }
-    submit_json '{"valid":true,"metrics":{"m1":100.0,"m2":50.0,"m3":50.0},"notes":"e1"}'
-    submit_json '{"valid":true,"metrics":{"m1":50.0,"m2":100.0,"m3":50.0},"notes":"e2"}'
-    submit_json '{"valid":true,"metrics":{"m1":60.0,"m2":60.0,"m3":100.0},"notes":"e3"}'
-    submit_json '{"valid":true,"metrics":{"m1":0.0,"m2":99.0,"m3":51.0},"notes":"nadir_m1"}'
-    submit_json '{"valid":true,"metrics":{"m1":75.0,"m2":75.0,"m3":75.0},"notes":"balanced"}'
+    submit_json '{"status":"valid","score":{"m1":100.0,"m2":50.0,"m3":50.0},"feedback":"e1"}'
+    submit_json '{"status":"valid","score":{"m1":50.0,"m2":100.0,"m3":50.0},"feedback":"e2"}'
+    submit_json '{"status":"valid","score":{"m1":60.0,"m2":60.0,"m3":100.0},"feedback":"e3"}'
+    submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":51.0},"feedback":"nadir_m1"}'
+    submit_json '{"status":"valid","score":{"m1":75.0,"m2":75.0,"m3":75.0},"feedback":"balanced"}'
 fi
 exit 1
 "#;
-    let uncapped_judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
+    let uncapped_manifest = manifest(
+        json!({
             "kind": "pareto-frontier",
             "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" }
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
+        }),
+        FRONTIER_JUDGE,
+    );
     let mut uncapped = Harness::new(
         &[uncapped_agent1, "exit 1", "exit 1", "exit 1"],
-        uncapped_judge,
+        uncapped_manifest,
     );
     uncapped.config["agents"] = json!(4);
-    uncapped.config["relay"] = json!({ "leg_budget_dollars": 5.0 });
+    uncapped.config["leg_dollars"] = json!(5.0);
     uncapped.run_to_end("run");
     let replace_out = must(
         uncapped
@@ -114,24 +124,21 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"measure":10.0,"notes":"r1"}'
-submit_json '{"valid":true,"measure":10.8,"notes":"r2_within_delta"}'
-submit_json '{"valid":true,"measure":11.5,"notes":"r3_new_record"}'
-submit_json '{"valid":true,"measure":5.0,"withdraws":[1],"notes":"r4_withdraws_r1"}'
+submit_json '{"status":"valid","score":10.0,"feedback":"r1"}'
+submit_json '{"status":"valid","score":10.8,"feedback":"r2_within_delta"}'
+submit_json '{"status":"valid","score":11.5,"feedback":"r3_new_record"}'
+submit_json '{"status":"valid","score":5.0,"withdraws":[1],"feedback":"r4_withdraws_r1"}'
 exit 1
 "#;
-    let record_judge = json!({
-        "sandbox": "none",
-        "command": MEASURE_JUDGE,
-        "objective": {
+    let record_manifest = manifest(
+        json!({
             "kind": "single-direction",
             "direction": "higher",
             "min_delta": 1.0
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let rec_harness = Harness::new(&[record_body], record_judge);
+        }),
+        MEASURE_JUDGE,
+    );
+    let rec_harness = Harness::new(&[record_body], record_manifest);
     rec_harness.run_to_end("run");
 
     let record_meta = read_json(&rec_harness.run.join("record/record.json"));
@@ -154,24 +161,21 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"measure":10.0,"notes":"r1"}'
-submit_json '{"valid":true,"measure":10.2,"notes":"r2"}'
-submit_json '{"valid":true,"measure":10.9,"notes":"r3_best_remaining"}'
-submit_json '{"valid":true,"measure":5.0,"withdraws":[1],"notes":"r4_withdraws_holder"}'
+submit_json '{"status":"valid","score":10.0,"feedback":"r1"}'
+submit_json '{"status":"valid","score":10.2,"feedback":"r2"}'
+submit_json '{"status":"valid","score":10.9,"feedback":"r3_best_remaining"}'
+submit_json '{"status":"valid","score":5.0,"withdraws":[1],"feedback":"r4_withdraws_holder"}'
 exit 1
 "#;
-    let fallback_judge = json!({
-        "sandbox": "none",
-        "command": MEASURE_JUDGE,
-        "objective": {
+    let fallback_manifest = manifest(
+        json!({
             "kind": "single-direction",
             "direction": "higher",
             "min_delta": 1.0
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let fb_harness = Harness::new(&[fallback_body], fallback_judge);
+        }),
+        MEASURE_JUDGE,
+    );
+    let fb_harness = Harness::new(&[fallback_body], fallback_manifest);
     fb_harness.run_to_end("run");
     let fb_meta = read_json(&fb_harness.run.join("record/record.json"));
     assert_eq!(
@@ -186,24 +190,20 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"metrics":{"m":10.0},"notes":"f1"}'
-submit_json '{"valid":true,"metrics":{"m":10.8},"notes":"f2_covered"}'
-submit_json '{"valid":true,"metrics":{"m":11.5},"notes":"f3_new_frontier"}'
-submit_json '{"valid":true,"metrics":{"m":5.0},"withdraws":[1],"notes":"f4_withdraws_f1"}'
+submit_json '{"status":"valid","score":{"m":10.0},"feedback":"f1"}'
+submit_json '{"status":"valid","score":{"m":10.8},"feedback":"f2_covered"}'
+submit_json '{"status":"valid","score":{"m":11.5},"feedback":"f3_new_frontier"}'
+submit_json '{"status":"valid","score":{"m":5.0},"withdraws":[1],"feedback":"f4_withdraws_f1"}'
 exit 1
 "#;
-    let frontier_judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
+    let frontier_manifest = manifest(
+        json!({
             "kind": "pareto-frontier",
-            "metrics": { "m": "higher" },
-            "epsilon": { "m": 1.0 }
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let fr_harness = Harness::new(&[frontier_body], frontier_judge);
+            "metrics": { "m": { "direction": "higher", "min_delta": 1.0 } }
+        }),
+        FRONTIER_JUDGE,
+    );
+    let fr_harness = Harness::new(&[frontier_body], frontier_manifest);
     fr_harness.run_to_end("run");
     let fr_meta = read_json(&fr_harness.run.join("frontier/frontier.json"));
     assert_eq!(
@@ -221,25 +221,24 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"metrics":{"a":100.0,"b":0.0},"notes":"p1"}'
-submit_json '{"valid":true,"metrics":{"a":0.0,"b":100.0},"notes":"p2"}'
-submit_json '{"valid":true,"metrics":{"a":99.8,"b":50.0},"notes":"p3_thinned_immediately"}'
-submit_json '{"valid":true,"metrics":{"a":100.5,"b":50.5},"notes":"p4_dominates_p1"}'
+submit_json '{"status":"valid","score":{"a":100.0,"b":0.0},"feedback":"p1"}'
+submit_json '{"status":"valid","score":{"a":0.0,"b":100.0},"feedback":"p2"}'
+submit_json '{"status":"valid","score":{"a":99.8,"b":50.0},"feedback":"p3_thinned_immediately"}'
+submit_json '{"status":"valid","score":{"a":100.5,"b":50.5},"feedback":"p4_dominates_p1"}'
 exit 1
 "#;
-    let judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
+    let pkg_manifest = manifest(
+        json!({
             "kind": "pareto-frontier",
-            "metrics": { "a": "higher", "b": "higher" },
-            "epsilon": { "a": 1.0, "b": 1.0 },
+            "metrics": {
+                "a": { "direction": "higher", "min_delta": 1.0 },
+                "b": { "direction": "higher", "min_delta": 1.0 }
+            },
             "max_entries": 2
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let harness = Harness::new(&[body], judge);
+        }),
+        FRONTIER_JUDGE,
+    );
+    let harness = Harness::new(&[body], pkg_manifest);
     harness.run_to_end("run");
     let frontier = read_json(&harness.run.join("frontier/frontier.json"));
     assert_eq!(
@@ -260,26 +259,23 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"metrics":{"a":10.0,"b":0.0},"notes":"p1"}'
-submit_json '{"valid":true,"metrics":{"a":0.0,"b":10.0},"notes":"p2"}'
-submit_json '{"valid":true,"metrics":{"a":5.0,"b":5.0},"notes":"p3"}'
-submit_json '{"valid":true,"metrics":{"a":4.0,"b":5.5},"notes":"p4_thinned"}'
-submit_json '{"valid":true,"metrics":{"a":11.0,"b":5.2},"notes":"p5_evicts_p1_and_p3"}'
-submit_json '{"valid":true,"metrics":{"a":3.0,"b":5.4},"notes":"p6_dominated_by_p4"}'
+submit_json '{"status":"valid","score":{"a":10.0,"b":0.0},"feedback":"p1"}'
+submit_json '{"status":"valid","score":{"a":0.0,"b":10.0},"feedback":"p2"}'
+submit_json '{"status":"valid","score":{"a":5.0,"b":5.0},"feedback":"p3"}'
+submit_json '{"status":"valid","score":{"a":4.0,"b":5.5},"feedback":"p4_thinned"}'
+submit_json '{"status":"valid","score":{"a":11.0,"b":5.2},"feedback":"p5_evicts_p1_and_p3"}'
+submit_json '{"status":"valid","score":{"a":3.0,"b":5.4},"feedback":"p6_dominated_by_p4"}'
 exit 1
 "#;
-    let judge = json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
+    let pkg_manifest = manifest(
+        json!({
             "kind": "pareto-frontier",
             "metrics": { "a": "higher", "b": "higher" },
             "max_entries": 3
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let harness = Harness::new(&[body], judge);
+        }),
+        FRONTIER_JUDGE,
+    );
+    let harness = Harness::new(&[body], pkg_manifest);
     harness.run_to_end("run");
     let frontier = read_json(&harness.run.join("frontier/frontier.json"));
     assert_eq!(
@@ -301,23 +297,20 @@ submit_json() {
     n=$(submit answer)
     await_judged "$n"
 }
-submit_json '{"valid":true,"measure":-0.0,"notes":"neg_zero"}'
-submit_json '{"valid":true,"measure":9007199254740994.0,"notes":"ulp_base"}'
-submit_json '{"valid":true,"measure":9007199254740996.0,"notes":"ulp_plus_two"}'
+submit_json '{"status":"valid","score":-0.0,"feedback":"neg_zero"}'
+submit_json '{"status":"valid","score":9007199254740994.0,"feedback":"ulp_base"}'
+submit_json '{"status":"valid","score":9007199254740996.0,"feedback":"ulp_plus_two"}'
 exit 1
 "#;
-    let judge = json!({
-        "sandbox": "none",
-        "command": MEASURE_JUDGE,
-        "objective": {
+    let pkg_manifest = manifest(
+        json!({
             "kind": "single-direction",
             "direction": "higher",
             "min_delta": 1.0
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864
-    });
-    let harness = Harness::new(&[body], judge);
+        }),
+        MEASURE_JUDGE,
+    );
+    let harness = Harness::new(&[body], pkg_manifest);
     harness.run_to_end("run");
 
     let r1_raw = read_string(&harness.run.join("results/1/1.json"));
@@ -380,18 +373,16 @@ exit 1
 }
 
 #[test]
-fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib_preflight_notes() {
-    let stream_judge = json!({
-        "sandbox": "none",
-        "command": "python3 -c 'import sys; chunk = \"x\" * 65535 + \"\\n\"; [sys.stdout.write(chunk) for _ in range(1024)]; sys.stdout.write(\"{\\\"valid\\\":true,\\\"metrics\\\":{\\\"a\\\":-0.0,\\\"b\\\":42.5},\\\"notes\\\":\\\"streamed\\\"}\\n\")'",
-        "objective": {
+fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib_feedback() {
+    let stream_manifest = manifest_with_command(
+        json!({
             "kind": "pareto-frontier",
             "metrics": { "a": "higher", "b": "higher" }
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728
-    });
-    let harness = Harness::new(&[], stream_judge);
+        }),
+        "python3 -c 'import sys; chunk = \"x\" * 65535 + \"\\n\"; [sys.stdout.write(chunk) for _ in range(1024)]; sys.stdout.write(\"{\\\"status\\\":\\\"valid\\\",\\\"score\\\":{\\\"a\\\":-0.0,\\\"b\\\":42.5},\\\"feedback\\\":\\\"streamed\\\"}\\n\")'",
+        134_217_728,
+    );
+    let harness = Harness::new(&[], stream_manifest);
     let sub_dir = harness.root.join("sub");
     write_bytes(&sub_dir.join("answer"), b"ok\n");
 
@@ -417,22 +408,21 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
     );
     let stream_json: Value = must(serde_json::from_str(&stream_raw), "parse stream_json");
     assert_eq!(stream_json["valid"], true);
+    assert_eq!(stream_json["status"], "valid");
     assert_eq!(stream_json["metrics"]["a"], 0.0);
     assert_eq!(stream_json["metrics"]["b"], 42.5);
 
-    let over_1mib_judge = json!({
-        "sandbox": "none",
-        "command": "python3 -c 'import sys, json; sys.stdout.write(json.dumps({\"valid\": True, \"measure\": 1.0, \"notes\": \"n\" * 1050000}) + \"\\n\")'",
-        "objective": {
+    let over_1mib_manifest = manifest_with_command(
+        json!({
             "kind": "single-direction",
             "direction": "higher"
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728
-    });
+        }),
+        "python3 -c 'import sys, json; sys.stdout.write(json.dumps({\"status\": \"valid\", \"score\": 1.0, \"feedback\": \"n\" * 1050000}) + \"\\n\")'",
+        134_217_728,
+    );
     write_bytes(
-        &harness.package.join("judge.json"),
-        over_1mib_judge.to_string().as_bytes(),
+        &harness.package.join("manifest.json"),
+        over_1mib_manifest.to_string().as_bytes(),
     );
     let over_out = must(
         harness
@@ -450,27 +440,26 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
     );
     let over_json: Value = must(serde_json::from_slice(&over_out.stdout), "parse over_json");
     assert_eq!(over_json["valid"], false);
-    assert_eq!(over_json["failure_reason"], "judge_error");
-    let over_notes = must_some(over_json["notes"].as_str(), "over_json notes");
+    assert_eq!(over_json["status"], "judge_fault");
+    assert_eq!(over_json["fault"], "invalid_output");
+    let over_feedback = must_some(over_json["feedback"].as_str(), "over_json feedback");
     assert!(
-        over_notes.len() < 4096,
-        "expected bounded notes on >1 MiB rejection, got {} bytes",
-        over_notes.len()
+        over_feedback.len() < 4096,
+        "expected bounded feedback on >1 MiB rejection, got {} bytes",
+        over_feedback.len()
     );
 
-    let malformed_big_judge = json!({
-        "sandbox": "none",
-        "command": "python3 -c 'import sys; sys.stdout.write(\"NOT_JSON_\" + \"z\" * 60000 + \"\\n\")'",
-        "objective": {
+    let malformed_big_manifest = manifest_with_command(
+        json!({
             "kind": "single-direction",
             "direction": "higher"
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728
-    });
+        }),
+        "python3 -c 'import sys; sys.stdout.write(\"NOT_JSON_\" + \"z\" * 60000 + \"\\n\")'",
+        134_217_728,
+    );
     write_bytes(
-        &harness.package.join("judge.json"),
-        malformed_big_judge.to_string().as_bytes(),
+        &harness.package.join("manifest.json"),
+        malformed_big_manifest.to_string().as_bytes(),
     );
     let mal_out = must(
         harness
@@ -484,34 +473,28 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
     );
     assert!(!mal_out.status.success());
     let mal_json: Value = must(serde_json::from_slice(&mal_out.stdout), "parse mal_json");
-    assert_eq!(mal_json["failure_reason"], "judge_error");
-    let mal_notes = must_some(mal_json["notes"].as_str(), "mal_notes");
+    assert_eq!(mal_json["status"], "judge_fault");
+    assert_eq!(mal_json["fault"], "invalid_output");
+    let mal_feedback = must_some(mal_json["feedback"].as_str(), "mal_feedback");
     assert!(
-        mal_notes.chars().count() <= 1300,
+        mal_feedback.chars().count() <= 1300,
         "expected diagnostic echo preview truncated near 1024 chars, got {} chars",
-        mal_notes.chars().count()
+        mal_feedback.chars().count()
     );
 
-    let preflight_16k_judge = json!({
-        "sandbox": "none",
-        "preflight": {
-            "command": "python3 -c 'import sys, json; sys.stdout.write(\"prelude\\n\" + json.dumps({\"notes\": \"PF_START_\" + \"p\" * 16000 + \"_PF_END\"}) + \"\\n\"); sys.exit(1)'",
-            "time_limit_seconds": 20,
-            "memory_bytes": 134217728
-        },
-        "command": "echo '{\"valid\":true,\"measure\":1.0}'",
-        "objective": {
+    let invalid_16k_manifest = manifest_with_command(
+        json!({
             "kind": "single-direction",
             "direction": "higher"
-        },
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728
-    });
-    write_bytes(
-        &harness.package.join("judge.json"),
-        preflight_16k_judge.to_string().as_bytes(),
+        }),
+        "python3 -c 'import sys, json; sys.stdout.write(\"prelude\\n\" + json.dumps({\"status\": \"invalid\", \"code\": \"bad_shape\", \"feedback\": \"FB_START_\" + \"p\" * 16000 + \"_FB_END\"}) + \"\\n\")'",
+        134_217_728,
     );
-    let pf_out = must(
+    write_bytes(
+        &harness.package.join("manifest.json"),
+        invalid_16k_manifest.to_string().as_bytes(),
+    );
+    let inv_out = must(
         harness
             .cmd("test-judge")
             .arg(&harness.package)
@@ -519,35 +502,25 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
             .arg("--json")
             .stdin(Stdio::null())
             .output(),
-        "test-judge 16 KiB preflight JSON notes",
+        "test-judge 16 KiB invalid JSON feedback",
     );
-    assert!(!pf_out.status.success());
-    let pf_json: Value = must(serde_json::from_slice(&pf_out.stdout), "parse pf_json");
-    assert_eq!(pf_json["preflight"], "failed");
-    assert_eq!(pf_json["failure_reason"], "preflight");
-    let pf_notes = must_some(pf_json["notes"].as_str(), "pf_notes");
+    assert!(!inv_out.status.success());
+    let inv_json: Value = must(serde_json::from_slice(&inv_out.stdout), "parse inv_json");
+    assert_eq!(inv_json["status"], "invalid");
+    assert_eq!(inv_json["code"], "bad_shape");
+    let inv_feedback = must_some(inv_json["feedback"].as_str(), "inv_feedback");
     assert!(
-        pf_notes.starts_with("PF_START_")
-            && pf_notes.ends_with("_PF_END")
-            && pf_notes.len() > 16000,
-        "expected full 16 KiB preflight JSON notes extracted cleanly, got len={}: {}",
-        pf_notes.len(),
-        &pf_notes[..pf_notes.len().min(120)]
+        inv_feedback.starts_with("FB_START_")
+            && inv_feedback.ends_with("_FB_END")
+            && inv_feedback.len() > 16000,
+        "expected full 16 KiB invalid feedback extracted cleanly, got len={}",
+        inv_feedback.len()
     );
 }
 
 #[test]
 fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invariants() {
-    let mut harness = Harness::new(
-        &[],
-        json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
-            "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864
-        }),
-    );
+    let mut harness = Harness::new(&[], manifest(json!({ "kind": "catalog" }), FRONTIER_JUDGE));
     harness.config["agents"] = json!(3);
     write_bytes(
         &harness.run.join("config.json"),
@@ -597,7 +570,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "files": ["answer"],
                     "verdict": "valid",
                     "measure": s,
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
                 Some(by) => json!({
                     "number": id,
@@ -606,10 +579,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "leg_number": id,
                     "at": 1000 + id,
                     "files": ["answer"],
-                    "verdict": "withdrawn",
+                    "verdict": "valid",
                     "measure": s,
                     "withdrawn_by": by,
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
             };
             let pareto_val = match withdrawn_by[idx] {
@@ -622,7 +595,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "files": ["answer"],
                     "verdict": "valid",
                     "metrics": { "m": s },
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
                 Some(by) => json!({
                     "number": id,
@@ -631,10 +604,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "leg_number": id,
                     "at": 1000 + id,
                     "files": ["answer"],
-                    "verdict": "withdrawn",
+                    "verdict": "valid",
                     "metrics": { "m": s },
                     "withdrawn_by": by,
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
             };
             single_entries.push((id, agent, single_val));
@@ -654,8 +627,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             &harness,
             json!({
                 "kind": "pareto-frontier",
-                "metrics": { "m": dir_str },
-                "epsilon": { "m": delta }
+                "metrics": { "m": { "direction": dir_str, "min_delta": delta } }
             }),
             &pareto_1d_entries,
         );
@@ -706,7 +678,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                         "files": ["answer"],
                         "verdict": "valid",
                         "measure": s,
-                        "notes": "ok"
+                        "feedback": "ok"
                     }),
                     Some(by) => json!({
                         "number": id,
@@ -715,10 +687,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                         "leg_number": id,
                         "at": 1000 + id,
                         "files": ["answer"],
-                        "verdict": "withdrawn",
+                        "verdict": "valid",
                         "measure": s,
                         "withdrawn_by": by,
-                        "notes": "ok"
+                        "feedback": "ok"
                     }),
                 };
                 prefix_entries.push((id, agent, val));
@@ -750,7 +722,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                             "files": ["answer"],
                             "verdict": "valid",
                             "measure": s,
-                            "notes": "ok"
+                            "feedback": "ok"
                         }),
                         Some(by) => json!({
                             "number": id,
@@ -759,10 +731,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                             "leg_number": id,
                             "at": 1000 + id,
                             "files": ["answer"],
-                            "verdict": "withdrawn",
+                            "verdict": "valid",
                             "measure": s,
                             "withdrawn_by": by,
-                            "notes": "ok"
+                            "feedback": "ok"
                         }),
                     };
                     post_entries.push((id, agent, val));
@@ -800,11 +772,15 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
         };
         let all_zero_eps = eps.iter().all(|&e| e == 0.0);
         let mut metrics_spec = BTreeMap::new();
-        let mut eps_spec = BTreeMap::new();
         for d in 0..dims {
             let key = format!("m{}", d + 1);
-            metrics_spec.insert(key.clone(), if higher[d] { "higher" } else { "lower" });
-            eps_spec.insert(key, eps[d]);
+            let dir_val = if higher[d] { "higher" } else { "lower" };
+            let spec_val = if eps[d] == 0.0 {
+                json!(dir_val)
+            } else {
+                json!({ "direction": dir_val, "min_delta": eps[d] })
+            };
+            metrics_spec.insert(key, spec_val);
         }
 
         let total = 20 + rng.range_usize(8);
@@ -843,7 +819,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "files": ["answer"],
                     "verdict": "valid",
                     "metrics": Value::Object(m_obj),
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
                 Some(by) => json!({
                     "number": id,
@@ -852,10 +828,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     "leg_number": id,
                     "at": 1000 + id,
                     "files": ["answer"],
-                    "verdict": "withdrawn",
+                    "verdict": "valid",
                     "metrics": Value::Object(m_obj),
                     "withdrawn_by": by,
-                    "notes": "ok"
+                    "feedback": "ok"
                 }),
             };
             entries.push((id, agent, val));
@@ -865,8 +841,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             &harness,
             json!({
                 "kind": "pareto-frontier",
-                "metrics": metrics_spec,
-                "epsilon": eps_spec
+                "metrics": metrics_spec
             }),
             &entries,
         );
@@ -909,7 +884,6 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             json!({
                 "kind": "pareto-frontier",
                 "metrics": metrics_spec,
-                "epsilon": eps_spec,
                 "max_entries": cap
             }),
             &entries,
@@ -950,16 +924,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
 
 #[test]
 fn planted_mutations_are_detected_by_simulator_oracle() {
-    let harness = Harness::new(
-        &[],
-        json!({
-            "sandbox": "none",
-            "command": FRONTIER_JUDGE,
-            "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864
-        }),
-    );
+    let harness = Harness::new(&[], manifest(json!({ "kind": "catalog" }), FRONTIER_JUDGE));
 
     let seq = [
         (1_u64, 10.0_f64, Some(4_u64)),
@@ -975,12 +940,12 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
                 None => json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
                     "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "measure": m, "notes": "ok"
+                    "measure": m, "feedback": "ok"
                 }),
                 Some(by) => json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "withdrawn",
-                    "measure": m, "withdrawn_by": by, "notes": "ok"
+                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
+                    "measure": m, "withdrawn_by": by, "feedback": "ok"
                 }),
             };
             (id, 1, val)
@@ -1009,7 +974,7 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
                 json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
                     "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "measure": m, "notes": "ok"
+                    "measure": m, "feedback": "ok"
                 }),
             )
         })
@@ -1039,7 +1004,7 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
                 json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
                     "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "m1": p[0], "m2": p[1], "m3": p[2] }, "notes": "ok"
+                    "metrics": { "m1": p[0], "m2": p[1], "m3": p[2] }, "feedback": "ok"
                 }),
             )
         })
@@ -1072,7 +1037,7 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
                 json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
                     "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "a": p[0], "b": p[1] }, "notes": "ok"
+                    "metrics": { "a": p[0], "b": p[1] }, "feedback": "ok"
                 }),
             )
         })
@@ -1081,8 +1046,10 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
         &harness,
         json!({
             "kind": "pareto-frontier",
-            "metrics": { "a": "higher", "b": "higher" },
-            "epsilon": { "a": 1.0, "b": 1.0 },
+            "metrics": {
+                "a": { "direction": "higher", "min_delta": 1.0 },
+                "b": { "direction": "higher", "min_delta": 1.0 }
+            },
             "max_entries": 2
         }),
         &entries_2d,
@@ -1169,7 +1136,7 @@ fn planted_mutations_are_detected_by_simulator_oracle() {
                 json!({
                     "number": id, "agent": 1, "leg": 1, "leg_number": id,
                     "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "a": p[0], "b": p[1] }, "notes": "ok"
+                    "metrics": { "a": p[0], "b": p[1] }, "feedback": "ok"
                 }),
             )
         })

@@ -9,12 +9,13 @@ fn swarm_drain_settles_pending_submissions_without_spawning_workers() {
     let judge_cmd = r#"set -f; set -- $(cat answer)
 if [ -e "$PACKAGE/judge-limit" ]; then
   until [ -e "$PACKAGE/trigger-limit" ]; do sleep 0.02; done
+  python3 -c 'import os,socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(os.environ["SMENOS_PROXY_SOCKET"]); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'
   cat "$PACKAGE/judge-limit" >&2
   exit 3
 fi
 touch "$PACKAGE/started-$1"
 until [ -e "$PACKAGE/open-$1" ]; do sleep 0.02; done
-echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}""#;
+echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\"}""#;
 
     let swarm = Swarm::new(&[
         r#"
@@ -29,20 +30,21 @@ submit answer > sub2 || exit 2
 idle"#,
     ])
     .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1))
+    .judge_concurrency(1)
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }));
+    }))
+    .enable_judge_limit();
 
     std::fs::write(swarm.package.join("judge-limit"), "judge quota exhausted\n")
         .expect("set judge limit");
     let run_child = swarm.spawn();
     wait_for("first judge started", || swarm.run.join("judge/1").exists());
-    std::fs::write(swarm.package.join("a-started"), "").expect("mark a started");
+    swarm.public_gate("a-started", "");
     wait_for("both submissions accepted and first judge started", || {
         swarm.events_named("submission").len() == 2 && swarm.run.join("judge/1").exists()
     });
@@ -106,8 +108,8 @@ idle"#,
     for bad_during_drain in [
         &["--add-minutes", "5"][..],
         &["--budget-dollars", "20"][..],
-        &["--add-minutes", "5", "--judge-concurrency", "2"][..],
-        &["--budget-dollars", "20", "--judge-concurrency", "2"][..],
+        &["--add-minutes", "5", "--judge-budget-dollars", "25"][..],
+        &["--budget-dollars", "20", "--judge-budget-dollars", "25"][..],
     ] {
         let err = swarm
             .command("extend")
@@ -124,9 +126,9 @@ idle"#,
 
     let extend_ok = swarm
         .command("extend")
-        .args(["--judge-concurrency", "2"])
+        .args(["--judge-budget-dollars", "25"])
         .output()
-        .expect("extend judge_concurrency during drain");
+        .expect("extend judge_budget_dollars during drain");
     assert!(
         extend_ok.status.success(),
         "{}",
@@ -135,17 +137,14 @@ idle"#,
     let extend_stdout = String::from_utf8_lossy(&extend_ok.stdout);
     assert!(
         extend_stdout.contains("0.0 min remaining")
-            && extend_stdout.contains("judge_concurrency 2"),
+            && extend_stdout.contains("judge_budget $25.00"),
         "{extend_stdout}"
     );
 
-    wait_for("second judge launched concurrently during drain", || {
+    std::fs::write(swarm.package.join("open-a"), "").expect("open a");
+    wait_for("second judge launched during drain", || {
         swarm.package.join("started-b").exists()
     });
-    assert!(swarm.run.join("judge/1").exists());
-    assert!(swarm.run.join("judge/2").exists());
-
-    std::fs::write(swarm.package.join("open-a"), "").expect("open a");
     std::fs::write(swarm.package.join("open-b"), "").expect("open b");
     let drain_out = finished(drain_child);
     assert!(
@@ -194,6 +193,8 @@ idle"#,
     assert!(!sock.exists());
 
     let seen_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let arm_402 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let arm_bg = Arc::clone(&arm_402);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge proxy upstream");
     let port = listener.local_addr().expect("addr").port();
     let seen_bg = Arc::clone(&seen_auths);
@@ -224,22 +225,27 @@ idle"#,
             }
             let mut body = vec![0u8; content_length];
             let _ = reader.read_exact(&mut body);
-            seen_bg.lock().expect("seen").push(auth);
-            let resp_body = r#"{"ok":true}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                resp_body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
+            if arm_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                let resp_body = r#"{"error":{"code":402,"message":"judge proxy limit"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                seen_bg.lock().expect("seen").push(auth);
+                let resp_body = r#"{"ok":true,"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
             let _ = stream.flush();
         }
     });
 
-    let proxy_judge_cmd = r#"if [ -e /package/judge-limit ]; then
-  echo "judge proxy limit" >&2
-  exit 3
-fi
-python3 - <<'PY'
+    let proxy_judge_cmd = r#"python3 - <<'PY'
 import os, socket, sys
 sock = os.environ["SMENOS_PROXY_SOCKET"]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -255,10 +261,13 @@ while True:
         break
     reply += chunk
 s.close()
-if b"200 OK" not in reply or b'{"ok":true}' not in reply:
+if b"402 Payment Required" in reply:
+    sys.stderr.write("judge proxy limit\n")
+    sys.exit(3)
+if b"200 OK" not in reply or b'"ok":true' not in reply:
     sys.stderr.write(f"unexpected reply: {reply!r}\n")
     sys.exit(2)
-print('{"valid":true,"measure":4,"notes":"via proxy"}')
+print('{"status":"valid","score":4,"feedback":"via proxy"}')
 PY"#;
 
     let proxy_swarm = Swarm::new(&[r#"
@@ -275,21 +284,22 @@ idle"#])
         "memory_bytes": 134217728,
     }));
     proxy_swarm.add_account("openrouter", r#"{"api_key":"sk-or-drain-judge-token"}"#);
-    let proxy_swarm = proxy_swarm.with(
-        "judge_proxy",
-        json!({
-            "default": {
+    let proxy_swarm = proxy_swarm
+        .with(
+            "judge_model",
+            json!({
                 "provider": "openrouter",
+                "model": "openai/gpt-5",
                 "api_base": format!("http://127.0.0.1:{port}/api/v1"),
                 "account": "openrouter",
+                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
                 "timeout_seconds": 30,
-            },
-        }),
-    );
+            }),
+        )
+        .with("judge_budget_dollars", json!(5.0));
 
-    std::fs::write(proxy_swarm.package.join("judge-limit"), "limit\n").expect("set limit");
     proxy_swarm.ended("judge_usage_limit");
-    std::fs::remove_file(proxy_swarm.package.join("judge-limit")).expect("clear limit");
+    arm_402.store(false, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(proxy_swarm.root.join("smenos-config/accounts/openai"))
         .expect("remove agent account dir");
 
@@ -319,7 +329,7 @@ idle"#])
             "files": ["answer"],
             "verdict": "valid",
             "measure": 4.0,
-            "notes": "via proxy",
+            "feedback": "via proxy",
         })
     );
     let auths = seen_auths.lock().expect("seen auths");
@@ -330,31 +340,34 @@ idle"#])
 #[test]
 fn swarm_drain_max_submissions_bounds_drain_and_preserves_remaining_for_resume() {
     let judge_cmd = r#"set -f; set -- $(cat answer)
+sub_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_id"])')
 if [ -e "$PACKAGE/judge-limit" ]; then
   until [ -e "$PACKAGE/trigger-limit" ]; do sleep 0.02; done
+  python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'
   cat "$PACKAGE/judge-limit" >&2
   exit 3
 fi
-echo "$SMENOS_SUBMISSION" >> "$PACKAGE/judged-log"
+echo "$sub_id" >> "$PACKAGE/judged-log"
 if [ -e "$PACKAGE/gated" ]; then
   touch "$PACKAGE/started-$1"
   until [ -e "$PACKAGE/open-$1" ]; do sleep 0.02; done
 fi
-echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}""#;
+echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\"}""#;
 
     let swarm = Swarm::new(&[
         "echo start >> starts; echo 'a 30' > answer; submit answer > sub1 || exit 2; touch \"$ROOT/s1\"; idle",
         "await test -e \"$ROOT/s1\"; echo 'b 20' > answer; submit answer > sub2 || exit 2; touch \"$ROOT/s2\"; idle",
         "await test -e \"$ROOT/s2\"; echo 'c 10' > answer; submit answer > sub3 || exit 2; idle",
     ])
-    .with("judge_concurrency", json!(2))
+    .judge_concurrency(2)
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }));
+    }))
+    .enable_judge_limit();
 
     std::fs::write(swarm.package.join("judge-limit"), "limit\n").expect("set limit");
     let run_child = swarm.spawn();
@@ -474,14 +487,15 @@ fi
 await judged 1
 exit 1"#,
     ])
-    .with("judge_concurrency", json!(1))
+    .judge_concurrency(1)
     .judge_json(json!({
         "sandbox": "none",
         "command": judge_cmd,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
         "memory_bytes": 67108864,
-    }));
+    }))
+    .enable_judge_limit();
 
     std::fs::write(resume_swarm.package.join("judge-limit"), "limit\n").expect("set limit");
     let resume_child = resume_swarm.spawn();
@@ -531,7 +545,7 @@ exit 1"#,
     wait_for("drain supervisor entered Ending after SIGTERM", || {
         let probe = resume_swarm
             .command("extend")
-            .args(["--judge-concurrency", "2"])
+            .args(["--judge-budget-dollars", "20"])
             .output()
             .expect("probe extend");
         let stderr = String::from_utf8_lossy(&probe.stderr);
@@ -587,6 +601,7 @@ echo start >> starts
 printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
 touch "$ROOT/ready"
 idle"#])
+    .with("context_window_tokens", json!(10_000_000))
     .with("budget_dollars", json!(1.0));
     swarm.config_write();
 
@@ -748,22 +763,16 @@ submit_and_record() {
     cat "$session"/inbox/*-result-"$n".md > "verdict-$n"
 }
 
-submit_and_record 1 '{"valid":true,"dedup_key":"bug/one","tags":{"severity":"high"},"notes":"real bug"}'
-submit_and_record 2 '{"valid":false,"notes":"weak poc"}'
-submit_and_record 3 '{"valid":false,"failure_reason":"rejected","notes":"explicit rejection"}'
-submit_and_record 4 '{"valid":false,"failure_reason":"invalid_submission","notes":"missing report"}'
-submit_and_record 5 '{"valid":false,"failure_reason":"judge_refusal","notes":"provider refused"}'
-submit_and_record 6 'crash'
-submit_and_record 7 'not json'
-submit_and_record 8 'timeout'
-submit_and_record 9 '{"valid":true,"dedup_key":"bug/one","notes":"dup"}'
-submit_and_record 10 '{"valid":true,"dedup_key":"bug/two","withdraws":[99],"notes":"bad withdraw"}'
-submit_and_record 11 '{"valid":false,"failure_reason":"judge_timeout","withdraws":[1],"notes":"spoofed"}'
-submit_and_record 12 '{"valid":false,"failure_reason":"made_up","notes":"bogus"}'
-submit_and_record 13 '{"valid":true,"dedup_key":"bug/three","failure_reason":"rejected","withdraws":[1],"notes":"contradictory"}'
-submit_and_record 14 '{"valid":true,"dedup_key":"bug/four","failure_reason":null,"notes":"null on valid"}'
-submit_and_record 15 '{"valid":false,"failure_reason":42,"notes":"int reason"}'
-submit_and_record 16 '{"valid":false,"failure_reason":"duplicate_key","notes":"spoofed duplicate"}'
+submit_and_record 1 '{"status":"valid","key":"bug/one","feedback":"real bug"}'
+submit_and_record 2 '{"status":"invalid","feedback":"weak poc"}'
+submit_and_record 3 '{"status":"invalid","code":"missing_report","feedback":"missing report"}'
+submit_and_record 4 'crash'
+submit_and_record 5 'not json'
+submit_and_record 6 'timeout'
+submit_and_record 7 '{"status":"valid","key":"bug/one","feedback":"dup"}'
+submit_and_record 8 '{"status":"valid","key":"bug/two","withdraws":[99],"feedback":"bad withdraw"}'
+submit_and_record 9 '{"status":"invalid","withdraws":[1],"feedback":"spoofed"}'
+submit_and_record 10 '{"status":"invalid","code":"bad code","feedback":"whitespace code"}'
 
 results > list_results
 exit 1
@@ -781,241 +790,91 @@ exit 1
     let r1 = swarm.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "{r1}");
     assert!(
-        r1.get("failure_reason").is_none(),
-        "valid result must omit failure_reason: {r1}"
+        r1.get("code").is_none() && r1.get("fault").is_none(),
+        "{r1}"
     );
     assert!(!swarm.run.join("results-meta").exists());
 
-    let expected_reasons = [
-        (2_u64, "rejected"),
-        (3, "rejected"),
-        (4, "invalid_submission"),
-        (5, "judge_refusal"),
-        (6, "judge_error"),
-        (7, "judge_error"),
-        (8, "judge_timeout"),
-        (9, "duplicate_key"),
-        (10, "invalid_withdrawal"),
-        (11, "judge_error"),
-        (12, "judge_error"),
-        (13, "judge_error"),
-        (14, "judge_error"),
-        (15, "judge_error"),
-        (16, "judge_error"),
-    ];
-
     let result_events = swarm.events_named("result");
-    assert_eq!(result_events.len(), 16);
+    assert_eq!(result_events.len(), 10);
+
+    assert_eq!(swarm.result("1", 2)["verdict"], "invalid");
+    assert!(swarm.result("1", 2).get("code").is_none());
     assert!(
-        result_events[0].get("failure_reason").is_none(),
-        "valid journal result event must omit failure_reason: {}",
-        result_events[0]
+        read(&swarm.work(1, "verdict-2"))
+            .starts_with("Submission 2 is invalid. Feedback: \"weak poc\"")
     );
 
-    for (number, reason) in expected_reasons {
+    for (number, code) in [(3_u64, "missing_report"), (7, "duplicate_key")] {
         let res = swarm.result("1", number);
         assert_eq!(res["verdict"], "invalid", "result {number}: {res}");
-        assert_eq!(
-            res["failure_reason"], reason,
-            "result {number} json failure_reason: {res}"
-        );
-        let event = result_events
+        assert_eq!(res["code"], code, "result {number}: {res}");
+        let ev = result_events
             .iter()
-            .find(|event| event["number"] == number)
-            .expect("journal result event");
-        assert_eq!(
-            event["failure_reason"], reason,
-            "result {number} journal failure_reason: {event}"
-        );
+            .find(|e| e["number"] == number)
+            .expect("event");
+        assert_eq!(ev["verdict"], "invalid");
+        assert_eq!(ev["code"], code);
         let inbox = read(&swarm.work(1, &format!("verdict-{number}")));
         assert!(
             inbox.starts_with(&format!(
-                "Submission {number} is invalid ({reason}). Notes: "
+                "Submission {number} is invalid ({code}). Feedback: "
             )),
             "result {number} inbox: {inbox}"
         );
     }
 
-    assert!(
-        invalid_notes(&swarm.result("1", 11)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 11)
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 12)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 12)
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 13)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 13)
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 14)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 14)
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 15)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 15)
-    );
-    assert!(
-        invalid_notes(&swarm.result("1", 16)).contains("failure_reason"),
-        "{}",
-        swarm.result("1", 16)
-    );
+    for (number, fault) in [
+        (4_u64, "judge_error"),
+        (5, "invalid_output"),
+        (6, "judge_timeout"),
+        (8, "invalid_withdrawal"),
+        (9, "invalid_output"),
+        (10, "invalid_output"),
+    ] {
+        let res = swarm.result("1", number);
+        assert_eq!(res["verdict"], "judge_fault", "result {number}: {res}");
+        assert_eq!(res["fault"], fault, "result {number}: {res}");
+        let ev = result_events
+            .iter()
+            .find(|e| e["number"] == number)
+            .expect("event");
+        assert_eq!(ev["verdict"], "judge_fault");
+        assert_eq!(ev["fault"], fault);
+        let inbox = read(&swarm.work(1, &format!("verdict-{number}")));
+        assert!(
+            inbox.starts_with(&format!(
+                "Submission {number} hit a judge fault ({fault}). Feedback: "
+            )),
+            "result {number} inbox: {inbox}"
+        );
+    }
 
     let list_results = read(&swarm.work(1, "list_results"));
-    for (number, reason) in expected_reasons {
-        let prefix = format!("{number}\tinvalid ({reason})\t-\t-\t");
+    for expected_prefix in [
+        "10\tjudge_fault (invalid_output)\t-\t-\t",
+        "9\tjudge_fault (invalid_output)\t-\t-\t",
+        "8\tjudge_fault (invalid_withdrawal)\t-\t-\t",
+        "7\tinvalid (duplicate_key)\t-\t-\t",
+        "6\tjudge_fault (judge_timeout)\t-\t-\t",
+        "5\tjudge_fault (invalid_output)\t-\t-\t",
+        "4\tjudge_fault (judge_error)\t-\t-\t",
+        "3\tinvalid (missing_report)\t-\t-\t",
+        "2\tinvalid\t-\t-\t",
+    ] {
         assert!(
-            list_results.lines().any(|line| line.starts_with(&prefix)),
-            "missing `{prefix}` in:\n{list_results}"
+            list_results
+                .lines()
+                .any(|line| line.starts_with(expected_prefix)),
+            "missing `{expected_prefix}` in:\n{list_results}"
         );
     }
 
     let status = swarm.status();
     assert!(
         status.contains(
-            "\nsubmissions\t16 (judge_error=8, duplicate_key=1, invalid_submission=1, invalid_withdrawal=1, judge_refusal=1, judge_timeout=1)\n"
+            "\nsubmissions\t10 (invalid_output=3, invalid_withdrawal=1, judge_error=1, judge_timeout=1)\n"
         ),
         "{status}"
-    );
-    assert!(
-        !status.contains("rejected="),
-        "rejected invalids must not be listed in non-rejected breakdown: {status}"
-    );
-
-    let folder_swarm = Swarm::new(&[r#"
-for mode in ok bad bad_submission judge_timeout_a judge_timeout judge_crash bad_submission; do
-    echo "$mode" > answer
-    n=$(submit answer)
-    await judged "$n"
-done
-results > listing
-exit 1
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"m=$(cat answer); case "$m" in ok) echo '{"valid":true,"measure":2,"notes":"ok"}';; bad) echo '{"valid":false,"notes":"wrong"}';; bad_submission) echo '{"valid":false,"failure_reason":"invalid_submission","notes":"missing poc"}';; judge_timeout_a|judge_timeout) sleep 100;; judge_crash) echo "oops" >&2; exit 2;; esac"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 1,
-        "memory_bytes": 67108864,
-    }));
-    folder_swarm.ended("agents_ended");
-
-    assert_eq!(folder_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(folder_swarm.result("1", 2)["failure_reason"], "rejected");
-    assert_eq!(
-        folder_swarm.result("1", 3)["failure_reason"],
-        "invalid_submission"
-    );
-    assert_eq!(
-        folder_swarm.result("1", 4)["failure_reason"],
-        "judge_timeout"
-    );
-    assert_eq!(
-        folder_swarm.result("1", 5)["failure_reason"],
-        "judge_timeout"
-    );
-    assert_eq!(folder_swarm.result("1", 6)["failure_reason"], "judge_error");
-    assert_eq!(
-        folder_swarm.result("1", 7)["failure_reason"],
-        "invalid_submission"
-    );
-
-    let listing = read(&folder_swarm.work(1, "listing"));
-    assert!(
-        listing.contains("7\tinvalid (invalid_submission)\t-\t-\t"),
-        "{listing}"
-    );
-    assert!(
-        listing.contains("6\tinvalid (judge_error)\t-\t-\t"),
-        "{listing}"
-    );
-    assert!(
-        listing.contains("5\tinvalid (judge_timeout)\t-\t-\t"),
-        "{listing}"
-    );
-    assert!(
-        listing.contains("4\tinvalid (judge_timeout)\t-\t-\t"),
-        "{listing}"
-    );
-    assert!(
-        listing.contains("3\tinvalid (invalid_submission)\t-\t-\t"),
-        "{listing}"
-    );
-    assert!(
-        listing.contains("2\tinvalid (rejected)\t-\t-\t\"wrong\"\n"),
-        "{listing}"
-    );
-    let folder_status = folder_swarm.status();
-    assert!(
-        folder_status
-            .contains("\nsubmissions\t7 (invalid_submission=2, judge_timeout=2, judge_error=1)\n"),
-        "{folder_status}"
-    );
-
-    std::fs::write(
-        folder_swarm.run.join("results/1/8.json"),
-        json!({
-            "number": 8,
-            "agent": 1,
-            "leg": 1,
-            "leg_number": 8,
-            "at": 1,
-            "files": ["answer"],
-            "verdict": "invalid",
-            "failure_reason": "rejected",
-            "notes": "legacy invalid without failure_reason",
-        })
-        .to_string(),
-    )
-    .expect("write legacy invalid result");
-    let legacy_status = folder_swarm.status();
-    assert!(
-        legacy_status
-            .contains("\nsubmissions\t8 (invalid_submission=2, judge_timeout=2, judge_error=1)\n"),
-        "{legacy_status}"
-    );
-
-    let mut journal_with_pending = read(&folder_swarm.run.join("journal.jsonl"));
-    journal_with_pending.push_str(&format!(
-        "{}\n",
-        json!({"event": "submission", "at": 2, "number": 9, "agent": 1, "leg": 1, "leg_number": 9})
-    ));
-    std::fs::write(folder_swarm.run.join("journal.jsonl"), journal_with_pending)
-        .expect("append pending submission event");
-    let pending_and_failures = folder_swarm.status();
-    assert!(
-        pending_and_failures.contains(
-            "\nsubmissions\t8 (1 pending; invalid_submission=2, judge_timeout=2, judge_error=1)\n"
-        ),
-        "{pending_and_failures}"
-    );
-
-    std::fs::write(
-        folder_swarm.run.join("results/1/9.json"),
-        json!({
-            "number": 9,
-            "agent": 1,
-            "leg": 1,
-            "leg_number": 9,
-            "at": 1,
-            "files": ["answer"],
-            "verdict": "valid",
-            "measure": 1.0,
-            "failure_reason": "rejected",
-            "notes": "corrupt",
-        })
-        .to_string(),
-    )
-    .expect("write corrupt valid result");
-    let corrupt_err = folder_swarm.refuses("status", &[]);
-    assert!(
-        corrupt_err.contains("failure_reason"),
-        "corrupt valid result with failure_reason must be rejected: {corrupt_err}"
     );
 }

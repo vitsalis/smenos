@@ -1,4 +1,4 @@
-use crate::config::{JOURNAL_FILE_NAME, Prices, SandboxMode};
+use crate::config::{BatonMode, JOURNAL_FILE_NAME, Prices, SandboxMode};
 use crate::fs_safe::visit_regular_lines_streaming;
 use crate::results::{Judged, SubmissionAuthor, Verdict};
 use crate::spend::AgentEpoch;
@@ -17,6 +17,8 @@ pub const EXIT_ENDED: &str = "ended";
 pub const EXIT_REJECTED: &str = "rejected";
 pub const EXIT_USAGE_LIMIT: &str = "usage_limit";
 pub const EXIT_JUDGE_USAGE_LIMIT: &str = "judge_usage_limit";
+pub const EXIT_JUDGE_BUDGET: &str = "judge_budget";
+pub const EXIT_STALLED: &str = "stalled";
 pub const SESSION_FAULT_REASON: &str = "session_fault";
 
 pub const EVENT_START: &str = "start";
@@ -29,11 +31,9 @@ pub const EVENT_AGENT_WAITING_CAP: &str = "agent_waiting_cap";
 pub const EVENT_AGENT_JOURNAL_REJECTED: &str = "agent_journal_rejected";
 pub const EVENT_AGENT_QUIESCED: &str = "agent_quiesced";
 pub const EVENT_SUBMISSION: &str = "submission";
-pub const EVENT_JUDGE_COMMAND: &str = "judge_command";
 pub const EVENT_RESULT: &str = "result";
 pub const EVENT_WITHDRAWN: &str = "withdrawn";
 pub const EVENT_RETRACTED: &str = "retracted";
-pub const EVENT_RECHECK: &str = "recheck";
 pub const EVENT_RECORD: &str = "record";
 pub const EVENT_RECORD_NONE: &str = "record_none";
 pub const EVENT_FRONTIER: &str = "frontier";
@@ -45,6 +45,10 @@ pub const EVENT_REFEREE_CHECK: &str = "referee_check";
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+fn is_none_or_zero_f64(value: &Option<f64>) -> bool {
+    value.is_none_or(|dollars| dollars == 0.0)
 }
 
 mod nullable_opt_string {
@@ -77,8 +81,9 @@ pub enum RunEvent {
         ends_at: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget_dollars: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_budget_dollars: Option<f64>,
         agents: u32,
-        isolated: bool,
         sandbox: SandboxMode,
         agent_epochs: Vec<AgentEpoch>,
         #[serde(default)]
@@ -109,7 +114,7 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget_dollars: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        judge_concurrency: Option<u32>,
+        judge_budget_dollars: Option<f64>,
     },
     AgentStart {
         agent: u32,
@@ -163,10 +168,10 @@ pub enum RunEvent {
         leg: u64,
         #[serde(default)]
         leg_number: u64,
-    },
-    JudgeCommand {
-        number: u64,
-        judge_spend_dollars: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        baton: Option<BatonMode>,
     },
     Result {
         number: u64,
@@ -191,24 +196,26 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaced_by: Option<u64>,
     },
-    Recheck {
-        number: u64,
-        snapshot_version: u64,
-        current_version: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        command_spend_dollars: Option<f64>,
-    },
     Record {
         number: u64,
         agent: Option<u32>,
         measure: f64,
+        #[serde(default, skip_serializing_if = "is_none_or_zero_f64")]
+        spend_dollars: Option<f64>,
     },
-    RecordNone,
+    RecordNone {
+        #[serde(default, skip_serializing_if = "is_none_or_zero_f64")]
+        spend_dollars: Option<f64>,
+    },
     Frontier {
         numbers: Vec<u64>,
+        #[serde(default, skip_serializing_if = "is_none_or_zero_f64")]
+        spend_dollars: Option<f64>,
     },
     Catalog {
         numbers: Vec<u64>,
+        #[serde(default, skip_serializing_if = "is_none_or_zero_f64")]
+        spend_dollars: Option<f64>,
     },
     AgentReplaced {
         agent: u32,
@@ -259,13 +266,21 @@ pub enum RunEvent {
         trace_offset: u64,
     },
     RefereeCheck {
-        agent: u32,
-        leg: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leg: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<u64>,
         trigger: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         status: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cancelled: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stale_discarded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actions_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verdict: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,11 +291,15 @@ pub enum RunEvent {
         diagnosis: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default)]
         input_tokens: u64,
+        #[serde(default)]
         cached_input_tokens: u64,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         cache_write_input_tokens: u64,
+        #[serde(default)]
         output_tokens: u64,
+        #[serde(default)]
         referee_spend_dollars: f64,
     },
 }
@@ -308,13 +327,11 @@ impl RunEvent {
             RunEvent::AgentJournalRejected { .. } => EVENT_AGENT_JOURNAL_REJECTED,
             RunEvent::AgentQuiesced { .. } => EVENT_AGENT_QUIESCED,
             RunEvent::Submission { .. } => EVENT_SUBMISSION,
-            RunEvent::JudgeCommand { .. } => EVENT_JUDGE_COMMAND,
             RunEvent::Result { .. } => EVENT_RESULT,
             RunEvent::Withdrawn { .. } => EVENT_WITHDRAWN,
             RunEvent::Retracted { .. } => EVENT_RETRACTED,
-            RunEvent::Recheck { .. } => EVENT_RECHECK,
             RunEvent::Record { .. } => EVENT_RECORD,
-            RunEvent::RecordNone => EVENT_RECORD_NONE,
+            RunEvent::RecordNone { .. } => EVENT_RECORD_NONE,
             RunEvent::Frontier { .. } => EVENT_FRONTIER,
             RunEvent::Catalog { .. } => EVENT_CATALOG,
             RunEvent::AgentReplaced { .. } => EVENT_AGENT_REPLACED,
@@ -328,7 +345,8 @@ impl RunEvent {
         match self {
             RunEvent::End { agent, .. }
             | RunEvent::Withdrawn { agent, .. }
-            | RunEvent::Record { agent, .. } => *agent,
+            | RunEvent::Record { agent, .. }
+            | RunEvent::RefereeCheck { agent, .. } => *agent,
             RunEvent::Result { author, .. } => author.map(|a| a.agent),
             RunEvent::AgentStart { agent, .. }
             | RunEvent::AgentExit { agent, .. }
@@ -340,13 +358,10 @@ impl RunEvent {
             | RunEvent::Retracted { agent, .. }
             | RunEvent::AgentReplaced { agent, .. }
             | RunEvent::AgentModified { agent, .. }
-            | RunEvent::LegReset { agent, .. }
-            | RunEvent::RefereeCheck { agent, .. } => Some(*agent),
+            | RunEvent::LegReset { agent, .. } => Some(*agent),
             RunEvent::Start { .. }
             | RunEvent::RunExtended { .. }
-            | RunEvent::JudgeCommand { .. }
-            | RunEvent::Recheck { .. }
-            | RunEvent::RecordNone
+            | RunEvent::RecordNone { .. }
             | RunEvent::Frontier { .. }
             | RunEvent::Catalog { .. } => None,
         }
@@ -357,10 +372,22 @@ impl RunEvent {
     }
 }
 
+impl AsRef<RunEvent> for RunEvent {
+    fn as_ref(&self) -> &RunEvent {
+        self
+    }
+}
+
 #[derive(Clone)]
 pub struct JournalRecord {
     pub at: u64,
     pub event: RunEvent,
+}
+
+impl AsRef<RunEvent> for JournalRecord {
+    fn as_ref(&self) -> &RunEvent {
+        &self.event
+    }
 }
 
 impl Serialize for JournalRecord {
@@ -501,7 +528,7 @@ pub fn validate_submission_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::results::{FailureReason, Score};
+    use crate::results::{FaultKind, Score};
     use crate::spend::TokenCounts;
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -527,8 +554,8 @@ mod tests {
                     part: Some(1),
                     ends_at: Some(1600),
                     budget_dollars: Some(25.0),
+                    judge_budget_dollars: Some(10.0),
                     agents: 2,
-                    isolated: false,
                     sandbox: SandboxMode::Bwrap,
                     agent_epochs: vec![epoch.clone()],
                     names: vec![Some("scout".to_owned()), None],
@@ -551,7 +578,7 @@ mod tests {
                 RunEvent::RunExtended {
                     ends_at: Some(2000),
                     budget_dollars: Some(50.0),
-                    judge_concurrency: Some(2),
+                    judge_budget_dollars: Some(20.0),
                 },
             ),
             (
@@ -603,13 +630,8 @@ mod tests {
                     agent: 1,
                     leg: 1,
                     leg_number: 1,
-                },
-            ),
-            (
-                EVENT_JUDGE_COMMAND,
-                RunEvent::JudgeCommand {
-                    number: 1,
-                    judge_spend_dollars: 0.05,
+                    role: Some("worker".to_owned()),
+                    baton: Some(BatonMode::Observe),
                 },
             ),
             (
@@ -624,7 +646,10 @@ mod tests {
                     files: vec!["ans".to_owned()],
                     verdict: Verdict::Valid {
                         score: Score::Measure { measure: 5.0 },
-                        notes: "ok".to_owned(),
+                        withdraws: Vec::new(),
+                        withdrawn_by: None,
+                        feedback: "ok".to_owned(),
+                        summary: Some("host note".to_owned()),
                     },
                     judge_spend_dollars: Some(0.05),
                 },
@@ -636,8 +661,9 @@ mod tests {
                     author: None,
                     files: vec!["ans".to_owned()],
                     verdict: Verdict::Invalid {
-                        failure_reason: FailureReason::Rejected,
-                        notes: "no".to_owned(),
+                        code: Some("bad_input".to_owned()),
+                        feedback: "no".to_owned(),
+                        summary: None,
                     },
                     judge_spend_dollars: None,
                 },
@@ -656,7 +682,27 @@ mod tests {
                         score: Score::Metrics {
                             metrics: BTreeMap::from([("a".to_owned(), 1.0)]),
                         },
-                        notes: "m".to_owned(),
+                        withdraws: vec![1],
+                        withdrawn_by: None,
+                        feedback: "m".to_owned(),
+                        summary: None,
+                    },
+                    judge_spend_dollars: None,
+                },
+            ),
+            (
+                EVENT_RESULT,
+                RunEvent::Result {
+                    number: 3,
+                    author: Some(SubmissionAuthor {
+                        agent: 1,
+                        leg: 1,
+                        leg_number: 3,
+                    }),
+                    files: vec!["ans".to_owned()],
+                    verdict: Verdict::JudgeFault {
+                        fault: FaultKind::JudgeTimeout,
+                        feedback: "timed out".to_owned(),
                     },
                     judge_spend_dollars: None,
                 },
@@ -680,30 +726,34 @@ mod tests {
                 },
             ),
             (
-                EVENT_RECHECK,
-                RunEvent::Recheck {
-                    number: 2,
-                    snapshot_version: 0,
-                    current_version: 1,
-                    command_spend_dollars: Some(0.01),
-                },
-            ),
-            (
                 EVENT_RECORD,
                 RunEvent::Record {
                     number: 1,
                     agent: Some(1),
                     measure: 5.0,
+                    spend_dollars: Some(0.12),
                 },
             ),
-            (EVENT_RECORD_NONE, RunEvent::RecordNone),
+            (
+                EVENT_RECORD_NONE,
+                RunEvent::RecordNone {
+                    spend_dollars: None,
+                },
+            ),
             (
                 EVENT_FRONTIER,
                 RunEvent::Frontier {
                     numbers: vec![1, 2],
+                    spend_dollars: Some(0.25),
                 },
             ),
-            (EVENT_CATALOG, RunEvent::Catalog { numbers: vec![3] }),
+            (
+                EVENT_CATALOG,
+                RunEvent::Catalog {
+                    numbers: vec![3],
+                    spend_dollars: None,
+                },
+            ),
             (
                 EVENT_AGENT_REPLACED,
                 RunEvent::AgentReplaced {
@@ -756,11 +806,14 @@ mod tests {
             (
                 EVENT_REFEREE_CHECK,
                 RunEvent::RefereeCheck {
-                    agent: 1,
-                    leg: 1,
-                    trigger: "interval".to_owned(),
+                    agent: Some(1),
+                    leg: Some(1),
+                    tool_calls: Some(8),
+                    trigger: "plateau".to_owned(),
                     status: "ok".to_owned(),
                     cancelled: false,
+                    stale_discarded: false,
+                    actions_count: None,
                     verdict: None,
                     decision: Some("CONTINUE".to_owned()),
                     plateau_score: Some(20),
@@ -781,18 +834,29 @@ mod tests {
                 at: 12345,
                 event: ev,
             };
-            let raw = serde_json::to_string(&record).expect("serialize JournalRecord");
-            let val: Value = serde_json::from_str(&raw).expect("parse JSON value");
+            let Ok(raw) = serde_json::to_string(&record) else {
+                panic!("serialize JournalRecord");
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                panic!("parse JSON value");
+            };
             assert_eq!(val["event"], json!(expected_tag));
             assert_eq!(val["at"], json!(12345));
             if expected_tag == EVENT_START {
                 assert_eq!(val["names"], json!(["scout", null]));
+                assert_eq!(val["judge_budget_dollars"], json!(10.0));
+                assert!(val.get("isolated").is_none());
+            }
+            if expected_tag == EVENT_RUN_EXTENDED {
+                assert_eq!(val["judge_budget_dollars"], json!(20.0));
+                assert!(val.get("judge_concurrency").is_none());
             }
             if expected_tag == EVENT_AGENT_REPLACED {
                 assert!(val.get("name").is_some_and(Value::is_null));
             }
-            let decoded: JournalRecord =
-                serde_json::from_str(&raw).expect("deserialize JournalRecord");
+            let Ok(decoded) = serde_json::from_str::<JournalRecord>(&raw) else {
+                panic!("deserialize JournalRecord");
+            };
             assert_eq!(decoded.at, 12345);
             assert_eq!(decoded.event.event_name(), expected_tag);
         }

@@ -9,6 +9,7 @@ pub const AGENT_COMMAND: &str = "agent";
 pub const AUTH_COMMAND: &str = "auth";
 pub const INIT_PACKAGE_COMMAND: &str = "init-package";
 pub const INIT_COMMAND: &str = "init";
+pub const CHECK_COMMAND: &str = "check";
 pub const RUN_COMMAND: &str = "run";
 pub const CONTINUE_COMMAND: &str = "continue";
 pub const DRAIN_COMMAND: &str = "drain";
@@ -27,6 +28,11 @@ macro_rules! init_package_usage {
 macro_rules! init_run_usage {
     () => {
         "smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]"
+    };
+}
+macro_rules! check_usage {
+    () => {
+        "smenos check <package-or-run> [--json]"
     };
 }
 macro_rules! auth_login_usage {
@@ -66,7 +72,7 @@ macro_rules! stop_usage {
 }
 macro_rules! extend_usage {
     () => {
-        "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-concurrency <n>]"
+        "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-budget-dollars <dollars>]"
     };
 }
 macro_rules! replace_usage {
@@ -91,7 +97,7 @@ macro_rules! results_usage {
 }
 macro_rules! test_judge_usage {
     () => {
-        "smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]"
+        "smenos test-judge <package> [<submission-dir>] [--model <provider>:<model>[:<account>]] [--json]"
     };
 }
 macro_rules! agent_usage {
@@ -113,6 +119,7 @@ pub const AUTH_USAGE: &str = concat!(
 );
 pub const INIT_PACKAGE_USAGE: &str = init_package_usage!();
 pub const INIT_RUN_USAGE: &str = init_run_usage!();
+pub const CHECK_USAGE: &str = check_usage!();
 pub const RUN_USAGE: &str = run_usage!();
 pub const CONTINUE_USAGE: &str = continue_usage!();
 pub const DRAIN_USAGE: &str = drain_usage!();
@@ -128,6 +135,8 @@ pub const USAGE: &str = concat!(
     init_package_usage!(),
     "\n       ",
     init_run_usage!(),
+    "\n       ",
+    check_usage!(),
     "\n       ",
     auth_login_usage!(),
     "\n       ",

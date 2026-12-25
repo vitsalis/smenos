@@ -9,7 +9,8 @@ printf '{"event":"model","at":%s,"turn":1,"input_tokens":1000000,"cached_input_t
 echo 'hold drain1 1' > answer
 submit answer > number
 exec sleep 100000
-"#]);
+"#])
+    .with("context_window_tokens", json!(10_000_000));
     swarm.config_write();
     let mut supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
@@ -198,18 +199,13 @@ exec sleep 100000
 fn invalid_judgments_forbid_withdraws_and_never_withdraw() {
     let swarm = Swarm::new(&[r#"
 for payload in \
-    '{"valid":true,"dedup_key":"bug/alpha","notes":"first"}' \
-    '{"valid":true,"dedup_key":"bug/beta","notes":"second"}' \
-    '{"valid":false,"failure_reason":"judge_refusal","withdraws":[],"notes":"refusal with empty withdraws"}' \
-    '{"valid":false,"failure_reason":"invalid_submission","withdraws":[],"notes":"invalid_submission with empty withdraws"}' \
-    '{"valid":false,"failure_reason":"rejected","withdraws":[],"notes":"rejected with empty withdraws"}' \
-    '{"valid":false,"failure_reason":"judge_refusal","withdraws":[1],"notes":"refusal attempting withdraw"}' \
-    '{"valid":false,"failure_reason":"invalid_submission","withdraws":[1],"notes":"invalid_submission attempting withdraw"}' \
-    '{"valid":false,"failure_reason":"rejected","withdraws":[1],"notes":"rejected attempting withdraw"}' \
-    '{"valid":false,"withdraws":[2],"notes":"default rejected attempting withdraw"}' \
-    '{"valid":false,"failure_reason":"judge_refusal","withdraws":7,"notes":"refusal malformed withdraws"}' \
-    '{"valid":false,"failure_reason":"invalid_submission","withdraws":"bad","notes":"invalid_submission malformed withdraws"}' \
-    '{"valid":true,"dedup_key":"bug/beta","withdraws":[2],"notes":"valid supersedes 2"}'; do
+    '{"status":"valid","key":"bug/alpha","feedback":"first"}' \
+    '{"status":"valid","key":"bug/beta","feedback":"second"}' \
+    '{"status":"invalid","code":"bad_poc","withdraws":[],"feedback":"empty withdraws"}' \
+    '{"status":"invalid","code":"bad_poc","withdraws":[1],"feedback":"coded attempting withdraw"}' \
+    '{"status":"invalid","withdraws":[2],"feedback":"uncoded attempting withdraw"}' \
+    '{"status":"invalid","withdraws":7,"feedback":"malformed withdraws"}' \
+    '{"status":"valid","key":"bug/beta","withdraws":[2],"feedback":"valid supersedes 2"}'; do
     printf '%s\n' "$payload" > answer
     s=$(submit answer) || exit 2
     await judged "$s"
@@ -221,35 +217,24 @@ exit 1
     swarm.ended("agents_ended");
 
     assert_eq!(swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 2)["verdict"], "withdrawn");
-    assert_eq!(swarm.result("1", 2)["withdrawn_by"], 12);
+    assert_eq!(swarm.result("1", 2)["verdict"], "valid");
+    assert_eq!(swarm.result("1", 2)["withdrawn_by"], 7);
 
-    assert_eq!(swarm.result("1", 3)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 3)["failure_reason"], "judge_refusal");
-    assert_eq!(swarm.result("1", 4)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 4)["failure_reason"], "invalid_submission");
-    assert_eq!(swarm.result("1", 5)["verdict"], "invalid");
-    assert_eq!(swarm.result("1", 5)["failure_reason"], "rejected");
-
-    for number in 6..=11 {
+    for number in 3..=6 {
         let res = swarm.result("1", number);
-        assert_eq!(res["verdict"], "invalid", "result {number}: {res}");
-        assert_eq!(
-            res["failure_reason"], "judge_error",
-            "result {number} must be rejected as judge_error, not withdraw or invalid_withdrawal: {res}"
-        );
+        let notes = fault_notes(&res, "invalid_output");
         assert!(
-            invalid_notes(&res).contains("withdraws"),
-            "result {number} notes should explain withdraws rejection: {res}"
+            notes.contains("withdraws"),
+            "result {number} feedback should explain withdraws rejection: {res}"
         );
     }
 
-    assert_eq!(swarm.result("1", 12)["verdict"], "valid");
+    assert_eq!(swarm.result("1", 7)["verdict"], "valid");
 
     let withdrawn_events = swarm.events_named("withdrawn");
     assert_eq!(withdrawn_events.len(), 1, "{withdrawn_events:?}");
     assert_eq!(withdrawn_events[0]["number"], 2);
-    assert_eq!(withdrawn_events[0]["withdrawn_by"], 12);
+    assert_eq!(withdrawn_events[0]["withdrawn_by"], 7);
 }
 
 #[test]
@@ -405,11 +390,7 @@ exit 1
     std::fs::create_dir(&victim_dir).expect("create victim dir");
     std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o500))
         .expect("chmod victim dir 0500");
-    std::fs::write(
-        swarm.package.join("victim_path"),
-        victim_dir.display().to_string(),
-    )
-    .expect("write victim path");
+    swarm.public_gate("victim_path", &victim_dir.display().to_string());
 
     swarm.ended("agents_ended");
 
@@ -708,17 +689,13 @@ await judged "$good"
 exit 1
 "#])
         .with("sandbox", json!("bwrap"))
-        .with("isolated", json!(isolated))
+        .with("baton", json!(if isolated { "blind" } else { "observe" }))
         .with("minutes", json!(0.5));
 
         let host_secret = swarm.root.join("host_secret.txt");
         let secret_text = "HOST-SECRET-541-DO-NOT-LEAK\n";
         std::fs::write(&host_secret, secret_text).expect("write host secret");
-        std::fs::write(
-            swarm.package.join("secret_path"),
-            host_secret.display().to_string(),
-        )
-        .expect("write secret path");
+        swarm.public_gate("secret_path", &host_secret.display().to_string());
 
         swarm.ended("agents_ended");
 
@@ -838,8 +815,7 @@ exit 1
 
 #[test]
 fn spool_multi_file_submissions_stream_with_constant_fds_and_reject_trailing_slash() {
-    let count_judge =
-        r#"n=$(ls -1 | wc -l); echo "{\"valid\":true,\"measure\":$n,\"notes\":\"count=$n\"}""#;
+    let count_judge = r#"n=$(ls -1 | wc -l); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"count=$n\"}""#;
 
     let folder_swarm = Swarm::new(&[r#"
 python3 - "$SMENOS_RUN/submit/1" <<'PY'
@@ -935,18 +911,20 @@ exit 1
 #[test]
 fn fixed_depth_one_auto_replace_rejects_replaces_flag_and_unified_spool_rejects_synchronously() {
     let logged_judge = r#"
-printf '%s\n' "$SMENOS_SUBMISSION" >> "$PACKAGE/judge_log"
+sub_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_id"])')
+printf '%s\n' "$sub_id" >> "$PACKAGE/judge_log"
 n=$(cat answer)
 case "$n" in
     hold\ *)
         set -f
         set -- $n
         touch "$PACKAGE/started-$2"
+        [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$2"
         until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        echo "{\"valid\":true,\"measure\":$3,\"notes\":\"ok\"}"
+        echo "{\"status\":\"valid\",\"score\":$3,\"feedback\":\"ok\"}"
         ;;
     *)
-        echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
+        echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}"
         ;;
 esac
 "#;
@@ -994,7 +972,7 @@ exit 1
         "memory_bytes": 67108864,
     }))
     .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(1));
+    .judge_concurrency(1);
 
     let child = swarm.spawn();
     wait_for(

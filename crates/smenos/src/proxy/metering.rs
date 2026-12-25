@@ -1,9 +1,13 @@
-use crate::config::Provider;
+use crate::config::{Prices, Provider};
 use crate::fs_safe::{ensure_dir_exists, file_write_atomic, remove_file_if_exists};
-use crate::spend::{ProxyUsageSnapshot, TokenCounts, read_proxy_usage_snapshot};
+use crate::spend::{
+    ProxyUsageSnapshot, TokenCounts, add_finite_dollars, read_proxy_usage_snapshot,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+const OPENAI_USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
 const MAX_JSON_METER_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -18,8 +22,59 @@ struct LedgerState {
 
 pub(super) struct SlotUsageLedger {
     usage_path: Option<PathBuf>,
+    persist_on_reset: bool,
     authoritative_builtin: bool,
     state: Mutex<LedgerState>,
+}
+
+fn openai_holder_has_usage_limit(holder: &Value) -> bool {
+    let error = &holder["error"];
+    holder["code"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
+        || error["code"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
+        || error["type"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
+        || holder["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(OPENAI_USAGE_LIMIT_CODE))
+        || error["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(OPENAI_USAGE_LIMIT_CODE))
+}
+
+pub(super) fn detect_non_2xx_usage_limit(
+    provider: Provider,
+    status_code: u16,
+    body_bytes: &[u8],
+) -> Option<String> {
+    let body = String::from_utf8_lossy(body_bytes);
+    let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+    let is_limit = match provider {
+        Provider::OpenAiResponses => {
+            status_code == 402
+                || (parsed.is_object()
+                    && (openai_holder_has_usage_limit(&parsed)
+                        || openai_holder_has_usage_limit(&parsed["response"])))
+                || body.contains(OPENAI_USAGE_LIMIT_CODE)
+        }
+        Provider::Anthropic => status_code == 402,
+        Provider::OpenRouter => {
+            status_code == 402
+                || parsed["error"]["code"].as_u64() == Some(402)
+                || parsed["error"]["code"].as_str() == Some("402")
+        }
+    };
+    if !is_limit {
+        return None;
+    }
+    let fallback = body.trim();
+    let msg = parsed["error"]["message"]
+        .as_str()
+        .or_else(|| parsed["message"].as_str())
+        .unwrap_or(if fallback.is_empty() {
+            "upstream usage limit reached"
+        } else {
+            fallback
+        });
+    Some(msg.to_owned())
 }
 
 fn persist_snapshot(path: &Path, snapshot: &ProxyUsageSnapshot) -> Result<(), String> {
@@ -30,7 +85,7 @@ fn persist_snapshot(path: &Path, snapshot: &ProxyUsageSnapshot) -> Result<(), St
     file_write_atomic(path, &bytes)
 }
 
-fn add_clamped_tokens(current: TokenCounts, delta: TokenCounts) -> TokenCounts {
+pub(super) fn add_clamped_tokens(current: TokenCounts, delta: TokenCounts) -> TokenCounts {
     if let (Some(input), Some(cached), Some(cache_write), Some(output)) = (
         current.input_tokens.checked_add(delta.input_tokens),
         current
@@ -57,12 +112,13 @@ fn add_clamped_tokens(current: TokenCounts, delta: TokenCounts) -> TokenCounts {
 impl SlotUsageLedger {
     pub(super) fn load(
         usage_dir: Option<&Path>,
-        agent: u32,
+        slot_name: &str,
+        persist_immediately: bool,
         authoritative_builtin: bool,
         seed_tokens: TokenCounts,
     ) -> Result<Self, String> {
-        let usage_path = usage_dir.map(|dir| dir.join(format!("{agent}.json")));
-        if authoritative_builtin && let Some(dir) = usage_dir {
+        let usage_path = usage_dir.map(|dir| dir.join(format!("{slot_name}.json")));
+        if persist_immediately && let Some(dir) = usage_dir {
             ensure_dir_exists(dir)?;
         }
         let existing = match usage_path.as_deref() {
@@ -75,8 +131,10 @@ impl SlotUsageLedger {
                 let seeded = ProxyUsageSnapshot {
                     tokens: seed_tokens,
                     peak_context_tokens: 0,
+                    settled_dollars: 0.0,
+                    priced_tokens: TokenCounts::default(),
                 };
-                if authoritative_builtin && let Some(path) = usage_path.as_deref() {
+                if persist_immediately && let Some(path) = usage_path.as_deref() {
                     persist_snapshot(path, &seeded)?;
                 }
                 seeded
@@ -84,12 +142,32 @@ impl SlotUsageLedger {
         };
         Ok(Self {
             usage_path,
+            persist_on_reset: persist_immediately,
             authoritative_builtin,
             state: Mutex::new(LedgerState {
                 generation: 0,
                 snapshot,
             }),
         })
+    }
+
+    pub(super) fn tokens(&self) -> TokenCounts {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.snapshot.tokens
+    }
+
+    pub(super) fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
+        let snapshot = {
+            let guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.snapshot
+        };
+        snapshot.spent_dollars(current_prices)
     }
 
     pub(super) fn authoritative_builtin(&self) -> bool {
@@ -121,7 +199,43 @@ impl SlotUsageLedger {
         guard.snapshot.peak_context_tokens =
             guard.snapshot.peak_context_tokens.max(call_peak_context);
         if let Some(path) = self.usage_path.as_deref() {
-            if !self.authoritative_builtin
+            if !self.persist_on_reset
+                && let Some(parent) = path.parent()
+            {
+                let _ = ensure_dir_exists(parent);
+            }
+            let _ = persist_snapshot(path, &guard.snapshot);
+        }
+    }
+
+    pub(super) fn record_priced_with_peak(
+        &self,
+        generation: u64,
+        delta_tokens: TokenCounts,
+        call_peak_context: u64,
+        prices: &Prices,
+    ) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.generation != generation {
+            return;
+        }
+        let next_tokens = add_clamped_tokens(guard.snapshot.tokens, delta_tokens);
+        let newly_priced = next_tokens.saturating_delta_from(guard.snapshot.priced_tokens);
+        guard.snapshot.tokens = next_tokens;
+        guard.snapshot.peak_context_tokens =
+            guard.snapshot.peak_context_tokens.max(call_peak_context);
+        if let Ok(added) = newly_priced.dollars(prices)
+            && let Ok(total) =
+                add_finite_dollars(guard.snapshot.settled_dollars, added, "judge spend")
+        {
+            guard.snapshot.settled_dollars = total;
+            guard.snapshot.priced_tokens = next_tokens;
+        }
+        if let Some(path) = self.usage_path.as_deref() {
+            if !self.persist_on_reset
                 && let Some(parent) = path.parent()
             {
                 let _ = ensure_dir_exists(parent);
@@ -138,7 +252,7 @@ impl SlotUsageLedger {
         guard.generation = guard.generation.wrapping_add(1);
         guard.snapshot = ProxyUsageSnapshot::default();
         if let Some(path) = self.usage_path.as_deref() {
-            if self.authoritative_builtin {
+            if self.persist_on_reset {
                 if let Some(parent) = path.parent() {
                     ensure_dir_exists(parent)?;
                 }
@@ -306,7 +420,12 @@ fn extract_usage_values_from_fragment(fragment: &[u8]) -> Vec<Value> {
     found
 }
 
-fn sanitize_counts(input: u64, cached: u64, cache_write: u64, output: u64) -> TokenCounts {
+pub(super) fn sanitize_counts(
+    input: u64,
+    cached: u64,
+    cache_write: u64,
+    output: u64,
+) -> TokenCounts {
     let cached = cached.min(input);
     let cache_write = cache_write.min(input - cached);
     TokenCounts {
@@ -800,7 +919,7 @@ impl ResponseMeter {
         }
     }
 
-    fn commit_available(&mut self, now: TokenCounts, ledger: &SlotUsageLedger, generation: u64) {
+    fn take_available_delta(&mut self, now: TokenCounts) -> Option<(TokenCounts, u64)> {
         let d_cached = now
             .cached_input_tokens
             .saturating_sub(self.committed.cached_input_tokens);
@@ -813,19 +932,15 @@ impl ResponseMeter {
             .output_tokens
             .saturating_sub(self.committed.output_tokens);
         let delta = sanitize_counts(d_in, d_cached, d_cw, d_out);
-        if delta != TokenCounts::default() {
-            let peak = now.input_tokens.saturating_add(now.output_tokens);
-            ledger.record_with_peak(generation, delta, peak);
-            self.committed = add_clamped_tokens(self.committed, delta);
+        if delta == TokenCounts::default() {
+            return None;
         }
+        let peak = now.input_tokens.saturating_add(now.output_tokens);
+        self.committed = add_clamped_tokens(self.committed, delta);
+        Some((delta, peak))
     }
 
-    pub(super) fn feed_and_commit(
-        &mut self,
-        chunk: &[u8],
-        ledger: Option<&SlotUsageLedger>,
-        generation: u64,
-    ) {
+    pub(super) fn feed_delta(&mut self, chunk: &[u8]) -> Option<(TokenCounts, u64)> {
         match &mut self.body {
             MeterBody::Json {
                 buf,
@@ -845,21 +960,16 @@ impl ResponseMeter {
                 } else {
                     window.push(chunk);
                 }
+                None
             }
             MeterBody::Sse(sse) => {
                 sse.feed(chunk);
-                if let (Some(ledger), Some(now)) = (ledger, sse.current()) {
-                    self.commit_available(now, ledger, generation);
-                }
+                sse.current().and_then(|now| self.take_available_delta(now))
             }
         }
     }
 
-    pub(super) fn finish_and_commit(
-        mut self,
-        ledger: Option<&SlotUsageLedger>,
-        generation: u64,
-    ) -> Option<TokenCounts> {
+    pub(super) fn finish_delta(mut self) -> (Option<TokenCounts>, Option<(TokenCounts, u64)>) {
         let final_counts = match &mut self.body {
             MeterBody::Json {
                 provider,
@@ -875,10 +985,8 @@ impl ResponseMeter {
             }
             MeterBody::Sse(sse) => sse.finalize(),
         };
-        if let (Some(ledger), Some(now)) = (ledger, final_counts) {
-            self.commit_available(now, ledger, generation);
-        }
-        final_counts
+        let delta = final_counts.and_then(|now| self.take_available_delta(now));
+        (final_counts, delta)
     }
 }
 
@@ -893,9 +1001,9 @@ mod tests {
     ) -> Option<TokenCounts> {
         let mut meter = ResponseMeter::new(provider, content_type);
         for byte in payload {
-            meter.feed_and_commit(std::slice::from_ref(byte), None, 0);
+            let _ = meter.feed_delta(std::slice::from_ref(byte));
         }
-        meter.finish_and_commit(None, 0)
+        meter.finish_delta().0
     }
 
     #[test]
@@ -999,10 +1107,10 @@ mod tests {
         );
         let mut meter = ResponseMeter::new(Provider::OpenAiResponses, Some("text/event-stream"));
         for chunk in huge_sse.chunks(16_384) {
-            meter.feed_and_commit(chunk, None, 0);
+            let _ = meter.feed_delta(chunk);
         }
         assert_eq!(
-            meter.finish_and_commit(None, 0),
+            meter.finish_delta().0,
             Some(TokenCounts {
                 input_tokens: 55000,
                 cached_input_tokens: 5000,
@@ -1019,16 +1127,60 @@ mod tests {
         );
         let mut jmeter = ResponseMeter::new(Provider::OpenAiResponses, Some("application/json"));
         for chunk in huge_json.chunks(65_536) {
-            jmeter.feed_and_commit(chunk, None, 0);
+            let _ = jmeter.feed_delta(chunk);
         }
         assert_eq!(
-            jmeter.finish_and_commit(None, 0),
+            jmeter.finish_delta().0,
             Some(TokenCounts {
                 input_tokens: 42000,
                 cached_input_tokens: 2000,
                 cache_write_input_tokens: 0,
                 output_tokens: 900,
             })
+        );
+    }
+
+    #[test]
+    fn detect_non_2xx_usage_limit_matches_provider_quota_rules() {
+        assert_eq!(
+            detect_non_2xx_usage_limit(
+                Provider::OpenAiResponses,
+                429,
+                br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"team quota hit"}}"#,
+            ),
+            Some("team quota hit".to_owned())
+        );
+        assert_eq!(
+            detect_non_2xx_usage_limit(
+                Provider::OpenAiResponses,
+                429,
+                br#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+            ),
+            None
+        );
+        assert_eq!(
+            detect_non_2xx_usage_limit(
+                Provider::Anthropic,
+                402,
+                br#"{"error":{"message":"billing limit"}}"#,
+            ),
+            Some("billing limit".to_owned())
+        );
+        assert_eq!(
+            detect_non_2xx_usage_limit(
+                Provider::Anthropic,
+                429,
+                br#"{"error":{"message":"rate limit"}}"#,
+            ),
+            None
+        );
+        assert_eq!(
+            detect_non_2xx_usage_limit(
+                Provider::OpenRouter,
+                402,
+                br#"{"error":{"code":402,"message":"Insufficient credits."}}"#,
+            ),
+            Some("Insufficient credits.".to_owned())
         );
     }
 }

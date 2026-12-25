@@ -73,11 +73,12 @@ sibling agents.
 <p align="center"><img src="assets/relay-steering.svg" alt="Multi-hour relay waves with periodic steering and host Referee leg resets" width="100%"></p>
 
 In long runs, an agent can spend hours defending a dead-end approach as its
-context fills up. Enabling `relay` adds a host **Referee** alongside the Judge:
-while the **Judge** verifies candidate answers, the **Referee** monitors each
-agent's progress and resets any agent that stalls or reaches its per-leg spend
-cap, wiping its transcript and scratch workspace clean and seeding the next leg
-strictly from the latest verified baton files.
+context fills up. By default, the `"relay"` **Referee** monitors each agent's
+context and leg budget (`"plateau"` adds discretionary transcript stall checks,
+and packages can also supply a sandboxed custom referee command), resetting any
+agent that stalls or reaches its per-leg cap, wiping its transcript and scratch
+workspace clean, and (for `"seed"` roles) seeding the next leg strictly from
+the latest verified baton files.
 
 A run works in autonomous multi-hour waves: let the swarm explore for 1 to 2
 hours, inspect accumulated results (via `smenos status`, or JSON output for a
@@ -156,12 +157,12 @@ customize (see [docs/configuration.md](docs/configuration.md)):
   pauses only those agents while the rest of the swarm continues.
 - **Autonomous relay resets**: cap per-leg spend so the Referee resets stalled
   agents to a clean workspace seeded only from the verified baton.
-- **Multi-judge model endpoints and concurrency**: expose multiple named model
-  sockets to the Judge sandbox on dedicated accounts, and scale parallel
-  evaluation slots.
-- **Resource and isolation guardrails**: configure per-agent memory limits,
-  shell command timeouts, optional host network access, or isolated mode
-  (hiding the shared baton for independent-baseline ablations).
+- **Host-metered judge model and concurrency**: expose a dedicated,
+  budget-capped `judge_model` socket to the Judge sandbox on its own account,
+  and scale parallel evaluation slots (`judge.concurrency`).
+- **Resource and isolation guardrails**: configure per-agent CPU and memory
+  limits, shell command timeouts, optional host network access, or `"blind"`
+  baton visibility (hiding the shared baton for unanchored exploration).
 
 ```jsonc
 {
@@ -171,16 +172,16 @@ customize (see [docs/configuration.md](docs/configuration.md)):
   "budget_dollars": 80,
   "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 },
 
-  // Define each agent slot across model families, named accounts, and focus briefs
+  // Bind each agent group across package roles, model families, and named accounts
   "agents": [
-    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-4-6" },
+    { "name": "opus-builder", "role": "builder", "provider": "anthropic", "model": "claude-opus-4-6" },
     {
-      "name": "opus-focus-a", "provider": "anthropic",
-      "model": "claude-opus-4-6", "account": "anthropic-2", "brief": "../../focus/lens-a.md"
+      "name": "opus-prover", "role": "prover", "provider": "anthropic",
+      "model": "claude-opus-4-6", "account": "anthropic-2", "leg_dollars": 8.0
     },
     {
-      "name": "gpt-focus-b", "provider": "openai-responses",
-      "model": "gpt-5.4", "brief": "../../focus/lens-b.md",
+      "name": "gpt-prover", "role": "prover", "provider": "openai-responses",
+      "model": "gpt-5.4", "leg_dollars": 4.0,
       "prices": { "input": 2.5, "cached_input": 0.25, "output": 15.0 }
     },
     {
@@ -193,15 +194,17 @@ customize (see [docs/configuration.md](docs/configuration.md)):
     }
   ],
 
-  // Reset stalled legs at $6 and re-seed from the latest verified baton
-  "relay": { "leg_budget_dollars": 6.0 },
+  // Cap per-leg spend and stop if $40 elapses without baton movement
+  "leg_dollars": 6.0,
+  "stall_dollars": 40.0,
 
-  // Run up to 2 judgments in parallel with dedicated accounts for a multi-model judge
-  "judge_concurrency": 2,
-  "judge_proxy": {
-    "claude_judge": { "provider": "anthropic", "account": "anthropic-judge" },
-    "gpt_judge": { "provider": "openai-responses", "account": "openai-judge" }
-  }
+  // Host-metered model and budget for an LLM-backed package judge
+  "judge_model": {
+    "provider": "anthropic",
+    "model": "claude-opus-4-6",
+    "account": "anthropic-judge"
+  },
+  "judge_budget_dollars": 16.0
 }
 ```
 
@@ -217,9 +220,11 @@ live monitoring, steering, and crash-safe resumption:
 smenos auth login anthropic --account anthropic-2
 smenos auth list
 
-# Scaffold a starter package and a 7-key run directory
+# Scaffold and validate a starter package and a 7-key run directory
 smenos init-package ./my-problem --objective catalog
-smenos init ./runs/run-1 --package ./my-problem --provider anthropic --model claude-opus-4-6
+smenos init ./runs/run-1 --package ./my-problem --provider anthropic \
+  --model claude-opus-4-6 --prices 5.0,0.5,25.0
+smenos check ./runs/run-1
 
 # Monitor and steer a live run without stopping sibling agents
 smenos status ./runs/run-1
@@ -265,7 +270,7 @@ cargo install --git https://github.com/vitsalis/smenos --locked smenos
 smenos auth login anthropic
 smenos init-package ./my-problem --objective single-direction
 smenos init ./runs/run-1 --package ./my-problem \
-  --provider anthropic --model claude-opus-4-6
+  --provider anthropic --model claude-opus-4-6 --prices 5.0,0.5,25.0
 smenos run ./runs/run-1
 ```
 

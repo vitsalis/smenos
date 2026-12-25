@@ -2,8 +2,7 @@ use super::{AGENT_JOURNAL_FILE_NAME, Phase, SECONDS_PER_MINUTE, Supervisor};
 use crate::auth::validate_account_name;
 use crate::cli::{
     DRAIN_USAGE, EXTEND_USAGE, MODIFY_USAGE, REPLACE_USAGE, STOP_USAGE, parse_positive_f64,
-    parse_positive_u32, parse_positive_usize, parse_prices_flag, parse_provider_flag, split_flag,
-    take_flag_value,
+    parse_positive_usize, parse_prices_flag, parse_provider_flag, split_flag, take_flag_value,
 };
 use crate::config::{
     CONFIG_FILE_NAME, Config, JOURNAL_FILE_NAME, Prices, Provider, resolve_cli_path,
@@ -95,7 +94,7 @@ pub(super) enum ControlRequest {
         #[serde(default)]
         budget_dollars: Option<f64>,
         #[serde(default)]
-        judge_concurrency: Option<u32>,
+        judge_budget_dollars: Option<f64>,
     },
     Replace {
         agent: u32,
@@ -148,7 +147,8 @@ pub(super) enum ControlReply {
         remaining_minutes: f64,
         part_minutes: f64,
         budget_dollars: f64,
-        judge_concurrency: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judge_budget_dollars: Option<f64>,
     },
     AgentReplaced {
         agent: u32,
@@ -332,8 +332,8 @@ impl Supervisor {
             ControlRequest::Extend {
                 add_minutes,
                 budget_dollars,
-                judge_concurrency,
-            } => self.apply_extend(add_minutes, budget_dollars, judge_concurrency)?,
+                judge_budget_dollars,
+            } => self.apply_extend(add_minutes, budget_dollars, judge_budget_dollars)?,
             ControlRequest::Replace {
                 agent,
                 name,
@@ -750,7 +750,7 @@ pub fn stop(run_raw: &str, arguments: &[String]) -> Result<(), String> {
 pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
     let mut add_minutes: Option<f64> = None;
     let mut budget_dollars: Option<f64> = None;
-    let mut judge_concurrency: Option<u32> = None;
+    let mut judge_budget_dollars: Option<f64> = None;
     let mut index = 0;
     while index < arguments.len() {
         let arg = &arguments[index];
@@ -782,28 +782,28 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
                 }
                 budget_dollars = Some(parse_positive_f64("--budget-dollars", raw)?);
             }
-            "--judge-concurrency" => {
+            "--judge-budget-dollars" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if judge_concurrency.is_some() {
-                    return Err("--judge-concurrency was given more than once".to_owned());
+                if judge_budget_dollars.is_some() {
+                    return Err("--judge-budget-dollars was given more than once".to_owned());
                 }
-                judge_concurrency = Some(parse_positive_u32("--judge-concurrency", raw)?);
+                judge_budget_dollars = Some(parse_positive_f64("--judge-budget-dollars", raw)?);
             }
             _ => {
                 return Err(format!("unknown flag {flag:?}; use `{EXTEND_USAGE}`"));
             }
         }
     }
-    if add_minutes.is_none() && budget_dollars.is_none() && judge_concurrency.is_none() {
+    if add_minutes.is_none() && budget_dollars.is_none() && judge_budget_dollars.is_none() {
         return Err(format!(
-            "give at least one of --add-minutes <minutes>, --budget-dollars <dollars> or --judge-concurrency <n>; use `{EXTEND_USAGE}`"
+            "give at least one of --add-minutes <minutes>, --budget-dollars <dollars> or --judge-budget-dollars <dollars>; use `{EXTEND_USAGE}`"
         ));
     }
     let run = canonicalize_run_arg(run)?;
     let request = ControlRequest::Extend {
         add_minutes,
         budget_dollars,
-        judge_concurrency,
+        judge_budget_dollars,
     };
     match control_send(&run, &request)? {
         ControlReply::Ok {
@@ -811,11 +811,16 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
             remaining_minutes,
             part_minutes,
             budget_dollars,
-            judge_concurrency,
+            judge_budget_dollars,
         } => {
-            println!(
-                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}"
-            );
+            match judge_budget_dollars {
+                Some(jbudget) => println!(
+                    "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_budget ${jbudget:.2}"
+                ),
+                None => println!(
+                    "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}"
+                ),
+            }
             Ok(())
         }
         ControlReply::Error { error } => Err(error),

@@ -2,15 +2,17 @@ mod pareto;
 
 use crate::cli::{RESULTS_USAGE, split_flag, take_flag_value};
 use crate::config::{
-    Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package, RESULTS_DIRECTORY_NAME,
-    directory_create, file_read, file_write_atomic,
+    BatonMode, Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, MANIFEST_FILE_NAME, Objective,
+    Package, RESULTS_DIRECTORY_NAME, file_read, file_write_atomic,
 };
 use crate::events::{RunEvent, part_last, validate_submission_event};
-use crate::fs_safe::{read_regular_nofollow_optional, remove_file_if_exists};
 use crate::status::{self, collapse_single_line, format_measure, format_sub_cent_dollars};
 use crate::supervise::canonicalize_run_cli;
-use pareto::canonical_zero;
-pub use pareto::{frontier, frontier_by_crowding, historical_milestones, record};
+pub use pareto::{
+    blind_visible_results, frontier, frontier_by_crowding, historical_milestones,
+    hydrate_from_events, record,
+};
+use pareto::{build_rejected_entries, canonical_zero};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
@@ -20,9 +22,8 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_AUTHOR: &str = "package";
 pub const DEFAULT_STATUS_FINDINGS: usize = 12;
 const RESULT_EXTENSION: &str = "json";
-const PENDING_SPEND_FILE_PREFIX: &str = ".commit-";
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Score {
     Measure {
@@ -32,82 +33,88 @@ pub enum Score {
         metrics: BTreeMap<String, f64>,
     },
     Finding {
-        dedup_key: String,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        tags: BTreeMap<String, String>,
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<f64>,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FailureReason {
-    Rejected,
+pub enum FaultKind {
     JudgeError,
     JudgeTimeout,
-    JudgeRefusal,
-    InvalidSubmission,
-    Preflight,
-    DuplicateKey,
+    InvalidOutput,
     InvalidWithdrawal,
 }
 
-impl FailureReason {
+impl FaultKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            FailureReason::Rejected => "rejected",
-            FailureReason::JudgeError => "judge_error",
-            FailureReason::JudgeTimeout => "judge_timeout",
-            FailureReason::JudgeRefusal => "judge_refusal",
-            FailureReason::InvalidSubmission => "invalid_submission",
-            FailureReason::Preflight => "preflight",
-            FailureReason::DuplicateKey => "duplicate_key",
-            FailureReason::InvalidWithdrawal => "invalid_withdrawal",
-        }
-    }
-
-    pub fn from_judge_output(raw: &str) -> Option<Self> {
-        match raw {
-            "rejected" => Some(FailureReason::Rejected),
-            "invalid_submission" => Some(FailureReason::InvalidSubmission),
-            "judge_refusal" => Some(FailureReason::JudgeRefusal),
-            _ => None,
+            FaultKind::JudgeError => "judge_error",
+            FaultKind::JudgeTimeout => "judge_timeout",
+            FaultKind::InvalidOutput => "invalid_output",
+            FaultKind::InvalidWithdrawal => "invalid_withdrawal",
         }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "verdict", rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
     Valid {
         #[serde(flatten)]
         score: Score,
-        notes: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        withdraws: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        withdrawn_by: Option<u64>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        feedback: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     Invalid {
-        failure_reason: FailureReason,
-        notes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        feedback: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
-    Withdrawn {
-        #[serde(flatten)]
-        score: Score,
-        notes: String,
-        withdrawn_by: u64,
+    JudgeFault {
+        fault: FaultKind,
+        feedback: String,
     },
     Retracted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaced_by: Option<u64>,
-        notes: String,
+        feedback: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RejectedEntry {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub feedback: String,
 }
 
 impl Verdict {
     pub fn label(&self) -> String {
         match self {
-            Verdict::Valid { .. } => "valid".to_owned(),
-            Verdict::Invalid { failure_reason, .. } => {
-                format!("invalid ({})", failure_reason.as_str())
-            }
-            Verdict::Withdrawn { .. } => "withdrawn".to_owned(),
+            Verdict::Valid {
+                withdrawn_by: None, ..
+            } => "valid".to_owned(),
+            Verdict::Valid {
+                withdrawn_by: Some(_),
+                ..
+            } => "withdrawn".to_owned(),
+            Verdict::Invalid {
+                code: Some(code), ..
+            } => format!("invalid ({code})"),
+            Verdict::Invalid { code: None, .. } => "invalid".to_owned(),
+            Verdict::JudgeFault { fault, .. } => format!("judge_fault ({})", fault.as_str()),
             Verdict::Retracted { .. } => "retracted".to_owned(),
         }
     }
@@ -176,13 +183,19 @@ pub(crate) mod author_serde {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Judged {
     pub number: u64,
     #[serde(flatten, with = "author_serde")]
     pub author: Option<SubmissionAuthor>,
     pub at: u64,
     pub files: Vec<String>,
+    #[serde(skip)]
+    pub settled_seq: Option<u64>,
+    #[serde(skip)]
+    pub judge_spend_dollars: Option<f64>,
+    #[serde(skip)]
+    pub baton: Option<BatonMode>,
     #[serde(flatten)]
     pub verdict: Verdict,
 }
@@ -206,66 +219,6 @@ pub fn path(run: &Path, agent: Option<u32>, number: u64) -> PathBuf {
     author_directory(run, agent).join(format!("{number}.{RESULT_EXTENSION}"))
 }
 
-fn pending_result_spend_path(run: &Path, number: u64) -> PathBuf {
-    run.join(JUDGE_DIRECTORY_NAME).join(format!(
-        "{PENDING_SPEND_FILE_PREFIX}{number}.{RESULT_EXTENSION}"
-    ))
-}
-
-pub(crate) fn write_pending_result_spend(
-    run: &Path,
-    number: u64,
-    spend_dollars: Option<f64>,
-) -> Result<(), String> {
-    let Some(dollars) = spend_dollars else {
-        return Ok(());
-    };
-    assert!(
-        dollars.is_finite() && dollars >= 0.0,
-        "pending result spend_dollars must be finite and non-negative"
-    );
-    directory_create(&run.join(JUDGE_DIRECTORY_NAME))?;
-    let payload = json!({ "spend_dollars": dollars }).to_string();
-    file_write_atomic(&pending_result_spend_path(run, number), payload.as_bytes())
-}
-
-pub(crate) fn clear_pending_result_spend(run: &Path, number: u64) {
-    let _ = remove_file_if_exists(&pending_result_spend_path(run, number));
-}
-
-pub(crate) fn read_unlogged_result_spend(
-    run: &Path,
-    agent: Option<u32>,
-    number: u64,
-) -> Result<Option<f64>, String> {
-    let pending_path = pending_result_spend_path(run, number);
-    if let Some(bytes) = read_regular_nofollow_optional(&pending_path, 4096)?
-        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(d) = val.get("spend_dollars").and_then(Value::as_f64)
-        && d.is_finite()
-        && d >= 0.0
-    {
-        return Ok(Some(d));
-    }
-    let result_path = path(run, agent, number);
-    if let Some(bytes) = read_regular_nofollow_optional(&result_path, 4 * 1024 * 1024)?
-        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-    {
-        for key in ["spend_dollars", "judge_spend_dollars"] {
-            if let Some(raw_field) = val.get(key) {
-                let Some(d) = raw_field.as_f64() else {
-                    return Err(format!("{} has non-numeric {key}", result_path.display()));
-                };
-                if !d.is_finite() || d < 0.0 {
-                    return Err(format!("{} has invalid {key} ({d})", result_path.display()));
-                }
-                return Ok(Some(d));
-            }
-        }
-    }
-    Ok(None)
-}
-
 impl Judged {
     pub fn agent(&self) -> Option<u32> {
         self.author.map(|a| a.agent)
@@ -283,15 +236,10 @@ impl Judged {
         match self.verdict {
             Verdict::Valid {
                 score: Score::Measure { measure },
+                withdrawn_by: None,
                 ..
             } => Some(measure),
-            Verdict::Valid {
-                score: Score::Metrics { .. } | Score::Finding { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::Withdrawn { .. }
-            | Verdict::Retracted { .. } => None,
+            _ => None,
         }
     }
 
@@ -299,67 +247,105 @@ impl Judged {
         match &self.verdict {
             Verdict::Valid {
                 score: Score::Metrics { metrics },
+                withdrawn_by: None,
                 ..
             } => Some(metrics),
-            Verdict::Valid {
-                score: Score::Measure { .. } | Score::Finding { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::Withdrawn { .. }
-            | Verdict::Retracted { .. } => None,
+            _ => None,
         }
     }
 
-    pub fn dedup_key(&self) -> Option<&str> {
+    pub fn key(&self) -> Option<&str> {
         match &self.verdict {
             Verdict::Valid {
-                score: Score::Finding { dedup_key, .. },
+                score: Score::Finding { key, .. },
+                withdrawn_by: None,
                 ..
-            } => Some(dedup_key.as_str()),
-            Verdict::Valid {
-                score: Score::Measure { .. } | Score::Metrics { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::Withdrawn { .. }
-            | Verdict::Retracted { .. } => None,
+            } => Some(key.as_str()),
+            _ => None,
         }
     }
 
-    pub fn finding(&self) -> Option<(&str, &BTreeMap<String, String>)> {
+    pub fn finding(&self) -> Option<(&str, Option<f64>)> {
         match &self.verdict {
             Verdict::Valid {
-                score: Score::Finding { dedup_key, tags },
+                score: Score::Finding { key, score },
+                withdrawn_by: None,
                 ..
-            } => Some((dedup_key.as_str(), tags)),
-            Verdict::Valid {
-                score: Score::Measure { .. } | Score::Metrics { .. },
-                ..
+            } => Some((key.as_str(), *score)),
+            _ => None,
+        }
+    }
+
+    pub fn score(&self) -> Option<&Score> {
+        match &self.verdict {
+            Verdict::Valid { score, .. } => Some(score),
+            Verdict::Invalid { .. } | Verdict::JudgeFault { .. } | Verdict::Retracted { .. } => {
+                None
             }
-            | Verdict::Invalid { .. }
-            | Verdict::Withdrawn { .. }
-            | Verdict::Retracted { .. } => None,
         }
     }
 
     pub fn is_valid(&self) -> bool {
-        matches!(self.verdict, Verdict::Valid { .. })
+        matches!(
+            self.verdict,
+            Verdict::Valid {
+                withdrawn_by: None,
+                ..
+            }
+        )
     }
 
-    pub fn failure_reason(&self) -> Option<FailureReason> {
+    pub fn is_withdrawn(&self) -> bool {
+        matches!(
+            self.verdict,
+            Verdict::Valid {
+                withdrawn_by: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn withdrawn_by(&self) -> Option<u64> {
         match self.verdict {
-            Verdict::Invalid { failure_reason, .. } => Some(failure_reason),
-            Verdict::Valid { .. } | Verdict::Withdrawn { .. } | Verdict::Retracted { .. } => None,
+            Verdict::Valid { withdrawn_by, .. } => withdrawn_by,
+            _ => None,
         }
     }
 
-    pub fn notes(&self) -> &str {
+    pub fn withdraws(&self) -> &[u64] {
         match &self.verdict {
-            Verdict::Valid { notes, .. }
-            | Verdict::Invalid { notes, .. }
-            | Verdict::Withdrawn { notes, .. }
-            | Verdict::Retracted { notes, .. } => notes,
+            Verdict::Valid { withdraws, .. } => withdraws.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn invalid_code(&self) -> Option<&str> {
+        match &self.verdict {
+            Verdict::Invalid { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn fault(&self) -> Option<FaultKind> {
+        match self.verdict {
+            Verdict::JudgeFault { fault, .. } => Some(fault),
+            _ => None,
+        }
+    }
+
+    pub fn feedback(&self) -> &str {
+        match &self.verdict {
+            Verdict::Valid { feedback, .. }
+            | Verdict::Invalid { feedback, .. }
+            | Verdict::JudgeFault { feedback, .. }
+            | Verdict::Retracted { feedback, .. } => feedback,
+        }
+    }
+
+    pub fn summary(&self) -> Option<&str> {
+        match &self.verdict {
+            Verdict::Valid { summary, .. } | Verdict::Invalid { summary, .. } => summary.as_deref(),
+            Verdict::JudgeFault { .. } | Verdict::Retracted { .. } => None,
         }
     }
 
@@ -375,19 +361,50 @@ impl Judged {
             unreachable!("a result serializes");
         };
         match &self.verdict {
-            Verdict::Invalid { failure_reason, .. } => {
-                assert_eq!(
-                    value
-                        .get("failure_reason")
-                        .and_then(serde_json::Value::as_str),
-                    Some(failure_reason.as_str()),
-                    "invalid result carries its typed failure_reason"
+            Verdict::Valid {
+                withdraws,
+                withdrawn_by,
+                ..
+            } => {
+                assert!(
+                    value.get("code").is_none()
+                        && value.get("fault").is_none()
+                        && value.get("replaced_by").is_none(),
+                    "valid result never carries code, fault or replaced_by"
+                );
+                assert!(
+                    withdraws.iter().all(|&w| w < self.number),
+                    "valid result {} withdraws must reference earlier results",
+                    self.number
+                );
+                if let Some(by) = withdrawn_by {
+                    assert!(
+                        *by > self.number,
+                        "withdrawn_by {by} must be greater than result {}",
+                        self.number
+                    );
+                }
+            }
+            Verdict::Invalid { .. } => {
+                assert!(
+                    value.get("fault").is_none()
+                        && value.get("replaced_by").is_none()
+                        && value.get("withdraws").is_none()
+                        && value.get("withdrawn_by").is_none(),
+                    "invalid result never carries fault, replaced_by or withdrawal fields"
                 );
             }
-            Verdict::Valid { .. } | Verdict::Withdrawn { .. } => {
+            Verdict::JudgeFault { fault, .. } => {
+                assert_eq!(
+                    value.get("fault").and_then(Value::as_str),
+                    Some(fault.as_str()),
+                    "judge_fault result carries its typed fault"
+                );
                 assert!(
-                    value.get("failure_reason").is_none(),
-                    "non-invalid result never carries failure_reason"
+                    value.get("code").is_none()
+                        && value.get("summary").is_none()
+                        && value.get("replaced_by").is_none(),
+                    "judge_fault result never carries code, summary or replaced_by"
                 );
             }
             Verdict::Retracted { replaced_by, .. } => {
@@ -396,13 +413,16 @@ impl Judged {
                     "retracted result always belongs to an agent"
                 );
                 assert!(
-                    value.get("failure_reason").is_none()
+                    value.get("code").is_none()
+                        && value.get("fault").is_none()
+                        && value.get("summary").is_none()
                         && value.get("measure").is_none()
                         && value.get("metrics").is_none()
-                        && value.get("dedup_key").is_none()
-                        && value.get("tags").is_none()
+                        && value.get("key").is_none()
+                        && value.get("score").is_none()
+                        && value.get("withdraws").is_none()
                         && value.get("withdrawn_by").is_none(),
-                    "retracted result never carries failure_reason, score or withdrawn_by"
+                    "retracted result never carries score, fault or withdrawal fields"
                 );
                 if let Some(replacement) = replaced_by {
                     assert!(
@@ -422,37 +442,13 @@ impl Judged {
         };
         file_write_atomic(&path(run, self.agent(), self.number), &bytes)
     }
-
-    pub fn write_with_pending_withdraws(
-        &self,
-        run: &Path,
-        withdraws: &[u64],
-    ) -> Result<(), String> {
-        if withdraws.is_empty() {
-            return self.write(run);
-        }
-        assert!(
-            matches!(self.verdict, Verdict::Valid { .. }),
-            "only valid judgments carry pending withdraws"
-        );
-        let mut value = self.to_json_value();
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("withdraws".to_owned(), json!(withdraws));
-        }
-        let Ok(bytes) = serde_json::to_vec(&value) else {
-            unreachable!("a result serializes");
-        };
-        file_write_atomic(&path(run, self.agent(), self.number), &bytes)
-    }
 }
 
-pub fn withdrawable(
-    results: &[Judged],
-    number: u64,
-    author: Option<u32>,
-    isolated: bool,
-    withdraws: &[u64],
-) -> Result<(), String> {
+pub fn rejected_entries(results: &[Judged]) -> Vec<RejectedEntry> {
+    build_rejected_entries(results)
+}
+
+pub fn withdrawable(results: &[Judged], number: u64, withdraws: &[u64]) -> Result<(), String> {
     for (index, withdrawn) in withdraws.iter().enumerate() {
         if withdraws[..index].contains(withdrawn) {
             return Err(format!("it names {withdrawn} twice"));
@@ -463,18 +459,26 @@ pub fn withdrawable(
         let Some(result) = results.iter().find(|result| result.number == *withdrawn) else {
             return Err(format!("there is no result {withdrawn}"));
         };
-        if isolated && (author.is_none() || result.agent() != author) {
+        if *withdrawn > number {
             return Err(format!(
-                "result {withdrawn} belongs to another author and cannot be withdrawn when isolated is true"
+                "result {withdrawn} was submitted after submission {number}"
             ));
         }
         match result.verdict {
-            Verdict::Valid { .. } => {}
-            Verdict::Invalid { .. } => return Err(format!("result {withdrawn} is invalid")),
-            Verdict::Withdrawn { withdrawn_by, .. } => {
+            Verdict::Valid {
+                withdrawn_by: None, ..
+            } => {}
+            Verdict::Valid {
+                withdrawn_by: Some(by),
+                ..
+            } => {
                 return Err(format!(
-                    "result {withdrawn} was already withdrawn by submission {withdrawn_by}"
+                    "result {withdrawn} was already withdrawn by submission {by}"
                 ));
+            }
+            Verdict::Invalid { .. } => return Err(format!("result {withdrawn} is invalid")),
+            Verdict::JudgeFault { .. } => {
+                return Err(format!("result {withdrawn} had a judge fault"));
             }
             Verdict::Retracted { .. } => {
                 return Err(format!("result {withdrawn} was retracted"));
@@ -495,19 +499,24 @@ impl Score {
                     *value = canonical_zero(*value);
                 }
             }
-            Score::Finding { .. } => {}
+            Score::Finding {
+                score: Some(value), ..
+            } => {
+                *value = canonical_zero(*value);
+            }
+            Score::Finding { score: None, .. } => {}
         }
     }
 }
 
-pub fn duplicate_dedup_key<'a>(
+pub fn duplicate_key<'a>(
     results: impl IntoIterator<Item = &'a Judged>,
-    dedup_key: &str,
+    key: &str,
     withdraws: &[u64],
 ) -> Option<u64> {
     results
         .into_iter()
-        .find(|result| !withdraws.contains(&result.number) && result.dedup_key() == Some(dedup_key))
+        .find(|result| !withdraws.contains(&result.number) && result.key() == Some(key))
         .map(|result| result.number)
 }
 
@@ -515,22 +524,45 @@ pub fn check_objective(results: &[Judged], objective: &Objective) -> Result<(), 
     let expected = match objective {
         Objective::SingleDirection { .. } => "single-direction",
         Objective::ParetoFrontier { .. } => "pareto-frontier",
-        Objective::Catalog => "catalog",
+        Objective::Catalog { rank: None } => "catalog",
+        Objective::Catalog { rank: Some(_) } => "ranked catalog",
     };
     for result in results {
         let score = match &result.verdict {
-            Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => score,
-            Verdict::Invalid { .. } | Verdict::Retracted { .. } => continue,
+            Verdict::Valid { score, .. } => score,
+            Verdict::Invalid { .. } | Verdict::JudgeFault { .. } | Verdict::Retracted { .. } => {
+                continue;
+            }
         };
         let found = match (objective, score) {
-            (Objective::SingleDirection { .. }, Score::Measure { .. })
-            | (Objective::Catalog, Score::Finding { .. }) => continue,
+            (Objective::SingleDirection { .. }, Score::Measure { measure }) => {
+                if !measure.is_finite() {
+                    return Err(format!("result {} has a non-finite measure", result.number));
+                }
+                continue;
+            }
             (Objective::ParetoFrontier { metrics: spec, .. }, Score::Metrics { metrics }) => {
                 if spec.len() != metrics.len()
                     || spec.keys().any(|name| !metrics.contains_key(name))
+                    || metrics.values().any(|value| !value.is_finite())
                 {
                     return Err(format!(
-                        "result {} has metrics that do not match judge.json; restore judge.json or start a new run",
+                        "result {} has metrics that do not match {MANIFEST_FILE_NAME}; restore {MANIFEST_FILE_NAME} or start a new run",
+                        result.number
+                    ));
+                }
+                continue;
+            }
+            (Objective::Catalog { rank: None }, Score::Finding { score: None, .. }) => continue,
+            (
+                Objective::Catalog { rank: Some(_) },
+                Score::Finding {
+                    score: Some(value), ..
+                },
+            ) => {
+                if !value.is_finite() {
+                    return Err(format!(
+                        "result {} has a non-finite catalog rank score",
                         result.number
                     ));
                 }
@@ -538,10 +570,11 @@ pub fn check_objective(results: &[Judged], objective: &Objective) -> Result<(), 
             }
             (_, Score::Measure { .. }) => "a measure",
             (_, Score::Metrics { .. }) => "metrics",
-            (_, Score::Finding { .. }) => "a catalog finding",
+            (_, Score::Finding { score: Some(_), .. }) => "a ranked catalog finding",
+            (_, Score::Finding { score: None, .. }) => "an unranked catalog finding",
         };
         return Err(format!(
-            "result {} has {found}, which does not match this package's {expected} objective in judge.json; restore judge.json or start a new run",
+            "result {} has {found}, which does not match this package's {expected} objective in {MANIFEST_FILE_NAME}; restore {MANIFEST_FILE_NAME} or start a new run",
             result.number
         ));
     }
@@ -556,54 +589,11 @@ pub fn format_metrics(metrics: &BTreeMap<String, f64>) -> String {
         .join(" ")
 }
 
-pub fn format_tags(tags: &BTreeMap<String, String>) -> String {
-    tags.iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn format_tag_counts<'a>(findings: impl IntoIterator<Item = &'a Judged>) -> Option<String> {
-    let mut counts: BTreeMap<&str, BTreeMap<&str, usize>> = BTreeMap::new();
-    for result in findings {
-        let Some((_, tags)) = result.finding() else {
-            continue;
-        };
-        for (key, value) in tags {
-            *counts
-                .entry(key.as_str())
-                .or_default()
-                .entry(value.as_str())
-                .or_insert(0) += 1;
-        }
-    }
-    if counts.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = counts
-        .into_iter()
-        .map(|(key, values)| {
-            let mut entries: Vec<(&str, usize)> = values.into_iter().collect();
-            entries.sort_by_key(|&(value, count)| (Reverse(count), value));
-            let formatted: Vec<String> = entries
-                .into_iter()
-                .map(|(value, count)| format!("{value}={count}"))
-                .collect();
-            format!("{key}: {}", formatted.join(", "))
-        })
-        .collect();
-    Some(parts.join("; "))
-}
-
-pub fn format_non_rejected_failures<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-) -> Option<String> {
-    let mut counts: BTreeMap<FailureReason, usize> = BTreeMap::new();
+pub fn format_fault_counts<'a>(results: impl IntoIterator<Item = &'a Judged>) -> Option<String> {
+    let mut counts: BTreeMap<FaultKind, usize> = BTreeMap::new();
     for result in results {
-        if let Some(reason) = result.failure_reason()
-            && reason != FailureReason::Rejected
-        {
-            *counts.entry(reason).or_insert(0) += 1;
+        if let Some(fault) = result.fault() {
+            *counts.entry(fault).or_insert(0) += 1;
         }
     }
     if counts.is_empty() {
@@ -611,26 +601,22 @@ pub fn format_non_rejected_failures<'a>(
     }
     let mut entries: Vec<(&str, usize)> = counts
         .into_iter()
-        .map(|(reason, count)| (reason.as_str(), count))
+        .map(|(fault, count)| (fault.as_str(), count))
         .collect();
-    entries.sort_by_key(|&(reason, count)| (Reverse(count), reason));
+    entries.sort_by_key(|&(fault, count)| (Reverse(count), fault));
     let formatted: Vec<String> = entries
         .into_iter()
-        .map(|(reason, count)| format!("{reason}={count}"))
+        .map(|(fault, count)| format!("{fault}={count}"))
         .collect();
     Some(formatted.join(", "))
 }
 
-struct PendingWithdrawal {
-    withdrawing: u64,
-    targets: Vec<u64>,
+pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
+    read_with_dirty(directories).map(|(results, _)| results)
 }
 
-fn read_with_pending_withdrawals(
-    directories: &[PathBuf],
-) -> Result<(Vec<Judged>, Vec<PendingWithdrawal>), String> {
+fn read_with_dirty(directories: &[PathBuf]) -> Result<(Vec<Judged>, HashSet<u64>), String> {
     let mut results = Vec::new();
-    let mut pending_withdraws: Vec<PendingWithdrawal> = Vec::new();
     let mut seen_numbers: BTreeMap<u64, PathBuf> = BTreeMap::new();
     for directory in directories {
         let unreadable = |error| format!("cannot read {}: {error}", directory.display());
@@ -650,76 +636,7 @@ fn read_with_pending_withdrawals(
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
             let mut result: Judged = serde_json::from_value(raw.clone())
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
-            if !matches!(result.verdict, Verdict::Invalid { .. })
-                && raw.get("failure_reason").is_some()
-            {
-                return Err(format!(
-                    "{} is not a result: failure_reason is only allowed on invalid results",
-                    path.display()
-                ));
-            }
-            if let Some(raw_withdraws) = raw.get("withdraws") {
-                if !matches!(result.verdict, Verdict::Valid { .. }) {
-                    return Err(format!(
-                        "{} is not a result: withdraws is only allowed on valid results",
-                        path.display()
-                    ));
-                }
-                let Some(items) = raw_withdraws.as_array() else {
-                    return Err(format!(
-                        "{} is not a result: withdraws must be an array of submission numbers",
-                        path.display()
-                    ));
-                };
-                let mut targets = Vec::with_capacity(items.len());
-                for item in items {
-                    let Some(target) = item.as_u64() else {
-                        return Err(format!(
-                            "{} is not a result: withdraws entries must be submission numbers",
-                            path.display()
-                        ));
-                    };
-                    targets.push(target);
-                }
-                if !targets.is_empty() {
-                    pending_withdraws.push(PendingWithdrawal {
-                        withdrawing: result.number,
-                        targets,
-                    });
-                }
-            }
-            if let Verdict::Retracted { replaced_by, .. } = result.verdict {
-                if result.author.is_none() {
-                    return Err(format!(
-                        "{} is not a result: retracted result must have an agent",
-                        path.display()
-                    ));
-                }
-                if let Some(replacement) = replaced_by
-                    && (replacement == 0 || replacement == result.number)
-                {
-                    return Err(format!(
-                        "{} is not a result: invalid replaced_by {replacement}",
-                        path.display()
-                    ));
-                }
-                for forbidden in ["measure", "metrics", "dedup_key", "tags", "withdrawn_by"] {
-                    if raw.get(forbidden).is_some() {
-                        return Err(format!(
-                            "{} is not a result: {forbidden} is not allowed on retracted results",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-            if !matches!(result.verdict, Verdict::Retracted { .. })
-                && raw.get("replaced_by").is_some()
-            {
-                return Err(format!(
-                    "{} is not a result: replaced_by is only allowed on retracted results",
-                    path.display()
-                ));
-            }
+            validate_deserialized_verdict(&path, &raw, &result)?;
             if let Some(previous) = seen_numbers.insert(result.number, path.clone()) {
                 return Err(format!(
                     "duplicate result number {} in {} and {}",
@@ -728,38 +645,151 @@ fn read_with_pending_withdrawals(
                     path.display()
                 ));
             }
-            match &mut result.verdict {
-                Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => {
-                    score.canonicalize_zeros();
-                }
-                Verdict::Invalid { .. } | Verdict::Retracted { .. } => {}
+            if let Verdict::Valid { score, .. } = &mut result.verdict {
+                score.canonicalize_zeros();
             }
             results.push(result);
         }
     }
     results.sort_by_key(|result| result.number);
-    pending_withdraws.sort_by_key(|entry| entry.withdrawing);
-    for pending in &pending_withdraws {
-        for &target in &pending.targets {
-            if target == pending.withdrawing {
-                continue;
+    let dirty = reconcile_withdrawals(&mut results);
+    Ok((results, dirty))
+}
+
+fn reconcile_withdrawals(results: &mut [Judged]) -> HashSet<u64> {
+    let claims: Vec<(u64, Vec<u64>)> = results
+        .iter()
+        .filter_map(|result| match &result.verdict {
+            Verdict::Valid { withdraws, .. } if !withdraws.is_empty() => {
+                Some((result.number, withdraws.clone()))
             }
-            if let Some(entry) = results.iter_mut().find(|entry| entry.number == target)
-                && let Verdict::Valid { score, notes } = &entry.verdict
+            _ => None,
+        })
+        .collect();
+    let mut dirty = HashSet::new();
+    for (withdrawing, targets) in claims {
+        for target in targets {
+            if target < withdrawing
+                && let Some(entry) = results.iter_mut().find(|entry| entry.number == target)
+                && let Verdict::Valid { withdrawn_by, .. } = &mut entry.verdict
+                && withdrawn_by.is_none()
             {
-                entry.verdict = Verdict::Withdrawn {
-                    score: score.clone(),
-                    notes: notes.clone(),
-                    withdrawn_by: pending.withdrawing,
-                };
+                *withdrawn_by = Some(withdrawing);
+                dirty.insert(target);
             }
         }
     }
-    Ok((results, pending_withdraws))
+    dirty
 }
 
-pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
-    read_with_pending_withdrawals(directories).map(|(results, _)| results)
+fn validate_deserialized_verdict(
+    path: &Path,
+    raw: &serde_json::Value,
+    result: &Judged,
+) -> Result<(), String> {
+    if let Some(dollars) = result.judge_spend_dollars
+        && (!dollars.is_finite() || dollars < 0.0)
+    {
+        return Err(format!(
+            "{} is not a result: judge_spend_dollars must be finite and non-negative",
+            path.display()
+        ));
+    }
+    if !matches!(result.verdict, Verdict::Invalid { .. }) && raw.get("code").is_some() {
+        return Err(format!(
+            "{} is not a result: code is only allowed on invalid results",
+            path.display()
+        ));
+    }
+    if !matches!(result.verdict, Verdict::JudgeFault { .. }) && raw.get("fault").is_some() {
+        return Err(format!(
+            "{} is not a result: fault is only allowed on judge_fault results",
+            path.display()
+        ));
+    }
+    if !matches!(result.verdict, Verdict::Retracted { .. }) && raw.get("replaced_by").is_some() {
+        return Err(format!(
+            "{} is not a result: replaced_by is only allowed on retracted results",
+            path.display()
+        ));
+    }
+    if !matches!(result.verdict, Verdict::Valid { .. }) {
+        for forbidden in [
+            "measure",
+            "metrics",
+            "key",
+            "score",
+            "withdraws",
+            "withdrawn_by",
+        ] {
+            if raw.get(forbidden).is_some() {
+                return Err(format!(
+                    "{} is not a result: {forbidden} is only allowed on valid results",
+                    path.display()
+                ));
+            }
+        }
+    }
+    match &result.verdict {
+        Verdict::Valid {
+            withdraws,
+            withdrawn_by,
+            ..
+        } => {
+            if let Some(by) = withdrawn_by
+                && *by <= result.number
+            {
+                return Err(format!(
+                    "{} is not a result: withdrawn_by {by} must exceed {}",
+                    path.display(),
+                    result.number
+                ));
+            }
+            if withdraws.iter().any(|&w| w >= result.number) {
+                return Err(format!(
+                    "{} is not a result: withdraws must reference earlier results",
+                    path.display()
+                ));
+            }
+        }
+        Verdict::Invalid { .. } => {}
+        Verdict::JudgeFault { .. } => {
+            if raw.get("summary").is_some() {
+                return Err(format!(
+                    "{} is not a result: summary is not allowed on judge_fault results",
+                    path.display()
+                ));
+            }
+        }
+        Verdict::Retracted { replaced_by, .. } => {
+            if result.author.is_none() {
+                return Err(format!(
+                    "{} is not a result: retracted result must have an agent",
+                    path.display()
+                ));
+            }
+            if let Some(replacement) = replaced_by
+                && (*replacement == 0 || *replacement == result.number)
+            {
+                return Err(format!(
+                    "{} is not a result: invalid replaced_by {replacement}",
+                    path.display()
+                ));
+            }
+            if raw.get("summary").is_some() {
+                return Err(format!(
+                    "{} is not a result: summary is not allowed on retracted results",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
+    let directories = author_directories(run)?;
+    read(&directories)
 }
 
 fn author_directories(run: &Path) -> Result<Vec<PathBuf>, String> {
@@ -776,55 +806,17 @@ fn author_directories(run: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(directories)
 }
 
-pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
+pub fn read_all_reconciling(run: &Path) -> Result<Vec<Judged>, String> {
     let directories = author_directories(run)?;
-    read(&directories)
-}
-
-pub fn read_all_and_reconcile(
-    run: &Path,
-    journal_withdrawals: &[(u64, u64)],
-) -> Result<(Vec<Judged>, BTreeMap<u64, f64>), String> {
-    let directories = author_directories(run)?;
-    let (mut results, pending_withdraws) = read_with_pending_withdrawals(&directories)?;
-    let mut unlogged_spends = BTreeMap::new();
-    for res in &results {
-        if let Some(d) = read_unlogged_result_spend(run, res.agent(), res.number)? {
-            unlogged_spends.insert(res.number, d);
-        }
-    }
-    let mut dirty_numbers: HashSet<u64> = HashSet::new();
-    for pending in &pending_withdraws {
-        dirty_numbers.insert(pending.withdrawing);
-        for &target in &pending.targets {
-            if target != pending.withdrawing {
-                dirty_numbers.insert(target);
-            }
-        }
-    }
-    for &(target, withdrawn_by) in journal_withdrawals {
-        if target == withdrawn_by {
-            continue;
-        }
-        if let Some(entry) = results.iter_mut().find(|entry| entry.number == target)
-            && let Verdict::Valid { score, notes } = &entry.verdict
-        {
-            entry.verdict = Verdict::Withdrawn {
-                score: score.clone(),
-                notes: notes.clone(),
-                withdrawn_by,
-            };
-            dirty_numbers.insert(target);
-        }
-    }
-    let mut ordered_dirty: Vec<u64> = dirty_numbers.into_iter().collect();
-    ordered_dirty.sort_unstable();
-    for number in ordered_dirty {
+    let (results, dirty_set) = read_with_dirty(&directories)?;
+    let mut dirty: Vec<u64> = dirty_set.into_iter().collect();
+    dirty.sort_unstable();
+    for number in dirty {
         if let Some(entry) = results.iter().find(|entry| entry.number == number) {
             entry.write(run)?;
         }
     }
-    Ok((results, unlogged_spends))
+    Ok(results)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -836,7 +828,7 @@ enum ResultsFilter {
 }
 
 enum HostEntryKind {
-    Settled(Judged),
+    Settled(Box<Judged>),
     Pending {
         agent: u32,
         leg: u64,
@@ -890,25 +882,40 @@ impl HostEntry {
         }
     }
 
-    fn status_label(&self) -> &'static str {
+    fn status_label(&self) -> String {
         match &self.kind {
             HostEntryKind::Settled(judged) => match &judged.verdict {
-                Verdict::Valid { .. } => "valid",
-                Verdict::Invalid { failure_reason, .. } => failure_reason.as_str(),
-                Verdict::Withdrawn { .. } => "withdrawn",
-                Verdict::Retracted { .. } => "retracted",
+                Verdict::Valid {
+                    withdrawn_by: None, ..
+                } => "valid".to_owned(),
+                Verdict::Valid {
+                    withdrawn_by: Some(_),
+                    ..
+                } => "withdrawn".to_owned(),
+                Verdict::Invalid {
+                    code: Some(code), ..
+                } => format!("invalid ({code})"),
+                Verdict::Invalid { code: None, .. } => "invalid".to_owned(),
+                Verdict::JudgeFault { fault, .. } => fault.as_str().to_owned(),
+                Verdict::Retracted { .. } => "retracted".to_owned(),
             },
-            HostEntryKind::Pending { judging: true, .. } => "judging",
-            HostEntryKind::Pending { judging: false, .. } => "pending",
+            HostEntryKind::Pending { judging: true, .. } => "judging".to_owned(),
+            HostEntryKind::Pending { judging: false, .. } => "pending".to_owned(),
         }
     }
 
     fn verdict_label(&self) -> &'static str {
         match &self.kind {
             HostEntryKind::Settled(judged) => match &judged.verdict {
-                Verdict::Valid { .. } => "valid",
+                Verdict::Valid {
+                    withdrawn_by: None, ..
+                } => "valid",
+                Verdict::Valid {
+                    withdrawn_by: Some(_),
+                    ..
+                } => "withdrawn",
                 Verdict::Invalid { .. } => "invalid",
-                Verdict::Withdrawn { .. } => "withdrawn",
+                Verdict::JudgeFault { .. } => "judge_fault",
                 Verdict::Retracted { .. } => "retracted",
             },
             HostEntryKind::Pending { judging: true, .. } => "judging",
@@ -916,67 +923,86 @@ impl HostEntry {
         }
     }
 
-    fn failure_reason(&self) -> Option<&'static str> {
+    fn code(&self) -> Option<&str> {
         match &self.kind {
-            HostEntryKind::Settled(judged) => judged.failure_reason().map(FailureReason::as_str),
+            HostEntryKind::Settled(judged) => judged.invalid_code(),
             HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn fault(&self) -> Option<&'static str> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.fault().map(FaultKind::as_str),
+            HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn withdraws(&self) -> &[u64] {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.withdraws(),
+            HostEntryKind::Pending { .. } => &[],
         }
     }
 
     fn withdrawn_by(&self) -> Option<u64> {
         match &self.kind {
-            HostEntryKind::Settled(Judged {
-                verdict: Verdict::Withdrawn { withdrawn_by, .. },
-                ..
-            }) => Some(*withdrawn_by),
-            _ => None,
+            HostEntryKind::Settled(judged) => judged.withdrawn_by(),
+            HostEntryKind::Pending { .. } => None,
         }
     }
 
     fn replaced_by(&self) -> Option<u64> {
         match &self.kind {
-            HostEntryKind::Settled(Judged {
-                verdict: Verdict::Retracted { replaced_by, .. },
-                ..
-            }) => *replaced_by,
-            _ => None,
-        }
-    }
-
-    fn score(&self) -> Option<&Score> {
-        match &self.kind {
             HostEntryKind::Settled(judged) => match &judged.verdict {
-                Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => Some(score),
-                Verdict::Invalid { .. } | Verdict::Retracted { .. } => None,
+                Verdict::Retracted { replaced_by, .. } => *replaced_by,
+                _ => None,
             },
             HostEntryKind::Pending { .. } => None,
         }
     }
 
-    fn notes(&self) -> &str {
+    fn score(&self) -> Option<&Score> {
         match &self.kind {
-            HostEntryKind::Settled(judged) => judged.notes(),
+            HostEntryKind::Settled(judged) => judged.score(),
+            HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn feedback(&self) -> &str {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.feedback(),
             HostEntryKind::Pending { .. } => "",
         }
     }
 
+    fn summary(&self) -> Option<&str> {
+        match &self.kind {
+            HostEntryKind::Settled(judged) => judged.summary(),
+            HostEntryKind::Pending { .. } => None,
+        }
+    }
+
+    fn table_text(&self) -> &str {
+        let fb = self.feedback();
+        if !fb.trim().is_empty() {
+            fb
+        } else {
+            self.summary().unwrap_or("")
+        }
+    }
+
     fn is_valid_settled(&self) -> bool {
-        matches!(
-            &self.kind,
-            HostEntryKind::Settled(Judged {
-                verdict: Verdict::Valid { .. },
-                ..
-            })
-        )
+        matches!(&self.kind, HostEntryKind::Settled(judged) if judged.is_valid())
     }
 
     fn is_invalid_settled(&self) -> bool {
         matches!(
             &self.kind,
-            HostEntryKind::Settled(Judged {
-                verdict: Verdict::Invalid { .. },
-                ..
-            })
+            HostEntryKind::Settled(judged)
+                if matches!(
+                    judged.verdict,
+                    Verdict::Invalid { .. } | Verdict::JudgeFault { .. }
+                )
         )
     }
 
@@ -990,7 +1016,11 @@ impl HostEntry {
         obj.insert("at".to_owned(), json!(self.at()));
         obj.insert("status".to_owned(), json!(self.status_label()));
         obj.insert("verdict".to_owned(), json!(self.verdict_label()));
-        obj.insert("failure_reason".to_owned(), json!(self.failure_reason()));
+        obj.insert("code".to_owned(), json!(self.code()));
+        obj.insert("fault".to_owned(), json!(self.fault()));
+        if !self.withdraws().is_empty() {
+            obj.insert("withdraws".to_owned(), json!(self.withdraws()));
+        }
         obj.insert("withdrawn_by".to_owned(), json!(self.withdrawn_by()));
         obj.insert("replaced_by".to_owned(), json!(self.replaced_by()));
         match self.score() {
@@ -1000,16 +1030,19 @@ impl HostEntry {
             Some(Score::Metrics { metrics }) => {
                 obj.insert("metrics".to_owned(), json!(metrics));
             }
-            Some(Score::Finding { dedup_key, tags }) => {
-                obj.insert("dedup_key".to_owned(), json!(dedup_key));
-                obj.insert("tags".to_owned(), json!(tags));
+            Some(Score::Finding { key, score }) => {
+                obj.insert("key".to_owned(), json!(key));
+                if let Some(value) = score {
+                    obj.insert("score".to_owned(), json!(value));
+                }
             }
             None => {}
         }
         obj.insert("standing".to_owned(), json!(self.standing));
         obj.insert("spend_dollars".to_owned(), json!(self.spend_dollars));
         obj.insert("files".to_owned(), json!(self.files));
-        obj.insert("notes".to_owned(), json!(self.notes()));
+        obj.insert("feedback".to_owned(), json!(self.feedback()));
+        obj.insert("summary".to_owned(), json!(self.summary()));
         Value::Object(obj)
     }
 }
@@ -1030,8 +1063,8 @@ fn read_submission_files_list(directory: &Path, fallback: &[String]) -> Vec<Stri
     names
 }
 
-fn collapse_table_notes(notes: &str) -> String {
-    let single = collapse_single_line(notes).replace('\t', " ");
+fn collapse_table_text(text: &str) -> String {
+    let single = collapse_single_line(text).replace('\t', " ");
     let trimmed = single.trim();
     if trimmed.is_empty() {
         "-".to_owned()
@@ -1124,19 +1157,36 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
 
     let config = Config::read(&run)?;
     let package = Package::read(&config.package)?;
+    let objective = &package.manifest.objective;
     let (events, supervisor_alive, judged) = status::read_results_snapshot(&run)?;
-    check_objective(&judged, &package.judge.objective)?;
+    check_objective(&judged, objective)?;
     let is_live = matches!(part_last(&events), Some((_, None))) && supervisor_alive;
     let journal_path = run.join(JOURNAL_FILE_NAME);
-    let (_, spend_by_id) = status::fold_judge_spend(&run, &events, &judged)?;
-    let active_baton: HashSet<u64> = frontier(&judged, &package.judge.objective)
+    let mut spend_by_id: BTreeMap<u64, f64> = BTreeMap::new();
+    for record in &events {
+        if let RunEvent::Result {
+            number,
+            judge_spend_dollars: Some(dollars),
+            ..
+        } = record.event
+        {
+            if !dollars.is_finite() || dollars < 0.0 {
+                return Err(format!(
+                    "{} has a result event with invalid judge_spend_dollars {dollars}",
+                    journal_path.display()
+                ));
+            }
+            spend_by_id.insert(number, dollars);
+        }
+    }
+    let active_baton: HashSet<u64> = frontier(&judged, objective)
         .into_iter()
         .map(|result| result.number)
         .collect();
-    let baton_label = match &package.judge.objective {
+    let baton_label = match objective {
         Objective::SingleDirection { .. } => "record",
         Objective::ParetoFrontier { .. } => "frontier",
-        Objective::Catalog => "catalog",
+        Objective::Catalog { .. } => "catalog",
     };
     let mut settled_ids: HashSet<u64> = HashSet::with_capacity(judged.len());
     let mut entries: Vec<HostEntry> = Vec::with_capacity(judged.len());
@@ -1151,11 +1201,11 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             let dir = files_directory(&run, result.agent(), id);
             read_submission_files_list(&dir, &result.files)
         };
-        let spend_dollars = spend_by_id.get(&id).copied();
+        let spend_dollars = spend_by_id.get(&id).copied().or(result.judge_spend_dollars);
         let standing = active_baton.contains(&id).then_some(baton_label);
         entries.push(HostEntry {
             id,
-            kind: HostEntryKind::Settled(result),
+            kind: HostEntryKind::Settled(Box::new(result)),
             files,
             spend_dollars,
             standing,
@@ -1169,6 +1219,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             agent,
             leg,
             leg_number,
+            ..
         } = record.event
         else {
             continue;
@@ -1184,9 +1235,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
         if settled_ids.contains(&number) {
             continue;
         }
-        let judging = is_live
-            && (judge_root.join(number.to_string()).exists()
-                || judge_root.join(format!("preflight-{number}")).exists());
+        let judging = is_live && judge_root.join(number.to_string()).exists();
         let dir = files_directory(&run, Some(agent), number);
         let files = read_submission_files_list(&dir, &[]);
         entries.push(HostEntry {
@@ -1242,9 +1291,14 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    match &package.judge.objective {
+    print_table(objective, &filtered);
+    Ok(())
+}
+
+fn print_table(objective: &Objective, filtered: &[&HostEntry]) {
+    match objective {
         Objective::SingleDirection { .. } => {
-            println!("id\tauthor\tstatus\tmeasure\tstanding\tnotes");
+            println!("id\tauthor\tstatus\tmeasure\tstanding\tfeedback");
             for entry in filtered {
                 let score = match entry.score() {
                     Some(Score::Measure { measure }) => format_measure(*measure),
@@ -1257,12 +1311,12 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                     entry.author(),
                     entry.status_label(),
                     entry.standing.unwrap_or("-"),
-                    collapse_table_notes(entry.notes()),
+                    collapse_table_text(entry.table_text()),
                 );
             }
         }
         Objective::ParetoFrontier { .. } => {
-            println!("id\tauthor\tstatus\tmetrics\tstanding\tnotes");
+            println!("id\tauthor\tstatus\tmetrics\tstanding\tfeedback");
             for entry in filtered {
                 let score = match entry.score() {
                     Some(Score::Metrics { metrics }) => metrics
@@ -1279,37 +1333,50 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                     entry.author(),
                     entry.status_label(),
                     entry.standing.unwrap_or("-"),
-                    collapse_table_notes(entry.notes()),
+                    collapse_table_text(entry.table_text()),
                 );
             }
         }
-        Objective::Catalog => {
-            println!("id\tauthor\tstatus\tdedup_key\ttags\tstanding\tnotes");
+        Objective::Catalog { rank: None } => {
+            println!("id\tauthor\tstatus\tkey\tstanding\tfeedback");
             for entry in filtered {
-                let (dedup_key, tags) = match entry.score() {
-                    Some(Score::Finding { dedup_key, tags }) => (
-                        dedup_key.as_str(),
-                        if tags.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            format_tags(tags)
-                        },
+                let key = match entry.score() {
+                    Some(Score::Finding { key, .. }) => key.as_str(),
+                    Some(_) => unreachable!("catalog entry has finding"),
+                    None => "-",
+                };
+                println!(
+                    "{}\t{}\t{}\t{key}\t{}\t{}",
+                    entry.id,
+                    entry.author(),
+                    entry.status_label(),
+                    entry.standing.unwrap_or("-"),
+                    collapse_table_text(entry.table_text()),
+                );
+            }
+        }
+        Objective::Catalog { rank: Some(_) } => {
+            println!("id\tauthor\tstatus\tkey\tscore\tstanding\tfeedback");
+            for entry in filtered {
+                let (key, score) = match entry.score() {
+                    Some(Score::Finding { key, score }) => (
+                        key.as_str(),
+                        score.map_or_else(|| "-".to_owned(), format_measure),
                     ),
                     Some(_) => unreachable!("catalog entry has finding"),
                     None => ("-", "-".to_owned()),
                 };
                 println!(
-                    "{}\t{}\t{}\t{dedup_key}\t{tags}\t{}\t{}",
+                    "{}\t{}\t{}\t{key}\t{score}\t{}\t{}",
                     entry.id,
                     entry.author(),
                     entry.status_label(),
                     entry.standing.unwrap_or("-"),
-                    collapse_table_notes(entry.notes()),
+                    collapse_table_text(entry.table_text()),
                 );
             }
         }
     }
-    Ok(())
 }
 
 fn print_detail(entry: &HostEntry) {
@@ -1320,8 +1387,20 @@ fn print_detail(entry: &HostEntry) {
     }
     println!("status\t{}", entry.status_label());
     println!("verdict\t{}", entry.verdict_label());
-    if let Some(reason) = entry.failure_reason() {
-        println!("failure_reason\t{reason}");
+    if let Some(code) = entry.code() {
+        println!("code\t{code}");
+    }
+    if let Some(fault) = entry.fault() {
+        println!("fault\t{fault}");
+    }
+    if !entry.withdraws().is_empty() {
+        let list = entry
+            .withdraws()
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("withdraws\t{list}");
     }
     if let Some(withdrawn_by) = entry.withdrawn_by() {
         println!("withdrawn_by\t{withdrawn_by}");
@@ -1341,10 +1420,10 @@ fn print_detail(entry: &HostEntry) {
                 .join(" ");
             println!("metrics\t{formatted}");
         }
-        Some(Score::Finding { dedup_key, tags }) => {
-            println!("dedup_key\t{dedup_key}");
-            if !tags.is_empty() {
-                println!("tags\t{}", format_tags(tags));
+        Some(Score::Finding { key, score }) => {
+            println!("key\t{key}");
+            if let Some(value) = score {
+                println!("score\t{}", format_measure(*value));
             }
         }
         None => {}
@@ -1358,11 +1437,16 @@ fn print_detail(entry: &HostEntry) {
     } else {
         println!("files\t{}", entry.files.join(", "));
     }
-    let notes = entry.notes();
-    if notes.is_empty() {
-        println!("notes\t-");
+    if let Some(summary) = entry.summary()
+        && !summary.is_empty()
+    {
+        println!("summary\t{}", collapse_single_line(summary));
+    }
+    let feedback = entry.feedback();
+    if feedback.is_empty() {
+        println!("feedback\t-");
     } else {
-        println!("notes:");
-        println!("{notes}");
+        println!("feedback:");
+        println!("{feedback}");
     }
 }

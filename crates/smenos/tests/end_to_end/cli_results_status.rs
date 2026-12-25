@@ -67,6 +67,8 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         &["test-judge", "-h"],
         &["test-judge", "--help"],
         &["test-judge", "./pkg", "--help"],
+        &["check", "-h"],
+        &["check", "--help"],
         &["stop", "-h"],
         &["stop", "--help"],
         &["extend", "-h"],
@@ -111,6 +113,7 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         &["status", "--bogus"],
         &["results", "--bogus"],
         &["test-judge", "--bogus"],
+        &["check", "--bogus"],
         &["stop", "--bogus"],
         &["extend", "--bogus"],
         &["modify", "--bogus"],
@@ -216,7 +219,7 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         .expect("run starter judge on huge float");
     assert!(huge_out.status.success());
     let huge_verdict: Value = serde_json::from_slice(&huge_out.stdout).expect("parse huge verdict");
-    assert_eq!(huge_verdict["valid"], false, "{huge_verdict}");
+    assert_eq!(huge_verdict["status"], "invalid", "{huge_verdict}");
 
     std::fs::write(eval_dir.join("solution.json"), "{\"value\": 42.5}\n")
         .expect("write good solution");
@@ -227,8 +230,8 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         .expect("run starter judge on 42.5");
     assert!(good_out.status.success());
     let good_verdict: Value = serde_json::from_slice(&good_out.stdout).expect("parse good verdict");
-    assert_eq!(good_verdict["valid"], true, "{good_verdict}");
-    let measure = good_verdict["measure"].as_f64().expect("measure float");
+    assert_eq!(good_verdict["status"], "valid", "{good_verdict}");
+    let measure = good_verdict["score"].as_f64().expect("score float");
     assert!(
         measure.is_finite() && measure > 0.0 && measure <= 100.0,
         "{good_verdict}"
@@ -249,7 +252,7 @@ printf 'reject-me\n' > answer
 n2=$(submit answer) || exit 2
 await judged "$n2"
 
-printf 'preflight-boom\n' > answer
+printf 'coded-reject\n' > answer
 n3=$(submit answer) || exit 2
 await judged "$n3"
 
@@ -267,13 +270,9 @@ await test -e "$PACKAGE/started-hold-live"
 
 printf 'queued-1\n' > answer
 n7=$(submit answer) || exit 2
-await test -e "$PACKAGE/preflight-queued-1-done"
-await test ! -e "$SMENOS_RUN/judge/preflight-7"
 
 printf 'queued-2\n' > answer
 n8=$(submit answer) || exit 2
-await test -e "$PACKAGE/preflight-queued-2-done"
-await test ! -e "$SMENOS_RUN/judge/preflight-8"
 
 touch ready_live
 await judged "$n8"
@@ -283,33 +282,21 @@ exit 1
     .starting_record("baseline")
     .judge_json(json!({
         "sandbox": "none",
-        "preflight": {
-            "command": r#"v=$(cat answer)
-if [ "$v" = "preflight-boom" ]; then
-  printf 'Traceback (most recent call last):\n  File "preflight.py", line 12\nValueError: bad schema\n' >&2
-  exit 1
-fi
-if [ "$v" = "queued-1" ] || [ "$v" = "queued-2" ]; then
-  touch "$PACKAGE/preflight-$v-done"
-fi
-exit 0"#,
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
         "command": r#"v=$(cat answer)
 case "$v" in
-  baseline) echo '{"valid":true,"measure":20,"notes":"baseline seed"}' ;;
-  valid-10) echo '{"valid":true,"measure":10,"notes":"solid candidate","spend_dollars":0.0125}' ;;
-  reject-me) printf '%s\n' '{"valid":false,"notes":"failed check\nsecond detail line","spend_dollars":0.005}' ;;
+  baseline) echo '{"status":"valid","score":20,"feedback":"baseline seed"}' ;;
+  valid-10) echo '{"status":"valid","score":10,"feedback":"solid candidate"}' ;;
+  reject-me) printf '%s\n' '{"status":"invalid","feedback":"failed check\nsecond detail line"}' ;;
+  coded-reject) printf '%s\n' '{"status":"invalid","code":"bad_schema","feedback":"Traceback (most recent call last):\n  File \"check.py\", line 12\nValueError: bad schema"}' ;;
   judge-boom) echo "fatal judge crash" >&2; exit 7 ;;
-  withdraw-1) echo '{"valid":true,"measure":8,"notes":"supersedes 1","withdraws":[1],"spend_dollars":0.02}' ;;
+  withdraw-1) echo '{"status":"valid","score":8,"feedback":"supersedes 1","withdraws":[1]}' ;;
   hold-live)
     touch "$PACKAGE/started-hold-live"
     until [ -e "$PACKAGE/open-hold-live" ]; do sleep 0.02; done
-    echo '{"valid":true,"measure":5,"notes":"new record"}'
+    echo '{"status":"valid","score":5,"feedback":"new record"}'
     ;;
-  queued-2) echo '{"valid":true,"measure":6,"notes":"after hold"}' ;;
-  *) echo '{"valid":false,"notes":"unexpected"}' ;;
+  queued-2) echo '{"status":"valid","score":6,"feedback":"after hold"}' ;;
+  *) echo '{"status":"invalid","feedback":"unexpected"}' ;;
 esac"#,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 60,
@@ -320,7 +307,7 @@ esac"#,
     wait_for("live judging and pending submissions ready", || {
         swarm.work(1, "ready_live").exists()
             && swarm.run.join("results/1/7.json").exists()
-            && !swarm.run.join("judge/preflight-8").exists()
+            && swarm.events_named("submission").len() == 8
     });
 
     let live_out = swarm.command("results").output().expect("live results");
@@ -331,7 +318,7 @@ esac"#,
     );
     let live_text = String::from_utf8(live_out.stdout).expect("utf8");
     assert!(
-        live_text.starts_with("id\tauthor\tstatus\tmeasure\tstanding\tnotes\n"),
+        live_text.starts_with("id\tauthor\tstatus\tmeasure\tstanding\tfeedback\n"),
         "{live_text}"
     );
     assert!(
@@ -343,11 +330,11 @@ esac"#,
         "{live_text}"
     );
     assert!(
-        live_text.contains("\n2\t1\trejected\t-\t-\tfailed check second detail line\n"),
+        live_text.contains("\n2\t1\tinvalid\t-\t-\tfailed check second detail line\n"),
         "{live_text}"
     );
     assert!(
-        live_text.contains("\n3\t1\tpreflight\t-\t-")
+        live_text.contains("\n3\t1\tinvalid (bad_schema)\t-\t-")
             && live_text.contains("ValueError: bad schema"),
         "{live_text}"
     );
@@ -404,7 +391,7 @@ esac"#,
     let valid_lines: Vec<&str> = valid_text.lines().collect();
     assert_eq!(valid_lines.len(), 5, "{valid_text}");
     assert!(valid_text.contains("\n6\t1\tvalid\t5\trecord\tnew record\n"));
-    assert!(!valid_text.contains("\trejected\t"));
+    assert!(!valid_text.contains("\tinvalid"));
     assert!(!valid_text.contains("\twithdrawn\t"));
 
     let invalid_out = swarm
@@ -416,8 +403,8 @@ esac"#,
     let invalid_text = String::from_utf8(invalid_out.stdout).expect("utf8");
     let invalid_lines: Vec<&str> = invalid_text.lines().collect();
     assert_eq!(invalid_lines.len(), 4, "{invalid_text}");
-    assert!(invalid_text.contains("\n2\t1\trejected\t"));
-    assert!(invalid_text.contains("\n3\t1\tpreflight\t"));
+    assert!(invalid_text.contains("\n2\t1\tinvalid\t"));
+    assert!(invalid_text.contains("\n3\t1\tinvalid (bad_schema)\t"));
     assert!(invalid_text.contains("\n4\t1\tjudge_error\t"));
 
     let conflict = swarm
@@ -445,13 +432,10 @@ esac"#,
     let id3_text = String::from_utf8(id3_out.stdout).expect("utf8");
     assert!(id3_text.contains("id\t3\n"), "{id3_text}");
     assert!(id3_text.contains("author\t1\n"), "{id3_text}");
-    assert!(
-        id3_text.contains("failure_reason\tpreflight\n"),
-        "{id3_text}"
-    );
+    assert!(id3_text.contains("code\tbad_schema\n"), "{id3_text}");
     assert!(id3_text.contains("files\tanswer\n"), "{id3_text}");
     assert!(
-        id3_text.contains("Traceback (most recent call last):\n  File \"preflight.py\", line 12\nValueError: bad schema"),
+        id3_text.contains("Traceback (most recent call last):\n  File \"check.py\", line 12\nValueError: bad schema"),
         "expected full multi-line traceback in --id output: {id3_text}"
     );
 
@@ -467,7 +451,6 @@ esac"#,
     assert_eq!(id1_json["status"], "withdrawn");
     assert_eq!(id1_json["withdrawn_by"], 5);
     assert_eq!(id1_json["measure"], 10.0);
-    assert_eq!(id1_json["spend_dollars"], 0.0125);
     assert_eq!(id1_json["files"], json!(["answer", "notes.txt"]));
 
     let id7_json_out = swarm
@@ -487,9 +470,8 @@ esac"#,
         .expect("results --id 2 --json");
     assert!(id2_json_out.status.success());
     let id2_json: Value = serde_json::from_slice(&id2_json_out.stdout).expect("parse id2 json");
-    assert_eq!(id2_json["failure_reason"], "rejected");
-    assert_eq!(id2_json["notes"], "failed check\nsecond detail line");
-    assert_eq!(id2_json["spend_dollars"], 0.005);
+    assert_eq!(id2_json["status"], "invalid");
+    assert_eq!(id2_json["feedback"], "failed check\nsecond detail line");
 
     let missing_out = swarm
         .command("results")
@@ -505,12 +487,12 @@ esac"#,
 
     let agent_results = read(&swarm.work(1, "agent_results.txt"));
     assert!(
-        agent_results.starts_with("number\tverdict\tmeasure\trecord\tnotes\n"),
+        agent_results.starts_with("number\tverdict\tmeasure\trecord\tfeedback\n"),
         "agent bin/results must keep its existing format: {agent_results}"
     );
 
     let frontier_swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"metrics":{"acc":0.9,"lat":20.0},"notes":"fast"}' > answer
+printf '%s\n' '{"status":"valid","score":{"acc":0.9,"lat":20.0},"feedback":"fast"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
@@ -524,7 +506,7 @@ exit 1
     assert!(frontier_out.status.success());
     let frontier_text = String::from_utf8(frontier_out.stdout).expect("utf8");
     assert!(
-        frontier_text.starts_with("id\tauthor\tstatus\tmetrics\tstanding\tnotes\n"),
+        frontier_text.starts_with("id\tauthor\tstatus\tmetrics\tstanding\tfeedback\n"),
         "{frontier_text}"
     );
     assert!(
@@ -533,7 +515,7 @@ exit 1
     );
 
     let catalog_swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"dedup_key":"bug/xss","tags":{"sev":"high"},"notes":"found xss"}' > answer
+printf '%s\n' '{"status":"valid","key":"bug/xss","feedback":"found xss"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
@@ -547,11 +529,11 @@ exit 1
     assert!(catalog_out.status.success());
     let catalog_text = String::from_utf8(catalog_out.stdout).expect("utf8");
     assert!(
-        catalog_text.starts_with("id\tauthor\tstatus\tdedup_key\ttags\tstanding\tnotes\n"),
+        catalog_text.starts_with("id\tauthor\tstatus\tkey\tstanding\tfeedback\n"),
         "{catalog_text}"
     );
     assert!(
-        catalog_text.contains("\n1\t1\tvalid\tbug/xss\tsev=high\tcatalog\tfound xss\n"),
+        catalog_text.contains("\n1\t1\tvalid\tbug/xss\tcatalog\tfound xss\n"),
         "{catalog_text}"
     );
 
@@ -649,7 +631,7 @@ await judged "$n"
 printf 'rej\n' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
-printf 'pre\n' > answer
+printf 'coded\n' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 printf 'err\n' > answer
@@ -661,16 +643,12 @@ exit 1
     .with("model", json!("model-alpha"))
     .judge_json(json!({
         "sandbox": "none",
-        "preflight": {
-            "command": r#"if [ "$(cat answer)" = "pre" ]; then echo "bad preflight" >&2; exit 1; fi"#,
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
         "command": r#"case "$(cat answer)" in
-  ok) echo '{"valid":true,"measure":4.5,"notes":"good"}' ;;
-  rej) echo '{"valid":false,"notes":"nope"}' ;;
+  ok) echo '{"status":"valid","score":4.5,"feedback":"good"}' ;;
+  rej) echo '{"status":"invalid","feedback":"nope"}' ;;
+  coded) echo '{"status":"invalid","code":"bad_fmt","feedback":"bad format"}' ;;
   err) echo "judge exploded" >&2; exit 7 ;;
-  *) echo '{"valid":true,"measure":3.0,"notes":"better"}' ;;
+  *) echo '{"status":"valid","score":3.0,"feedback":"better"}' ;;
 esac"#,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 60,
@@ -694,7 +672,6 @@ esac"#,
         "ends_at": part2_start + 1800,
         "budget_dollars": BUDGET_DOLLARS,
         "agents": 1,
-        "isolated": false,
         "sandbox": "none",
         "agent_epochs": [{
             "agent": 1,
@@ -764,12 +741,14 @@ esac"#,
     assert_eq!(val["submissions"]["settled"], 4);
     assert_eq!(val["submissions"]["pending"], 0);
     assert_eq!(val["submissions"]["valid"], 1);
-    assert_eq!(val["submissions"]["invalid"], 3);
+    assert_eq!(val["submissions"]["invalid"], 2);
+    assert_eq!(val["submissions"]["judge_fault"], 1);
     assert_eq!(val["submissions"]["withdrawn"], 0);
     assert_eq!(val["submissions"]["retracted"], 0);
+    assert_eq!(val["submissions"]["invalid_codes"], json!({"bad_fmt": 1}));
     assert_eq!(
-        val["submissions"]["failure_reasons"],
-        json!({"rejected": 1, "preflight": 1, "judge_error": 1})
+        val["submissions"]["judge_faults"],
+        json!({"judge_error": 1})
     );
     assert_eq!(val["agents"][0]["model"], "model-beta");
     assert_eq!(val["agents"][0]["submissions"], 4);
@@ -778,10 +757,10 @@ esac"#,
     assert_eq!(val["agents"][0]["output"], "quota reached on beta");
 
     let frontier_swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"metrics":{"acc":0.8,"lat":10.0},"notes":"p1"}' > answer
+printf '%s\n' '{"status":"valid","score":{"acc":0.8,"lat":10.0},"feedback":"p1"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
-printf '%s\n' '{"valid":true,"metrics":{"acc":0.95,"lat":30.0},"notes":"p2"}' > answer
+printf '%s\n' '{"status":"valid","score":{"acc":0.95,"lat":30.0},"feedback":"p2"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 idle
@@ -814,7 +793,7 @@ idle
     let _ = finished(child);
 
     let catalog_swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"dedup_key":"finding/a","tags":{"sev":"high"},"notes":"a"}' > answer
+printf '%s\n' '{"status":"valid","key":"finding/a","feedback":"a"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
@@ -831,7 +810,7 @@ exit 1
     assert_eq!(cat_val["objective"]["catalog_count"], 1);
     assert_eq!(
         cat_val["objective"]["catalog"],
-        json!([{"id": 1, "dedup_key": "finding/a", "tags": {"sev": "high"}}])
+        json!([{"id": 1, "key": "finding/a"}])
     );
     assert_eq!(cat_val["agents"][0]["standing"], 1);
 }

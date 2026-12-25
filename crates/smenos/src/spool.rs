@@ -1,6 +1,7 @@
 use crate::config::{
-    AGENT_VARIABLE, Objective, RECORD_FILE_NAME, RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND,
-    SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME, directory_create,
+    AGENT_VARIABLE, BatonMode, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, RESULTS_COMMAND,
+    RUN_VARIABLE, SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME,
+    directory_create,
 };
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, has_control_char, live_cleanup_mode,
@@ -9,7 +10,7 @@ use crate::fs_safe::{
     validate_filename,
 };
 use crate::judge::POLL_PAUSE;
-use crate::results::{self, Judged, Score, Verdict, author_directory, files_directory};
+use crate::results::{self, Judged, Score, author_directory, files_directory};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -29,9 +30,10 @@ const REQUEST_FILE_NAME: &str = "request.json";
 const REQUEST_BYTES_MAX: usize = 1024 * 1024;
 const ATTACHMENT_PREFIX: &str = "att.";
 const SPOOL_NAME_BYTES_MAX: usize = 200;
-const HEADER_SINGLE: &str = "number\tverdict\tmeasure\trecord\tnotes";
-const HEADER_FRONTIER: &str = "number\tverdict\tmetrics\tfrontier\tnotes";
-const HEADER_CATALOG: &str = "number\tverdict\tdedup_key\ttags\tnotes";
+const HEADER_SINGLE: &str = "number\tverdict\tmeasure\trecord\tfeedback";
+const HEADER_FRONTIER: &str = "number\tverdict\tmetrics\tfrontier\tfeedback";
+const HEADER_CATALOG_UNRANKED: &str = "number\tverdict\tkey\tcatalog\tfeedback";
+const HEADER_CATALOG_RANKED: &str = "number\tverdict\tkey\tscore\tcatalog\tfeedback";
 
 static REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -62,6 +64,8 @@ pub struct Accepted {
     pub agent: u32,
     pub leg: u64,
     pub leg_number: u64,
+    pub role: String,
+    pub baton: BatonMode,
     pub files: Vec<String>,
 }
 
@@ -400,100 +404,119 @@ pub fn format_leg_results(
     agent: u32,
     current_leg: u64,
     objective: &Objective,
-    isolated: bool,
+    baton: BatonMode,
 ) -> String {
     let header = match objective {
         Objective::SingleDirection { .. } => HEADER_SINGLE,
         Objective::ParetoFrontier { .. } => HEADER_FRONTIER,
-        Objective::Catalog => HEADER_CATALOG,
+        Objective::Catalog { rank: None } => HEADER_CATALOG_UNRANKED,
+        Objective::Catalog { rank: Some(_) } => HEADER_CATALOG_RANKED,
     };
-    let mut own_leg: Vec<&Judged> = judged
+    let blind_view =
+        (baton == BatonMode::Blind).then(|| results::blind_visible_results(judged, agent));
+    let source: &[Judged] = blind_view.as_deref().unwrap_or(judged);
+    let mut own_leg: Vec<&Judged> = source
         .iter()
         .filter(|result| result.agent() == Some(agent) && result.leg() == Some(current_leg))
         .collect();
     own_leg.sort_by_key(|result| Reverse(result.leg_number()));
-    let mut output = format!("{header}\n");
-    if matches!(objective, Objective::Catalog) {
-        for result in own_leg {
-            let Some(leg_number) = result.leg_number() else {
-                unreachable!("agent submission has leg_number");
-            };
-            let Ok(notes) = serde_json::to_string(result.notes()) else {
-                unreachable!("a string serializes");
-            };
-            let verdict = result.verdict.label();
-            let score = match &result.verdict {
-                Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => Some(score),
-                Verdict::Invalid { .. } | Verdict::Retracted { .. } => None,
-            };
-            let (dedup_key, tags) = match score {
-                Some(Score::Finding { dedup_key, tags }) => (
-                    dedup_key.as_str(),
-                    if tags.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        results::format_tags(tags)
-                    },
-                ),
-                Some(Score::Measure { .. } | Score::Metrics { .. }) => {
-                    unreachable!("catalog result has a finding score");
-                }
-                None => ("-", "-".to_owned()),
-            };
-            output.push_str(&format!(
-                "{leg_number}\t{verdict}\t{dedup_key}\t{tags}\t{notes}\n"
-            ));
-        }
-        return output;
-    }
-    let top: HashSet<u64> = if isolated {
-        results::frontier(
-            judged.iter().filter(|result| {
-                result.agent().is_none()
-                    || (result.agent() == Some(agent) && result.leg() == Some(current_leg))
-            }),
+    let top: HashSet<u64> = match baton {
+        BatonMode::Blind => results::frontier(
+            source
+                .iter()
+                .filter(|result| result.leg() == Some(current_leg)),
             objective,
         )
         .into_iter()
         .map(|result| result.number)
-        .collect()
-    } else {
-        results::frontier(judged, objective)
+        .collect(),
+        BatonMode::Observe | BatonMode::Seed => results::frontier(source, objective)
             .into_iter()
             .map(|result| result.number)
-            .collect()
+            .collect(),
     };
-    let mark = match objective {
-        Objective::SingleDirection { .. } => "record",
-        Objective::ParetoFrontier { .. } => "frontier",
-        Objective::Catalog => unreachable!("catalog handled above"),
-    };
+    let mut output = format!("{header}\n");
     for result in own_leg {
         let Some(leg_number) = result.leg_number() else {
             unreachable!("agent submission has leg_number");
         };
-        let Ok(notes) = serde_json::to_string(result.notes()) else {
+        let Ok(feedback) = serde_json::to_string(result.feedback()) else {
             unreachable!("a string serializes");
         };
         let verdict = result.verdict.label();
-        let score = match &result.verdict {
-            Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => Some(score),
-            Verdict::Invalid { .. } | Verdict::Retracted { .. } => None,
-        };
-        let score = match score {
-            Some(Score::Measure { measure }) => measure.to_string(),
-            Some(Score::Metrics { metrics }) => results::format_metrics(metrics),
-            Some(Score::Finding { .. }) => unreachable!("catalog handled above"),
-            None => "-".to_owned(),
-        };
-        let standing = if top.contains(&result.number) {
-            mark
-        } else {
-            "-"
-        };
-        output.push_str(&format!(
-            "{leg_number}\t{verdict}\t{score}\t{standing}\t{notes}\n"
-        ));
+        match objective {
+            Objective::SingleDirection { .. } => {
+                let score = match result.score() {
+                    Some(Score::Measure { measure }) => measure.to_string(),
+                    Some(Score::Metrics { .. } | Score::Finding { .. }) => {
+                        unreachable!("single-direction result has measure")
+                    }
+                    None => "-".to_owned(),
+                };
+                let standing = if top.contains(&result.number) {
+                    "record"
+                } else {
+                    "-"
+                };
+                output.push_str(&format!(
+                    "{leg_number}\t{verdict}\t{score}\t{standing}\t{feedback}\n"
+                ));
+            }
+            Objective::ParetoFrontier { .. } => {
+                let score = match result.score() {
+                    Some(Score::Metrics { metrics }) => results::format_metrics(metrics),
+                    Some(Score::Measure { .. } | Score::Finding { .. }) => {
+                        unreachable!("pareto-frontier result has metrics")
+                    }
+                    None => "-".to_owned(),
+                };
+                let standing = if top.contains(&result.number) {
+                    "frontier"
+                } else {
+                    "-"
+                };
+                output.push_str(&format!(
+                    "{leg_number}\t{verdict}\t{score}\t{standing}\t{feedback}\n"
+                ));
+            }
+            Objective::Catalog { rank: None } => {
+                let key = match result.score() {
+                    Some(Score::Finding { key, .. }) => key.as_str(),
+                    Some(Score::Measure { .. } | Score::Metrics { .. }) => {
+                        unreachable!("catalog result has a finding score")
+                    }
+                    None => "-",
+                };
+                let standing = if top.contains(&result.number) {
+                    "catalog"
+                } else {
+                    "-"
+                };
+                output.push_str(&format!(
+                    "{leg_number}\t{verdict}\t{key}\t{standing}\t{feedback}\n"
+                ));
+            }
+            Objective::Catalog { rank: Some(_) } => {
+                let (key, score) = match result.score() {
+                    Some(Score::Finding { key, score }) => (
+                        key.as_str(),
+                        score.map_or_else(|| "-".to_owned(), |value| value.to_string()),
+                    ),
+                    Some(Score::Measure { .. } | Score::Metrics { .. }) => {
+                        unreachable!("catalog result has a finding score")
+                    }
+                    None => ("-", "-".to_owned()),
+                };
+                let standing = if top.contains(&result.number) {
+                    "catalog"
+                } else {
+                    "-"
+                };
+                output.push_str(&format!(
+                    "{leg_number}\t{verdict}\t{key}\t{score}\t{standing}\t{feedback}\n"
+                ));
+            }
+        }
     }
     output
 }
@@ -655,6 +678,11 @@ fn check_attachments_and_stage(
         if forbid_record_json && name == RECORD_FILE_NAME {
             return Err(StageError::Rejected(format!(
                 "file name {RECORD_FILE_NAME:?} is reserved for record metadata on single-direction packages; rename that file"
+            )));
+        }
+        if forbid_record_json && name == REJECTED_FILE_NAME {
+            return Err(StageError::Rejected(format!(
+                "file name {REJECTED_FILE_NAME:?} is reserved for rejected metadata on single-direction packages; rename that file"
             )));
         }
         if !expected_set.insert(name.as_str()) {

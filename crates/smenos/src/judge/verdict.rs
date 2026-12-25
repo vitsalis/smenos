@@ -1,110 +1,140 @@
-use super::Judgment;
-use crate::config::Objective;
-use crate::fs_safe::open_regular_nofollow;
-use crate::results::{FailureReason, Score, Verdict};
-use serde::Deserialize;
-use serde_json::Value;
+use super::{Judgment, Outcome};
+use crate::config::{BatonMode, Objective};
+use crate::results::{FaultKind, Score};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::fmt;
+use std::io::Read;
 
-const BACKWARD_SCAN_CHUNK_BYTES: usize = 8192;
 pub(super) const JUDGE_VERDICT_LINE_BYTES_MAX: usize = 1_048_576;
-pub(super) const PREFLIGHT_VERDICT_LINE_BYTES_MAX: usize = 65_536;
 const VERDICT_PREVIEW_CHARS_MAX: usize = 1024;
-const LINE_EXAMPLE_SINGLE: &str = r#"{"valid": true, "measure": 17, "notes": "..."}"#;
-const LINE_EXAMPLE_FRONTIER: &str = r#"{"valid": true, "metrics": {"<name>": 17}, "notes": "..."}"#;
+const STREAM_READ_CHUNK_BYTES: usize = 8192;
+const LINE_EXAMPLE_SINGLE: &str =
+    r#"{"status": "valid", "score": 17.0, "feedback": "...", "summary": "..."}"#;
+const LINE_EXAMPLE_FRONTIER: &str =
+    r#"{"status": "valid", "score": {"<name>": 17.0}, "feedback": "...", "summary": "..."}"#;
 const LINE_EXAMPLE_CATALOG: &str =
-    r#"{"valid": true, "dedup_key": "<key>", "tags": {"<name>": "<value>"}, "notes": "..."}"#;
+    r#"{"status": "valid", "key": "<key>", "feedback": "...", "summary": "..."}"#;
+const LINE_EXAMPLE_RANKED_CATALOG: &str =
+    r#"{"status": "valid", "key": "<key>", "score": 17.0, "feedback": "...", "summary": "..."}"#;
+
+enum RawJudgeScore {
+    Scalar(f64),
+    Metrics(BTreeMap<String, f64>),
+}
+
+struct RawJudgeScoreVisitor;
+
+impl<'de> Visitor<'de> for RawJudgeScoreVisitor {
+    type Value = RawJudgeScore;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a finite scalar score or a metrics object without duplicate keys")
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(RawJudgeScore::Scalar(value as f64))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(RawJudgeScore::Scalar(value as f64))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Ok(RawJudgeScore::Scalar(value))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut map = BTreeMap::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate score metric key {key:?}"
+                )));
+            }
+            let value = access.next_value::<f64>()?;
+            map.insert(key, value);
+        }
+        Ok(RawJudgeScore::Metrics(map))
+    }
+}
+
+impl<'de> Deserialize<'de> for RawJudgeScore {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RawJudgeScoreVisitor)
+    }
+}
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Line {
-    valid: bool,
-    measure: Option<f64>,
-    metrics: Option<BTreeMap<String, f64>>,
-    dedup_key: Option<String>,
-    tags: Option<BTreeMap<String, String>>,
-    #[serde(default)]
-    notes: String,
-    #[serde(default = "withdraws_none")]
-    withdraws: Value,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    failure_reason: Option<Value>,
-    #[serde(default, deserialize_with = "deserialize_present")]
-    spend_dollars: Option<Value>,
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum JudgeOutput {
+    Valid {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        score: Option<RawJudgeScore>,
+        #[serde(default)]
+        withdraws: Vec<u64>,
+        #[serde(default)]
+        feedback: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    Invalid {
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        feedback: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    Retry {
+        #[serde(default)]
+        feedback: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
 }
 
-fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Value::deserialize(deserializer).map(Some)
-}
-
-fn withdraws_none() -> Value {
-    Value::Array(Vec::new())
-}
-
-pub(super) fn invalid(failure_reason: FailureReason, notes: String) -> Judgment {
-    invalid_with_spend(failure_reason, notes, None)
-}
-
-fn invalid_with_spend(
-    failure_reason: FailureReason,
-    notes: String,
-    spend_dollars: Option<f64>,
-) -> Judgment {
-    Judgment {
-        verdict: Verdict::Invalid {
-            failure_reason,
-            notes,
-        },
-        withdraws: Vec::new(),
-        spend_dollars,
+pub(super) fn judge_fault(fault: FaultKind, feedback: String) -> Judgment {
+    Judgment::JudgeFault {
+        fault,
+        feedback,
+        spend_dollars: None,
     }
 }
 
 pub fn withdraws_wrong(why: &str, spend_dollars: Option<f64>) -> Judgment {
-    invalid_with_spend(
-        FailureReason::InvalidWithdrawal,
-        format!(
+    Judgment::JudgeFault {
+        fault: FaultKind::InvalidWithdrawal,
+        feedback: format!(
             "the judge's `withdraws` is wrong: {why}; it lists the numbers of earlier results that are valid, each once"
         ),
         spend_dollars,
-    )
+    }
 }
 
-pub fn duplicate_finding(dedup_key: &str, existing: u64, spend_dollars: Option<f64>) -> Judgment {
-    invalid_with_spend(
-        FailureReason::DuplicateKey,
+pub fn duplicate_finding_for_mode(
+    key: &str,
+    existing: u64,
+    baton_mode: BatonMode,
+    spend_dollars: Option<f64>,
+) -> Judgment {
+    let feedback = if baton_mode == BatonMode::Blind {
         format!(
-            "duplicate dedup_key {dedup_key:?}: already held by valid result R-{existing}; withdraw {existing} to supersede it or submit a distinct finding"
-        ),
+            "duplicate key {key:?}: key {key:?} was already accepted earlier in this run (own entry R-{existing}); submit a distinct finding"
+        )
+    } else {
+        format!(
+            "duplicate key {key:?}: key {key:?} is already active in the catalog (entry R-{existing}); submit a distinct finding or satisfy the package's upgrade criteria so the judge supersedes it"
+        )
+    };
+    Judgment::Invalid {
+        code: Some("duplicate_key".to_owned()),
+        feedback,
+        summary: None,
         spend_dollars,
-    )
-}
-
-pub fn combine_recheck_spend(command_spend: Option<f64>, mut recheck: Judgment) -> Judgment {
-    match (command_spend, recheck.spend_dollars) {
-        (Some(first), Some(second)) => {
-            let sum = first + second;
-            if sum.is_finite() && sum >= 0.0 {
-                recheck.spend_dollars = Some(if sum == 0.0 { 0.0 } else { sum });
-                recheck
-            } else {
-                invalid_with_spend(
-                    FailureReason::JudgeError,
-                    format!("the combined judge spend_dollars ({first} + {second}) is not finite"),
-                    Some(first),
-                )
-            }
-        }
-        (Some(first), None) => {
-            recheck.spend_dollars = Some(first);
-            recheck
-        }
-        (None, Some(_)) | (None, None) => recheck,
     }
 }
 
@@ -116,363 +146,278 @@ fn preview_verdict_text(text: &str) -> String {
     }
 }
 
-fn validate_dedup_key(dedup_key: &str, line_preview: &str) -> Result<(), String> {
-    if dedup_key.is_empty() {
+fn validate_token(label: &str, value: &str, line_preview: &str) -> Result<(), String> {
+    if value.is_empty() {
         return Err(format!(
-            "the judge's dedup_key is empty; give a non-empty canonical key: {line_preview}"
+            "the judge's {label} is empty; give a non-empty {label}: {line_preview}"
         ));
     }
-    if dedup_key == "-" {
+    if value == "-" {
         return Err(format!(
-            "the judge's dedup_key \"-\" is reserved; give another key: {line_preview}"
+            "the judge's {label} \"-\" is reserved; give another {label}: {line_preview}"
         ));
     }
-    if dedup_key
+    if value
         .chars()
         .any(|character| character.is_whitespace() || character.is_control())
     {
-        let key_preview = preview_verdict_text(dedup_key);
+        let token_preview = preview_verdict_text(value);
         return Err(format!(
-            "the judge's dedup_key {key_preview:?} contains whitespace or control characters; give a key without them: {line_preview}"
+            "the judge's {label} {token_preview:?} contains whitespace or control characters; give a {label} without them: {line_preview}"
         ));
     }
     Ok(())
 }
 
-fn validate_tag_token(kind: &str, token: &str, line_preview: &str) -> Result<(), String> {
-    if token.is_empty() {
-        return Err(format!(
-            "the judge's tags contain an empty {kind}; give non-empty tag keys and values: {line_preview}"
-        ));
-    }
-    if token == "-" {
-        return Err(format!(
-            "the judge's tag {kind} \"-\" is reserved; give another {kind}: {line_preview}"
-        ));
-    }
-    if token.chars().any(|character| {
-        character.is_whitespace() || character.is_control() || character == '=' || character == ','
-    }) {
-        let token_preview = preview_verdict_text(token);
-        return Err(format!(
-            "the judge's tag {kind} {token_preview:?} contains whitespace, control characters, '=' or ','; give a {kind} without them: {line_preview}"
-        ));
-    }
-    Ok(())
-}
-
-fn withdraws_numbers(withdraws: &Value) -> Result<Vec<u64>, String> {
-    let Value::Array(items) = withdraws else {
-        let shown = preview_verdict_text(&withdraws.to_string());
-        return Err(format!("it is {shown}, which is not a list"));
+fn validate_optional_text(
+    label: &str,
+    value: Option<String>,
+    line_preview: &str,
+) -> Result<Option<String>, String> {
+    let Some(text) = value else {
+        return Ok(None);
     };
-    items
-        .iter()
-        .map(|item| {
-            item.as_u64().ok_or_else(|| {
-                let shown = preview_verdict_text(&item.to_string());
-                format!("{shown} is not a submission number")
-            })
-        })
-        .collect()
+    if text.contains('\0') {
+        return Err(format!(
+            "the judge's {label} contains a NUL character; print plain text: {line_preview}"
+        ));
+    }
+    Ok(Some(text))
 }
 
-pub(super) fn stdout_judgment(stdout: &str, objective: &Objective) -> Judgment {
-    let format = match objective {
+fn canonical_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+fn objective_example(objective: &Objective) -> &'static str {
+    match objective {
         Objective::SingleDirection { .. } => LINE_EXAMPLE_SINGLE,
         Objective::ParetoFrontier { .. } => LINE_EXAMPLE_FRONTIER,
-        Objective::Catalog => LINE_EXAMPLE_CATALOG,
-    };
+        Objective::Catalog { rank: None } => LINE_EXAMPLE_CATALOG,
+        Objective::Catalog { rank: Some(_) } => LINE_EXAMPLE_RANKED_CATALOG,
+    }
+}
+
+pub(super) fn stdout_outcome(stdout: &str, objective: &Objective) -> Outcome {
+    let format = objective_example(objective);
     let Some(line) = stdout.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
-        return invalid(
-            FailureReason::JudgeError,
+        return Outcome::Settled(judge_fault(
+            FaultKind::InvalidOutput,
             format!("the judge printed nothing; it must end with a JSON line such as {format}"),
-        );
+        ));
     };
     let preview = preview_verdict_text(line);
-    let verdict: Line = match serde_json::from_str(line) {
-        Ok(verdict) => verdict,
+    let parsed: JudgeOutput = match serde_json::from_str(line) {
+        Ok(output) => output,
         Err(error) => {
-            return invalid(
-                FailureReason::JudgeError,
+            return Outcome::Settled(judge_fault(
+                FaultKind::InvalidOutput,
                 format!(
-                    "the judge's last line is not a JSON line such as {format} ({error}): {preview}"
+                    "the judge's last line is not a valid JudgeOutput JSON line such as {format} ({error}): {preview}"
                 ),
-            );
+            ));
         }
     };
-    let spend_dollars = match &verdict.spend_dollars {
-        None => None,
-        Some(Value::Number(number)) => match number.as_f64() {
-            Some(value) if value.is_finite() && value >= 0.0 => {
-                Some(if value == 0.0 { 0.0 } else { value })
-            }
-            _ => {
-                let shown = preview_verdict_text(&number.to_string());
-                return invalid(
-                    FailureReason::JudgeError,
-                    format!(
-                        "the judge's spend_dollars {shown} is not a finite non-negative number: {preview}"
-                    ),
-                );
-            }
-        },
-        Some(other) => {
-            let shown = preview_verdict_text(&other.to_string());
-            return invalid(
-                FailureReason::JudgeError,
-                format!(
-                    "the judge's spend_dollars {shown} is not a finite non-negative number: {preview}"
-                ),
-            );
+    match parsed {
+        JudgeOutput::Retry { feedback, summary } => {
+            let feedback = match validate_optional_text("feedback", feedback, &preview) {
+                Ok(val) => val,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let summary = match validate_optional_text("summary", summary, &preview) {
+                Ok(val) => val,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let message = feedback
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| summary.filter(|text| !text.trim().is_empty()))
+                .unwrap_or_else(|| "the judge requested a retry".to_owned());
+            Outcome::Retry { feedback: message }
         }
-    };
-    if verdict.notes.contains('\0') {
-        return invalid_with_spend(
-            FailureReason::JudgeError,
-            format!("the judge's notes contain a NUL character; print plain text: {preview}"),
-            spend_dollars,
-        );
+        JudgeOutput::Invalid {
+            code,
+            feedback,
+            summary,
+        } => {
+            if let Some(ref code_str) = code
+                && let Err(err) = validate_token("code", code_str, &preview)
+            {
+                return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err));
+            }
+            let feedback = match validate_optional_text("feedback", feedback, &preview) {
+                Ok(val) => val,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let summary = match validate_optional_text("summary", summary, &preview) {
+                Ok(val) => val,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let resolved_feedback = match feedback {
+                Some(text) if !text.trim().is_empty() => text,
+                _ => match &code {
+                    Some(c) => format!("the judge rejected the submission ({c})"),
+                    None => "the judge found the submission invalid".to_owned(),
+                },
+            };
+            Outcome::Settled(Judgment::Invalid {
+                code,
+                feedback: resolved_feedback,
+                summary,
+                spend_dollars: None,
+            })
+        }
+        JudgeOutput::Valid {
+            key,
+            score,
+            withdraws,
+            feedback,
+            summary,
+        } => {
+            let feedback = match validate_optional_text("feedback", feedback, &preview) {
+                Ok(val) => val.unwrap_or_default(),
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let summary = match validate_optional_text("summary", summary, &preview) {
+                Ok(val) => val,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            let validated_score = match validate_valid_score(objective, key, score, &preview) {
+                Ok(s) => s,
+                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
+            };
+            Outcome::Settled(Judgment::Valid {
+                score: validated_score,
+                withdraws,
+                feedback,
+                summary,
+                spend_dollars: None,
+            })
+        }
     }
-    let failure_reason = if verdict.valid {
-        if verdict.failure_reason.is_some() {
-            return invalid_with_spend(
-                FailureReason::JudgeError,
-                format!(
-                    "the judge set failure_reason on a valid verdict; omit failure_reason when valid is true: {preview}"
-                ),
-                spend_dollars,
-            );
+}
+
+fn validate_valid_score(
+    objective: &Objective,
+    key: Option<String>,
+    score: Option<RawJudgeScore>,
+    preview: &str,
+) -> Result<Score, String> {
+    match objective {
+        Objective::SingleDirection { .. } => {
+            if key.is_some() {
+                return Err(format!(
+                    "this package uses single-direction scalar score, not catalog key; omit key: {preview}"
+                ));
+            }
+            match score {
+                Some(RawJudgeScore::Scalar(measure)) if measure.is_finite() => Ok(Score::Measure {
+                    measure: canonical_zero(measure),
+                }),
+                Some(RawJudgeScore::Metrics(_)) => Err(format!(
+                    "this package uses a scalar score, not a metrics map: {preview}"
+                )),
+                Some(RawJudgeScore::Scalar(_)) | None => Err(format!(
+                    "the judge said valid without a finite scalar score: {preview}"
+                )),
+            }
         }
-        None
-    } else {
-        let reason = match &verdict.failure_reason {
-            None => FailureReason::Rejected,
-            Some(Value::String(raw)) => match FailureReason::from_judge_output(raw) {
-                Some(reason) => reason,
+        Objective::ParetoFrontier { metrics: spec, .. } => {
+            if key.is_some() {
+                return Err(format!(
+                    "this package uses pareto-frontier metrics score, not catalog key; omit key: {preview}"
+                ));
+            }
+            let mut metrics = match score {
+                Some(RawJudgeScore::Metrics(map)) => map,
+                Some(RawJudgeScore::Scalar(_)) => {
+                    return Err(format!(
+                        "this package uses a metrics map score, not a scalar score: {preview}"
+                    ));
+                }
                 None => {
-                    let raw_preview = preview_verdict_text(raw);
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "the judge's failure_reason {raw_preview:?} is not accepted; omit it or use \"rejected\", \"invalid_submission\" or \"judge_refusal\": {preview}"
-                        ),
-                        spend_dollars,
-                    );
+                    return Err(format!(
+                        "the judge said valid without a metrics map score: {preview}"
+                    ));
                 }
-            },
-            Some(other) => {
-                let shown = preview_verdict_text(&other.to_string());
-                return invalid_with_spend(
-                    FailureReason::JudgeError,
-                    format!(
-                        "the judge's failure_reason {shown} is not accepted; omit it or use \"rejected\", \"invalid_submission\" or \"judge_refusal\": {preview}"
-                    ),
-                    spend_dollars,
-                );
+            };
+            let missing: Vec<&str> = spec
+                .keys()
+                .filter(|name| !metrics.contains_key(*name))
+                .map(String::as_str)
+                .collect();
+            let unknown: Vec<&str> = metrics
+                .keys()
+                .filter(|name| !spec.contains_key(*name))
+                .map(String::as_str)
+                .collect();
+            match (missing.is_empty(), unknown.is_empty()) {
+                (false, false) => {
+                    let unk = preview_verdict_text(&unknown.join(", "));
+                    return Err(format!(
+                        "the judge's score metrics missed {} and had unknown {unk}: {preview}",
+                        missing.join(", ")
+                    ));
+                }
+                (false, true) => {
+                    return Err(format!(
+                        "the judge's score metrics missed {}: {preview}",
+                        missing.join(", ")
+                    ));
+                }
+                (true, false) => {
+                    let unk = preview_verdict_text(&unknown.join(", "));
+                    return Err(format!(
+                        "the judge's score metrics had unknown {unk}: {preview}"
+                    ));
+                }
+                (true, true) => {}
             }
-        };
-        Some(reason)
-    };
-    if !verdict.valid {
-        let empty = matches!(&verdict.withdraws, Value::Array(items) if items.is_empty());
-        if !empty {
-            return invalid_with_spend(
-                FailureReason::JudgeError,
-                format!(
-                    "the judge set withdraws on an invalid verdict; omit withdraws or pass [] when valid is false: {preview}"
-                ),
-                spend_dollars,
-            );
+            let non_finite: Vec<&str> = metrics
+                .iter()
+                .filter(|(_, value)| !value.is_finite())
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !non_finite.is_empty() {
+                return Err(format!(
+                    "the judge's score metrics had non-finite {}: {preview}",
+                    non_finite.join(", ")
+                ));
+            }
+            for value in metrics.values_mut() {
+                *value = canonical_zero(*value);
+            }
+            Ok(Score::Metrics { metrics })
         }
-    }
-    let withdraws = match withdraws_numbers(&verdict.withdraws) {
-        Ok(withdraws) => withdraws,
-        Err(why) => return withdraws_wrong(&why, spend_dollars),
-    };
-    let verdict = if !verdict.valid {
-        let Some(failure_reason) = failure_reason else {
-            unreachable!("invalid verdict has a validated failure_reason");
-        };
-        let notes = if verdict.notes.trim().is_empty() {
-            "the judge found it not valid and gave no notes".to_owned()
-        } else {
-            verdict.notes
-        };
-        Verdict::Invalid {
-            failure_reason,
-            notes,
+        Objective::Catalog { rank: None } => {
+            if score.is_some() {
+                return Err(format!(
+                    "this package uses unranked catalog mode; omit score and print key: {preview}"
+                ));
+            }
+            let Some(key) = key else {
+                return Err(format!("the judge said valid without a key: {preview}"));
+            };
+            validate_token("key", &key, preview)?;
+            Ok(Score::Finding { key, score: None })
         }
-    } else {
-        match objective {
-            Objective::SingleDirection { .. } => {
-                if verdict.metrics.is_some() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "this package uses measure, not metrics; omit metrics and print measure: {preview}"
-                        ),
-                        spend_dollars,
-                    );
-                }
-                if verdict.dedup_key.is_some() || verdict.tags.is_some() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "this package uses measure, not catalog fields; omit dedup_key and tags and print measure: {preview}"
-                        ),
-                        spend_dollars,
-                    );
-                }
-                match verdict.measure {
-                    Some(measure) if measure.is_finite() => Verdict::Valid {
-                        score: Score::Measure {
-                            measure: if measure == 0.0 { 0.0 } else { measure },
-                        },
-                        notes: verdict.notes,
-                    },
-                    Some(_) | None => {
-                        return invalid_with_spend(
-                            FailureReason::JudgeError,
-                            format!("the judge said valid without a finite measure: {preview}"),
-                            spend_dollars,
-                        );
-                    }
-                }
-            }
-            Objective::ParetoFrontier { metrics: spec, .. } => {
-                if verdict.measure.is_some() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "this package uses metrics, not measure; omit measure and print metrics: {preview}"
-                        ),
-                        spend_dollars,
-                    );
-                }
-                if verdict.dedup_key.is_some() || verdict.tags.is_some() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "this package uses metrics, not catalog fields; omit dedup_key and tags and print metrics: {preview}"
-                        ),
-                        spend_dollars,
-                    );
-                }
-                let Some(mut metrics) = verdict.metrics else {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!("the judge said valid without metrics: {preview}"),
-                        spend_dollars,
-                    );
-                };
-                let missing: Vec<&str> = spec
-                    .keys()
-                    .filter(|name| !metrics.contains_key(*name))
-                    .map(String::as_str)
-                    .collect();
-                let unknown: Vec<&str> = metrics
-                    .keys()
-                    .filter(|name| !spec.contains_key(*name))
-                    .map(String::as_str)
-                    .collect();
-                match (missing.is_empty(), unknown.is_empty()) {
-                    (false, false) => {
-                        let unk = preview_verdict_text(&unknown.join(", "));
-                        return invalid_with_spend(
-                            FailureReason::JudgeError,
-                            format!(
-                                "the judge's metrics missed {} and had unknown {unk}: {preview}",
-                                missing.join(", ")
-                            ),
-                            spend_dollars,
-                        );
-                    }
-                    (false, true) => {
-                        return invalid_with_spend(
-                            FailureReason::JudgeError,
-                            format!(
-                                "the judge's metrics missed {}: {preview}",
-                                missing.join(", ")
-                            ),
-                            spend_dollars,
-                        );
-                    }
-                    (true, false) => {
-                        let unk = preview_verdict_text(&unknown.join(", "));
-                        return invalid_with_spend(
-                            FailureReason::JudgeError,
-                            format!("the judge's metrics had unknown {unk}: {preview}"),
-                            spend_dollars,
-                        );
-                    }
-                    (true, true) => {}
-                }
-                let non_finite: Vec<&str> = metrics
-                    .iter()
-                    .filter(|(_, value)| !value.is_finite())
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                if !non_finite.is_empty() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "the judge's metrics had non-finite {}: {preview}",
-                            non_finite.join(", ")
-                        ),
-                        spend_dollars,
-                    );
-                }
-                for value in metrics.values_mut() {
-                    if *value == 0.0 {
-                        *value = 0.0;
-                    }
-                }
-                Verdict::Valid {
-                    score: Score::Metrics { metrics },
-                    notes: verdict.notes,
-                }
-            }
-            Objective::Catalog => {
-                if verdict.measure.is_some() || verdict.metrics.is_some() {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!(
-                            "this package uses catalog mode, not measure or metrics; omit measure and metrics and print dedup_key: {preview}"
-                        ),
-                        spend_dollars,
-                    );
-                }
-                let Some(dedup_key) = verdict.dedup_key else {
-                    return invalid_with_spend(
-                        FailureReason::JudgeError,
-                        format!("the judge said valid without a dedup_key: {preview}"),
-                        spend_dollars,
-                    );
-                };
-                if let Err(error) = validate_dedup_key(&dedup_key, &preview) {
-                    return invalid_with_spend(FailureReason::JudgeError, error, spend_dollars);
-                }
-                let tags = verdict.tags.unwrap_or_default();
-                for (key, value) in &tags {
-                    if let Err(error) = validate_tag_token("key", key, &preview) {
-                        return invalid_with_spend(FailureReason::JudgeError, error, spend_dollars);
-                    }
-                    if let Err(error) = validate_tag_token("value", value, &preview) {
-                        return invalid_with_spend(FailureReason::JudgeError, error, spend_dollars);
-                    }
-                }
-                Verdict::Valid {
-                    score: Score::Finding { dedup_key, tags },
-                    notes: verdict.notes,
-                }
+        Objective::Catalog { rank: Some(_) } => {
+            let Some(key) = key else {
+                return Err(format!("the judge said valid without a key: {preview}"));
+            };
+            validate_token("key", &key, preview)?;
+            match score {
+                Some(RawJudgeScore::Scalar(value)) if value.is_finite() => Ok(Score::Finding {
+                    key,
+                    score: Some(canonical_zero(value)),
+                }),
+                Some(RawJudgeScore::Metrics(_)) => Err(format!(
+                    "this package uses ranked catalog scalar score, not a metrics map: {preview}"
+                )),
+                Some(RawJudgeScore::Scalar(_)) | None => Err(format!(
+                    "this package uses ranked catalog mode; the judge said valid without a finite scalar score: {preview}"
+                )),
             }
         }
-    };
-    Judgment {
-        verdict,
-        withdraws,
-        spend_dollars,
     }
 }
 
@@ -483,98 +428,162 @@ pub(super) enum LastLine {
     TooLong,
 }
 
-fn read_last_nonempty_line_from<R: Read + Seek>(
-    reader: &mut R,
-    mut cursor: u64,
-    display: &Path,
-    max_bytes: usize,
-) -> Result<LastLine, String> {
-    let mut chunk = [0_u8; BACKWARD_SCAN_CHUNK_BYTES];
-    while cursor > 0 {
-        let mut end_offset = None;
-        while cursor > 0 {
-            let read_len = (cursor.min(BACKWARD_SCAN_CHUNK_BYTES as u64)) as usize;
-            let start = cursor - read_len as u64;
-            reader
-                .seek(SeekFrom::Start(start))
-                .map_err(|error| format!("cannot seek {}: {error}", display.display()))?;
-            reader
-                .read_exact(&mut chunk[..read_len])
-                .map_err(|error| format!("cannot read {}: {error}", display.display()))?;
-            if let Some(pos) = chunk[..read_len]
-                .iter()
-                .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c'))
-            {
-                end_offset = Some(start + pos as u64 + 1);
-                break;
-            }
-            cursor = start;
-        }
-        let Some(end) = end_offset else {
-            return Ok(LastLine::Empty);
-        };
-        let mut scan_cursor = end;
-        let mut line_start = 0_u64;
-        while scan_cursor > 0 {
-            let read_len = (scan_cursor.min(BACKWARD_SCAN_CHUNK_BYTES as u64)) as usize;
-            let start = scan_cursor - read_len as u64;
-            reader
-                .seek(SeekFrom::Start(start))
-                .map_err(|error| format!("cannot seek {}: {error}", display.display()))?;
-            reader
-                .read_exact(&mut chunk[..read_len])
-                .map_err(|error| format!("cannot read {}: {error}", display.display()))?;
-            if let Some(nl_pos) = chunk[..read_len].iter().rposition(|&byte| byte == b'\n') {
-                line_start = start + nl_pos as u64 + 1;
-                break;
-            }
-            if end - start > max_bytes as u64 {
-                return Ok(LastLine::TooLong);
-            }
-            scan_cursor = start;
-        }
-        if end - line_start > max_bytes as u64 {
-            return Ok(LastLine::TooLong);
-        }
-        let line_len = (end - line_start) as usize;
-        let mut buf = vec![0_u8; line_len];
-        reader
-            .seek(SeekFrom::Start(line_start))
-            .map_err(|error| format!("cannot seek {}: {error}", display.display()))?;
-        reader
-            .read_exact(&mut buf)
-            .map_err(|error| format!("cannot read {}: {error}", display.display()))?;
-        let trimmed = String::from_utf8_lossy(&buf).trim().to_owned();
-        if !trimmed.is_empty() {
-            return Ok(LastLine::Line(trimmed));
-        }
-        cursor = line_start;
+fn check_overflow_bytes_for_non_ws(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    has_non_ws: &mut bool,
+    final_chunk: bool,
+) {
+    if *has_non_ws {
+        return;
     }
-    Ok(LastLine::Empty)
+    for &byte in bytes {
+        pending.push(byte);
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                if valid.chars().any(|ch| !ch.is_whitespace()) {
+                    *has_non_ws = true;
+                    pending.clear();
+                    return;
+                }
+                pending.clear();
+            }
+            Err(err) => {
+                if err.error_len().is_some() || pending.len() >= 4 {
+                    *has_non_ws = true;
+                    pending.clear();
+                    return;
+                }
+            }
+        }
+    }
+    if final_chunk && !pending.is_empty() {
+        *has_non_ws = true;
+        pending.clear();
+    }
 }
 
-pub(super) fn read_last_nonempty_line(path: &Path, max_bytes: usize) -> Result<LastLine, String> {
-    let mut file = open_regular_nofollow(path)?;
-    let len = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
-        .len();
-    read_last_nonempty_line_from(&mut file, len, path, max_bytes)
+pub(super) fn read_last_nonempty_line_stream<R: Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<LastLine, String> {
+    let mut last_nonempty = LastLine::Empty;
+    let mut cur_buf: Vec<u8> = Vec::new();
+    let mut cur_overflowed = false;
+    let mut cur_has_non_ws = false;
+    let mut utf8_rem: Vec<u8> = Vec::with_capacity(4);
+    let mut chunk = [0_u8; STREAM_READ_CHUNK_BYTES];
+
+    let finish_line = |cur_buf: &mut Vec<u8>,
+                       cur_overflowed: &mut bool,
+                       cur_has_non_ws: &mut bool,
+                       utf8_rem: &mut Vec<u8>,
+                       last_nonempty: &mut LastLine| {
+        if *cur_overflowed {
+            check_overflow_bytes_for_non_ws(utf8_rem, &[], cur_has_non_ws, true);
+            if *cur_has_non_ws {
+                *last_nonempty = LastLine::TooLong;
+            }
+        } else if !cur_buf.is_empty() {
+            let trimmed = String::from_utf8_lossy(cur_buf).trim().to_owned();
+            if !trimmed.is_empty() {
+                *last_nonempty = LastLine::Line(trimmed);
+            }
+        }
+        cur_buf.clear();
+        *cur_overflowed = false;
+        *cur_has_non_ws = false;
+        utf8_rem.clear();
+    };
+
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("cannot read judge stdout: {err}")),
+        };
+        let mut slice = &chunk[..count];
+        while !slice.is_empty() {
+            let (part, saw_nl) = match slice.iter().position(|&b| b == b'\n') {
+                Some(pos) => (&slice[..pos], true),
+                None => (slice, false),
+            };
+            if !cur_overflowed {
+                let trimmed_len = if saw_nl {
+                    let end = part
+                        .iter()
+                        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
+                        .map_or(0, |idx| idx + 1);
+                    if end == 0 && !cur_buf.is_empty() {
+                        let buf_end = cur_buf
+                            .iter()
+                            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
+                            .map_or(0, |idx| idx + 1);
+                        cur_buf.truncate(buf_end);
+                    }
+                    end
+                } else {
+                    part.len()
+                };
+                let effective = &part[..trimmed_len];
+                if cur_buf.len().saturating_add(effective.len()) <= max_bytes {
+                    cur_buf.extend_from_slice(effective);
+                } else {
+                    cur_overflowed = true;
+                    let existing = std::mem::take(&mut cur_buf);
+                    check_overflow_bytes_for_non_ws(
+                        &mut utf8_rem,
+                        &existing,
+                        &mut cur_has_non_ws,
+                        false,
+                    );
+                    check_overflow_bytes_for_non_ws(
+                        &mut utf8_rem,
+                        part,
+                        &mut cur_has_non_ws,
+                        saw_nl,
+                    );
+                }
+            } else {
+                check_overflow_bytes_for_non_ws(&mut utf8_rem, part, &mut cur_has_non_ws, saw_nl);
+            }
+            if saw_nl {
+                finish_line(
+                    &mut cur_buf,
+                    &mut cur_overflowed,
+                    &mut cur_has_non_ws,
+                    &mut utf8_rem,
+                    &mut last_nonempty,
+                );
+                slice = &slice[part.len() + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    finish_line(
+        &mut cur_buf,
+        &mut cur_overflowed,
+        &mut cur_has_non_ws,
+        &mut utf8_rem,
+        &mut last_nonempty,
+    );
+    Ok(last_nonempty)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Direction, MetricSpec};
     use std::io::Cursor;
 
     #[test]
-    fn backward_last_line_reader_handles_chunk_boundaries_unicode_whitespace_and_exact_caps() {
-        let dummy = Path::new("stdout.log");
+    fn stream_last_line_reader_handles_chunk_boundaries_unicode_whitespace_and_exact_caps() {
         let scan = |bytes: &[u8], cap: usize| -> LastLine {
-            let mut cur = Cursor::new(bytes);
-            match read_last_nonempty_line_from(&mut cur, bytes.len() as u64, dummy, cap) {
+            match read_last_nonempty_line_stream(Cursor::new(bytes), cap) {
                 Ok(res) => res,
-                Err(err) => panic!("read_last_nonempty_line_from: {err}"),
+                Err(err) => panic!("read_last_nonempty_line_stream: {err}"),
             }
         };
 
@@ -586,7 +595,7 @@ mod tests {
         );
         assert_eq!(scan("\u{00A0}\u{3000}".as_bytes(), 1024), LastLine::Empty);
 
-        for prefix_len in [0_usize, 1, 8191, 8192, 8193, 16384] {
+        for prefix_len in [0_usize, 1, 8191, 8192, 8193, 25_000] {
             let mut data = vec![b'a'; prefix_len];
             data.push(b'\n');
             let exact_cap = 20_000_usize;
@@ -604,5 +613,136 @@ mod tests {
                 "cap - 1 should be TooLong at prefix_len={prefix_len}"
             );
         }
+    }
+
+    #[test]
+    fn stdout_outcome_enforces_strict_objective_schemas_and_forbids_spend_dollars() {
+        let single = Objective::SingleDirection {
+            direction: Direction::Higher,
+            min_delta: None,
+        };
+        let cat_unranked = Objective::Catalog { rank: None };
+        let cat_ranked = Objective::Catalog {
+            rank: Some(MetricSpec {
+                direction: Direction::Higher,
+                min_delta: Some(1.0),
+            }),
+        };
+
+        assert!(matches!(
+            stdout_outcome(
+                r#"{"status":"valid","score":12.5,"feedback":"ok","summary":"host"}"#,
+                &single
+            ),
+            Outcome::Settled(Judgment::Valid {
+                score: Score::Measure { measure },
+                ..
+            }) if measure == 12.5
+        ));
+
+        assert!(matches!(
+            stdout_outcome(
+                r#"{"status":"valid","score":12.5,"spend_dollars":0.1}"#,
+                &single
+            ),
+            Outcome::Settled(Judgment::JudgeFault {
+                fault: FaultKind::InvalidOutput,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            stdout_outcome(
+                r#"{"status":"valid","key":"bug-1","score":5.0}"#,
+                &cat_unranked
+            ),
+            Outcome::Settled(Judgment::JudgeFault {
+                fault: FaultKind::InvalidOutput,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            stdout_outcome(r#"{"status":"valid","key":"bug-1"}"#, &cat_ranked),
+            Outcome::Settled(Judgment::JudgeFault {
+                fault: FaultKind::InvalidOutput,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            stdout_outcome(
+                r#"{"status":"valid","key":"bug-1","score":9.0,"withdraws":[2]}"#,
+                &cat_ranked
+            ),
+            Outcome::Settled(Judgment::Valid {
+                score: Score::Finding {
+                    ref key,
+                    score: Some(9.0),
+                },
+                ref withdraws,
+                ..
+            }) if key == "bug-1" && withdraws == &[2]
+        ));
+
+        assert!(matches!(
+            stdout_outcome(r#"{"status":"retry","summary":"gpu busy"}"#, &single),
+            Outcome::Retry { ref feedback } if feedback == "gpu busy"
+        ));
+
+        let mut pareto_spec = BTreeMap::new();
+        pareto_spec.insert(
+            "a".to_owned(),
+            MetricSpec {
+                direction: Direction::Higher,
+                min_delta: None,
+            },
+        );
+        pareto_spec.insert(
+            "b".to_owned(),
+            MetricSpec {
+                direction: Direction::Lower,
+                min_delta: None,
+            },
+        );
+        let pareto = Objective::ParetoFrontier {
+            metrics: pareto_spec,
+            max_entries: None,
+        };
+        assert!(matches!(
+            stdout_outcome(
+                r#"{"status":"valid","score":{"a":1.0,"a":2.0,"b":3.0}}"#,
+                &pareto
+            ),
+            Outcome::Settled(Judgment::JudgeFault {
+                fault: FaultKind::InvalidOutput,
+                ref feedback,
+                ..
+            }) if feedback.contains("duplicate score metric key")
+        ));
+
+        let blind_dup = duplicate_finding_for_mode("auth/jwt", 42, BatonMode::Blind, Some(0.05));
+        let Judgment::Invalid {
+            feedback: ref blind_fb,
+            ..
+        } = blind_dup
+        else {
+            panic!("expected invalid judgment");
+        };
+        assert!(
+            blind_fb.contains("own entry R-42")
+                && !blind_fb.contains("catalog")
+                && !blind_fb.contains("withdraw")
+        );
+
+        let obs_dup = duplicate_finding_for_mode("auth/jwt", 42, BatonMode::Observe, None);
+        let Judgment::Invalid {
+            feedback: ref obs_fb,
+            ..
+        } = obs_dup
+        else {
+            panic!("expected invalid judgment");
+        };
+        assert!(obs_fb.contains("R-42") && !obs_fb.contains("withdraw"));
     }
 }

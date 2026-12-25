@@ -134,25 +134,29 @@ fn config_rejects_sharing_ledger_and_ledger_seed_before_starting_any_agent() {
         assert!(!sharing_attempt.run.join("journal.jsonl").exists());
     }
 
-    for isolated in [false, true] {
+    for baton_mode in ["observe", "blind"] {
         let seed_attempt =
-            Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"]).with("isolated", json!(isolated));
+            Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"]).with("baton", json!(baton_mode));
         let seed_dir = seed_attempt.root.join("seed");
         std::fs::create_dir_all(&seed_dir).expect("create seed dir");
         for seed_val in [json!(&seed_dir), Value::Null, json!("relative-seed")] {
             let attempt = Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"])
-                .with("isolated", json!(isolated))
+                .with("baton", json!(baton_mode))
                 .with("ledger_seed", seed_val);
             let err = attempt.refused();
             assert!(
                 err.contains("unknown field `ledger_seed`"),
-                "expected unknown field `ledger_seed` under isolated={isolated}, got: {err}"
+                "expected unknown field `ledger_seed` under baton={baton_mode}, got: {err}"
             );
             assert!(!attempt.root.join("agent-ran").exists());
             assert!(!attempt.run.join("agents").exists());
             assert!(!attempt.run.join("journal.jsonl").exists());
         }
     }
+    let iso_err = Swarm::new(&["exit 1"])
+        .with("isolated", json!(true))
+        .refused();
+    assert!(iso_err.contains("unknown field `isolated`"), "{iso_err}");
 
     let valid_swarm = Swarm::new(&["exit 1"]);
     valid_swarm.ended_failed("agents_ended");
@@ -202,21 +206,23 @@ mode=$(sed -n '1p' submission.txt)
 case "$mode" in
   construct)
     claim=$(sed -n '2p' submission.txt)
-    echo "{\"valid\":true,\"measure\":$claim,\"notes\":\"accepted candidate construction\"}"
+    echo "{\"status\":\"valid\",\"score\":$claim,\"feedback\":\"accepted candidate construction\"}"
     ;;
   challenge)
     target=$(sed -n '2p' submission.txt)
     witness=$(sed -n '3p' submission.txt)
-    if [ -f "/results/1/$target/submission.txt" ] \
-        && grep -q "flawed-reduction" "/results/1/$target/submission.txt" \
+    rec_id=$(python3 -c 'import json, os; print(json.load(open(os.environ["SMENOS_BATON"] + "/record.json"))["id"])')
+    if [ "$rec_id" = "$target" ] \
+        && [ -f "$SMENOS_BATON/submission.txt" ] \
+        && grep -q "flawed-reduction" "$SMENOS_BATON/submission.txt" \
         && [ "$witness" = "counterexample:x=0" ]; then
-      echo "{\"valid\":true,\"measure\":10,\"notes\":\"falsified result $target with $witness\",\"withdraws\":[$target]}"
+      echo "{\"status\":\"valid\",\"score\":10,\"feedback\":\"falsified result $target with $witness\",\"withdraws\":[$target]}"
     else
-      echo '{"valid":false,"notes":"challenge did not falsify target"}'
+      echo '{"status":"invalid","feedback":"challenge did not falsify target"}'
     fi
     ;;
   *)
-    echo '{"valid":false,"failure_reason":"invalid_submission","notes":"unknown mode"}'
+    echo '{"status":"invalid","code":"invalid_submission","feedback":"unknown mode"}'
     ;;
 esac
 "#;
@@ -247,9 +253,12 @@ exit 1
 "#,
     ])
     .judge_json(json!({
+        "roles": {
+            "constructor": "seed",
+            "falsifier": "observe",
+        },
         "command": challenge_judge,
         "sandbox": "bwrap",
-        "mount_results": true,
         "objective": {"kind": "single-direction", "direction": "higher"},
         "time_limit_seconds": 30,
         "memory_bytes": 67108864,
@@ -274,7 +283,7 @@ exit 1
     assert!(!task2.contains("## Ledger"), "{task2}");
 
     let r1 = swarm.result("1", 1);
-    assert_eq!(r1["verdict"], "withdrawn", "{r1}");
+    assert_eq!(r1["verdict"], "valid", "{r1}");
     assert_eq!(r1["withdrawn_by"], 2, "{r1}");
     assert!(r1.get("uses").is_none(), "{r1}");
 
@@ -282,9 +291,9 @@ exit 1
     assert_eq!(r2["verdict"], "valid", "{r2}");
     assert_eq!(r2["measure"], 10.0, "{r2}");
     assert!(
-        r2["notes"]
+        r2["feedback"]
             .as_str()
-            .expect("r2 notes")
+            .expect("r2 feedback")
             .contains("falsified result 1"),
         "{r2}"
     );
@@ -299,7 +308,7 @@ exit 1
     let after_challenge = read(&swarm.work(2, "after_challenge"));
     assert_eq!(
         after_challenge,
-        "number\tverdict\tmeasure\trecord\tnotes\n1\tvalid\t10\trecord\t\"falsified result 1 with counterexample:x=0\"\n",
+        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t10\trecord\t\"falsified result 1 with counterexample:x=0\"\n",
         "{after_challenge}"
     );
     let status = swarm.status();
@@ -308,148 +317,6 @@ exit 1
         "{status}"
     );
     assert!(!status.contains("\nledger\t"), "{status}");
-}
-
-#[test]
-fn judge_rejects_verify_field_and_runs_preflight_parallel_command_recheck_and_withdraws() {
-    let rejected = Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"]).judge_json(json!({
-        "verify": {
-            "command": "true",
-            "sandbox": "bwrap",
-            "time_limit_seconds": 10,
-            "memory_bytes": 67108864,
-        },
-        "command": "echo '{\"valid\":true,\"measure\":1}'",
-        "sandbox": "bwrap",
-        "objective": {"kind": "single-direction", "direction": "higher"},
-        "time_limit_seconds": 10,
-        "memory_bytes": 67108864,
-    }));
-    let verify_err = rejected.refused();
-    assert!(
-        verify_err.contains("unknown field `verify`"),
-        "expected judge.json verify key to be rejected, got: {verify_err}"
-    );
-    assert!(!rejected.root.join("agent-ran").exists());
-    assert!(!rejected.run.join("journal.jsonl").exists());
-
-    let preflight_cmd = r#"set -eu
-test "${SMENOS_PREFLIGHT:-}" = "1"
-test -z "${SMENOS_VERIFY_STDOUT:-}"
-test -z "${SMENOS_VERIFY_STDERR:-}"
-mode=$(sed -n '1p' answer)
-if [ "$mode" = "bad-pre" ]; then
-  echo '{"valid":false,"notes":"rejected in preflight"}'
-  exit 1
-fi
-"#;
-
-    let judge_cmd = r#"set -eu
-test -z "${SMENOS_PREFLIGHT:-}"
-test -z "${SMENOS_VERIFY_STDOUT:-}"
-test -z "${SMENOS_VERIFY_STDERR:-}"
-mode=$(sed -n '1p' answer)
-val=$(sed -n '2p' answer)
-touch started
-if [ "$mode" = "hold" ]; then
-  until [ -e /package/open-sub-2 ]; do sleep 0.02; done
-  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"held-$SMENOS_SUBMISSION\"}"
-else
-  echo "{\"valid\":true,\"measure\":$val,\"notes\":\"prelim-$SMENOS_SUBMISSION\"}"
-fi
-"#;
-
-    let recheck_cmd = r#"python3 - <<'PY'
-import json, os
-
-assert "SMENOS_VERIFY_STDOUT" not in os.environ
-assert "SMENOS_VERIFY_STDERR" not in os.environ
-assert "SMENOS_PREFLIGHT" not in os.environ
-
-with open(os.environ["SMENOS_JUDGMENT"]) as fh:
-    judgment = json.load(fh)
-with open(os.environ["SMENOS_COMMIT_DELTA"]) as fh:
-    delta = json.load(fh)
-
-committed = [entry["number"] for entry in delta["committed"]]
-assert committed == [2], f"expected [2] in commit delta, got {committed}"
-r2_file = os.path.join(os.environ["SMENOS_RESULTS"], "1", "2", "answer")
-assert os.path.isfile(r2_file), f"expected {r2_file} mounted read-only"
-judgment["withdraws"] = [2]
-judgment["notes"] = "rechecked-and-withdrew-2"
-print(json.dumps(judgment))
-PY"#;
-
-    let swarm = Swarm::new(&[r#"
-printf 'bad-pre\n0\n' > answer
-submit answer > /dev/null
-await judged 1
-printf 'hold\n10\n' > answer
-submit answer > /dev/null
-await test -e "$PACKAGE/sub2-started"
-printf 'supersede\n25\n' > answer
-submit answer > /dev/null
-await judged 3
-exit 1
-"#])
-    .with("sandbox", json!("bwrap"))
-    .with("judge_concurrency", json!(2))
-    .judge_json(json!({
-        "command": judge_cmd,
-        "sandbox": "bwrap",
-        "mount_results": true,
-        "objective": {"kind": "single-direction", "direction": "higher"},
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728,
-        "preflight": {
-            "command": preflight_cmd,
-            "time_limit_seconds": 15,
-            "memory_bytes": 67108864,
-        },
-        "recheck": {
-            "command": recheck_cmd,
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
-        },
-    }));
-
-    let child = swarm.spawn();
-    wait_for("sub 1 failed preflight and sub 2 held in judge", || {
-        swarm.run.join("results/1/1.json").exists()
-            && swarm.run.join("judge/2/work/started").exists()
-    });
-    std::fs::write(swarm.package.join("sub2-started"), "").expect("mark sub 2 started");
-    wait_for("sub 3 buffered in ready", || {
-        swarm.run.join("judge/3").is_dir() && !swarm.run.join("judge/3/work").exists()
-    });
-    std::fs::write(swarm.package.join("open-sub-2"), "").expect("open sub 2");
-    let out = finished(child);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(swarm.end()["reason"], "agents_ended");
-
-    let r1 = swarm.result("1", 1);
-    assert_eq!(r1["verdict"], "invalid", "{r1}");
-    assert_eq!(r1["failure_reason"], "preflight", "{r1}");
-    assert_eq!(r1["notes"], "rejected in preflight", "{r1}");
-
-    let r2 = swarm.result("1", 2);
-    assert_eq!(r2["verdict"], "withdrawn", "{r2}");
-    assert_eq!(r2["withdrawn_by"], 3, "{r2}");
-
-    let r3 = swarm.result("1", 3);
-    assert_eq!(r3["verdict"], "valid", "{r3}");
-    assert_eq!(r3["measure"], 25.0, "{r3}");
-    assert_eq!(r3["notes"], "rechecked-and-withdrew-2", "{r3}");
-
-    let rechecks = swarm.events_named("recheck");
-    assert_eq!(rechecks.len(), 1, "{rechecks:?}");
-    assert_eq!(rechecks[0]["number"], 3);
-    assert_eq!(read(&swarm.run.join("record/answer")), "supersede\n25\n");
-    assert_judge_dir_empty(&swarm);
 }
 
 #[test]
@@ -575,6 +442,17 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
             json!(1.0),
             "unknown field `end_warning_minutes`",
         ),
+        ("isolated", json!(true), "unknown field `isolated`"),
+        (
+            "relay",
+            json!({"leg_budget_dollars": 1.0}),
+            "unknown field `relay`",
+        ),
+        (
+            "judge_concurrency",
+            json!(2),
+            "unknown field `judge_concurrency`",
+        ),
     ] {
         let attempt = Swarm::new(&["touch \"$ROOT/ran\"\nexit 1"])
             .judge_json(valid_judge.clone())
@@ -592,7 +470,7 @@ fn tagged_objective_validation_and_legacy_config_rejection() {
     ok.ended_failed("agents_ended");
     let start_events = ok.events_named("start");
     assert_eq!(start_events.len(), 1);
-    assert_eq!(start_events[0]["isolated"], false);
+    assert!(start_events[0].get("isolated").is_none());
     assert!(start_events[0].get("sharing").is_none());
 
     for subcmd in ["replace", "modify"] {
@@ -643,8 +521,9 @@ fn single_direction_min_delta_hysteresis_baton_metadata_and_record_json_filename
         "time_limit_seconds": 30,
         "memory_bytes": 67108864,
     }));
-    std::fs::create_dir_all(seed_collision.package.join("record")).expect("create package record");
-    std::fs::write(seed_collision.package.join("record/record.json"), "9\n")
+    std::fs::create_dir_all(seed_collision.package.join("baseline"))
+        .expect("create package baseline");
+    std::fs::write(seed_collision.package.join("baseline/record.json"), "9\n")
         .expect("write colliding seed record.json");
     let seed_err = seed_collision.refused();
     assert!(seed_err.contains("record.json"), "{seed_err}");
@@ -702,14 +581,14 @@ submit_point() {
     n=$(submit answer)
     await judged "$n"
 }
-submit_point '{"valid":true,"metrics":{"loss":10.0,"speed":10.0},"notes":"SECRET_NOTE_1"}'
-submit_point '{"valid":true,"metrics":{"loss":9.6,"speed":10.9},"notes":"SECRET_NOTE_2"}'
-submit_point '{"valid":true,"metrics":{"loss":1.0,"speed":1.0},"notes":"SECRET_NOTE_3"}'
-submit_point '{"valid":true,"metrics":{"loss":20.0,"speed":100.0},"notes":"SECRET_NOTE_4"}'
-submit_point '{"valid":true,"metrics":{"loss":9.0,"speed":12.0},"notes":"SECRET_NOTE_5"}'
+submit_point '{"status":"valid","score":{"loss":10.0,"speed":10.0},"feedback":"SECRET_NOTE_1"}'
+submit_point '{"status":"valid","score":{"loss":9.6,"speed":10.9},"feedback":"SECRET_NOTE_2"}'
+submit_point '{"status":"valid","score":{"loss":1.0,"speed":1.0},"feedback":"SECRET_NOTE_3"}'
+submit_point '{"status":"valid","score":{"loss":20.0,"speed":100.0},"feedback":"SECRET_NOTE_4"}'
+submit_point '{"status":"valid","score":{"loss":9.0,"speed":12.0},"feedback":"SECRET_NOTE_5"}'
 cp "$SMENOS_RUN/frontier/frontier.json" before_thin_frontier.json
 ls "$SMENOS_RUN/frontier" | sort > before_thin_entries
-submit_point '{"valid":true,"metrics":{"loss":8.2,"speed":14.0},"notes":"SECRET_NOTE_6"}'
+submit_point '{"status":"valid","score":{"loss":8.2,"speed":14.0},"feedback":"SECRET_NOTE_6"}'
 cp "$SMENOS_RUN/frontier/frontier.json" final_frontier.json
 ls "$SMENOS_RUN/frontier" | sort > final_entries
 results > listing
@@ -721,8 +600,10 @@ exit 1
         "command": FRONTIER_JUDGE,
         "objective": {
             "kind": "pareto-frontier",
-            "metrics": { "loss": "lower", "speed": "higher" },
-            "epsilon": { "loss": 0.5, "speed": 1.0 },
+            "metrics": {
+                "loss": { "direction": "lower", "min_delta": 0.5 },
+                "speed": { "direction": "higher", "min_delta": 1.0 }
+            },
             "max_entries": 3
         },
         "time_limit_seconds": 30,
@@ -747,7 +628,7 @@ exit 1
     );
     assert_eq!(
         read(&swarm.work(1, "before_thin_entries")),
-        "3\n4\n5\nfrontier.json\n"
+        "3\n4\n5\nfrontier.json\nrejected.json\n"
     );
 
     let final_raw = read(&swarm.run.join("frontier/frontier.json"));
@@ -766,7 +647,7 @@ exit 1
     );
     assert_eq!(
         read(&swarm.work(1, "final_entries")),
-        "3\n4\n6\nfrontier.json\n"
+        "3\n4\n6\nfrontier.json\nrejected.json\n"
     );
     assert!(swarm.run.join("frontier/6/answer").is_file());
     assert!(!swarm.run.join("frontier/1").exists());
@@ -774,10 +655,10 @@ exit 1
     assert!(!swarm.run.join("frontier/5").exists());
 
     let cap_one = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"metrics":{"loss":1.0,"speed":10.0},"notes":"first"}' > answer
+printf '%s\n' '{"status":"valid","score":{"loss":1.0,"speed":10.0},"feedback":"first"}' > answer
 n1=$(submit answer)
 await judged "$n1"
-printf '%s\n' '{"valid":true,"metrics":{"loss":10.0,"speed":100.0},"notes":"second"}' > answer
+printf '%s\n' '{"status":"valid","score":{"loss":10.0,"speed":100.0},"feedback":"second"}' > answer
 n2=$(submit answer)
 await judged "$n2"
 exit 1
@@ -818,10 +699,10 @@ if touch "$SMENOS_RUN/catalog/ro_probe" 2>/dev/null; then
     echo "WRITABLE_BATON" >> leaks
 fi
 cp "$SMENOS_RUN/catalog/catalog.json" initial_catalog.json
-printf '%s\n' '{"valid":true,"dedup_key":"bug/alpha","tags":{"severity":"high"},"notes":"JUDGE_PROSE_SECRET_ALPHA"}' > poc.txt
+printf '%s\n' '{"status":"valid","key":"bug/alpha","feedback":"JUDGE_PROSE_SECRET_ALPHA"}' > poc.txt
 n1=$(submit poc.txt)
 await judged "$n1"
-printf '%s\n' '{"valid":true,"dedup_key":"bug/beta","notes":"JUDGE_PROSE_SECRET_BETA"}' > poc.txt
+printf '%s\n' '{"status":"valid","key":"bug/beta","feedback":"JUDGE_PROSE_SECRET_BETA"}' > poc.txt
 n2=$(submit poc.txt)
 await judged "$n2"
 cat "$session"/inbox/*-result-1.md > inbox1
@@ -829,7 +710,7 @@ results > listing
 exit 1
 "#,
         r#"
-has_two() { [ "$(ls "$SMENOS_RUN/catalog" | wc -l)" -eq 3 ]; }
+has_two() { [ "$(ls "$SMENOS_RUN/catalog" | wc -l)" -eq 4 ]; }
 await has_two
 cp "$SMENOS_RUN/catalog/catalog.json" peer_catalog.json
 results > peer_listing
@@ -845,6 +726,10 @@ exit 1
         ]),
     )
     .judge_json(json!({
+        "roles": {
+            "auditor": "observe",
+            "reviewer": "observe",
+        },
         "sandbox": "none",
         "command": "cat poc.txt",
         "objective": { "kind": "catalog" },
@@ -862,20 +747,22 @@ exit 1
     assert!(!task1.contains("You are agent"), "{task1}");
     assert!(!task1.contains("role:"), "{task1}");
     assert!(
-        task1.contains("The current catalog of accepted findings (catalog.json) and entry directories (<id>/) are read-only in"),
+        task1.contains(
+            "The current catalog of accepted findings (catalog.json), rejection log (rejected.json), and entry directories (<id>/) are read-only in"
+        ),
         "{task1}"
     );
     let cat_raw = read(&catalog_swarm.run.join("catalog/catalog.json"));
     assert!(
-        !cat_raw.contains("JUDGE_PROSE_SECRET") && !cat_raw.contains("notes"),
+        !cat_raw.contains("JUDGE_PROSE_SECRET") && !cat_raw.contains("feedback"),
         "{cat_raw}"
     );
     let cat_json: Value = serde_json::from_str(&cat_raw).expect("catalog.json");
     assert_eq!(
         cat_json,
         json!([
-            { "id": 1, "dedup_key": "bug/alpha", "tags": { "severity": "high" } },
-            { "id": 2, "dedup_key": "bug/beta" },
+            { "id": 1, "key": "bug/alpha" },
+            { "id": 2, "key": "bug/beta" },
         ])
     );
     assert!(catalog_swarm.run.join("catalog/1/poc.txt").is_file());
@@ -888,12 +775,12 @@ exit 1
     let listing1 = read(&catalog_swarm.work(1, "listing"));
     assert_eq!(
         listing1,
-        "number\tverdict\tdedup_key\ttags\tnotes\n\
-         2\tvalid\tbug/beta\t-\t\"JUDGE_PROSE_SECRET_BETA\"\n\
-         1\tvalid\tbug/alpha\tseverity=high\t\"JUDGE_PROSE_SECRET_ALPHA\"\n"
+        "number\tverdict\tkey\tcatalog\tfeedback\n\
+         2\tvalid\tbug/beta\tcatalog\t\"JUDGE_PROSE_SECRET_BETA\"\n\
+         1\tvalid\tbug/alpha\tcatalog\t\"JUDGE_PROSE_SECRET_ALPHA\"\n"
     );
     let peer_listing = read(&catalog_swarm.work(2, "peer_listing"));
-    assert_eq!(peer_listing, "number\tverdict\tdedup_key\ttags\tnotes\n");
+    assert_eq!(peer_listing, "number\tverdict\tkey\tcatalog\tfeedback\n");
 
     let isolated_swarm = Swarm::new(&[r#"
 ls "$SMENOS_RUN" | sort > seen_run
@@ -903,7 +790,7 @@ await judged "$n"
 exit 1
 "#])
     .with("sandbox", json!("bwrap"))
-    .with("isolated", json!(true))
+    .with("baton", json!("blind"))
     .judge_json(json!({
         "sandbox": "none",
         "command": JUDGE,
@@ -922,11 +809,6 @@ exit 1
         serde_json::from_str(&read(&isolated_swarm.run.join("record/record.json")))
             .expect("host record.json");
     assert_eq!(host_rec, json!({ "id": 1, "measure": 4.0 }));
-
-    let flip_err = isolated_swarm
-        .with("isolated", json!(false))
-        .refuses("continue", &[]);
-    assert!(flip_err.contains("isolated"), "{flip_err}");
 }
 
 #[test]
@@ -949,7 +831,10 @@ try:
 except OSError:
     writable = False
 ok = (pkg == "/package") and (run_env is None) and (not writable)
-print(json.dumps({"valid": ok, "measure": 1.0 if ok else 99.0, "notes": f"pkg={pkg} run={run_env} writable={writable}"}))
+if ok:
+    print(json.dumps({"status": "valid", "score": 1.0, "feedback": f"pkg={pkg} run={run_env} writable={writable}"}))
+else:
+    print(json.dumps({"status": "invalid", "feedback": f"pkg={pkg} run={run_env} writable={writable}"}))
 PY"#,
         "objective": { "kind": "single-direction", "direction": "lower" },
         "time_limit_seconds": 30,
@@ -965,7 +850,7 @@ PY"#,
     start_obj.remove("sandbox");
     let rewritten = events
         .iter()
-        .map(|ev| format!("{}\n", ev))
+        .map(|ev| format!("{ev}\n"))
         .collect::<String>();
     std::fs::write(default_bwrap.run.join("journal.jsonl"), rewritten).expect("rewrite journal");
     let prior_err = default_bwrap.refuses("continue", &[]);
@@ -975,17 +860,21 @@ PY"#,
         "pre-v0.1 message remnant must be removed: {prior_err}"
     );
 
-    let tag_swarm = Swarm::new(&[r#"
-printf '%s\n' '{"valid":true,"dedup_key":"auth/bypass","tags":{"severity":"high","area":"auth","category":"crypto"},"notes":"ok"}' > answer
+    let ranked_swarm = Swarm::new(&[r#"
+printf '%s\n' '{"status":"valid","key":"auth/bypass","score":9.5,"feedback":"ok"}' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
 "#])
-    .judge_collection();
-    tag_swarm.ended("agents_ended");
-    let tag_status = tag_swarm.status();
-    assert!(
-        tag_status.contains("findings\t1 (area: auth=1; category: crypto=1; severity: high=1)\n"),
-        "{tag_status}"
-    );
+    .judge_json(json!({
+        "sandbox": "none",
+        "command": FRONTIER_JUDGE,
+        "objective": { "kind": "catalog", "rank": "higher" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 67108864,
+    }));
+    ranked_swarm.ended("agents_ended");
+    let ranked_status = ranked_swarm.status();
+    assert!(ranked_status.contains("findings\t1\n"), "{ranked_status}");
+    assert!(ranked_status.contains("auth/bypass"), "{ranked_status}");
 }

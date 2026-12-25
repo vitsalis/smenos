@@ -49,7 +49,7 @@ esac"#])
     );
     for start in swarm.events_named("start") {
         assert_eq!(start["agents"], 1);
-        assert_eq!(start["isolated"], false);
+        assert!(start.get("isolated").is_none());
         assert!(start.get("sharing").is_none());
         assert_eq!(start["sandbox"], "none");
         assert_eq!(start["names"], json!([null]));
@@ -62,7 +62,7 @@ esac"#])
     assert_eq!(read(&swarm.work(1, "prompt.md")), BUILTIN_PROMPT);
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          1\tvalid\t5\trecord\t\"ok\"\n"
     );
     assert_eq!(read(&swarm.work(1, "submitted")), "2\n3\n");
@@ -105,11 +105,8 @@ fn a_continued_run_refreshes_task_md_for_kept_sessions() {
         "{first}"
     );
 
-    std::fs::write(
-        swarm.package.join("problem.md"),
-        "Find the largest number.\n",
-    )
-    .expect("change the problem");
+    std::fs::write(swarm.package.join("brief.md"), "Find the largest number.\n")
+        .expect("change the problem");
     let brief_one_next = swarm.brief("one-next.md", b"Try even numbers.\n");
     let brief_two = swarm.brief("two.md", b"Try odd numbers.\n");
     let swarm = swarm.with("minutes", json!(5.0)).with(
@@ -217,11 +214,8 @@ exit 1"#;
         "{task_one}"
     );
 
-    std::fs::write(
-        swarm.package.join("problem.md"),
-        "Find the largest number.\n",
-    )
-    .expect("update problem");
+    std::fs::write(swarm.package.join("brief.md"), "Find the largest number.\n")
+        .expect("update problem");
     swarm.continued("agents_ended");
     for agent in [1, 2] {
         assert_eq!(read(&swarm.work(agent, "continues-4")), changed);
@@ -533,7 +527,9 @@ exit 1"#]);
     wait_for("the submission's number", || {
         swarm.work(1, "number").exists() && read(&swarm.work(1, "number")) == "1\n"
     });
-    wait_for("the judge", || swarm.run.join("judge/1/work").exists());
+    wait_for("the judge", || {
+        swarm.run.join("judge/1/submission").exists()
+    });
     signal(&supervisor, "KILL");
     exited(&mut supervisor);
     let killed = Command::new("kill")
@@ -576,7 +572,7 @@ exit 1"#]);
 fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sharing_or_sandbox() {
     let mut swarm = Swarm::new(&["exit 1", "exit 1", "exit 1"])
         .with("agents", json!(2))
-        .with("isolated", json!(false));
+        .with("baton", json!("observe"));
     swarm.ended_failed("agents_ended");
     let events = swarm.events().len();
     for (key, value, refusal) in [
@@ -584,11 +580,6 @@ fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sharing_or_san
             "agents",
             json!(1),
             "agents is 1 but the run had 2; the results and the spend of every agent stay in the run, so agents may grow, never shrink: set it to 2 or more",
-        ),
-        (
-            "isolated",
-            json!(true),
-            "isolated is true but the run started with false",
         ),
         (
             "sandbox",
@@ -649,7 +640,9 @@ echo start >> starts
 echo 5 > answer; submit answer > /dev/null
 exit 1"#
     );
-    let swarm = Swarm::new(&[&script]).with("budget_dollars", json!(1.0));
+    let swarm = Swarm::new(&[&script])
+        .with("context_window_tokens", json!(10_000_000))
+        .with("budget_dollars", json!(1.0));
     swarm.ended("agents_ended");
     assert_eq!(swarm.end()["spend_dollars"], 0.5);
     swarm.continued("budget");
@@ -765,7 +758,7 @@ echo start >> starts
 ls "$SMENOS_RUN" > seen
 exit 1"#])
     .with("sandbox", json!("bwrap"))
-    .with("isolated", json!(true));
+    .with("baton", json!("blind"));
     swarm.ended_failed("agents_ended");
     swarm.replace(1);
     assert!(!swarm.run.join("agents/1").exists());
@@ -815,7 +808,7 @@ exit 1"#]);
     assert_eq!(swarm.result("1", 2), withdrawn(2, json!(1), 3.0, 4));
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tnotes\n\
+        "number\tverdict\tmeasure\trecord\tfeedback\n\
          3\tvalid\t8\t-\t\"ok\"\n\
          2\tvalid\t3\trecord\t\"ok\"\n\
          1\twithdrawn\t5\t-\t\"ok\"\n"
@@ -873,7 +866,9 @@ exit 1"#,
         swarm.events_named("end").len() == 2
     });
     assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 2));
-    assert_eq!(swarm.result("1", 2), withdrawn(2, json!(1), 6.0, 4));
+    let mut expected_2 = withdrawn(2, json!(1), 6.0, 4);
+    expected_2["withdraws"] = json!([1]);
+    assert_eq!(swarm.result("1", 2), expected_2);
     assert_eq!(read(&swarm.run.join("record/answer")), "7\n");
     for agent in [1, 2] {
         let names = inbox_names(&swarm, agent);
@@ -891,7 +886,7 @@ fn judgments_run_concurrently_up_to_judge_concurrency() {
         "await test -e \"$PACKAGE/started-b\"; echo 'hold c 5' > answer; submit answer > sub3; touch $ROOT/sub3-done; idle",
         "await test -e $ROOT/sub3-done; echo 'hold d 5' > answer; submit answer > sub4; idle",
     ])
-    .with("judge_concurrency", json!(2));
+    .judge_concurrency(2);
     let mut child = swarm.spawn();
     wait_for("two concurrent judgments", || {
         swarm.package.join("started-a").exists() && swarm.package.join("started-b").exists()
@@ -937,7 +932,7 @@ fn judgments_run_concurrently_up_to_judge_concurrency() {
         "await test -e \"$PACKAGE/started-a\"; echo 'hold b 5' > answer; submit answer > sub2; touch $ROOT/sub2-done; exit 1",
         "await test -e $ROOT/sub2-done; echo 'hold c 5' > answer; submit answer > sub3; exit 1",
     ])
-    .with("judge_concurrency", json!(1));
+    .judge_concurrency(1);
     let child = serial.spawn();
     wait_for("three accepted submissions", || {
         serial.events_named("submission").len() == 3
@@ -987,7 +982,7 @@ touch $ROOT/sub2-done
 exit 1"#,
         ])
         .judge_direction(direction)
-        .with("judge_concurrency", json!(2));
+        .judge_concurrency(2);
         let child = swarm.spawn();
         wait_for("submission 2 to finish first and hold the record", || {
             swarm.root.join("sub2-done").exists() && swarm.events_named("record").len() == 1
@@ -1023,7 +1018,7 @@ exit 1"#,
         assert_eq!(read(&swarm.work(2, "sub2")), "1\n");
         assert_eq!(
             read(&swarm.work(1, "listing")),
-            "number\tverdict\tmeasure\trecord\tnotes\n\
+            "number\tverdict\tmeasure\trecord\tfeedback\n\
              1\tvalid\t5\trecord\t\"ok\"\n"
         );
         let status = swarm.status();
@@ -1044,7 +1039,8 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
   idle
 fi
 await judged 1
-exit 1"#]);
+exit 1"#])
+    .enable_judge_limit();
     let line = "judge limit reached: \"try later\"";
     std::fs::write(
         swarm.package.join("judge-limit"),
@@ -1072,22 +1068,24 @@ exit 1"#]);
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 5.0));
     assert_eq!(read(&swarm.run.join("record/answer")), "limit 5\n");
 
-    let silent = Swarm::new(&["echo 'limit 4' > answer; submit answer; idle"]);
+    let silent = Swarm::new(&["echo 'limit 4' > answer; submit answer; idle"]).enable_judge_limit();
     std::fs::write(silent.package.join("judge-limit"), "  \n\n").expect("set silent limit");
     silent.ended("judge_usage_limit");
     let end = silent.end();
     assert_eq!(end["submission"], 1);
-    assert_eq!(end["output_last_line"], Value::Null);
+    assert_eq!(end["output_last_line"], "upstream usage limit reached");
     let status = silent.status();
     assert!(
-        status.starts_with("run\tended: judge_usage_limit\tnone\n"),
+        status.starts_with("run\tended: judge_usage_limit\t\"upstream usage limit reached\"\n"),
         "{status}"
     );
 }
 
 #[test]
 fn a_judge_usage_limit_on_the_starting_record_refuses_the_run() {
-    let swarm = Swarm::new(&["exit 1"]).starting_record("limit 9\n");
+    let swarm = Swarm::new(&["exit 1"])
+        .starting_record("limit 9\n")
+        .enable_judge_limit();
     std::fs::write(
         swarm.package.join("judge-limit"),
         "judge limit on starting record\n",
@@ -1135,7 +1133,8 @@ fi
 await judged 1
 exit 1"#,
     ])
-    .with("judge_concurrency", json!(2));
+    .judge_concurrency(2)
+    .enable_judge_limit();
     std::fs::write(swarm.package.join("judge-limit"), "judge limit reached\n")
         .expect("set the judge limit");
     swarm.ended("judge_usage_limit");
@@ -1170,12 +1169,14 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
   exit 1
 fi
 await judged 1
-exit 1"#]);
+exit 1"#])
+    .enable_judge_limit();
     std::fs::write(swarm.package.join("judge-limit"), "limit during drain\n")
         .expect("set the judge limit");
     let child = swarm.spawn();
     wait_for("agent exit and judge start", || {
-        !swarm.events_named("agent_exit").is_empty() && swarm.run.join("judge/1/work").exists()
+        !swarm.events_named("agent_exit").is_empty()
+            && swarm.run.join("judge/1/submission").exists()
     });
     std::fs::write(swarm.package.join("release-drain"), "").expect("release judge during drain");
     let output = finished(child);
@@ -1266,6 +1267,7 @@ exit 1"#])
         "PWD",
         "SHLVL",
         "SMENOS_AGENT",
+        "SMENOS_BATON",
         "SMENOS_RUN",
         "_",
     ];
@@ -1364,7 +1366,10 @@ fn agent_memory_bytes_refuses_before_starting_when_user_systemd_is_unavailable()
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("systemd-run --user --scope"), "{error}");
-    assert!(error.contains("omit agent_memory_bytes"), "{error}");
+    assert!(
+        error.contains("fix user systemd or adjust the resource limit"),
+        "{error}"
+    );
     assert!(!swarm.run.join("agents").exists());
     assert!(!swarm.run.join("journal.jsonl").exists());
 }

@@ -2,17 +2,66 @@ mod steering_reliability_support;
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use steering_reliability_support::{
     DEFAULT_MEMORY_BYTES, Harness, JUDGE_TIME_LIMIT_SECONDS, exited, finished, mkfifo, must,
-    next_temp_dir, read_http_json_body, read_text, release_fifo_async, send_signal, wait_for,
-    write_http_json_error, write_openai_sse_response,
+    next_temp_dir, pause_poll, read_http_json_body, read_text, release_fifo_async, wait_for,
+    write_openai_sse_response,
 };
+
+fn send_signal(pid: u32, name: &str) {
+    let status = must(
+        Command::new("kill")
+            .args(["-s", name, &pid.to_string()])
+            .status(),
+        "run kill",
+    );
+    assert!(status.success());
+}
+
+fn write_http_json_error(stream: &mut TcpStream, status_line: &str, err_body: Value) {
+    let text = err_body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        text.len(),
+        text
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn add_account(harness: &Harness, name: &str, provider: &str, key: &str) {
+    let dir = harness.config_dir.join("accounts").join(name);
+    must(std::fs::create_dir_all(&dir), "mkdir account");
+    must(
+        std::fs::write(
+            dir.join("auth.json"),
+            json!({"provider": provider, "api_key": key}).to_string(),
+        ),
+        "write account auth.json",
+    );
+}
+
+fn status_text_on(harness: &Harness, target_run: &Path) -> String {
+    let out = must(
+        harness.command_on("status", target_run).output(),
+        "run status",
+    );
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
 
 #[test]
 fn per_agent_session_fault_isolation_recreates_missing_dirs_and_contains_tampering() {
@@ -77,7 +126,7 @@ exit 1
         },
     );
 
-    let live_status = tamper.status_text_on(&tamper.run);
+    let live_status = status_text_on(&tamper, &tamper.run);
     assert!(
         live_status.contains("ended: session fault after 3 restarts"),
         "expected session fault state on slot 1: {live_status}"
@@ -107,7 +156,7 @@ if [ "$n" -eq 10 ]; then
     printf 'started\n' > "$PACKAGE/../judge1_started"
     read _ < "$PACKAGE/../judge1_gate.fifo"
 fi
-echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}"
+echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}"
 "#;
     let harness = Harness::new(&[r#"
 echo 10 > answer; submit answer > s1 || exit 2
@@ -117,13 +166,16 @@ printf 'queued\n' > "$ROOT/all_queued"
 idle
 "#])
     .with("sandbox", json!("none"))
-    .with("judge_concurrency", json!(1))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
+        "judge": {
+            "sandbox": "none",
+            "concurrency": 1,
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+        "referee": "relay",
     }));
 
     let judge1_gate = harness.root.join("judge1_gate.fifo");
@@ -193,7 +245,7 @@ idle
         "drain start event must omit ends_at: {}",
         starts[1]
     );
-    let post_drain_status = harness.status_text_on(&harness.run);
+    let post_drain_status = status_text_on(&harness, &harness.run);
     assert!(
         !post_drain_status.contains("/ 0.0 min"),
         "drain status must not print / 0.0 min: {post_drain_status}"
@@ -355,9 +407,9 @@ idle
 "#,
     ])
     .with("sandbox", json!("none"));
-    q_swarm.add_account("acct-a", "openai-responses", "sk-a");
-    q_swarm.add_account("acct-b", "openai-responses", "sk-b");
-    q_swarm.add_account("acct-c", "openai-responses", "sk-c");
+    add_account(&q_swarm, "acct-a", "openai-responses", "sk-a");
+    add_account(&q_swarm, "acct-b", "openai-responses", "sk-b");
+    add_account(&q_swarm, "acct-c", "openai-responses", "sk-c");
     let q_swarm = q_swarm.with(
         "agents",
         json!([
@@ -444,7 +496,7 @@ idle
         }
     });
 
-    let mod_harness = Harness::new(&[r#"
+    let mut mod_harness = Harness::new(&[r#"
 count_file="$session/home/turn_count"
 n=0
 if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
@@ -469,10 +521,12 @@ idle
         "prices",
         json!({ "input": 2.0, "cached_input": 0.5, "output": 10.0 }),
     )
+    .with("leg_dollars", json!(10.0))
     .with(
-        "relay",
-        json!({ "leg_budget_dollars": 10.0, "referee_interval_seconds": 3600 }),
+        "referee",
+        json!({ "kind": "plateau", "check_every_turns": 8 }),
     );
+    mod_harness.continue_wait_seconds = 30;
     let brief_path = mod_harness.root.join("focus.md");
     must(
         std::fs::write(&brief_path, "Initial focus brief.\n"),
@@ -484,9 +538,10 @@ idle
     );
 
     let mod_child = mod_harness.spawn();
-    wait_for("ExitZero referee request in flight", || {
-        *must(ref_arrived.lock(), "lock arrived")
-    });
+    wait_for(
+        "plateau referee request in flight while WaitingContinue",
+        || *must(ref_arrived.lock(), "lock arrived"),
+    );
 
     must(
         std::fs::write(&brief_path, "Updated focus brief.\n"),
@@ -512,7 +567,7 @@ idle
     );
 
     wait_for(
-        "agent woke from WaitingRefereeContinue before referee HTTP finished",
+        "agent woke from WaitingContinue before referee HTTP finished",
         || mod_harness.root.join("woke_up").exists(),
     );
     assert!(
@@ -547,7 +602,7 @@ idle
 }
 
 #[test]
-fn withdrawal_crash_recovery_commit_version_invalid_skip_isolated_withdraw_and_recheck_spend() {
+fn withdrawal_crash_recovery_and_concurrent_judge_usage_limit_spend_preservation() {
     let crash_h = Harness::new(&[r#"
 if [ ! -f "$ROOT/part2" ]; then
     echo 10 > answer
@@ -563,12 +618,15 @@ printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.j
 exit 1
 "#])
     .with("sandbox", json!("none"))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"line=$(cat answer); case "$line" in withdraw\ *) set -f; set -- $line; echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}";; *) echo "{\"valid\":true,\"measure\":$line,\"notes\":\"ok\"}";; esac"#,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
+        "judge": {
+            "sandbox": "none",
+            "command": r#"line=$(cat answer); case "$line" in withdraw\ *) set -f; set -- $line; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\",\"withdraws\":$3}";; *) echo "{\"status\":\"valid\",\"score\":$line,\"feedback\":\"ok\"}";; esac"#,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+        "referee": "relay",
     }));
     let p1 = finished(crash_h.spawn());
     assert!(p1.status.success());
@@ -591,7 +649,7 @@ exit 1
         "files": ["answer"],
         "verdict": "valid",
         "measure": 8.0,
-        "notes": "mid-crash withdrawal",
+        "feedback": "mid-crash withdrawal",
         "withdraws": [1],
     });
     must(
@@ -599,7 +657,7 @@ exit 1
             crash_h.run.join("results/1/2.json"),
             mid_crash_2.to_string(),
         ),
-        "write mid-crash 2.json while 1.json is still valid",
+        "write mid-crash 2.json while 1.json has no withdrawn_by",
     );
     let mut journal_append = must(
         std::fs::OpenOptions::new()
@@ -643,185 +701,109 @@ exit 1
         "continue after mid-withdrawal crash failed: {}",
         String::from_utf8_lossy(&p2.stderr)
     );
-    assert_eq!(crash_h.result_json("1", 1)["verdict"], "withdrawn");
     assert_eq!(crash_h.result_json("1", 1)["withdrawn_by"], 2);
-    assert_eq!(crash_h.result_json("1", 2)["verdict"], "withdrawn");
     assert_eq!(crash_h.result_json("1", 2)["withdrawn_by"], 3);
-    assert!(crash_h.result_json("1", 2).get("withdraws").is_none());
     assert_eq!(crash_h.result_json("1", 3)["verdict"], "valid");
+    assert_eq!(crash_h.result_json("1", 3)["measure"], 4.0);
 
-    let no_recheck_on_invalid = Harness::new(&[
-        r#"
-echo invalid_first > answer
-submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#,
-        r#"
-read _ < "$ROOT/sub2_may_submit.fifo"
-echo valid_second > answer
-submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/2/2.json" ]; do :; done
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#,
-    ])
-    .with("sandbox", json!("none"))
-    .with("judge_concurrency", json!(2))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"v=$(cat answer)
-if [ "$v" = "invalid_first" ]; then
-    printf '1\n' > "$PACKAGE/../sub1_in_judge"
-    read _ < "$PACKAGE/../sub1_release.fifo"
-    echo '{"valid":false,"notes":"bad1"}'
-else
-    printf '1\n' > "$PACKAGE/../sub2_in_judge"
-    read _ < "$PACKAGE/../sub2_release.fifo"
-    echo '{"valid":true,"measure":12,"notes":"ok2"}'
-fi"#,
-        "recheck": {
-            "command": r#"echo "$SMENOS_SUBMISSION" >> "$PACKAGE/../recheck_ran"; cat "$SMENOS_JUDGMENT""#,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        },
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
-    let sub2_may_submit = no_recheck_on_invalid.root.join("sub2_may_submit.fifo");
-    let sub1_release = no_recheck_on_invalid.root.join("sub1_release.fifo");
-    let sub2_release = no_recheck_on_invalid.root.join("sub2_release.fifo");
-    for f in [&sub2_may_submit, &sub1_release, &sub2_release] {
-        mkfifo(f);
-    }
-    let nr_child = no_recheck_on_invalid.spawn();
-    wait_for("sub 1 in judge", || {
-        no_recheck_on_invalid.root.join("sub1_in_judge").exists()
+    let listener = must(TcpListener::bind("127.0.0.1:0"), "bind judge limit srv");
+    let addr = must(listener.local_addr(), "addr");
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_srv);
+    std::thread::spawn(move || {
+        for (idx, incoming) in listener.incoming().enumerate() {
+            if stop_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let _ = read_http_json_body(&stream);
+            if idx == 0 {
+                write_openai_sse_response(&mut stream, "ok", 25_000, 5_000);
+            } else {
+                write_http_json_error(
+                    &mut stream,
+                    "402 Payment Required",
+                    json!({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "judge quota hit"}}),
+                );
+            }
+        }
     });
-    let j_sub2 = release_fifo_async(&sub2_may_submit);
-    wait_for("sub 2 also in judge at snapshot_version 0", || {
-        no_recheck_on_invalid.root.join("sub2_in_judge").exists()
-    });
-    let j_r1 = release_fifo_async(&sub1_release);
-    wait_for("sub 1 settled as invalid", || {
-        no_recheck_on_invalid.run.join("results/1/1.json").exists()
-    });
-    let j_r2 = release_fifo_async(&sub2_release);
-    let nr_out = finished(nr_child);
-    let _ = j_sub2.join();
-    let _ = j_r1.join();
-    let _ = j_r2.join();
-    assert!(nr_out.status.success());
-    assert!(
-        no_recheck_on_invalid.events_named("recheck").is_empty()
-            && !no_recheck_on_invalid.root.join("recheck_ran").exists(),
-        "Verdict::Invalid must NOT increment commit_version or trigger recheck"
-    );
-
-    let iso_h = Harness::new(&[
-        r#"
-echo 'plain 10' > answer; submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
-echo 'withdraw 8 [1]' > answer; submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/1/2.json" ]; do :; done
-printf 'done\n' > "$ROOT/a1_done"
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#,
-        r#"
-until [ -f "$ROOT/a1_done" ]; do :; done
-echo 'withdraw 5 [0]' > answer; submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/2/3.json" ]; do :; done
-echo 'withdraw 4 [2]' > answer; submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/2/4.json" ]; do :; done
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#,
-    ])
-    .with("sandbox", json!("none"))
-    .with("isolated", json!(true))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"line=$(cat answer); set -f; set -- $line; if [ "$1" = "withdraw" ]; then echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\",\"withdraws\":$3}"; else echo "{\"valid\":true,\"measure\":$2,\"notes\":\"ok\"}"; fi"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
-    must(
-        std::fs::create_dir_all(iso_h.package.join("record")),
-        "mkdir package record",
-    );
-    must(
-        std::fs::write(iso_h.package.join("record/answer"), "plain 20\n"),
-        "write package record",
-    );
-    let iso_out = finished(iso_h.spawn());
-    assert!(iso_out.status.success());
-    assert_eq!(iso_h.result_json("1", 1)["verdict"], "withdrawn");
-    assert_eq!(iso_h.result_json("1", 2)["verdict"], "valid");
-    assert_eq!(iso_h.result_json("2", 3)["verdict"], "invalid");
-    assert_eq!(
-        iso_h.result_json("2", 3)["failure_reason"],
-        "invalid_withdrawal"
-    );
-    assert_eq!(iso_h.result_json("2", 4)["verdict"], "invalid");
-    assert_eq!(
-        iso_h.result_json("2", 4)["failure_reason"],
-        "invalid_withdrawal"
-    );
-    assert_eq!(iso_h.result_json("package", 0)["verdict"], "valid");
 
     let spend_h = Harness::new(&[
         r#"
-echo sub1 > answer; submit answer > /dev/null || exit 2
+echo 10 > answer; submit answer > /dev/null || exit 2
+until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
+printf '1\n' > "$ROOT/s1_settled"
 idle
 "#,
         r#"
-read _ < "$ROOT/s2_go.fifo"
-echo sub2 > answer; submit answer > /dev/null || exit 2
+until [ -f "$ROOT/s1_settled" ]; do :; done
+echo 5 > answer; submit answer > /dev/null || exit 2
 idle
 "#,
     ])
-    .with("sandbox", json!("none"))
-    .with("judge_concurrency", json!(2))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"v=$(cat answer)
-if [ "$v" = "sub1" ]; then
-    printf '1\n' > "$PACKAGE/../s1_judging"
-    read _ < "$PACKAGE/../s1_done.fifo"
-    echo '{"valid":true,"measure":10,"notes":"s1","spend_dollars":0.10}'
-else
-    echo '{"valid":true,"measure":5,"notes":"s2","spend_dollars":0.25}'
-fi"#,
-        "recheck": {
-            "command": r#"echo "recheck quota hit" >&2; exit 3"#,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        },
+    .with(
+        "judge_model",
+        json!({
+            "provider": "openai-responses",
+            "model": "gpt-5-judge",
+            "api_base": format!("http://{addr}"),
+            "prices": { "input": 10.0, "cached_input": 1.0, "output": 20.0 }
+        }),
+    )
+    .with("judge_budget_dollars", json!(10.0))
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
+        "judge": {
+            "sandbox": "bwrap",
+            "concurrency": 1,
+            "command": "python3 \"$PACKAGE/judge/eval.py\"",
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": 134_217_728,
+        },
+        "referee": "relay",
     }));
-    let s2_go = spend_h.root.join("s2_go.fifo");
-    let s1_done = spend_h.root.join("s1_done.fifo");
-    mkfifo(&s2_go);
-    mkfifo(&s1_done);
-    let sp_child = spend_h.spawn();
-    wait_for("sub 1 in judge", || {
-        spend_h.root.join("s1_judging").exists()
-    });
-    let j_s2_go = release_fifo_async(&s2_go);
-    wait_for(
-        "sub 2 command stage finished and JudgeCommand journaled",
-        || !spend_h.events_named("judge_command").is_empty(),
+
+    must(
+        std::fs::create_dir_all(spend_h.package.join("judge")),
+        "mkdir judge",
     );
-    let j_s1_done = release_fifo_async(&s1_done);
-    let sp_out = finished(sp_child);
-    let _ = j_s2_go.join();
-    let _ = j_s1_done.join();
+    must(
+        std::fs::write(
+            spend_h.package.join("judge/eval.py"),
+            br#"import json, os, pathlib, socket, sys
+_inp = json.loads(sys.stdin.read())
+val = float((pathlib.Path(os.environ["SMENOS_SUBMISSION"]) / "answer").read_text().strip())
+sock_path = os.environ["SMENOS_PROXY_SOCKET"]
+body = json.dumps({"model": "gpt-5-judge", "stream": True, "input": "grade"}).encode("utf-8")
+req = (
+    b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+    + body
+)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock_path)
+s.sendall(req)
+raw = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    raw += chunk
+s.close()
+if b"402" in raw.split(b"\r\n", 1)[0]:
+    sys.stderr.write("judge quota hit\n")
+    sys.exit(1)
+print(json.dumps({"status": "valid", "score": val, "feedback": "ok"}))
+"#,
+        ),
+        "write judge/eval.py",
+    );
+
+    let sp_out = finished(spend_h.spawn());
+    stop_srv.store(true, Ordering::SeqCst);
     assert!(sp_out.status.success());
     assert_eq!(
         spend_h
@@ -834,7 +816,7 @@ fi"#,
     let j_spend = st_json["judge_spend_dollars"].as_f64().unwrap_or(0.0);
     assert!(
         (j_spend - 0.35).abs() < 1e-9,
-        "expected $0.35 (0.10 + 0.25 command stage spend preserved), got {j_spend}"
+        "expected $0.35 (25k*$10 + 5k*$20) preserved on judge_usage_limit, got {j_spend}"
     );
     let r2_out = must(
         spend_h
@@ -846,11 +828,10 @@ fi"#,
     assert!(r2_out.status.success());
     let r2_val: Value = must(serde_json::from_slice(&r2_out.stdout), "parse r2");
     assert_eq!(r2_val["status"], "pending");
-    assert!((r2_val["spend_dollars"].as_f64().unwrap_or(0.0) - 0.25).abs() < 1e-9);
 }
 
 #[test]
-fn referee_malformed_and_fatal_billing_effort_clamping_pending_reset_and_waiting_cap_status() {
+fn referee_malformed_and_fatal_billing_effort_clamping_stale_discard_and_waiting_cap_status() {
     let listener = must(TcpListener::bind("127.0.0.1:0"), "bind referee server");
     let port = must(listener.local_addr(), "addr").port();
     let seen_efforts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -885,6 +866,13 @@ fn referee_malformed_and_fatal_billing_effort_clamping_pending_reset_and_waiting
                 }
                 write_openai_sse_response(
                     &mut stream,
+                    r#"{"decision":"RESET","plateau_score":92,"diagnosis":"stale while judging"}"#,
+                    20_000,
+                    10_000,
+                );
+            } else if idx == 2 {
+                write_openai_sse_response(
+                    &mut stream,
                     r#"{"decision":"RESET","plateau_score":92,"diagnosis":"plateaued"}"#,
                     20_000,
                     10_000,
@@ -901,28 +889,29 @@ fn referee_malformed_and_fatal_billing_effort_clamping_pending_reset_and_waiting
     });
 
     let harness = Harness::new(&[r#"
-if [ ! -f "$ROOT/leg1_ran" ]; then
-    printf '1\n' > "$ROOT/leg1_ran"
+emit_eight() {
     i=1
     while [ "$i" -le 8 ]; do
         printf '{"event":"tool","command":"true","at":1000}\n' >> "$session/journal.jsonl"
         i=$((i + 1))
     done
+}
+if [ ! -f "$ROOT/leg1_ran" ]; then
+    printf '1\n' > "$ROOT/leg1_ran"
+    emit_eight
     read _ < "$ROOT/after_malformed.fifo"
-    printf '{"event":"tool","command":"true","at":1005}\n' >> "$session/journal.jsonl"
+    emit_eight
     read _ < "$ROOT/submit_during_ref2.fifo"
     echo 15 > answer
     submit answer > /dev/null || exit 2
+    read _ < "$ROOT/after_sub_settled.fifo"
+    emit_eight
     idle
 fi
 if [ ! -f "$ROOT/leg2_once" ]; then
     printf '1\n' > "$ROOT/leg2_once"
-    i=1
-    while [ "$i" -le 8 ]; do
-        printf '{"event":"tool","command":"true","at":2000}\n' >> "$session/journal.jsonl"
-        i=$((i + 1))
-    done
-    exit 0
+    emit_eight
+    idle
 fi
 idle
 "#])
@@ -933,22 +922,32 @@ idle
         "prices",
         json!({ "input": 10.0, "cached_input": 1.0, "output": 20.0 }),
     )
+    .with("leg_dollars", json!(25.0))
     .with(
-        "relay",
-        json!({ "leg_budget_dollars": 25.0, "referee_interval_seconds": 1 }),
+        "referee",
+        json!({ "kind": "plateau", "check_every_turns": 8 }),
     )
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"valid\":true,\"measure\":$n,\"notes\":\"ok\"}""#,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
+        "judge": {
+            "sandbox": "none",
+            "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+        "referee": "relay",
     }));
 
     let after_malformed = harness.root.join("after_malformed.fifo");
     let submit_during_ref2 = harness.root.join("submit_during_ref2.fifo");
     let judge_open = harness.root.join("judge_open.fifo");
-    for f in [&after_malformed, &submit_during_ref2, &judge_open] {
+    let after_sub_settled = harness.root.join("after_sub_settled.fifo");
+    for f in [
+        &after_malformed,
+        &submit_during_ref2,
+        &judge_open,
+        &after_sub_settled,
+    ] {
         mkfifo(f);
     }
 
@@ -973,17 +972,25 @@ idle
     );
     let j_ref2 = release_fifo_async(&req2_release);
     wait_for(
-        "referee 2 RESET recorded while submission 1 still unsettled",
+        "referee 2 RESET discarded as stale while submission 1 unsettled",
         || harness.events_named("referee_check").len() == 2,
+    );
+    assert_eq!(
+        harness.events_named("referee_check")[1]["stale_discarded"],
+        true
     );
     assert!(
         harness.events_named("leg_reset").is_empty(),
-        "reset must wait until in-flight submission 1 settles"
+        "stale RESET during unsettled submission must not reset leg"
     );
 
     let j_jopen = release_fifo_async(&judge_open);
+    wait_for("submission 1 settled", || {
+        harness.run.join("results/1/1.json").exists()
+    });
+    let j_after_sub = release_fifo_async(&after_sub_settled);
     while !(harness.events_named("leg_reset").len() == 1
-        && harness.events_named("referee_check").len() >= 3)
+        && harness.events_named("referee_check").len() >= 4)
     {
         if let Some(st) = must(child.try_wait(), "poll referee child") {
             let out = must(child.wait_with_output(), "read referee child");
@@ -994,16 +1001,17 @@ idle
                 harness.events()
             );
         }
-        steering_reliability_support::pause_poll();
+        pause_poll();
     }
     assert_eq!(harness.events_named("leg_reset")[0]["reason"], "referee");
-    let rc2 = &harness.events_named("referee_check")[2];
-    assert_eq!(rc2["status"], "fatal_error");
+    let rc3 = &harness.events_named("referee_check")[3];
+    assert_eq!(rc3["status"], "fatal_error");
 
     let _ = j_am.join();
     let _ = j_sub.join();
     let _ = j_ref2.join();
     let _ = j_jopen.join();
+    let _ = j_after_sub.join();
     let _ = must(harness.command("stop").output(), "stop harness");
     let _ = finished(child);
     let _ = std::fs::remove_dir_all(&sync_dir);
@@ -1022,16 +1030,16 @@ idle
         "prices",
         json!({ "input": 2.0, "cached_input": 0.0, "output": 2.0 }),
     )
-    .with(
-        "relay",
-        json!({ "leg_budget_dollars": 1.0, "referee_interval_seconds": 3600 }),
-    )
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"printf '1\n' > "$PACKAGE/../cap_judging"; read _ < "$PACKAGE/../cap_open.fifo"; echo '{"valid":true,"measure":9,"notes":"ok"}'"#,
+    .with("leg_dollars", json!(1.0))
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
+        "judge": {
+            "sandbox": "none",
+            "command": r#"printf '1\n' > "$PACKAGE/../cap_judging"; read _ < "$PACKAGE/../cap_open.fifo"; echo '{"status":"valid","score":9,"feedback":"ok"}'"#,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+        "referee": "relay",
     }));
     let cap_open = cap_h.root.join("cap_open.fifo");
     mkfifo(&cap_open);
@@ -1081,21 +1089,20 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
             .env("SMENOS_CONFIG_DIR", &cfg_dir)
             .args(["test-judge", cat_pkg.to_str().unwrap_or("")])
             .output(),
-        "test-judge missing record/",
+        "test-judge missing baseline/",
     );
     assert_eq!(no_rec_out.status.code(), Some(1));
     let no_rec_err = String::from_utf8_lossy(&no_rec_out.stderr);
     assert!(
-        no_rec_err.contains("no starting record directory")
-            && no_rec_err.contains("<submission-dir>"),
-        "expected improved missing-record diagnostic: {no_rec_err}"
+        no_rec_err.contains("baseline") && no_rec_err.contains("<submission-dir>"),
+        "expected missing-baseline diagnostic: {no_rec_err}"
     );
 
     for (idx, bad_payload) in [
-        json!({"dedup_key": "bug\u{0007}bell", "severity": "high", "summary": "ok"}),
-        json!({"dedup_key": "bug\u{007f}del", "severity": "high", "summary": "ok"}),
-        json!({"dedup_key": "bug\u{0085}nel", "severity": "high", "summary": "ok"}),
-        json!({"dedup_key": "clean/key", "severity": "high", "summary": "nul\u{0000}byte"}),
+        json!({"key": "bug\u{0007}bell", "summary": "ok"}),
+        json!({"key": "bug\u{007f}del", "summary": "ok"}),
+        json!({"key": "bug\u{0085}nel", "summary": "ok"}),
+        json!({"key": "clean/key", "summary": "nul\u{0000}byte"}),
     ]
     .iter()
     .enumerate()
@@ -1121,7 +1128,6 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
         assert_eq!(tj.status.code(), Some(1), "payload {idx} should fail");
         let parsed: Value = must(serde_json::from_slice(&tj.stdout), "parse tj json");
         assert_eq!(parsed["valid"], false);
-        assert_eq!(parsed["failure_reason"], "invalid_submission");
     }
 
     let good_sub = root.join("good-cat");
@@ -1129,7 +1135,7 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     must(
         std::fs::write(
             good_sub.join("finding.json"),
-            json!({"dedup_key": "auth/bypass", "severity": "high", "summary": "clean"}).to_string(),
+            json!({"key": "auth/bypass", "summary": "clean"}).to_string(),
         ),
         "write good finding.json",
     );
@@ -1185,12 +1191,12 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     let broken_pkg = root.join("broken-pkg");
     must(std::fs::create_dir_all(&broken_pkg), "mkdir broken-pkg");
     must(
-        std::fs::write(broken_pkg.join("problem.md"), "Problem.\n"),
-        "write problem",
+        std::fs::write(broken_pkg.join("brief.md"), "Brief.\n"),
+        "write brief",
     );
     must(
-        std::fs::write(broken_pkg.join("judge.json"), "{not-json"),
-        "write broken judge.json",
+        std::fs::write(broken_pkg.join("manifest.json"), "{not-json"),
+        "write broken manifest.json",
     );
     let broken_init = must(
         Command::new(env!("CARGO_BIN_EXE_smenos"))
@@ -1213,42 +1219,33 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
         must(std::fs::create_dir_all(d), "mkdir parity dir");
     }
     must(
-        std::fs::write(parity_pkg.join("problem.md"), "Problem.\n"),
-        "write problem",
+        std::fs::write(parity_pkg.join("brief.md"), "Brief.\n"),
+        "write brief",
     );
     must(
         std::fs::write(
-            parity_pkg.join("judge.json"),
+            parity_pkg.join("manifest.json"),
             json!({
-                "sandbox": "none",
-                "command": r#"cat answer"#,
-                "recheck": {
-                    "command": r#"python3 - <<'PY'
-import json, os
-with open(os.environ["SMENOS_JUDGMENT"]) as f:
-    j = json.load(f)
-j["notes"] = j["notes"] + "+rechecked"
-j["spend_dollars"] = 0.02
-print(json.dumps(j))
-PY"#,
+                "objective": { "kind": "single-direction", "direction": "higher" },
+                "judge": {
+                    "sandbox": "none",
+                    "command": "cat answer",
                     "time_limit_seconds": 30,
                     "memory_bytes": DEFAULT_MEMORY_BYTES,
-                },
-                "objective": { "kind": "single-direction", "direction": "higher" },
-                "time_limit_seconds": 30,
-                "memory_bytes": DEFAULT_MEMORY_BYTES,
+                }
             })
             .to_string(),
         ),
-        "write parity judge.json",
+        "write parity manifest.json",
     );
 
     must(
         std::fs::write(
             parity_sub.join("answer"),
-            json!({"valid": true, "measure": 10.0, "withdraws": [0], "notes": "cmd", "spend_dollars": 0.03}).to_string(),
+            json!({"status": "valid", "score": 10.0, "withdraws": [0], "feedback": "cmd"})
+                .to_string(),
         ),
-        "write withdraw 0 without record/",
+        "write withdraw 0 without baseline/",
     );
     let w0_absent = must(
         Command::new(env!("CARGO_BIN_EXE_smenos"))
@@ -1260,20 +1257,20 @@ PY"#,
                 "--json",
             ])
             .output(),
-        "test-judge withdraw [0] without record/",
+        "test-judge withdraw [0] without baseline/",
     );
     assert_eq!(w0_absent.status.code(), Some(1));
     let w0_absent_val: Value = must(serde_json::from_slice(&w0_absent.stdout), "parse w0_absent");
-    assert_eq!(w0_absent_val["failure_reason"], "invalid_withdrawal");
+    assert_eq!(w0_absent_val["fault"], "invalid_withdrawal");
 
     must(
-        std::fs::create_dir_all(parity_pkg.join("record")),
-        "mkdir parity record",
+        std::fs::create_dir_all(parity_pkg.join("baseline")),
+        "mkdir parity baseline",
     );
     must(
         std::fs::write(
-            parity_pkg.join("record/answer"),
-            json!({"valid": true, "measure": 1.0, "notes": "base"}).to_string(),
+            parity_pkg.join("baseline/answer"),
+            json!({"status": "valid", "score": 1.0, "feedback": "base"}).to_string(),
         ),
         "write parity baseline",
     );
@@ -1287,7 +1284,7 @@ PY"#,
                 "--json",
             ])
             .output(),
-        "test-judge withdraw [0] with record/ + recheck",
+        "test-judge withdraw [0] with baseline/",
     );
     assert!(
         w0_present.status.success(),
@@ -1299,40 +1296,41 @@ PY"#,
         "parse w0_present",
     );
     assert_eq!(w0_present_val["valid"], true);
-    assert_eq!(w0_present_val["notes"], "cmd+rechecked");
-    assert!((w0_present_val["spend_dollars"].as_f64().unwrap_or(0.0) - 0.05).abs() < 1e-9);
+    assert_eq!(w0_present_val["score"], 10.0);
 
     let sig_pkg = root.join("sig-pkg");
-    let sig_rec = sig_pkg.join("record");
-    must(std::fs::create_dir_all(&sig_rec), "mkdir sig_rec");
+    let sig_base = sig_pkg.join("baseline");
+    must(std::fs::create_dir_all(&sig_base), "mkdir sig_base");
     must(
-        std::fs::write(sig_pkg.join("problem.md"), "Problem.\n"),
-        "write sig problem",
+        std::fs::write(sig_pkg.join("brief.md"), "Brief.\n"),
+        "write sig brief",
     );
     let sig_fifo = root.join("sig_hold.fifo");
     mkfifo(&sig_fifo);
     must(
-        std::fs::write(sig_rec.join("answer"), "1\n"),
+        std::fs::write(sig_base.join("answer"), "1\n"),
         "write sig answer",
     );
     must(
         std::fs::write(
-            sig_pkg.join("judge.json"),
+            sig_pkg.join("manifest.json"),
             json!({
-                "sandbox": "none",
-                "command": format!(
-                    "pwd > \"{}/judge_pwd\"; echo $$ > \"{}/judge_pid\"; exec 9<>\"{}\"; read _ <&9",
-                    root.display(),
-                    root.display(),
-                    sig_fifo.display()
-                ),
                 "objective": { "kind": "single-direction", "direction": "higher" },
-                "time_limit_seconds": 60,
-                "memory_bytes": DEFAULT_MEMORY_BYTES,
+                "judge": {
+                    "sandbox": "none",
+                    "command": format!(
+                        "pwd > \"{}/judge_pwd\"; echo $$ > \"{}/judge_pid\"; exec 9<>\"{}\"; read _ <&9",
+                        root.display(),
+                        root.display(),
+                        sig_fifo.display()
+                    ),
+                    "time_limit_seconds": 60,
+                    "memory_bytes": DEFAULT_MEMORY_BYTES,
+                }
             })
             .to_string(),
         ),
-        "write sig judge.json",
+        "write sig manifest.json",
     );
     let mut tj_child = must(
         Command::new(env!("CARGO_BIN_EXE_smenos"))
@@ -1353,7 +1351,7 @@ PY"#,
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        steering_reliability_support::pause_poll();
+        pause_poll();
     }
     let work_pwd = std::path::PathBuf::from(read_text(&root.join("judge_pwd")).trim());
     let scratch_dir = must(
@@ -1379,48 +1377,50 @@ PY"#,
         },
     );
 
-    let bad_rec_pkg = root.join("bad-rec-pkg");
+    let bad_base_pkg = root.join("bad-base-pkg");
     must(
-        std::fs::create_dir_all(bad_rec_pkg.join("record")),
-        "mkdir bad-rec-pkg/record",
+        std::fs::create_dir_all(bad_base_pkg.join("baseline")),
+        "mkdir bad-base-pkg/baseline",
     );
     must(
-        std::fs::write(bad_rec_pkg.join("problem.md"), "Problem.\n"),
-        "write problem",
+        std::fs::write(bad_base_pkg.join("brief.md"), "Brief.\n"),
+        "write brief",
     );
     must(
         std::fs::write(
-            bad_rec_pkg.join("record/answer"),
-            json!({"valid": false, "notes": "bad seed"}).to_string(),
+            bad_base_pkg.join("baseline/answer"),
+            json!({"status": "invalid", "feedback": "bad seed"}).to_string(),
         ),
         "write bad seed",
     );
     must(
         std::fs::write(
-            bad_rec_pkg.join("judge.json"),
+            bad_base_pkg.join("manifest.json"),
             json!({
-                "sandbox": "none",
-                "command": "cat answer",
                 "objective": { "kind": "single-direction", "direction": "higher" },
-                "time_limit_seconds": 30,
-                "memory_bytes": DEFAULT_MEMORY_BYTES,
+                "judge": {
+                    "sandbox": "none",
+                    "command": "cat answer",
+                    "time_limit_seconds": 30,
+                    "memory_bytes": DEFAULT_MEMORY_BYTES,
+                }
             })
             .to_string(),
         ),
-        "write judge.json",
+        "write manifest.json",
     );
     let bad_rec_h = Harness::new(&["exit 0"])
-        .with("package", json!(bad_rec_pkg))
+        .with("package", json!(bad_base_pkg))
         .with("sandbox", json!("none"));
     bad_rec_h.config_write();
     let failed_start = must(
         bad_rec_h.command("run").stdin(Stdio::null()).output(),
-        "run with bad starting record",
+        "run with bad starting baseline",
     );
     assert_eq!(failed_start.status.code(), Some(1));
     assert!(
         !bad_rec_h.run.join("results/package/0").exists(),
-        "failed starting record check must clean results/package/0"
+        "failed starting baseline check must clean results/package/0"
     );
 
     let _ = std::fs::remove_dir_all(&root);
