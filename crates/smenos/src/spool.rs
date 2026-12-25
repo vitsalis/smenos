@@ -291,20 +291,19 @@ fn caller() -> Result<(PathBuf, u32), String> {
     Ok((run_path, agent))
 }
 
+const SPOOL_REPLY_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
 fn wait_for_reply(complete: &Path) -> Result<SpoolReply, String> {
     let reply_path = suffixed(complete, REPLY_SUFFIX);
     let reply: SpoolReply = loop {
-        match std::fs::read(&reply_path) {
-            Ok(bytes) => {
+        match crate::fs_safe::read_regular_nofollow_optional(&reply_path, SPOOL_REPLY_BYTES_MAX)? {
+            Some(bytes) => {
                 let parsed: SpoolReply = serde_json::from_slice(&bytes)
                     .map_err(|error| format!("cannot parse {}: {error}", reply_path.display()))?;
                 break parsed;
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            None => {
                 std::thread::sleep(POLL_PAUSE);
-            }
-            Err(error) => {
-                return Err(format!("cannot read {}: {error}", reply_path.display()));
             }
         }
     };

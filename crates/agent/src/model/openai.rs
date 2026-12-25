@@ -210,6 +210,8 @@ pub(super) fn call_openai(
         let retry_after = parse_retry_after_seconds(&response);
         let body = response
             .into_body()
+            .with_config()
+            .limit(10 * 1024 * 1024)
             .read_to_string()
             .map_err(|error| transport_failure(&format!("status {status}, body unread"), error))?;
         if let Some(failure) =
@@ -236,6 +238,8 @@ pub(super) fn call_openai(
     if matches!(reply_encoding(&response)?, ReplyEncoding::Json) {
         let body = response
             .into_body()
+            .with_config()
+            .limit(10 * 1024 * 1024)
             .read_to_string()
             .map_err(|error| transport_failure("the reply body broke", error))?;
         return openai_json_reply(&body, started);

@@ -53,6 +53,14 @@ def _code_token_values(text: str) -> list[str]:
     ]
 
 
+def _expr_token_values(text: str) -> list[str]:
+    return [
+        val
+        for kind, val, _, _ in lex_rust(text)
+        if kind in ("ident", "punct", "number")
+    ]
+
+
 def _count_untrusted_fs(vals: list[str]) -> int:
     imports, use_indices = parse_rust_use_imports(vals)
     fs_mods = {"fs"}
@@ -208,6 +216,60 @@ def _scan_attributes(vals: list[str]) -> tuple[int, list[str]]:
     return allow_count, forbidden_lints
 
 
+def _find_matching_open_paren(vals: list[str], close_idx: int) -> int:
+    if close_idx < 0 or vals[close_idx] != ")":
+        return -1
+    depth = 1
+    j = close_idx - 1
+    while j >= 0:
+        if vals[j] == ")":
+            depth += 1
+        elif vals[j] == "(":
+            depth -= 1
+            if depth == 0:
+                return j
+        j -= 1
+    return -1
+
+
+def _has_direct_bounded_chain(vals: list[str], method_idx: int) -> bool:
+    method = vals[method_idx]
+    if method_idx < 5 or vals[method_idx - 1] != "." or vals[method_idx - 2] != ")":
+        return False
+    open_idx = _find_matching_open_paren(vals, method_idx - 2)
+    if open_idx < 2 or open_idx + 1 >= method_idx - 2:
+        return False
+    prev_dot = vals[open_idx - 2]
+    limiter = vals[open_idx - 1]
+    if prev_dot != ".":
+        return False
+    if limiter == "take":
+        return True
+    if (
+        method == "read_to_string"
+        and limiter == "limit"
+        and open_idx >= 6
+        and vals[open_idx - 6 : open_idx - 2] == [".", "with_config", "(", ")"]
+    ):
+        return True
+    return False
+
+
+def _count_unbounded_read_to_end(vals: list[str]) -> int:
+    _, use_indices = parse_rust_use_imports(vals)
+    count = 0
+    n = len(vals)
+    for i in range(n - 1):
+        if i in use_indices:
+            continue
+        if vals[i] in ("read_to_end", "read_to_string") and vals[i + 1] == "(":
+            if i > 0 and vals[i - 1] == "fn":
+                continue
+            if not _has_direct_bounded_chain(vals, i):
+                count += 1
+    return count
+
+
 def collect_boundaries(root: Path) -> dict:
     untrusted_fs = {}
     direct_command_spawn = {}
@@ -231,18 +293,23 @@ def collect_boundaries(root: Path) -> dict:
 
     allow_attributes = {}
     forbidden_suppressions = {}
+    unbounded_read_to_end = {}
     crates_dir = root / "crates"
     if crates_dir.is_dir():
         for path in sorted(crates_dir.glob("*/src/**/*.rs")):
             if not path.is_file() or path.is_symlink():
                 continue
             rel = path.relative_to(root).as_posix()
-            vals = _code_token_values(path.read_text(encoding="utf-8"))
+            raw_text = path.read_text(encoding="utf-8")
+            vals = _code_token_values(raw_text)
             allow_cnt, bad_lints = _scan_attributes(vals)
             if allow_cnt > 0:
                 allow_attributes[rel] = allow_cnt
             if bad_lints:
                 forbidden_suppressions[rel] = bad_lints
+            unbounded_cnt = _count_unbounded_read_to_end(_expr_token_values(raw_text))
+            if unbounded_cnt > 0:
+                unbounded_read_to_end[rel] = unbounded_cnt
 
     file_lines = {}
     if crates_dir.is_dir():
@@ -258,6 +325,7 @@ def collect_boundaries(root: Path) -> dict:
         "direct_command_spawn": direct_command_spawn,
         "allow_attributes": allow_attributes,
         "forbidden_suppressions": forbidden_suppressions,
+        "unbounded_read_to_end": unbounded_read_to_end,
         "file_lines": file_lines,
     }
 
@@ -275,6 +343,11 @@ def check_boundaries(
         joined = ", ".join(sorted(set(lints)))
         errors.append(
             f"forbidden_lint_suppression: {rel} suppresses workspace-denied safety lint(s): {joined}"
+        )
+
+    for rel, count in sorted(current["unbounded_read_to_end"].items()):
+        errors.append(
+            f"unbounded_read_to_end: {rel} has {count} .read_to_end() call(s) without preceding .take()"
         )
 
     for rule in COUNT_RULES:

@@ -21,6 +21,35 @@ const OUTPUT_FILE_NAME: &str = "state/output";
 const KEPT_OUTPUTS_DIRECTORY_NAME: &str = "outputs";
 const KEPT_TRANSCRIPTS_DIRECTORY_NAME: &str = "transcripts";
 const PRIVATE_MODE: u32 = 0o600;
+const SESSION_FILE_BYTES_MAX: u64 = 4 * 1024 * 1024;
+const TRANSCRIPT_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))
+))]
+const O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4_000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2_000_000;
+#[cfg(target_os = "linux")]
+const ELOOP: i32 = 40;
 const ROLLBACK_OUTPUT_STUB: &str = "[agent] the model API rejected the request after this command; its output was omitted from the transcript. Files are untouched; inspect selectively or take a different step.";
 const NEUTRAL_RESET_NOTE: &str =
     "[agent] The transcript was started again from the task. Files are untouched.";
@@ -301,10 +330,11 @@ pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot remove {}: {error}", temporary.display())),
     }
-    let written = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(PRIVATE_MODE)
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true).mode(PRIVATE_MODE);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    let written = opts
         .open(&temporary)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -332,8 +362,68 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn open_regular_nofollow_for_read(path: &Path) -> Result<Option<File>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(ELOOP) => {
+            return Err(format!(
+                "{} is a symlink, not a regular file",
+                path.display()
+            ));
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(Some(file))
+}
+
+fn file_read_optional_capped(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open_regular_nofollow_for_read(path)? else {
+        return Ok(None);
+    };
+    let len = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+        .len();
+    if len > limit {
+        return Err(format!(
+            "{} exceeds the {limit}-byte limit ({len} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+fn file_read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    match file_read_optional_capped(path, limit)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(format!(
+            "cannot read {}: No such file or directory",
+            path.display()
+        )),
+    }
+}
+
 fn file_read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    file_read_capped(path, SESSION_FILE_BYTES_MAX)
 }
 
 fn text_read(path: &Path) -> Result<String, String> {
@@ -347,12 +437,19 @@ fn transcript_parse(bytes: &[u8]) -> Result<Vec<Value>, String> {
 }
 
 fn journal_open(path: &Path) -> std::io::Result<File> {
-    let mut journal = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    if journal.metadata()?.len() > 0 {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).append(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    let mut journal = opts.open(path)?;
+    let meta = journal.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > 0 {
         let mut last = [0];
         journal.seek(SeekFrom::End(-1))?;
         journal.read_exact(&mut last)?;
@@ -624,7 +721,7 @@ impl Session {
             .map_err(|error| format!("cannot open {}: {error}", journal_path.display()))?;
         let state_path = directory.join(STATE_FILE_NAME);
         let transcript_path = directory.join(TRANSCRIPT_FILE_NAME);
-        let known = state_path.exists();
+        let known = std::fs::symlink_metadata(&state_path).is_ok();
         let state: State = if known {
             let state: State =
                 serde_json::from_slice(&file_read(&state_path)?).map_err(|error| {
@@ -657,9 +754,12 @@ impl Session {
                 phase: TranscriptPhase::Fresh,
             }
         };
-        let items = if known || transcript_path.exists() {
-            transcript_parse(&file_read(&transcript_path)?)
-                .map_err(|error| format!("cannot use {}: {error}", transcript_path.display()))?
+        let items = if known || std::fs::symlink_metadata(&transcript_path).is_ok() {
+            transcript_parse(&file_read_capped(
+                &transcript_path,
+                TRANSCRIPT_FILE_BYTES_MAX,
+            )?)
+            .map_err(|error| format!("cannot use {}: {error}", transcript_path.display()))?
         } else {
             vec![user_message(
                 config.provider,
@@ -784,12 +884,9 @@ impl Session {
 
     fn reconcile_inbox_claim(&mut self) -> Result<(), String> {
         let claim_path = self.directory.join(INBOX_CLAIM_FILE_NAME);
-        let claim_bytes = match std::fs::read(&claim_path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => {
-                return Err(format!("cannot read {}: {error}", claim_path.display()));
-            }
+        let Some(claim_bytes) = file_read_optional_capped(&claim_path, SESSION_FILE_BYTES_MAX)?
+        else {
+            return Ok(());
         };
         let claim: InboxClaim = serde_json::from_slice(&claim_bytes).map_err(|error| {
             format!(
@@ -802,9 +899,12 @@ impl Session {
             let inbox = self.directory.join(INBOX_DIRECTORY_NAME);
             for entry in &claim.entries {
                 let path = inbox.join(&entry.name);
-                let should_remove = match (&entry.sha256, std::fs::read(&path)) {
-                    (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    (Some(expected), Ok(bytes)) => sha256_hex(&bytes) == *expected,
+                let should_remove = match (
+                    &entry.sha256,
+                    file_read_optional_capped(&path, SESSION_FILE_BYTES_MAX),
+                ) {
+                    (_, Ok(None)) => false,
+                    (Some(expected), Ok(Some(bytes))) => sha256_hex(&bytes) == *expected,
                     (None, _) => true,
                     (Some(_), Err(_)) => false,
                 };
@@ -832,6 +932,13 @@ impl Session {
         let inbox_error = |error: std::io::Error| {
             Stop::Failed(format!("cannot read {}: {error}", inbox.display()))
         };
+        let inbox_meta = std::fs::symlink_metadata(&inbox).map_err(inbox_error)?;
+        if !inbox_meta.file_type().is_dir() {
+            return Err(Stop::Failed(format!(
+                "{} is not a directory",
+                inbox.display()
+            )));
+        }
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(&inbox).map_err(inbox_error)? {
             let entry = entry.map_err(inbox_error)?;

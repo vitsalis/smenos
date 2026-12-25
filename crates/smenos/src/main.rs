@@ -113,6 +113,43 @@ fn run(part: &str, directory: &str, extra: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_test_judge(package: &str, flags: &[String]) -> ExitCode {
+    let executable = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("smenos: cannot find this program: {error}");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
+    let mut worker = match Command::new(executable)
+        .arg(SUPERVISE_COMMAND)
+        .arg(TEST_JUDGE_COMMAND)
+        .arg(package)
+        .args(flags)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .spawn()
+    {
+        Ok(worker) => worker,
+        Err(error) => {
+            eprintln!("smenos: cannot start test-judge worker: {error}");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    };
+    let _open_while_alive = worker.stdin.take();
+    match worker.wait() {
+        Ok(status) => match status.code() {
+            Some(0) => ExitCode::SUCCESS,
+            Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
+            None => ExitCode::from(EXIT_FAILED),
+        },
+        Err(error) => {
+            eprintln!("smenos: cannot wait for test-judge worker: {error}");
+            ExitCode::from(EXIT_FAILED)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut arguments = std::env::args();
     let invoked = arguments.next().unwrap_or_default();
@@ -307,6 +344,18 @@ fn main() -> ExitCode {
                 supervise::run(Path::new(directory), Part::Drain { max_submissions })
             })
         }
+        (_, [command, part, package, flags @ ..])
+            if command == SUPERVISE_COMMAND && part == TEST_JUDGE_COMMAND =>
+        {
+            return match judge::test_judge_cli(package, flags) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::from(EXIT_FAILED),
+                Err(error) => {
+                    eprintln!("smenos: {error}");
+                    ExitCode::from(EXIT_FAILED)
+                }
+            };
+        }
         (_, [command, arguments @ ..]) if command == REPLACE_COMMAND => {
             if has_help_flag(
                 arguments,
@@ -423,14 +472,7 @@ fn main() -> ExitCode {
                     if package.starts_with('-') {
                         return leading_dash_error(package, "<package>", TEST_JUDGE_USAGE);
                     }
-                    return match judge::test_judge_cli(package, flags) {
-                        Ok(true) => ExitCode::SUCCESS,
-                        Ok(false) => ExitCode::from(EXIT_FAILED),
-                        Err(error) => {
-                            eprintln!("smenos: {error}");
-                            ExitCode::from(EXIT_FAILED)
-                        }
-                    };
+                    return run_test_judge(package, flags);
                 }
                 [] => return usage_error(TEST_JUDGE_USAGE),
             }

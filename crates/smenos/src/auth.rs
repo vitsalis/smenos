@@ -557,7 +557,12 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<(Value, TcpSt
     let wrong_message = format!(
         "the OAuth token exchange at {token_url} did not answer with access_token, refresh_token and expires_in"
     );
-    let body = match response.into_body().read_to_string() {
+    let body = match response
+        .into_body()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_string()
+    {
         Ok(body) => body,
         Err(_) => {
             send_http_plain(

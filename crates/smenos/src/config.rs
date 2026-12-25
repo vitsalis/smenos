@@ -468,8 +468,10 @@ pub struct Package {
     pub record: Option<Vec<String>>,
 }
 
+const CONFIG_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
 pub fn file_read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+    crate::fs_safe::read_regular_capped(path, CONFIG_READ_BYTES_MAX)
 }
 
 pub fn text_read(path: &Path) -> Result<String, String> {

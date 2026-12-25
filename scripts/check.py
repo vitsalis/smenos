@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -101,6 +102,36 @@ def select_test_packages(touched: set[str] | None) -> list[str]:
     return packages
 
 
+def _wrap_cgroup_scope(cmd: list[str]) -> list[str]:
+    if os.environ.get("SMENOS_CHECK_SCOPED") == "1":
+        return cmd
+    try:
+        probe = subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "/bin/true"],
+            capture_output=True,
+        )
+    except OSError:
+        return cmd
+    if probe.returncode != 0:
+        return cmd
+    return [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "-p",
+        "MemoryMax=6G",
+        "-p",
+        "MemorySwapMax=512M",
+        "-p",
+        "TasksMax=4096",
+        "-E",
+        "SMENOS_CHECK_SCOPED=1",
+        *cmd,
+    ]
+
+
 def _run_step(name: str, cmd: list[str], cwd: Path) -> bool:
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -187,7 +218,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.full:
         if not _run_step(
-            "test", ["cargo", "test", "--workspace", "--locked"], root
+            "test",
+            _wrap_cgroup_scope(["cargo", "test", "--workspace", "--locked"]),
+            root,
         ):
             return 1
         return 0
@@ -196,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
     for pkg in packages:
         if not _run_step(
             f"test-{pkg}",
-            ["cargo", "test", "-p", pkg, "--locked"],
+            _wrap_cgroup_scope(["cargo", "test", "-p", pkg, "--locked"]),
             root,
         ):
             return 1

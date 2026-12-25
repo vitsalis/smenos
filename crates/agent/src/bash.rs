@@ -163,7 +163,7 @@ fn output_read(output: &mut File, bytes_max: u64, kept_path: &Path) -> std::io::
     let length = output.metadata()?.len();
     if length <= bytes_max {
         let mut bytes = Vec::new();
-        output.read_to_end(&mut bytes)?;
+        output.by_ref().take(bytes_max).read_to_end(&mut bytes)?;
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     let head_length = bytes_max / 2;

@@ -2,10 +2,11 @@ mod pareto;
 
 use crate::config::{
     Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package, RESULTS_DIRECTORY_NAME,
-    file_read, file_write_atomic, resolve_cli_path,
+    directory_create, file_read, file_write_atomic,
 };
+use crate::fs_safe::{read_regular_nofollow_optional, remove_file_if_exists};
 use crate::status::{self, collapse_single_line, format_measure, format_sub_cent_dollars};
-use crate::supervise::{EVENT_RESULT, EVENT_SUBMISSION};
+use crate::supervise::{EVENT_SUBMISSION, canonicalize_run_cli};
 use pareto::canonical_zero;
 pub use pareto::{frontier, frontier_by_crowding, historical_milestones, record};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_AUTHOR: &str = "package";
 pub const DEFAULT_STATUS_FINDINGS: usize = 12;
 const RESULT_EXTENSION: &str = "json";
+const PENDING_SPEND_FILE_PREFIX: &str = ".commit-";
 const RESULTS_USAGE: &str = "smenos results <run> [--valid | --invalid | --id <n> | --json]";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +143,66 @@ pub fn files_directory(run: &Path, agent: Option<u32>, number: u64) -> PathBuf {
 
 pub fn path(run: &Path, agent: Option<u32>, number: u64) -> PathBuf {
     author_directory(run, agent).join(format!("{number}.{RESULT_EXTENSION}"))
+}
+
+fn pending_result_spend_path(run: &Path, number: u64) -> PathBuf {
+    run.join(JUDGE_DIRECTORY_NAME).join(format!(
+        "{PENDING_SPEND_FILE_PREFIX}{number}.{RESULT_EXTENSION}"
+    ))
+}
+
+pub(crate) fn write_pending_result_spend(
+    run: &Path,
+    number: u64,
+    spend_dollars: Option<f64>,
+) -> Result<(), String> {
+    let Some(dollars) = spend_dollars else {
+        return Ok(());
+    };
+    assert!(
+        dollars.is_finite() && dollars >= 0.0,
+        "pending result spend_dollars must be finite and non-negative"
+    );
+    directory_create(&run.join(JUDGE_DIRECTORY_NAME))?;
+    let payload = json!({ "spend_dollars": dollars }).to_string();
+    file_write_atomic(&pending_result_spend_path(run, number), payload.as_bytes())
+}
+
+pub(crate) fn clear_pending_result_spend(run: &Path, number: u64) {
+    let _ = remove_file_if_exists(&pending_result_spend_path(run, number));
+}
+
+pub(crate) fn read_unlogged_result_spend(
+    run: &Path,
+    agent: Option<u32>,
+    number: u64,
+) -> Result<Option<f64>, String> {
+    let pending_path = pending_result_spend_path(run, number);
+    if let Some(bytes) = read_regular_nofollow_optional(&pending_path, 4096)?
+        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(d) = val.get("spend_dollars").and_then(Value::as_f64)
+        && d.is_finite()
+        && d >= 0.0
+    {
+        return Ok(Some(d));
+    }
+    let result_path = path(run, agent, number);
+    if let Some(bytes) = read_regular_nofollow_optional(&result_path, 4 * 1024 * 1024)?
+        && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+    {
+        for key in ["spend_dollars", "judge_spend_dollars"] {
+            if let Some(raw_field) = val.get(key) {
+                let Some(d) = raw_field.as_f64() else {
+                    return Err(format!("{} has non-numeric {key}", result_path.display()));
+                };
+                if !d.is_finite() || d < 0.0 {
+                    return Err(format!("{} has invalid {key} ({d})", result_path.display()));
+                }
+                return Ok(Some(d));
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl Judged {
@@ -300,9 +362,37 @@ impl Judged {
         };
         file_write_atomic(&path(run, self.agent, self.number), &bytes)
     }
+
+    pub fn write_with_pending_withdraws(
+        &self,
+        run: &Path,
+        withdraws: &[u64],
+    ) -> Result<(), String> {
+        if withdraws.is_empty() {
+            return self.write(run);
+        }
+        assert!(
+            matches!(self.verdict, Verdict::Valid { .. }),
+            "only valid judgments carry pending withdraws"
+        );
+        let mut value = self.to_json_value();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("withdraws".to_owned(), json!(withdraws));
+        }
+        let Ok(bytes) = serde_json::to_vec(&value) else {
+            unreachable!("a result serializes");
+        };
+        file_write_atomic(&path(run, self.agent, self.number), &bytes)
+    }
 }
 
-pub fn withdrawable(results: &[Judged], number: u64, withdraws: &[u64]) -> Result<(), String> {
+pub fn withdrawable(
+    results: &[Judged],
+    number: u64,
+    author: Option<u32>,
+    isolated: bool,
+    withdraws: &[u64],
+) -> Result<(), String> {
     for (index, withdrawn) in withdraws.iter().enumerate() {
         if withdraws[..index].contains(withdrawn) {
             return Err(format!("it names {withdrawn} twice"));
@@ -313,6 +403,11 @@ pub fn withdrawable(results: &[Judged], number: u64, withdraws: &[u64]) -> Resul
         let Some(result) = results.iter().find(|result| result.number == *withdrawn) else {
             return Err(format!("there is no result {withdrawn}"));
         };
+        if isolated && (author.is_none() || result.agent != author) {
+            return Err(format!(
+                "result {withdrawn} belongs to another author and cannot be withdrawn when isolated is true"
+            ));
+        }
         match result.verdict {
             Verdict::Valid { .. } => {}
             Verdict::Invalid { .. } => return Err(format!("result {withdrawn} is invalid")),
@@ -466,8 +561,16 @@ pub fn format_non_rejected_failures<'a>(
     Some(formatted.join(", "))
 }
 
-pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
+struct PendingWithdrawal {
+    withdrawing: u64,
+    targets: Vec<u64>,
+}
+
+fn read_with_pending_withdrawals(
+    directories: &[PathBuf],
+) -> Result<(Vec<Judged>, Vec<PendingWithdrawal>), String> {
     let mut results = Vec::new();
+    let mut pending_withdraws: Vec<PendingWithdrawal> = Vec::new();
     let mut seen_numbers: BTreeMap<u64, PathBuf> = BTreeMap::new();
     for directory in directories {
         let unreadable = |error| format!("cannot read {}: {error}", directory.display());
@@ -508,6 +611,36 @@ pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
                     "{} is not a result: failure_reason is only allowed on invalid results",
                     path.display()
                 ));
+            }
+            if let Some(raw_withdraws) = raw.get("withdraws") {
+                if !matches!(result.verdict, Verdict::Valid { .. }) {
+                    return Err(format!(
+                        "{} is not a result: withdraws is only allowed on valid results",
+                        path.display()
+                    ));
+                }
+                let Some(items) = raw_withdraws.as_array() else {
+                    return Err(format!(
+                        "{} is not a result: withdraws must be an array of submission numbers",
+                        path.display()
+                    ));
+                };
+                let mut targets = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(target) = item.as_u64() else {
+                        return Err(format!(
+                            "{} is not a result: withdraws entries must be submission numbers",
+                            path.display()
+                        ));
+                    };
+                    targets.push(target);
+                }
+                if !targets.is_empty() {
+                    pending_withdraws.push(PendingWithdrawal {
+                        withdrawing: result.number,
+                        targets,
+                    });
+                }
             }
             if let Verdict::Retracted { replaced_by, .. } = result.verdict {
                 if result.agent.is_none() {
@@ -559,10 +692,31 @@ pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
         }
     }
     results.sort_by_key(|result| result.number);
-    Ok(results)
+    pending_withdraws.sort_by_key(|entry| entry.withdrawing);
+    for pending in &pending_withdraws {
+        for &target in &pending.targets {
+            if target == pending.withdrawing {
+                continue;
+            }
+            if let Some(entry) = results.iter_mut().find(|entry| entry.number == target)
+                && let Verdict::Valid { score, notes } = &entry.verdict
+            {
+                entry.verdict = Verdict::Withdrawn {
+                    score: score.clone(),
+                    notes: notes.clone(),
+                    withdrawn_by: pending.withdrawing,
+                };
+            }
+        }
+    }
+    Ok((results, pending_withdraws))
 }
 
-pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
+pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
+    read_with_pending_withdrawals(directories).map(|(results, _)| results)
+}
+
+fn author_directories(run: &Path) -> Result<Vec<PathBuf>, String> {
     let root = run.join(RESULTS_DIRECTORY_NAME);
     let unreadable = |error| format!("cannot read {}: {error}", root.display());
     let mut directories = Vec::new();
@@ -573,7 +727,58 @@ pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
         }
     }
     directories.sort();
+    Ok(directories)
+}
+
+pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
+    let directories = author_directories(run)?;
     read(&directories)
+}
+
+pub fn read_all_and_reconcile(
+    run: &Path,
+    journal_withdrawals: &[(u64, u64)],
+) -> Result<(Vec<Judged>, BTreeMap<u64, f64>), String> {
+    let directories = author_directories(run)?;
+    let (mut results, pending_withdraws) = read_with_pending_withdrawals(&directories)?;
+    let mut unlogged_spends = BTreeMap::new();
+    for res in &results {
+        if let Some(d) = read_unlogged_result_spend(run, res.agent, res.number)? {
+            unlogged_spends.insert(res.number, d);
+        }
+    }
+    let mut dirty_numbers: HashSet<u64> = HashSet::new();
+    for pending in &pending_withdraws {
+        dirty_numbers.insert(pending.withdrawing);
+        for &target in &pending.targets {
+            if target != pending.withdrawing {
+                dirty_numbers.insert(target);
+            }
+        }
+    }
+    for &(target, withdrawn_by) in journal_withdrawals {
+        if target == withdrawn_by {
+            continue;
+        }
+        if let Some(entry) = results.iter_mut().find(|entry| entry.number == target)
+            && let Verdict::Valid { score, notes } = &entry.verdict
+        {
+            entry.verdict = Verdict::Withdrawn {
+                score: score.clone(),
+                notes: notes.clone(),
+                withdrawn_by,
+            };
+            dirty_numbers.insert(target);
+        }
+    }
+    let mut ordered_dirty: Vec<u64> = dirty_numbers.into_iter().collect();
+    ordered_dirty.sort_unstable();
+    for number in ordered_dirty {
+        if let Some(entry) = results.iter().find(|entry| entry.number == number) {
+            entry.write(run)?;
+        }
+    }
+    Ok((results, unlogged_spends))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -795,7 +1000,7 @@ fn parse_submission_id(raw: &str) -> Result<u64, String> {
 }
 
 pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
-    let run = resolve_cli_path(run_raw, "run directory")?;
+    let run = canonicalize_run_cli(run_raw)?;
     let mut valid_flag = false;
     let mut invalid_flag = false;
     let mut id_flag: Option<u64> = None;
@@ -868,22 +1073,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     check_objective(&judged, &package.judge.objective)?;
     let is_live = matches!(status::part_last(&events), Some((_, None))) && supervisor_alive;
     let journal_path = run.join(JOURNAL_FILE_NAME);
-    let mut spend_by_id: BTreeMap<u64, f64> = BTreeMap::new();
-    for event in &events {
-        if event.event == EVENT_RESULT
-            && let Some(dollars) = event.judge_spend_dollars
-        {
-            if !dollars.is_finite() || dollars < 0.0 {
-                return Err(format!(
-                    "{} has a result event with invalid judge_spend_dollars {dollars}",
-                    journal_path.display()
-                ));
-            }
-            if let Some(number) = event.number {
-                spend_by_id.insert(number, dollars);
-            }
-        }
-    }
+    let (_, spend_by_id) = status::fold_judge_spend(&run, &events, &judged)?;
     let active_baton: HashSet<u64> = frontier(&judged, &package.judge.objective)
         .into_iter()
         .map(|result| result.number)
@@ -970,7 +1160,7 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 judging,
             },
             files,
-            spend_dollars: None,
+            spend_dollars: spend_by_id.get(&number).copied(),
             standing: None,
         });
     }

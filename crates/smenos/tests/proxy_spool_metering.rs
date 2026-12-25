@@ -232,11 +232,15 @@ submit answer >/dev/null
         started.elapsed() < WAIT_LIMIT,
         "status blocked on FIFO journal.jsonl"
     );
-    assert!(!fifo_status.status.success());
-    let stderr = String::from_utf8_lossy(&fifo_status.stderr);
     assert!(
-        stderr.contains("is not a regular file"),
-        "expected non-regular file rejection, got: {stderr}"
+        fifo_status.status.success(),
+        "status failed instead of isolating per-slot FIFO journal.jsonl: {}",
+        String::from_utf8_lossy(&fifo_status.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&fifo_status.stdout);
+    assert!(
+        stdout.contains("is not a regular file"),
+        "expected non-regular file diagnostic on slot 1 status row, got: {stdout}"
     );
 }
 

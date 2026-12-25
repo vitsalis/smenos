@@ -1,7 +1,7 @@
 use crate::auth::validate_account_name;
 use crate::config::{
-    CONFIG_FILE_NAME, Config, JUDGE_DIRECTORY_NAME, JUDGE_FILE_NAME, PROBLEM_FILE_NAME, Prices,
-    Provider, directory_create, duration_fits_instant, file_write_atomic, prices_check,
+    CONFIG_FILE_NAME, Config, JUDGE_DIRECTORY_NAME, JUDGE_FILE_NAME, PROBLEM_FILE_NAME, Package,
+    Prices, Provider, directory_create, duration_fits_instant, file_write_atomic, prices_check,
     relative_path_between, resolve_cli_path,
 };
 use crate::sandbox::{is_bwrap_reserved_path, resolve_via_existing_ancestor};
@@ -131,7 +131,7 @@ fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
             "import json\nimport math\nimport pathlib\nimport sys\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\npath = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"solution.json must be a JSON object\")\n\nmetrics = {}\nfor key in (\"quality\", \"cost\"):\n    if key not in payload:\n        reject(f\"solution.json is missing '{key}'\")\n    val = payload[key]\n    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):\n        reject(f\"'{key}' must be a finite number\")\n    metrics[key] = float(val)\n\nprint(json.dumps({\"valid\": True, \"metrics\": metrics, \"notes\": \"evaluated metrics\"}))\n"
         }
         ScaffoldObjective::Catalog => {
-            "import json\nimport pathlib\nimport sys\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\npath = pathlib.Path(\"finding.json\")\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\ndedup_key = payload.get(\"dedup_key\")\nif not isinstance(dedup_key, str) or not dedup_key.strip() or any(ch.isspace() for ch in dedup_key) or dedup_key == \"-\":\n    reject(\"'dedup_key' must be a non-empty string without whitespace\")\n\nseverity = payload.get(\"severity\", \"medium\")\nif not isinstance(severity, str) or not severity.strip() or any(ch.isspace() or ch in \"=,\" for ch in severity) or severity == \"-\":\n    reject(\"'severity' must be a simple tag token\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str):\n    reject(\"'summary' must be a string\")\n\nprint(json.dumps({\"valid\": True, \"dedup_key\": dedup_key, \"tags\": {\"severity\": severity}, \"notes\": summary}))\n"
+            "import json\nimport pathlib\nimport sys\nimport unicodedata\n\n\ndef reject(notes):\n    print(json.dumps({\"valid\": False, \"failure_reason\": \"invalid_submission\", \"notes\": notes}))\n    sys.exit(0)\n\n\ndef has_bad_char(value):\n    return any(ch.isspace() or unicodedata.category(ch).startswith(\"C\") for ch in value)\n\n\npath = pathlib.Path(\"finding.json\")\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\ndedup_key = payload.get(\"dedup_key\")\nif not isinstance(dedup_key, str) or not dedup_key or has_bad_char(dedup_key) or dedup_key == \"-\":\n    reject(\"'dedup_key' must be a non-empty string without whitespace or control characters\")\n\nseverity = payload.get(\"severity\", \"medium\")\nif not isinstance(severity, str) or not severity or has_bad_char(severity) or any(ch in \"=,\" for ch in severity) or severity == \"-\":\n    reject(\"'severity' must be a simple tag token without whitespace or control characters\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str) or \"\\x00\" in summary:\n    reject(\"'summary' must be a string without NUL characters\")\n\nprint(json.dumps({\"valid\": True, \"dedup_key\": dedup_key, \"tags\": {\"severity\": severity}, \"notes\": summary}))\n"
         }
     }
 }
@@ -382,6 +382,13 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
         }
     }
 
+    if model.is_some() && prices.is_none() {
+        return Err(
+            "--model requires --prices <input,cached_input,output> (dollars per million tokens, or 0,0,0 for subscription accounts) so custom models do not inherit unrelated default prices"
+                .to_owned(),
+        );
+    }
+
     let Some(package_raw) = package_raw.as_deref() else {
         return Err(format!(
             "--package <dir> is required; use `{INIT_RUN_USAGE}`"
@@ -420,6 +427,7 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             package_canonical.display()
         ));
     }
+    let _package = Package::read(&package_canonical)?;
     let run_resolved = resolve_via_existing_ancestor(&run);
     if paths_overlap(&run_resolved, &package_canonical) {
         return Err(format!(
