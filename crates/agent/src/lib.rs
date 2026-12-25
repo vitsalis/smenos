@@ -5,7 +5,7 @@ mod proxy;
 mod session;
 
 pub use bash::kill_process_group;
-use model::{Failure, Target, ToolArguments, ToolCall};
+use model::{Failure, RetryKind, Target, ToolArguments, ToolCall};
 use serde::Deserialize;
 use serde_json::json;
 pub use session::{
@@ -208,7 +208,7 @@ fn model_call(
             Ok(reply) => return Ok(reply),
             Err(failure) => failure,
         };
-        let reason = match failure {
+        let (reason, wait_seconds) = match failure {
             Failure::UsageLimit(message) => return Err(Stop::UsageLimit(message)),
             Failure::Fatal(error) => return Err(Stop::Fatal(error)),
             Failure::Rejected(error) => {
@@ -230,15 +230,36 @@ fn model_call(
                 session.rejected(&error)?;
                 continue;
             }
-            Failure::Connection(reason) => reason,
-            Failure::Retry(reason) => {
+            Failure::Connection(reason) => (reason, session.config.retry_wait_seconds),
+            Failure::Retry(retry) => {
+                if let Some(usage) = retry.usage {
+                    session.usage_record(usage, retry.seconds)?;
+                }
+                if retry.kind == RetryKind::Refused && !session.is_fresh() {
+                    if *refusals >= session.config.refusals_max {
+                        if session.config.refusals_max > 0 {
+                            session.reset_after_rejection(&retry.reason)?;
+                        }
+                        return Err(Stop::Failed(format!(
+                            "gave up after {} refused transcripts: {}",
+                            session.config.refusals_max, retry.reason
+                        )));
+                    }
+                    *refusals += 1;
+                    session.rejected(&retry.reason)?;
+                    continue;
+                }
                 if retries == session.config.retries {
                     return Err(Stop::Failed(format!(
-                        "gave up after {retries} retries: {reason}"
+                        "gave up after {retries} retries: {}",
+                        retry.reason
                     )));
                 }
                 retries += 1;
-                reason
+                let hinted = retry.retry_after_seconds.map_or(0, |seconds| {
+                    seconds.min(session.config.model_call_seconds_max)
+                });
+                (retry.reason, session.config.retry_wait_seconds.max(hinted))
             }
         };
         tries += 1;
@@ -246,7 +267,7 @@ fn model_call(
             retry: tries,
             reason,
         })?;
-        std::thread::sleep(Duration::from_secs(session.config.retry_wait_seconds));
+        std::thread::sleep(Duration::from_secs(wait_seconds));
     }
 }
 

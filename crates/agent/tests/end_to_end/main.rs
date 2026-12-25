@@ -1,8 +1,9 @@
 #![allow(clippy::expect_used)]
 
 mod fake;
+mod provider_hardening;
 
-use fake::{Answer, Fake};
+use fake::{Answer, Fake, smenos_binary};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -33,52 +34,6 @@ const REFUSED_EVENT: &str = r#"{"type":"error","sequence_number":3,"error":{"mes
 const WAITING_COMMAND: &str = "echo $$ > started; until [ -e release ]; do sleep 0.05; done";
 
 static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
-
-fn smenos_binary() -> &'static Path {
-    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    BINARY
-        .get_or_init(|| {
-            let test_exe = std::env::current_exe().expect("current test executable");
-            let profile_dir = test_exe
-                .ancestors()
-                .find(|dir| {
-                    matches!(
-                        dir.file_name().and_then(|name| name.to_str()),
-                        Some("debug" | "release")
-                    )
-                })
-                .expect("target profile directory");
-            let target_dir = profile_dir.parent().expect("target directory");
-            let binary = profile_dir.join("smenos");
-            if let Some(cargo) = std::env::var_os("CARGO") {
-                let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .and_then(Path::parent)
-                    .expect("workspace root");
-                let mut build = Command::new(cargo);
-                build
-                    .current_dir(workspace_root)
-                    .env("CARGO_TARGET_DIR", target_dir)
-                    .args([
-                        "build", "--quiet", "--locked", "-p", "smenos", "--bin", "smenos",
-                    ]);
-                if profile_dir.file_name() == Some(std::ffi::OsStr::new("release")) {
-                    build.arg("--release");
-                }
-                let status = build
-                    .status()
-                    .expect("build smenos binary for agent end-to-end tests");
-                assert!(status.success(), "cargo build -p smenos failed");
-            }
-            assert!(
-                binary.is_file(),
-                "smenos binary missing at {}",
-                binary.display()
-            );
-            binary
-        })
-        .as_path()
-}
 
 struct Run {
     root: PathBuf,
@@ -197,7 +152,6 @@ impl Run {
             "reasoning_effort": "high",
             "workdir": workdir,
             "api_base": fake.base,
-            "auth_base": fake.base,
             "auth_file": "../auth.json",
             "bash_timeout_seconds": 30,
             "bash_timeout_seconds_max": 60,
@@ -213,6 +167,7 @@ impl Run {
             "access_token": "access-current",
             "refresh_token": "refresh-current",
             "client_id": "client-1",
+            "auth_base": fake.base,
             "expires_at": unix_seconds() + login_seconds,
         });
         std::fs::write(root.join("auth.json"), login.to_string()).expect("write the login");
@@ -246,7 +201,6 @@ impl Run {
 
     fn use_proxy_socket(&self, socket: impl Into<Value>) {
         self.config_remove("auth_file");
-        self.config_remove("auth_base");
         self.config_set("proxy_socket", socket.into());
     }
 
@@ -1295,7 +1249,7 @@ fn a_refresh_that_fails_in_passing_is_retried() {
             ),
             stream(&[message("Done.")]),
         ],
-        200,
+        0,
     );
     run.run_to_reply();
     let requests = run.fake.requests();
@@ -1315,7 +1269,7 @@ fn a_refresh_that_stalls_is_cut_and_retried() {
             ),
             stream(&[message("Done.")]),
         ],
-        200,
+        0,
         1,
     );
     run.run_to_reply();
@@ -2275,10 +2229,6 @@ fn start_anthropic(answers: Vec<Answer>, login: Value) -> Run {
     let path = run.session.join("config.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
         .expect("a JSON config");
-    config
-        .as_object_mut()
-        .expect("config object")
-        .remove("auth_base");
     config["provider"] = json!("anthropic");
     config["model"] = json!("claude-opus-5-5");
     config["max_output_tokens"] = json!(16384);
@@ -2662,13 +2612,15 @@ fn anthropic_ignores_bash_transcript_edits_and_resumes_interrupted_call() {
 #[test]
 fn anthropic_config_validation_and_provider_mismatch_are_rejected() {
     let with_auth_base = Run::start(vec![]);
+    with_auth_base.config_set("auth_base", json!("https://auth.openai.com"));
     with_auth_base.config_set("provider", json!("anthropic"));
     with_auth_base.config_set("max_output_tokens", json!(4096));
     let output = with_auth_base.run();
     assert_eq!(output.status.code(), Some(1));
     assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown field `auth_base`"),
+        "{}",
         String::from_utf8_lossy(&output.stderr)
-            .contains("auth_base is only used with provider \"openai-responses\"")
     );
 
     let missing_max = start_anthropic(vec![], json!({ "api_key": "sk-ant-api03-fixture" }));
@@ -2697,7 +2649,6 @@ fn anthropic_config_validation_and_provider_mismatch_are_rejected() {
     let path = switched.session.join("config.json");
     let mut cfg: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-    cfg.as_object_mut().expect("object").remove("auth_base");
     cfg["provider"] = json!("anthropic");
     cfg["max_output_tokens"] = json!(4096);
     std::fs::write(&path, cfg.to_string()).expect("write");
@@ -3210,7 +3161,13 @@ fn anthropic_tool_use_stop_reason_without_tool_block_retries() {
     );
     run.run_to_reply();
     assert_eq!(run.result(), "Finished.");
-    assert_eq!(run.events(), ["retry", "model", "end"]);
+    assert_eq!(run.events(), ["model", "retry", "model", "end"]);
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
+    )
+    .expect("state json");
+    assert_eq!(state["input_tokens"], 40);
+    assert_eq!(state["output_tokens"], 20);
 }
 
 fn openrouter_user(text: &str) -> Value {
@@ -3280,10 +3237,6 @@ fn start_openrouter(answers: Vec<Answer>, login: Value) -> Run {
     let path = run.session.join("config.json");
     let mut config: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
         .expect("a JSON config");
-    config
-        .as_object_mut()
-        .expect("config object")
-        .remove("auth_base");
     config["provider"] = json!("openrouter");
     config["model"] = json!("deepseek/deepseek-v1.4-flash-1017");
     std::fs::write(&path, config.to_string()).expect("write the config");
@@ -3576,7 +3529,6 @@ fn openrouter_error_classification_retries_rejections_and_usage_limit_402() {
     let path = stalled.session.join("config.json");
     let mut cfg: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-    cfg.as_object_mut().expect("obj").remove("auth_base");
     cfg["provider"] = json!("openrouter");
     std::fs::write(&path, cfg.to_string()).expect("write");
     std::fs::write(
@@ -4045,12 +3997,14 @@ fn openrouter_ignores_bash_transcript_edits_and_resumes_interrupted_call() {
 #[test]
 fn openrouter_config_validation_and_provider_mismatch_are_rejected() {
     let with_auth_base = Run::start(vec![]);
+    with_auth_base.config_set("auth_base", json!("https://auth.openai.com"));
     with_auth_base.config_set("provider", json!("openrouter"));
     let output = with_auth_base.run();
     assert_eq!(output.status.code(), Some(1));
     assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown field `auth_base`"),
+        "{}",
         String::from_utf8_lossy(&output.stderr)
-            .contains("auth_base is only used with provider \"openai-responses\"")
     );
 
     let zero_max = start_openrouter(vec![], json!({ "api_key": "sk-or-v1-fixture" }));
@@ -4064,7 +4018,6 @@ fn openrouter_config_validation_and_provider_mismatch_are_rejected() {
     let path = switched.session.join("config.json");
     let mut cfg: Value =
         serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-    cfg.as_object_mut().expect("object").remove("auth_base");
     cfg["provider"] = json!("openrouter");
     std::fs::write(&path, cfg.to_string()).expect("write");
     let output = switched.run();
@@ -4184,7 +4137,9 @@ fn openrouter_adversarial_stream_tool_calls_reasoning_and_auth_regressions() {
     assert!(!run.workdir.join("should_not_run").exists());
     assert_eq!(
         run.events(),
-        ["retry", "retry", "retry", "retry", "model", "end"]
+        [
+            "retry", "model", "retry", "model", "retry", "model", "retry", "model", "end"
+        ]
     );
 
     let trailing_empty_finish_reason = Answer::RawStream(openrouter_sse(
@@ -4754,11 +4709,12 @@ fn agent_refuses_blank_missing_non_socket_or_conflicting_proxy_socket_and_auth_f
 
     let with_auth_base = Run::start(vec![]);
     with_auth_base.config_remove("auth_file");
+    with_auth_base.config_set("auth_base", json!("https://auth.openai.com"));
     with_auth_base.config_set("proxy_socket", json!(with_auth_base.root.join("p.sock")));
     let out = with_auth_base.run();
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("auth_base is not used with proxy_socket"),
+        String::from_utf8_lossy(&out.stderr).contains("unknown field `auth_base`"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -5791,7 +5747,6 @@ fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
 #[test]
 fn openai_static_api_key_runs_without_refresh_and_rejects_expired_or_mixed_logins() {
     let valid_run = Run::start(vec![stream(&[message("OpenAI static key ok.")])]);
-    valid_run.config_remove("auth_base");
     std::fs::write(
         valid_run.root.join("auth.json"),
         json!({ "provider": "openai-responses", "api_key": "sk-proj-static-test-key" }).to_string(),
