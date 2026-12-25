@@ -108,9 +108,10 @@ sibling agents.
 ```
 
 - Accumulates distinct valid findings keyed by canonical `dedup_key` (non-empty,
-  no leading/trailing whitespace or control characters) with optional string
-  `tags` (`{ "<key>": "<value>" }`, where keys and values are non-empty, not
-  `"-"`, and contain no whitespace, control characters, `=`, or `,`).
+  not `"-"`, and containing no whitespace anywhere or control characters) with
+  optional string `tags` (`{ "<key>": "<value>" }`, where keys and values are
+  non-empty, not `"-"`, and contain no whitespace, control characters, `=`, or
+  `,`).
 - If an incoming valid submission emits a `dedup_key` already held by an active
   valid result (and does not withdraw that result via `withdraws`), `smenos`
   settles the incoming submission as `invalid` with `"failure_reason":
@@ -144,7 +145,7 @@ sibling agents.
 | `PACKAGE` | `preflight`, `command`, `recheck` | `/package` under `"bwrap"`, or host canonical package path under `"none"`. |
 | `SMENOS_SUBMISSION` | `preflight`, `command`, `recheck` | Integer submission number (`0` for `<package>/record/`, `1+` for worker submissions). |
 | `SMENOS_PREFLIGHT` | `preflight` only | `"1"`. Unset in `command` and `recheck`. |
-| `SMENOS_RESULTS` | `command`, `recheck` (and `preflight` if mounted) | `/results` under `"bwrap"` when `"mount_results": true`; `<run>/results` under `"none"`. Contains `<author>/<id>/` submission files and `<author>/<id>.json` judgment metadata (`<author>` is `"package"` for `0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
+| `SMENOS_RESULTS` | `preflight`, `command`, `recheck` under `"bwrap"` with `"mount_results": true`; `command`, `recheck` only under `"none"` | `/results` under `"bwrap"` when `"mount_results": true`; `<run>/results` (or `<scratch>/results` in `smenos test-judge`) in `command` and `recheck` under `"none"` (never set in `preflight` under `"sandbox": "none"`). Contains `<author>/<id>/` submission files and `<author>/<id>.json` judgment metadata (`<author>` is `"package"` for `0` from `<package>/record/`, or `"1".."<agents>"` for worker submissions). |
 | `SMENOS_RUN` | `command`, `recheck` (`"none"` only) | Host `<run>` directory path; never set under `"bwrap"` or in `preflight`. |
 | `SMENOS_PROXY_SOCKET_<NAME>` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | `/run/smenos-proxy/<name>.sock` for each configured `judge_proxy` endpoint (`-` mapped to `_` and uppercased). |
 | `SMENOS_PROXY_SOCKETS` | `command`, `recheck` (`"bwrap"` with `judge_proxy`) | JSON object mapping endpoint names to `/run/smenos-proxy/<name>.sock`. |
@@ -155,7 +156,8 @@ sibling agents.
 ## Verdict JSON Schema, Spend, and Withdrawals
 
 The last non-blank line printed to `command`'s (or `recheck`'s) standard output
-must be a single JSON object (unknown fields settle as `"judge_error"`):
+must be a single JSON object (unknown fields or `notes` containing a NUL byte
+`\u0000` settle as `"judge_error"`):
 
 | Exit / Last stdout line | Settled verdict & `failure_reason` |
 |---|---|
@@ -164,7 +166,7 @@ must be a single JSON object (unknown fields settle as `"judge_error"`):
 | Exit `0`, `{"valid": true, "dedup_key": "k", "tags"?: {"s": "v"}, "notes"?: "..."}` | `valid` on `catalog` (or `invalid` / `"duplicate_key"` if `dedup_key` is active). |
 | Exit `0`, `{"valid": false, "failure_reason"?: "...", "notes": "..."}` | `invalid` with `"rejected"` (default), `"invalid_submission"`, or `"judge_refusal"`. |
 | Exit `3` (from `command` or `recheck`) | Provider usage limit: submission remains pending and the run stops with `judge_usage_limit`. |
-| Any other non-zero exit, OOM kill, empty stdout, or malformed JSON | `invalid` with `"failure_reason": "judge_error"`. |
+| Any other non-zero exit, OOM kill, empty stdout, malformed JSON, or NUL byte in `notes` | `invalid` with `"failure_reason": "judge_error"`. |
 | Stage exceeds `time_limit_seconds` | Process group and systemd scope killed; `invalid` with `"failure_reason": "judge_timeout"`. |
 
 ### Judge Spend (`spend_dollars`)
@@ -229,7 +231,8 @@ smenos test-judge <package> [<submission-dir>] \
 - Runs `preflight` (if configured, with no proxy sockets) and `command` inside
   the configured sandbox (`"bwrap"` by default) using a temporary scratch
   directory outside `/tmp` that is removed on exit.
-- Repeatable `--proxy <name>=<provider>[:<account>]` flags start temporary
+- Repeatable `--proxy <name>=<provider>[:<account>]` flags (`<provider>` accepts
+  `openai` or `openai-responses`, `anthropic`, or `openrouter`) start temporary
   host `judge_proxy` Unix sockets using signed-in accounts under
   `~/.config/smenos/accounts/<account>/auth.json` (defaulting `<account>` from
   `<provider>`).

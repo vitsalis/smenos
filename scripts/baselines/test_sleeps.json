@@ -1,0 +1,14 @@
+{
+  "thread_sleep": {
+    "crates/agent/tests/end_to_end/main.rs": 2,
+    "crates/smenos/tests/end_to_end/main.rs": 2
+  },
+  "shell_sleep": {
+    "crates/agent/tests/end_to_end/main.rs": 5,
+    "crates/smenos/src/referee.rs": 1,
+    "crates/smenos/tests/end_to_end/main.rs": 91
+  },
+  "sub_3s_minutes": {
+    "crates/smenos/tests/end_to_end/main.rs": 4
+  }
+}

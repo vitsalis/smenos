@@ -1,9 +1,12 @@
-.PHONY: check ci
+.PHONY: lint check ci
+
+lint:
+	python3 -B scripts/check.py --lint-only
 
 check:
-	scripts/check_policy.sh
-	cargo fmt --all --check
-	cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+	python3 -B scripts/check.py $(if $(FULL),--full)
 
-ci: check
-	cargo test --workspace --locked
+ci:
+	python3 -B scripts/check.py --full
+	cargo build --release --locked
+	python3 -B scripts/metrics.py --release
