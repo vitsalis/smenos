@@ -1,27 +1,27 @@
-use crate::auth::{
-    accounts_root, default_account_for_provider, home_dir, login_command_hint,
-    resolve_account_auth_file, validate_account_name,
-};
+mod referee_ops;
+mod steering_ops;
+
+use crate::auth::{accounts_root, login_command_hint};
 use crate::config::{
     AGENT_VARIABLE, AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, CATALOG_DIRECTORY_NAME,
     CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config,
-    DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, DEFAULT_CONTINUE_MINUTES_MIN,
-    DEFAULT_CONTINUE_WAIT_SECONDS, Direction, FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME,
-    JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, NativeRunner, Objective, PACKAGE_VARIABLE,
-    PROXY_USAGE_DIRECTORY_NAME, Package, Prices, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME,
-    RELAY_MIN_TOOL_CALLS, RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RESULTS_COMMAND,
-    RUN_VARIABLE, SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE,
-    TEST_CONTINUE_WAIT_SECONDS_VARIABLE, clean_absolute_path, default_context_window_tokens,
-    directory_create, file_read, files_copy, files_regular, parse_prices_flag, prices_check,
-    relative_package_hint, resolve_cli_path, scrub_proxy_env, text_read, validate_agent_name,
+    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_CONTINUE_WAIT_SECONDS, Direction,
+    FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
+    NativeRunner, Objective, PACKAGE_VARIABLE, PROXY_USAGE_DIRECTORY_NAME, Package, Prices,
+    Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, RESULTS_COMMAND, RUN_VARIABLE,
+    SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE,
+    TEST_CONTINUE_WAIT_SECONDS_VARIABLE, clean_absolute_path, directory_create, files_copy,
+    files_regular, relative_package_hint, scrub_proxy_env,
 };
 use crate::fs_safe::{
     CleanupMode, agent_tmp_directory, chmod_dir_nofollow, clear_agent_tmp_root,
-    ensure_owner_rwx_io, is_atomic_write_temp_name, next_untrusted_cleanup_path,
-    open_append_regular_in_dir_nofollow, open_dir_nofollow, prepare_agent_tmp_directory,
-    proc_fd_child_path, read_dir_at, read_regular_at_capped, read_regular_nofollow,
+    ensure_not_directory_at, ensure_owner_rwx_io, is_atomic_write_temp_name,
+    next_untrusted_cleanup_path, open_append_regular_in_dir_nofollow, open_dir_nofollow,
+    open_regular_nofollow, prepare_agent_tmp_directory, proc_fd_child_path, read_dir_at,
+    read_regular_at_capped, read_regular_nofollow, read_regular_nofollow_optional,
     remove_agent_tmp_directory, remove_dir_all_safe, remove_proxy_usage_file, remove_untrusted_dir,
-    sweep_agent_tmp_quarantines, sweep_quarantined_children, write_atomic_in_dir_nofollow,
+    sweep_agent_tmp_quarantines, sweep_quarantined_children, visit_regular_lines_streaming,
+    write_atomic_in_dir_nofollow,
 };
 use crate::judge::{
     CommitDelta, JudgeRuntime, Judging, JudgingOutcome, Judgment, Outcome, POLL_PAUSE,
@@ -29,7 +29,6 @@ use crate::judge::{
     combine_recheck_spend, duplicate_finding, withdraws_wrong,
 };
 use crate::proxy::{PROXY_SOCKET_INSIDE, Proxy};
-use crate::referee::{self, ModelEndpoint, RefereeDecision, RefereeError, RefereeVerdict};
 use crate::results::{
     self, FailureReason, Judged, Score, Verdict, author_directory, files_directory,
 };
@@ -44,23 +43,26 @@ use crate::spend::{
 use crate::spool::{self, Accepted, SpoolReply, SpooledKind, StageError};
 use crate::status;
 use agent::kill_process_group as group_kill;
+use referee_ops::{DrainingReferee, InFlightReferee, PendingRefereeReset, RefereeTrigger};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::Shutdown;
 use std::num::NonZeroUsize;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub(crate) use steering_ops::canonicalize_run_cli;
+use steering_ops::{canonicalize_run_arg, parse_agent_number, parse_agent_update_flags};
+pub use steering_ops::{extend, modify, parse_drain_args, stop};
 
 pub const WORK_DIRECTORY_NAME: &str = "work";
 pub const AGENT_JOURNAL_FILE_NAME: &str = "journal.jsonl";
@@ -71,16 +73,22 @@ pub const EXIT_ENDED: &str = "ended";
 pub const EXIT_REJECTED: &str = "rejected";
 pub const EXIT_USAGE_LIMIT: &str = "usage_limit";
 pub const EXIT_JUDGE_USAGE_LIMIT: &str = "judge_usage_limit";
+pub const SESSION_FAULT_REASON: &str = "session_fault";
 pub const EVENT_START: &str = "start";
 pub const EVENT_END: &str = "end";
 pub const EVENT_RUN_EXTENDED: &str = "run_extended";
 pub const EVENT_AGENT_START: &str = "agent_start";
+pub const EVENT_AGENT_EXIT: &str = "agent_exit";
 pub const EVENT_AGENT_FINISHED: &str = "agent_finished";
+pub const EVENT_AGENT_WAITING_CAP: &str = "agent_waiting_cap";
+const EVENT_AGENT_JOURNAL_REJECTED: &str = "agent_journal_rejected";
 pub const EVENT_AGENT_QUIESCED: &str = "agent_quiesced";
 pub const EVENT_SUBMISSION: &str = "submission";
+pub const EVENT_JUDGE_COMMAND: &str = "judge_command";
 pub const EVENT_RESULT: &str = "result";
+pub const EVENT_WITHDRAWN: &str = "withdrawn";
 pub const EVENT_RETRACTED: &str = "retracted";
-const EVENT_RECHECK: &str = "recheck";
+pub const EVENT_RECHECK: &str = "recheck";
 pub const EVENT_RECORD: &str = "record";
 pub const EVENT_RECORD_NONE: &str = "record_none";
 pub const EVENT_FRONTIER: &str = "frontier";
@@ -121,12 +129,11 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 const CONTROL_SOCKET_MODE: u32 = 0o600;
 const CONTROL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const CONTROL_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
-const CONTROL_ACCEPT_MAX_PER_TICK: usize = 32;
 const CONTROL_REQUEST_BYTES_MAX: usize = 65536;
 const CONTROL_RESPONSE_BYTES_MAX: usize = 16384;
 const LIVE_BRIEF_BYTES_MAX: u64 = 1024 * 1024;
 const LIVE_TASK_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
-const LIVE_FIELD_BYTES_MAX: usize = 256;
+const OWNER_DIR_MODE: u32 = 0o700;
 const UNIX_SUN_PATH_LIMIT: usize = 107;
 const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
 const UNSEEDED_SESSION_LEG: u64 = 0;
@@ -171,6 +178,7 @@ struct Prior {
     frontier: Vec<u64>,
     catalog: Vec<u64>,
     results: Vec<Judged>,
+    unlogged_spends: BTreeMap<u64, f64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -212,28 +220,6 @@ impl Reason {
             Reason::DrainLimit => "drain_limit",
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum RefereeTrigger {
-    Interval,
-    ExitZero,
-}
-
-impl RefereeTrigger {
-    fn as_str(self) -> &'static str {
-        match self {
-            RefereeTrigger::Interval => "interval",
-            RefereeTrigger::ExitZero => "exit_0",
-        }
-    }
-}
-
-struct InFlightReferee {
-    leg: u64,
-    trigger: RefereeTrigger,
-    tool_calls_at_trigger: u64,
-    handle: JoinHandle<Result<RefereeVerdict, RefereeError>>,
 }
 
 #[derive(Clone, Default)]
@@ -320,11 +306,23 @@ struct Running {
     start_tool_calls: u64,
 }
 
+const OUTPUT_TAIL_READ_BYTES_MAX: u64 = 65_536;
+const MARKER_READ_BYTES_MAX: u64 = 256;
+const SESSION_META_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
+const AGENT_JOURNAL_REJECTED_PER_START_MAX: usize = 8;
+
 impl Running {
     fn output_last_line(&mut self) -> std::io::Result<Option<String>> {
-        self.output.seek(SeekFrom::Start(self.output_start))?;
+        let len = self.output.metadata()?.len();
+        if len <= self.output_start {
+            return Ok(None);
+        }
+        let start = self
+            .output_start
+            .max(len.saturating_sub(OUTPUT_TAIL_READ_BYTES_MAX));
+        self.output.seek(SeekFrom::Start(start))?;
         let mut bytes = Vec::new();
-        self.output.read_to_end(&mut bytes)?;
+        (&self.output).take(len - start).read_to_end(&mut bytes)?;
         Ok(bytes
             .split(|byte| *byte == b'\n')
             .rfind(|line| !line.trim_ascii().is_empty())
@@ -342,6 +340,8 @@ struct Agent {
     last_referee_tool_calls: u64,
     last_referee_at: Instant,
     in_flight_referee: Option<InFlightReferee>,
+    pending_referee_reset: Option<PendingRefereeReset>,
+    referee_disabled: bool,
     task_hints: LegTaskHints,
     credential: Option<CredentialIdentity>,
     session: PathBuf,
@@ -354,6 +354,8 @@ struct Agent {
     had_prior_activity: bool,
     last_exit_failed: bool,
     last_failure_detail: Option<String>,
+    last_journal_error: Option<String>,
+    journal_rejections_this_start: usize,
     life: Life,
     journal: AgentJournal,
     spend_state: AgentSpendState,
@@ -824,8 +826,11 @@ fn select_usage_limit(
 struct Supervisor {
     setup: Setup,
     is_first_part: bool,
+    is_drain: bool,
     journal: Journal,
     agents: Vec<Agent>,
+    draining_referees: Vec<DrainingReferee>,
+    quiesced_credentials: Vec<(CredentialIdentity, u32)>,
     results: Vec<Judged>,
     standing: Standing,
     submissions: u64,
@@ -863,7 +868,13 @@ fn settled(
         "only valid judgments may carry withdrawals"
     );
     let spend_dollars = judgment.spend_dollars;
-    if let Err(why) = results::withdrawable(results, number, &judgment.withdraws) {
+    if let Err(why) = results::withdrawable(
+        results,
+        number,
+        author.map(|(agent, _)| agent),
+        isolated,
+        &judgment.withdraws,
+    ) {
         return withdraws_wrong(&why, spend_dollars);
     }
     if let Verdict::Valid {
@@ -908,8 +919,18 @@ impl Journal {
         event["at"] = json!(at);
         self.file
             .write_all(format!("{event}\n").as_bytes())
-            .map_err(|error| format!("cannot write {JOURNAL_FILE_NAME}: {error}"))
+            .map_err(|error| format!("cannot write {JOURNAL_FILE_NAME}: {error}"))?;
+        self.file
+            .sync_all()
+            .map_err(|error| format!("cannot sync {JOURNAL_FILE_NAME}: {error}"))
     }
+}
+
+fn trace_file_len(run: &Path, agent: u32) -> u64 {
+    let trace_path = run
+        .join(TRACES_DIRECTORY_NAME)
+        .join(format!("{agent}.jsonl"));
+    std::fs::metadata(&trace_path).map_or(0, |meta| meta.len())
 }
 
 fn trace_open(path: &Path) -> std::io::Result<File> {
@@ -939,21 +960,8 @@ fn session_leg_path(run: &Path, agent: u32) -> PathBuf {
 }
 
 fn read_text_marker(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(format!(
-                "{} is not a regular file; remove or restore it",
-                path.display()
-            ));
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
-    }
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    let Some(bytes) = read_regular_nofollow_optional(path, MARKER_READ_BYTES_MAX)? else {
+        return Ok(None);
     };
     let text =
         std::str::from_utf8(&bytes).map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
@@ -1110,8 +1118,8 @@ fn journal_append(run: &Path) -> Result<Journal, String> {
             run.display()
         ));
     }
-    let text = text_read(&path)?;
-    if !text.is_empty() && !text.ends_with('\n') {
+    let (_, has_trailing_partial) = visit_regular_lines_streaming(&path, |_, _| Ok(()))?;
+    if has_trailing_partial {
         return Err(format!(
             "{} ends inside a line; remove its unfinished last line",
             path.display()
@@ -1173,7 +1181,8 @@ fn session_provider(session: &Path) -> Result<Option<Provider>, String> {
     let Some(path) = native_state.or(native_config) else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_slice(&file_read(&path)?)
+    let bytes = read_regular_nofollow(&path, SESSION_META_READ_BYTES_MAX)?;
+    let parsed: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
     let Some(object) = parsed.as_object() else {
         return Err(format!("{} is not a JSON object", path.display()));
@@ -1395,7 +1404,13 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         }
     }
     let referee_spent = referee_spend_total(run, &events)?;
-    let results = results::read_all(run)?;
+    let journal_withdrawals: Vec<(u64, u64)> = events
+        .iter()
+        .filter(|event| event.event == EVENT_WITHDRAWN)
+        .filter_map(|event| event.number.zip(event.withdrawn_by))
+        .collect();
+    let (results, mut unlogged_spends) =
+        results::read_all_and_reconcile(run, &journal_withdrawals)?;
     let mut leg_submissions = vec![0_u64; config.agents as usize];
     let mut seen_submissions = HashSet::new();
     let mut unjudged = VecDeque::new();
@@ -1502,6 +1517,12 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         .filter(|event| event.event == EVENT_START)
         .count() as u64;
     assert!(start_count >= 1, "prior run has at least one start event");
+    let logged_result_ids: HashSet<u64> = events
+        .iter()
+        .filter(|ev| ev.event == EVENT_RESULT || ev.event == EVENT_RETRACTED)
+        .filter_map(|ev| ev.number)
+        .collect();
+    unlogged_spends.retain(|num, _| !logged_result_ids.contains(num));
     Ok(Prior {
         ended,
         start_count,
@@ -1520,6 +1541,7 @@ fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
         frontier,
         catalog,
         results,
+        unlogged_spends,
     })
 }
 
@@ -1667,6 +1689,9 @@ impl Setup {
     fn session_refresh_with_hints(&self, agent: u32, hints: &LegTaskHints) -> Result<bool, String> {
         let session = session_directory(&self.run, agent);
         let session_dir = open_dir_nofollow(&session)?;
+        for name in [CONFIG_FILE_NAME, PROMPT_FILE_NAME, TASK_FILE_NAME] {
+            ensure_not_directory_at(&session_dir, &session, name)?;
+        }
         let native = self.effective_runner(agent);
         let Some(prompt) = self.prompt.as_deref() else {
             unreachable!("validated run has agent_prompt");
@@ -1675,6 +1700,17 @@ impl Setup {
             SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
             SandboxMode::None => self.proxy.as_ref().and_then(|p| p.agent_socket(agent)),
         };
+        let next_task = self.task(agent, hints);
+        let read_limit = (next_task.len() as u64)
+            .saturating_add(1)
+            .max(LIVE_TASK_READ_BYTES_MAX);
+        let changed =
+            match read_regular_at_capped(&session_dir, &session, TASK_FILE_NAME, read_limit)? {
+                Some(previous) => previous != next_task.as_bytes(),
+                None => true,
+            };
+        write_atomic_in_dir_nofollow(&session_dir, &session, TASK_FILE_NAME, next_task.as_bytes())?;
+        write_atomic_in_dir_nofollow(&session_dir, &session, PROMPT_FILE_NAME, prompt.as_bytes())?;
         write_atomic_in_dir_nofollow(
             &session_dir,
             &session,
@@ -1684,19 +1720,36 @@ impl Setup {
                 .to_string()
                 .as_bytes(),
         )?;
-        write_atomic_in_dir_nofollow(&session_dir, &session, PROMPT_FILE_NAME, prompt.as_bytes())?;
-        let next_task = self.task(agent, hints);
-        let changed = match read_regular_at_capped(
+        Ok(changed)
+    }
+
+    pub(super) fn restore_session_config(&self, agent: u32) {
+        let session = session_directory(&self.run, agent);
+        let Ok(session_dir) = open_dir_nofollow(&session) else {
+            return;
+        };
+        let native = self.effective_runner(agent);
+        let proxy_socket = match self.config.sandbox {
+            SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
+            SandboxMode::None => self.proxy.as_ref().and_then(|p| p.agent_socket(agent)),
+        };
+        let _ = write_atomic_in_dir_nofollow(
             &session_dir,
             &session,
-            TASK_FILE_NAME,
-            LIVE_TASK_READ_BYTES_MAX,
-        )? {
-            Some(previous) => previous != next_task.as_bytes(),
-            None => true,
-        };
-        write_atomic_in_dir_nofollow(&session_dir, &session, TASK_FILE_NAME, next_task.as_bytes())?;
-        Ok(changed)
+            CONFIG_FILE_NAME,
+            self.config
+                .agent_config(&native, proxy_socket)
+                .to_string()
+                .as_bytes(),
+        );
+        if let Some(prompt) = self.prompt.as_deref() {
+            let _ = write_atomic_in_dir_nofollow(
+                &session_dir,
+                &session,
+                PROMPT_FILE_NAME,
+                prompt.as_bytes(),
+            );
+        }
     }
 
     fn command(&self, agent: u32, unit: Option<&str>) -> Result<Command, String> {
@@ -1828,6 +1881,60 @@ impl Setup {
     }
 }
 
+fn ensure_session_subdir_at(
+    session_dir: &File,
+    session: &Path,
+    name: &str,
+) -> Result<File, String> {
+    let sub_fd_path = proc_fd_child_path(session_dir, name);
+    match open_dir_nofollow(&sub_fd_path) {
+        Ok(dir) => Ok(dir),
+        Err(first_error) => match DirBuilder::new().mode(OWNER_DIR_MODE).create(&sub_fd_path) {
+            Ok(()) => open_dir_nofollow(&sub_fd_path),
+            Err(_) => Err(format!(
+                "cannot access {}/{name}: {first_error}",
+                session.display()
+            )),
+        },
+    }
+}
+
+fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), String> {
+    let session = session_directory(run, agent);
+    let session_dir = open_dir_nofollow(&session)?;
+    for name in [
+        WORK_DIRECTORY_NAME,
+        INBOX_DIRECTORY_NAME,
+        HOME_DIRECTORY_NAME,
+    ] {
+        let dir = ensure_session_subdir_at(&session_dir, &session, name)?;
+        let _ = read_dir_at(&dir, &session.join(name))?;
+    }
+    Ok(())
+}
+
+fn prepare_session_for_start(run: &Path, agent: u32) -> Result<(File, bool), String> {
+    let session = session_directory(run, agent);
+    let session_dir = open_dir_nofollow(&session)?;
+    for name in [
+        WORK_DIRECTORY_NAME,
+        INBOX_DIRECTORY_NAME,
+        HOME_DIRECTORY_NAME,
+    ] {
+        let dir = ensure_session_subdir_at(&session_dir, &session, name)?;
+        let _ = read_dir_at(&dir, &session.join(name))?;
+    }
+    let has_journal_entry = read_dir_at(&session_dir, &session)?
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_name() == AGENT_JOURNAL_FILE_NAME);
+    if has_journal_entry {
+        let journal_fd_path = proc_fd_child_path(&session_dir, AGENT_JOURNAL_FILE_NAME);
+        let _ = open_regular_nofollow(&journal_fd_path)?;
+    }
+    let _ = open_append_regular_in_dir_nofollow(&session_dir, &session, OUTPUT_FILE_NAME)?;
+    Ok((session_dir, has_journal_entry))
+}
+
 fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
     assert!(wait_base > 0, "backoff requires a positive wait base");
     assert!(streak > 0, "backoff requires a positive streak");
@@ -1836,9 +1943,9 @@ fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
 }
 
 fn inbox_put_to(agent: &Agent, kind: &str, text: &str) -> Result<(), String> {
-    let _session_dir = open_dir_nofollow(&agent.session)?;
+    let session_dir = open_dir_nofollow(&agent.session)?;
     let inbox = agent.session.join(INBOX_DIRECTORY_NAME);
-    let inbox_dir = open_dir_nofollow(&inbox)?;
+    let inbox_dir = ensure_session_subdir_at(&session_dir, &agent.session, INBOX_DIRECTORY_NAME)?;
     let name = format!("{}-{kind}.md", since_epoch().as_nanos());
     write_atomic_in_dir_nofollow(&inbox_dir, &inbox, &name, text.as_bytes())
 }
@@ -1922,19 +2029,180 @@ fn stop_running_agent(
 }
 
 impl Supervisor {
+    fn emit_journal_rejection(&mut self, index: usize, error: String) -> Result<(), String> {
+        let number = self.agents[index].number;
+        let count = self.agents[index].journal_rejections_this_start;
+        if count < AGENT_JOURNAL_REJECTED_PER_START_MAX {
+            self.agents[index].journal_rejections_this_start = count + 1;
+            self.journal.event(json!({
+                "event": EVENT_AGENT_JOURNAL_REJECTED,
+                "agent": number,
+                "error": error,
+            }))
+        } else if count == AGENT_JOURNAL_REJECTED_PER_START_MAX {
+            self.agents[index].journal_rejections_this_start = count + 1;
+            self.journal.event(json!({
+                "event": EVENT_AGENT_JOURNAL_REJECTED,
+                "agent": number,
+                "error": "further rejected journal lines suppressed for this agent start",
+            }))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_journal_rejection_once(&mut self, index: usize, error: String) -> Result<(), String> {
+        self.agents[index].journal.clear_last_end();
+        if self.agents[index].last_journal_error.as_deref() == Some(error.as_str()) {
+            return Ok(());
+        }
+        self.agents[index].last_journal_error = Some(error.clone());
+        self.emit_journal_rejection(index, error)
+    }
+
     fn agent_journal_read(&mut self, index: usize) -> Result<(), String> {
         if !self.agents[index].has_session {
             return Ok(());
         }
-        let number = self.agents[index].number;
-        for error in self.agents[index].journal.read()? {
-            self.journal.event(json!({
-                "event": "agent_journal_rejected",
-                "agent": number,
-                "error": error,
-            }))?;
+        let rejected = match self.agents[index].journal.read() {
+            Ok(rejected) => {
+                self.agents[index].last_journal_error = None;
+                rejected
+            }
+            Err(error) => return self.record_journal_rejection_once(index, error),
+        };
+        for error in rejected {
+            self.emit_journal_rejection(index, error)?;
         }
         Ok(())
+    }
+
+    fn handle_agent_session_fault(&mut self, index: usize, detail: String) -> Result<(), String> {
+        let number = self.agents[index].number;
+        self.cancel_in_flight_referee(index);
+        self.agents[index].pending_referee_reset = None;
+        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
+        {
+            stop_running_agent(self.setup.memory.as_ref(), number, running)?;
+        }
+        let now = Instant::now();
+        let window = self.setup.config.restart_window();
+        let restart_times = &mut self.agents[index].restart_times;
+        while restart_times
+            .front()
+            .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= window)
+        {
+            restart_times.pop_front();
+        }
+        let allowed = u64::from(self.setup.config.restarts_max);
+        let then = if (restart_times.len() as u64) < allowed {
+            restart_times.push_back(now);
+            EXIT_RESTART
+        } else {
+            EXIT_ENDED
+        };
+        let window_restarts = restart_times.len();
+        let wait_base = continue_wait_seconds();
+        let wait_seconds = if then == EXIT_RESTART {
+            self.agents[index].continue_streak = 0;
+            if wait_base > 0 {
+                let agent = &mut self.agents[index];
+                agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
+                Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
+            } else {
+                self.agents[index].unhealthy_streak = 0;
+                None
+            }
+        } else {
+            self.agents[index].continue_streak = 0;
+            self.agents[index].unhealthy_streak = 0;
+            None
+        };
+        self.agents[index].last_exit_failed = true;
+        self.agents[index].last_failure_detail = Some(detail.clone());
+        let mut event = json!({
+            "event": EVENT_AGENT_EXIT,
+            "agent": number,
+            "reason": SESSION_FAULT_REASON,
+            "exit": Value::Null,
+            "signal": Value::Null,
+            "then": then,
+            "window_restarts": window_restarts,
+            "output_last_line": detail,
+        });
+        if let Some(delay) = wait_seconds {
+            event["wait_seconds"] = json!(delay);
+        }
+        self.journal.event(event)?;
+        if then == EXIT_RESTART {
+            let after = wait_seconds
+                .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
+                .unwrap_or(now);
+            self.agents[index].life = Life::WaitingRestart { after };
+        } else {
+            self.agents[index].life = Life::Ended;
+        }
+        Ok(())
+    }
+
+    fn put_inbox_or_fault(&mut self, index: usize, kind: &str, text: &str) -> Result<bool, String> {
+        match inbox_put_to(&self.agents[index], kind, text) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.handle_agent_session_fault(index, error)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn try_agent_start(&mut self, index: usize) -> Result<Running, String> {
+        let number = self.agents[index].number;
+        let (session_dir, has_journal_entry) = prepare_session_for_start(&self.setup.run, number)?;
+        self.agent_journal_read(index)?;
+        if has_journal_entry {
+            self.agents[index].journal.mark_process_start()?;
+        } else {
+            self.agents[index].journal.clear_last_end();
+        }
+        if self.setup.config.sandbox == SandboxMode::Bwrap {
+            prepare_agent_tmp_directory(&self.setup.run, number)?;
+        }
+        let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
+        let mut command = self.setup.command(number, unit.as_deref())?;
+        let output_fd_path = proc_fd_child_path(&session_dir, OUTPUT_FILE_NAME);
+        let output = open_regular_nofollow(&output_fd_path)?;
+        let output_start = output
+            .metadata()
+            .map_err(|error| {
+                format!(
+                    "cannot read {}: {error}",
+                    self.agents[index].session.join(OUTPUT_FILE_NAME).display()
+                )
+            })?
+            .len();
+        let Some(launch_program) = self.setup.launch_program() else {
+            unreachable!("validated run has agent launch");
+        };
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let (Some(memory), Some(unit_name)) = (&self.setup.memory, unit.as_deref()) {
+                    memory.kill_unit(unit_name);
+                }
+                return Err(format!(
+                    "cannot start agent {number} with {}: {error}",
+                    launch_program.display()
+                ));
+            }
+        };
+        Ok(Running {
+            child,
+            unit,
+            output,
+            output_start,
+            started_at: Instant::now(),
+            start_tool_calls: self.agents[index].journal.tool_calls,
+        })
     }
 
     fn agent_start(&mut self, index: usize) -> Result<(), String> {
@@ -1943,48 +2211,23 @@ impl Supervisor {
             Phase::Running,
             "agents are only started while running"
         );
-        self.agent_journal_read(index)?;
-        self.agents[index].journal.mark_process_start()?;
         let number = self.agents[index].number;
-        if self.setup.config.sandbox == SandboxMode::Bwrap {
-            prepare_agent_tmp_directory(&self.setup.run, number)?;
+        match self.try_agent_start(index) {
+            Ok(running) => {
+                let agent = &mut self.agents[index];
+                agent.starts += 1;
+                agent.journal_rejections_this_start = 0;
+                agent.last_exit_failed = false;
+                agent.last_failure_detail = None;
+                agent.life = Life::Running(running);
+                self.journal.event(json!({
+                    "event": EVENT_AGENT_START,
+                    "agent": number,
+                    "start": agent.starts,
+                }))
+            }
+            Err(detail) => self.handle_agent_session_fault(index, detail),
         }
-        let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
-        let mut command = self.setup.command(number, unit.as_deref())?;
-        let output_path = self.agents[index].session.join(OUTPUT_FILE_NAME);
-        let output = File::open(&output_path);
-        let (output, output_start) = output
-            .and_then(|output| {
-                let length = output.metadata()?.len();
-                Ok((output, length))
-            })
-            .map_err(|error| format!("cannot read {}: {error}", output_path.display()))?;
-        let Some(launch_program) = self.setup.launch_program() else {
-            unreachable!("validated run has agent launch");
-        };
-        let child = command.spawn().map_err(|error| {
-            format!(
-                "cannot start agent {number} with {}: {error}",
-                launch_program.display()
-            )
-        })?;
-        let agent = &mut self.agents[index];
-        agent.starts += 1;
-        agent.last_exit_failed = false;
-        agent.last_failure_detail = None;
-        agent.life = Life::Running(Running {
-            child,
-            unit,
-            output,
-            output_start,
-            started_at: Instant::now(),
-            start_tool_calls: agent.journal.tool_calls,
-        });
-        self.journal.event(json!({
-            "event": EVENT_AGENT_START,
-            "agent": number,
-            "start": agent.starts,
-        }))
     }
 
     fn agent_exited(&mut self, index: usize, status: ExitStatus) -> Result<Option<Reason>, String> {
@@ -2091,7 +2334,7 @@ impl Supervisor {
             _ => unreachable!("every exit outcome is handled"),
         };
         let mut event = json!({
-            "event": "agent_exit",
+            "event": EVENT_AGENT_EXIT,
             "agent": number,
             "exit": status.code(),
             "signal": status.signal(),
@@ -2133,14 +2376,14 @@ impl Supervisor {
                     now.checked_add(Duration::from_secs(delay))
                         .unwrap_or(self.deadline)
                 });
+                if self.spend()? >= self.budget_dollars {
+                    self.agents[index].life = Life::WaitingContinue {
+                        after: wait_after.unwrap_or(now),
+                    };
+                    return Ok(None);
+                }
                 if self.setup.config.relay.is_some() {
                     self.spool_accept()?;
-                    if self.spend()? >= self.budget_dollars {
-                        self.agents[index].life = Life::WaitingContinue {
-                            after: wait_after.unwrap_or(now),
-                        };
-                        return Ok(None);
-                    }
                     if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
                         return self.begin_or_defer_cap_reset(index, hard_reason, None);
                     }
@@ -2170,22 +2413,21 @@ impl Supervisor {
                 }
                 if let Some(after) = wait_after {
                     self.agents[index].life = Life::WaitingContinue { after };
-                } else {
-                    inbox_put_to(&self.agents[index], EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE)?;
+                } else if self.put_inbox_or_fault(index, EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE)? {
                     self.agents[index].leg_resumed = true;
                     self.agent_start(index)?;
                 }
             }
             EXIT_RESTART => {
+                if self.spend()? >= self.budget_dollars {
+                    let after = wait_seconds
+                        .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
+                        .unwrap_or(now);
+                    self.agents[index].life = Life::WaitingRestart { after };
+                    return Ok(None);
+                }
                 if self.setup.config.relay.is_some() {
                     self.spool_accept()?;
-                    if self.spend()? >= self.budget_dollars {
-                        let after = wait_seconds
-                            .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
-                            .unwrap_or(now);
-                        self.agents[index].life = Life::WaitingRestart { after };
-                        return Ok(None);
-                    }
                     if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
                         return self.begin_or_defer_cap_reset(index, hard_reason, None);
                     }
@@ -2208,6 +2450,31 @@ impl Supervisor {
         Ok(None)
     }
 
+    fn record_quiesced_credential(
+        &mut self,
+        credential: Option<&CredentialIdentity>,
+        triggered_by: u32,
+    ) {
+        let Some(credential) = credential else {
+            return;
+        };
+        if !self
+            .quiesced_credentials
+            .iter()
+            .any(|(seen, _)| seen == credential)
+        {
+            self.quiesced_credentials
+                .push((credential.clone(), triggered_by));
+        }
+    }
+
+    fn quiesced_triggered_by(&self, credential: Option<&CredentialIdentity>) -> Option<u32> {
+        let credential = credential?;
+        self.quiesced_credentials
+            .iter()
+            .find_map(|(seen, triggered_by)| (seen == credential).then_some(*triggered_by))
+    }
+
     fn handle_usage_limit(
         &mut self,
         index: usize,
@@ -2215,7 +2482,8 @@ impl Supervisor {
     ) -> Result<Option<Reason>, String> {
         let trigger_number = self.agents[index].number;
         let trigger_credential = self.agents[index].credential.clone();
-        self.agents[index].in_flight_referee = None;
+        self.cancel_in_flight_referee(index);
+        self.agents[index].pending_referee_reset = None;
         let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
         self.agents[index].continue_streak = 0;
         self.agents[index].unhealthy_streak = 0;
@@ -2236,12 +2504,17 @@ impl Supervisor {
                 output_last_line,
             }));
         }
-        self.journal.event(json!({
+        self.record_quiesced_credential(trigger_credential.as_ref(), trigger_number);
+        let mut quiesced_event = json!({
             "event": EVENT_AGENT_QUIESCED,
             "agent": trigger_number,
             "reason": EXIT_USAGE_LIMIT,
             "triggered_by": trigger_number,
-        }))?;
+        });
+        if let Some(line) = &output_last_line {
+            quiesced_event["output_last_line"] = json!(line);
+        }
+        self.journal.event(quiesced_event)?;
         let sibling_indices: Vec<usize> = self
             .agents
             .iter()
@@ -2269,7 +2542,8 @@ impl Supervisor {
             self.agents[index].is_active(),
             "only active siblings are quiesced"
         );
-        self.agents[index].in_flight_referee = None;
+        self.cancel_in_flight_referee(index);
+        self.agents[index].pending_referee_reset = None;
         let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
         self.agents[index].continue_streak = 0;
         self.agents[index].unhealthy_streak = 0;
@@ -2326,9 +2600,10 @@ impl Supervisor {
                             } else {
                                 INBOX_CONTINUES
                             };
-                            inbox_put_to(&self.agents[index], EXIT_CONTINUE, text)?;
-                            self.agents[index].leg_resumed = true;
-                            self.agent_start(index)?;
+                            if self.put_inbox_or_fault(index, EXIT_CONTINUE, text)? {
+                                self.agents[index].leg_resumed = true;
+                                self.agent_start(index)?;
+                            }
                         }
                     }
                 }
@@ -2384,12 +2659,17 @@ impl Supervisor {
         kind: &str,
         text: &str,
     ) -> Result<(), String> {
-        if let Some(target) = self
+        if let Some(index) = self
             .agents
-            .iter_mut()
-            .find(|entry| entry.number == agent && entry.current_leg == leg)
+            .iter()
+            .position(|entry| entry.number == agent && entry.current_leg == leg)
+            && let Err(error) = inbox_deliver(&mut self.agents[index], kind, text)
         {
-            inbox_deliver(target, kind, text)?;
+            if self.agents[index].is_active() {
+                self.handle_agent_session_fault(index, error)?;
+            } else {
+                self.agents[index].last_failure_detail = Some(error);
+            }
         }
         Ok(())
     }
@@ -2842,12 +3122,16 @@ impl Supervisor {
                             &delta,
                             &runtime,
                         )?;
-                        if let Err(error) = self.journal.event(json!({
+                        let mut recheck_event = json!({
                             "event": EVENT_RECHECK,
                             "number": entry.number,
                             "snapshot_version": snapshot_version,
                             "current_version": current_version,
-                        })) {
+                        });
+                        if let Some(command_spend) = judgment.spend_dollars {
+                            recheck_event["command_spend_dollars"] = json!(command_spend);
+                        }
+                        if let Err(error) = self.journal.event(recheck_event) {
                             let _ = rechecking.kill(&runtime);
                             return Err(error);
                         }
@@ -3043,6 +3327,13 @@ impl Supervisor {
         }
         if recheck_enabled {
             for (accepted, snapshot_version, judgment, recheck_scratch) in finished {
+                if let Some(command_spend) = judgment.spend_dollars {
+                    self.journal.event(json!({
+                        "event": EVENT_JUDGE_COMMAND,
+                        "number": accepted.number,
+                        "judge_spend_dollars": command_spend,
+                    }))?;
+                }
                 let files = accepted.files;
                 let verdict = match recheck_scratch {
                     Some(scratch) => {
@@ -3263,6 +3554,9 @@ impl Supervisor {
             judgment.withdraws.is_empty() || matches!(judged.verdict, Verdict::Valid { .. }),
             "only valid judgments may withdraw earlier results"
         );
+        let has_withdrawals = !judgment.withdraws.is_empty();
+        results::write_pending_result_spend(&self.setup.run, number, judgment.spend_dollars)?;
+        judged.write_with_pending_withdraws(&self.setup.run, &judgment.withdraws)?;
         let mut withdrawn_events = Vec::new();
         let mut withdrawn_owners = Vec::new();
         for withdrawn in judgment.withdraws {
@@ -3289,7 +3583,9 @@ impl Supervisor {
                 withdrawn_owners.push((owner, owner_leg, owner_leg_number));
             }
         }
-        judged.write(&self.setup.run)?;
+        if has_withdrawals {
+            judged.write(&self.setup.run)?;
+        }
         let mut event = judged.to_json_value();
         event["event"] = json!(EVENT_RESULT);
         if let Some(judge_spend_dollars) = judgment.spend_dollars {
@@ -3302,30 +3598,33 @@ impl Supervisor {
         self.journal.event(event)?;
         let added = self.results.len();
         self.results.push(judged);
-        let Some(next_version) = self.commit_version.checked_add(1) else {
-            unreachable!("commit version counter does not overflow");
-        };
-        self.commit_version = next_version;
-        let previous_version = self.result_commit_versions.insert(number, next_version);
-        assert!(
-            previous_version.is_none(),
-            "result {number} is recorded in commit_versions once"
-        );
-        for &(withdrawn, _) in &withdrawn_events {
-            self.withdrawal_commit_versions.push(CommittedWithdrawal {
-                commit_version: next_version,
-                number: withdrawn,
-                withdrawn_by: number,
-            });
+        if matches!(self.results[added].verdict, Verdict::Valid { .. }) {
+            let Some(next_version) = self.commit_version.checked_add(1) else {
+                unreachable!("commit version counter does not overflow");
+            };
+            self.commit_version = next_version;
+            let previous_version = self.result_commit_versions.insert(number, next_version);
+            assert!(
+                previous_version.is_none(),
+                "result {number} is recorded in commit_versions once"
+            );
+            for &(withdrawn, _) in &withdrawn_events {
+                self.withdrawal_commit_versions.push(CommittedWithdrawal {
+                    commit_version: next_version,
+                    number: withdrawn,
+                    withdrawn_by: number,
+                });
+            }
         }
         for (withdrawn, withdrawn_agent) in withdrawn_events {
             self.journal.event(json!({
-                "event": "withdrawn",
+                "event": EVENT_WITHDRAWN,
                 "number": withdrawn,
                 "agent": withdrawn_agent,
                 "withdrawn_by": number,
             }))?;
         }
+        results::clear_pending_result_spend(&self.setup.run, number);
         self.standing_refresh()?;
         if let Some((author_agent, sub_leg, sub_leg_number)) = author {
             let text = match &self.results[added].verdict {
@@ -3530,15 +3829,22 @@ impl Supervisor {
     }
 
     fn agents_end(&mut self) -> Result<(), String> {
-        for agent in &mut self.agents {
-            agent.in_flight_referee = None;
-            if matches!(agent.life, Life::Running(_)) {
-                let Life::Running(running) = std::mem::replace(&mut agent.life, Life::Ended) else {
+        for index in 0..self.agents.len() {
+            self.cancel_in_flight_referee(index);
+            self.agents[index].pending_referee_reset = None;
+            if matches!(self.agents[index].life, Life::Running(_)) {
+                let Life::Running(running) =
+                    std::mem::replace(&mut self.agents[index].life, Life::Ended)
+                else {
                     unreachable!("matched running agent");
                 };
-                stop_running_agent(self.setup.memory.as_ref(), agent.number, running)?;
-            } else if agent.is_active() {
-                agent.life = Life::Ended;
+                stop_running_agent(
+                    self.setup.memory.as_ref(),
+                    self.agents[index].number,
+                    running,
+                )?;
+            } else if self.agents[index].is_active() {
+                self.agents[index].life = Life::Ended;
             }
         }
         Ok(())
@@ -3578,116 +3884,6 @@ impl Supervisor {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-
-    fn apply_extend(
-        &mut self,
-        add_minutes: Option<f64>,
-        budget_dollars: Option<f64>,
-        judge_concurrency: Option<u32>,
-    ) -> Result<ControlReply, String> {
-        if self.phase == Phase::Ending {
-            return Ok(ControlReply::Error {
-                error: format!(
-                    "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
-                    self.setup.run.display(),
-                    self.setup.run.join(CONFIG_FILE_NAME).display()
-                ),
-            });
-        }
-        if add_minutes.is_none() && budget_dollars.is_none() && judge_concurrency.is_none() {
-            return Ok(ControlReply::Error {
-                error: "give at least one of add_minutes, budget_dollars or judge_concurrency"
-                    .to_owned(),
-            });
-        }
-        if self.phase == Phase::DrainingJudges
-            && (add_minutes.is_some() || budget_dollars.is_some())
-        {
-            return Ok(ControlReply::Error {
-                error: format!(
-                    "run {} is already ending (only --judge-concurrency can be changed while judging drains); wait for it to finish, edit {} and run `smenos continue` instead",
-                    self.setup.run.display(),
-                    self.setup.run.join(CONFIG_FILE_NAME).display()
-                ),
-            });
-        }
-        let (new_deadline, new_ends_at) = match add_minutes {
-            Some(minutes) => {
-                let delta = match validate_add_minutes(minutes) {
-                    Ok(delta) => delta,
-                    Err(error) => return Ok(ControlReply::Error { error }),
-                };
-                let (Some(next_deadline), Some(next_ends_at)) = (
-                    self.deadline.checked_add(delta),
-                    self.ends_at.checked_add(delta),
-                ) else {
-                    return Ok(ControlReply::Error {
-                        error: format!(
-                            "add_minutes is {minutes}, which overflows the run deadline; give fewer minutes"
-                        ),
-                    });
-                };
-                (next_deadline, next_ends_at)
-            }
-            None => (self.deadline, self.ends_at),
-        };
-        let new_budget = match budget_dollars {
-            Some(budget) => {
-                if !budget.is_finite() || budget <= self.budget_dollars {
-                    return Ok(ControlReply::Error {
-                        error: format!(
-                            "budget_dollars {budget} must be greater than the current effective budget ${:.2}; give a higher finite amount",
-                            self.budget_dollars
-                        ),
-                    });
-                }
-                budget
-            }
-            None => self.budget_dollars,
-        };
-        let new_judge_concurrency = match judge_concurrency {
-            Some(value) => match self.setup.package.judge.check_concurrency(value) {
-                Ok(()) => value,
-                Err(error) => return Ok(ControlReply::Error { error }),
-            },
-            None => self.judge_concurrency,
-        };
-        assert!(
-            new_judge_concurrency > 0,
-            "validated judge_concurrency is at least one"
-        );
-        self.journal.event(json!({
-            "event": EVENT_RUN_EXTENDED,
-            "ends_at": new_ends_at.as_secs(),
-            "budget_dollars": new_budget,
-            "judge_concurrency": new_judge_concurrency,
-        }))?;
-        self.deadline = new_deadline;
-        self.ends_at = new_ends_at;
-        self.budget_dollars = new_budget;
-        self.judge_concurrency = new_judge_concurrency;
-        if budget_dollars.is_some() || judge_concurrency.is_some() {
-            self.setup.config.budget_dollars = new_budget;
-            self.setup.config.judge_concurrency = new_judge_concurrency;
-            self.setup.config.write_to_run(&self.setup.run)?;
-        }
-        let now = Instant::now();
-        let remaining = match self.phase {
-            Phase::Running => self.deadline.saturating_duration_since(now),
-            Phase::DrainingJudges => Duration::ZERO,
-            Phase::Ending => unreachable!("extend rejected while ending"),
-        };
-        let part_minutes = self.ends_at.as_secs().saturating_sub(self.part_start_at) as f64
-            / SECONDS_PER_MINUTE as f64;
-        let remaining_minutes = remaining.as_secs_f64() / SECONDS_PER_MINUTE as f64;
-        Ok(ControlReply::Ok {
-            ends_at: self.ends_at.as_secs(),
-            remaining_minutes,
-            part_minutes,
-            budget_dollars: self.budget_dollars,
-            judge_concurrency: self.judge_concurrency,
-        })
     }
 
     fn validate_live_brief(&self, path: &Path) -> Result<String, String> {
@@ -3741,621 +3937,8 @@ impl Supervisor {
         Ok(text)
     }
 
-    fn validate_live_agent_update(
-        &self,
-        update: &LiveAgentUpdate,
-    ) -> Result<(Option<ResolvedBriefUpdate>, Option<ResolvedAuthUpdate>), String> {
-        if self.phase != Phase::Running || Instant::now() >= self.deadline {
-            return Err(format!(
-                "run {} is already ending or draining; wait for it to finish, edit {} and run `smenos continue` instead",
-                self.setup.run.display(),
-                self.setup.run.join(CONFIG_FILE_NAME).display()
-            ));
-        }
-        if update.agent == 0 || update.agent > self.setup.config.agents {
-            return Err(format!(
-                "agent {} is out of range 1..={}; check `smenos status`",
-                update.agent, self.setup.config.agents
-            ));
-        }
-        if let Some(name) = update.name.as_deref() {
-            if name.len() > LIVE_FIELD_BYTES_MAX {
-                return Err(format!(
-                    "--name exceeds {LIVE_FIELD_BYTES_MAX} bytes; give a shorter agent name"
-                ));
-            }
-            validate_agent_name(name)?;
-        }
-        let brief_update = match &update.brief {
-            Some(BriefUpdate::Set(path)) => Some(ResolvedBriefUpdate::Set {
-                path: path.clone(),
-                text: self.validate_live_brief(path)?,
-            }),
-            Some(BriefUpdate::Clear) => Some(ResolvedBriefUpdate::Clear),
-            None => None,
-        };
-        if let Some(model) = update.model.as_deref() {
-            if model.trim().is_empty() {
-                return Err("--model is blank; give a non-empty model name".to_owned());
-            }
-            if model.len() > LIVE_FIELD_BYTES_MAX {
-                return Err(format!(
-                    "--model exceeds {LIVE_FIELD_BYTES_MAX} bytes; give a shorter model name"
-                ));
-            }
-        }
-        if let Some(effort) = update.reasoning_effort.as_deref() {
-            if effort.trim().is_empty() {
-                return Err(
-                    "--reasoning-effort is blank; give a non-empty reasoning effort".to_owned(),
-                );
-            }
-            if effort.len() > LIVE_FIELD_BYTES_MAX {
-                return Err(format!(
-                    "--reasoning-effort exceeds {LIVE_FIELD_BYTES_MAX} bytes; give a shorter value"
-                ));
-            }
-        }
-        let current = self.setup.config.slot(update.agent);
-        let target_provider = update.provider.unwrap_or(current.provider);
-        if let Some(prices) = update.prices.as_ref() {
-            prices_check(prices, None)?;
-            prices_check(&prices.resolved_for_provider(target_provider), None)?;
-        }
-        prices_check(
-            &current.prices_raw.resolved_for_provider(target_provider),
-            None,
-        )?;
-        let switched_provider = target_provider != current.provider;
-        if switched_provider && update.model.is_none() {
-            return Err(format!(
-                "switching provider from \"{}\" to \"{}\" requires --model <model>",
-                current.provider.as_str(),
-                target_provider.as_str()
-            ));
-        }
-        let resolved_auth = if switched_provider || update.account.is_some() {
-            let top_provider = self.setup.config.provider.unwrap_or_default();
-            let matches_top_provider = target_provider == top_provider;
-            let top_account = self
-                .setup
-                .config
-                .account
-                .as_deref()
-                .unwrap_or_else(|| default_account_for_provider(top_provider));
-            let account = match update.account.as_deref() {
-                Some(account) => {
-                    validate_account_name(account)?;
-                    account.to_owned()
-                }
-                None if matches_top_provider => top_account.to_owned(),
-                None => default_account_for_provider(target_provider).to_owned(),
-            };
-            let auth_file = resolve_account_auth_file(&account)?;
-            let canonical =
-                validate_and_canonicalize_account_auth(&auth_file, &account, target_provider)?;
-            let api_base = if switched_provider {
-                if matches_top_provider {
-                    self.setup.config.api_base.clone()
-                } else {
-                    target_provider.default_api_base().to_owned()
-                }
-            } else {
-                current.api_base.clone()
-            };
-            let max_output_tokens = if switched_provider {
-                if matches_top_provider {
-                    self.setup.config.max_output_tokens
-                } else if target_provider == Provider::Anthropic {
-                    Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-                } else {
-                    None
-                }
-            } else {
-                current.max_output_tokens
-            };
-            let context_window_tokens = if switched_provider {
-                self.setup
-                    .config
-                    .context_window_tokens_override
-                    .unwrap_or_else(|| default_context_window_tokens(target_provider))
-            } else {
-                current.context_window_tokens
-            };
-            Some(ResolvedAuthUpdate {
-                provider: target_provider,
-                account,
-                api_base,
-                max_output_tokens,
-                context_window_tokens,
-                auth_file: canonical,
-                switched_provider,
-            })
-        } else {
-            None
-        };
-        if let Some(message) = update.message.as_deref()
-            && message.trim().is_empty()
-        {
-            return Err("--message is blank; give a non-empty message".to_owned());
-        }
-        Ok((brief_update, resolved_auth))
-    }
-
-    fn apply_slot_updates(
-        &mut self,
-        update: LiveAgentUpdate,
-        brief_update: Option<ResolvedBriefUpdate>,
-        resolved_auth: Option<ResolvedAuthUpdate>,
-    ) -> Result<(), String> {
-        let agent = update.agent;
-        let index = agent as usize - 1;
-        if let Some(auth) = resolved_auth {
-            if let Some(proxy) = &self.setup.proxy
-                && proxy.has_agent_sockets()
-            {
-                proxy.update_agent_upstream(
-                    agent,
-                    auth.provider,
-                    &auth.api_base,
-                    auth.auth_file.clone(),
-                )?;
-            }
-            let top_provider = self.setup.config.provider.unwrap_or_default();
-            let top_configured_provider = self.setup.config.provider;
-            let slot = self.setup.config.slot_mut(agent);
-            slot.provider = auth.provider;
-            if auth.switched_provider {
-                slot.configured_provider = if auth.provider == top_provider {
-                    top_configured_provider
-                } else {
-                    Some(auth.provider)
-                };
-            }
-            slot.account = auth.account;
-            slot.api_base = auth.api_base;
-            slot.max_output_tokens = auth.max_output_tokens;
-            slot.context_window_tokens = auth.context_window_tokens;
-            slot.auth_file = auth.auth_file.clone();
-            self.agents[index].credential = Some(CredentialIdentity {
-                provider: auth.provider,
-                auth_file: resolve_auth_file_identity(&auth.auth_file),
-            });
-        }
-        let slot = self.setup.config.slot_mut(agent);
-        if let Some(name) = update.name {
-            slot.name = Some(name);
-        }
-        match brief_update {
-            Some(ResolvedBriefUpdate::Set { path, text }) => {
-                slot.brief = Some(path);
-                slot.brief_raw = None;
-                self.setup.brief_overrides.insert(agent, Some(text));
-            }
-            Some(ResolvedBriefUpdate::Clear) => {
-                slot.brief = None;
-                slot.brief_raw = None;
-                self.setup.brief_overrides.insert(agent, None);
-            }
-            None => {}
-        }
-        if let Some(model) = update.model {
-            slot.model = model;
-        }
-        if let Some(effort) = update.reasoning_effort {
-            slot.reasoning_effort = effort;
-        }
-        if let Some(prices) = update.prices {
-            slot.prices_raw = prices;
-        }
-        slot.prices = slot.prices_raw.resolved_for_provider(slot.provider);
-        Ok(())
-    }
-
-    fn apply_replace(&mut self, mut update: LiveAgentUpdate) -> Result<ControlReply, String> {
-        let (brief_update, resolved_auth) = match self.validate_live_agent_update(&update) {
-            Ok(validated) => validated,
-            Err(error) => return Ok(ControlReply::Error { error }),
-        };
-        let agent = update.agent;
-        let message = update.message.take();
-        let index = agent as usize - 1;
-        let old_leg = self.agents[index].current_leg;
-        let Some(new_leg) = old_leg.checked_add(1) else {
-            return Ok(ControlReply::Error {
-                error: "agent leg counter reached maximum value".to_owned(),
-            });
-        };
-        self.agents[index].in_flight_referee = None;
-        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
-        {
-            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-        }
-        self.agent_journal_read(index)?;
-        self.spool_accept()?;
-        reset_agent_spool_directory(&self.setup.run, agent)?;
-        let tokens = self.agents[index].journal.tokens();
-        let old_prices = self.setup.effective_prices(agent).clone();
-        let old_fallback_model = self.setup.effective_model(agent).to_owned();
-        let session_dollars =
-            self.agents[index]
-                .spend_state
-                .current_session_dollars(tokens, &old_prices, agent)?;
-        let (active_model, active_prices) = match self.agents[index].spend_state.active_epoch() {
-            Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
-            None => (old_fallback_model, old_prices.clone()),
-        };
-        let session = session_directory(&self.setup.run, agent);
-        write_session_leg(&self.setup.run, agent, old_leg)?;
-        if let Err(error) = self.apply_slot_updates(update, brief_update, resolved_auth) {
-            return Ok(ControlReply::Error { error });
-        }
-        self.setup.config.write_to_run(&self.setup.run)?;
-        let new_provider = self.setup.effective_runner(agent).provider;
-        let new_model = self.setup.effective_model(agent).to_owned();
-        let new_prices = self.setup.effective_prices(agent).clone();
-        let new_name = self.setup.config.slot_name(agent).map(str::to_owned);
-        let new_epoch = AgentEpoch {
-            agent,
-            model: new_model.clone(),
-            prices: new_prices.clone(),
-            tokens: TokenCounts::default(),
-        };
-        let trace_path = self
-            .setup
-            .run
-            .join(TRACES_DIRECTORY_NAME)
-            .join(format!("{agent}.jsonl"));
-        let trace_offset = std::fs::metadata(&trace_path).map_or(0, |meta| meta.len());
-        if self.agents[index].journal.tool_calls > 0
-            || self.agents[index].leg_submissions > 0
-            || self.agents[index].journal.tokens() != TokenCounts::default()
-        {
-            self.agents[index].had_prior_activity = true;
-        }
-        self.agents[index].current_leg = new_leg;
-        self.agents[index].leg_submissions = 0;
-        self.agents[index].leg_resumed = false;
-        self.agents[index].leg_trace_start_offset = trace_offset;
-        self.agents[index].leg_start_at = since_epoch().as_secs();
-        self.agents[index].last_referee_tool_calls = 0;
-        self.agents[index].last_referee_at = Instant::now();
-        self.agents[index].task_hints = LegTaskHints::default();
-        self.agents[index].journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-        self.agents[index]
-            .spend_state
-            .apply_replaced(session_dollars, Some(&new_epoch), agent)?;
-        self.agents[index].has_session = false;
-        self.agents[index].restart_times.clear();
-        self.agents[index].continue_streak = 0;
-        self.agents[index].unhealthy_streak = 0;
-        let mut event = json!({
-            "event": EVENT_AGENT_REPLACED,
-            "agent": agent,
-            "leg": new_leg,
-            "live": true,
-            "model": active_model,
-            "prices": active_prices,
-            "input_tokens": tokens.input_tokens,
-            "cached_input_tokens": tokens.cached_input_tokens,
-            "output_tokens": tokens.output_tokens,
-            "dollars": session_dollars,
-            "new_epoch": new_epoch,
-            "trace_offset": trace_offset,
-        });
-        if let Some(name) = &new_name {
-            event["role"] = json!(name);
-        }
-        self.journal.event(event)?;
-        retire_session_directory(&self.setup.run, agent)?;
-        if let Some(proxy) = &self.setup.proxy {
-            proxy.reset_agent_usage(agent)?;
-        }
-        write_session_leg_unseeded(&self.setup.run, agent)?;
-        let mut initial_notice = String::new();
-        if let Some(message) = message {
-            initial_notice.push_str(&message);
-            if !initial_notice.ends_with('\n') {
-                initial_notice.push('\n');
-            }
-        }
-        if self.setup.config.relay.is_some() {
-            if let Err(error) = self.setup.session_create_dirs(agent) {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = self.seed_leg_workspace(index) {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = self
-                .setup
-                .session_refresh_with_hints(agent, &self.agents[index].task_hints)
-            {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = write_session_leg(&self.setup.run, agent, new_leg) {
-                return Ok(ControlReply::Error { error });
-            }
-            self.agents[index].has_session = true;
-            if !initial_notice.is_empty()
-                && let Err(error) =
-                    inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &initial_notice)
-            {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = self.agent_start(index) {
-                return Ok(ControlReply::Error { error });
-            }
-        } else {
-            if let Err(error) = self
-                .setup
-                .session_create_with_hints(agent, &self.agents[index].task_hints)
-            {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = write_session_leg(&self.setup.run, agent, new_leg) {
-                return Ok(ControlReply::Error { error });
-            }
-            self.agents[index].has_session = true;
-            if !initial_notice.is_empty()
-                && let Err(error) =
-                    inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &initial_notice)
-            {
-                return Ok(ControlReply::Error { error });
-            }
-            if let Err(error) = self.agent_start(index) {
-                return Ok(ControlReply::Error { error });
-            }
-        }
-        Ok(ControlReply::AgentReplaced {
-            agent,
-            name: new_name,
-            provider: new_provider,
-            model: new_model,
-            prices: new_prices,
-        })
-    }
-
-    fn apply_modify(
-        &mut self,
-        mut update: LiveAgentUpdate,
-        restart: bool,
-    ) -> Result<ControlReply, String> {
-        if update.name.is_none()
-            && update.brief.is_none()
-            && update.model.is_none()
-            && update.reasoning_effort.is_none()
-            && update.prices.is_none()
-            && update.message.is_none()
-            && !restart
-        {
-            return Ok(ControlReply::Error {
-                error: format!(
-                    "give at least one of --name, --brief, --no-brief, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
-                ),
-            });
-        }
-        let (brief_update, resolved_auth) = match self.validate_live_agent_update(&update) {
-            Ok(validated) => validated,
-            Err(error) => return Ok(ControlReply::Error { error }),
-        };
-        assert!(
-            resolved_auth.is_none(),
-            "modify never overrides provider or account"
-        );
-        let agent = update.agent;
-        let message = update.message.take();
-        let index = agent as usize - 1;
-        let was_active = self.agents[index].is_active();
-        let old_model = self.setup.effective_model(agent).to_owned();
-        let old_effort = self.setup.effective_reasoning_effort(agent).to_owned();
-        let old_prices = self.setup.config.slot(agent).prices_raw.clone();
-        let model_changed = update
-            .model
-            .as_deref()
-            .is_some_and(|value| value != old_model);
-        let effort_changed = update
-            .reasoning_effort
-            .as_deref()
-            .is_some_and(|value| value != old_effort);
-        let prices_changed = update
-            .prices
-            .as_ref()
-            .is_some_and(|value| value != &old_prices);
-        let need_restart = restart || model_changed || effort_changed || prices_changed;
-        if !need_restart && !was_active {
-            return Ok(ControlReply::Error {
-                error: format!(
-                    "agent {agent} is not active; pass --restart or use `smenos replace {} {agent}` to start it again",
-                    self.setup.run.display()
-                ),
-            });
-        }
-        let saved_slot = self.setup.config.slot(agent).clone();
-        let saved_brief_override = self.setup.brief_overrides.get(&agent).cloned();
-        let saved_waiting_cap_reset = if need_restart {
-            self.agents[index].in_flight_referee = None;
-            let waiting = match std::mem::replace(&mut self.agents[index].life, Life::Ended) {
-                Life::Running(running) => {
-                    stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-                    None
-                }
-                Life::WaitingCapReset { reason, notice } => Some((reason, notice)),
-                _ => None,
-            };
-            self.agent_journal_read(index)?;
-            waiting
-        } else {
-            None
-        };
-        self.apply_slot_updates(update, brief_update, None)?;
-        let task_changed = match self
-            .setup
-            .session_refresh_with_hints(agent, &self.agents[index].task_hints)
-        {
-            Ok(changed) => changed,
-            Err(error) => {
-                *self.setup.config.slot_mut(agent) = saved_slot;
-                match saved_brief_override {
-                    Some(value) => {
-                        self.setup.brief_overrides.insert(agent, value);
-                    }
-                    None => {
-                        self.setup.brief_overrides.remove(&agent);
-                    }
-                }
-                if let Some((reason, notice)) = saved_waiting_cap_reset {
-                    self.agents[index].life = Life::WaitingCapReset { reason, notice };
-                }
-                return Ok(ControlReply::Error { error });
-            }
-        };
-        let new_model = self.setup.effective_model(agent).to_owned();
-        let new_prices = self.setup.effective_prices(agent).clone();
-        let new_name = self.setup.config.slot_name(agent).map(str::to_owned);
-        let mut notice = String::new();
-        let post_reset_message = message.clone();
-        if task_changed {
-            notice.push_str(INBOX_MODIFIED_TASK_CHANGED);
-        }
-        if let Some(message) = message {
-            notice.push_str(&message);
-            if !notice.ends_with('\n') {
-                notice.push('\n');
-            }
-        }
-        if !notice.is_empty()
-            && let Err(error) = inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &notice)
-        {
-            *self.setup.config.slot_mut(agent) = saved_slot;
-            match saved_brief_override {
-                Some(value) => {
-                    self.setup.brief_overrides.insert(agent, value);
-                }
-                None => {
-                    self.setup.brief_overrides.remove(&agent);
-                }
-            }
-            let _ = self
-                .setup
-                .session_refresh_with_hints(agent, &self.agents[index].task_hints);
-            if let Some((reason, notice)) = saved_waiting_cap_reset {
-                self.agents[index].life = Life::WaitingCapReset { reason, notice };
-            }
-            return Ok(ControlReply::Error { error });
-        }
-        self.setup.config.write_to_run(&self.setup.run)?;
-        let new_epoch = if model_changed || prices_changed {
-            let epoch = AgentEpoch {
-                agent,
-                model: new_model.clone(),
-                prices: new_prices.clone(),
-                tokens: self.agents[index].journal.tokens(),
-            };
-            self.agents[index].spend_state.apply_start_epoch(&epoch)?;
-            Some(epoch)
-        } else {
-            None
-        };
-        let mut event = json!({
-            "event": EVENT_AGENT_MODIFIED,
-            "agent": agent,
-            "model": new_model,
-            "task_changed": task_changed,
-            "restarted": need_restart,
-        });
-        if let Some(name) = &new_name {
-            event["role"] = json!(name);
-        }
-        if let Some(epoch) = &new_epoch {
-            event["agent_epoch"] = json!(epoch);
-        }
-        self.journal.event(event)?;
-        if need_restart {
-            self.agents[index].restart_times.clear();
-            self.agents[index].continue_streak = 0;
-            self.agents[index].unhealthy_streak = 0;
-            match self.hard_leg_cap_reason(index) {
-                Ok(hard_reason) => {
-                    let (saved_reason, saved_notice) = match saved_waiting_cap_reset {
-                        Some((reason, notice)) => (Some(reason), notice),
-                        None => (None, None),
-                    };
-                    match hard_reason.or(saved_reason) {
-                        Some(reset_reason) => {
-                            let formatted = post_reset_message.map(|mut msg| {
-                                if !msg.ends_with('\n') {
-                                    msg.push('\n');
-                                }
-                                msg
-                            });
-                            let combined_notice = match (saved_notice, formatted) {
-                                (Some(mut existing), Some(next)) => {
-                                    existing.push_str(&next);
-                                    Some(existing)
-                                }
-                                (Some(existing), None) => Some(existing),
-                                (None, Some(next)) => Some(next),
-                                (None, None) => None,
-                            };
-                            if let Err(error) =
-                                self.begin_or_defer_cap_reset(index, reset_reason, combined_notice)
-                            {
-                                return Ok(ControlReply::Error { error });
-                            }
-                        }
-                        None => {
-                            if let Err(error) = self.agent_start(index) {
-                                return Ok(ControlReply::Error { error });
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    if let Some((reason, notice)) = saved_waiting_cap_reset {
-                        self.agents[index].life = Life::WaitingCapReset { reason, notice };
-                    }
-                    return Ok(ControlReply::Error { error });
-                }
-            }
-        } else if let Life::WaitingCapReset {
-            notice: pending_notice,
-            ..
-        } = &mut self.agents[index].life
-            && let Some(mut msg) = post_reset_message
-        {
-            if !msg.ends_with('\n') {
-                msg.push('\n');
-            }
-            match pending_notice {
-                Some(existing) => existing.push_str(&msg),
-                None => *pending_notice = Some(msg),
-            }
-        }
-        Ok(ControlReply::AgentModified {
-            agent,
-            name: new_name,
-            model: new_model,
-            prices: new_prices,
-            task_changed,
-            restarted: need_restart,
-        })
-    }
-
     fn control_handle(&mut self, mut stream: UnixStream) -> Result<(), String> {
         let _ = stream.set_nonblocking(false);
-        if self.phase == Phase::Ending {
-            control_write_reply(
-                &mut stream,
-                &ControlReply::Error {
-                    error: format!(
-                        "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
-                        self.setup.run.display(),
-                        self.setup.run.join(CONFIG_FILE_NAME).display()
-                    ),
-                },
-            );
-            return Ok(());
-        }
         let raw = match control_read_line_capped(
             &mut stream,
             CONTROL_REQUEST_BYTES_MAX,
@@ -4379,11 +3962,44 @@ impl Supervisor {
                 return Ok(());
             }
         };
-        let reply = match request {
-            ControlRequest::Stop => {
+        if matches!(request, ControlRequest::Stop) {
+            let reply = if self.phase == Phase::Ending
+                || (self.phase == Phase::DrainingJudges && self.interrupted.load(Ordering::Relaxed))
+            {
+                ControlReply::Error {
+                    error: format!(
+                        "run {} is already stopping; queued judge dispatches are paused and it will exit once in-flight judges finish",
+                        self.setup.run.display()
+                    ),
+                }
+            } else if self.phase == Phase::DrainingJudges {
+                self.interrupted.store(true, Ordering::Relaxed);
+                self.phase = Phase::Ending;
+                ControlReply::Stopped
+            } else {
                 self.interrupted.store(true, Ordering::Relaxed);
                 ControlReply::Stopped
-            }
+            };
+            control_write_reply(&mut stream, &reply);
+            return Ok(());
+        }
+        if self.phase == Phase::Ending
+            || (self.phase == Phase::Running && self.interrupted.load(Ordering::Relaxed))
+        {
+            control_write_reply(
+                &mut stream,
+                &ControlReply::Error {
+                    error: format!(
+                        "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
+                        self.setup.run.display(),
+                        self.setup.run.join(CONFIG_FILE_NAME).display()
+                    ),
+                },
+            );
+            return Ok(());
+        }
+        let reply = match request {
+            ControlRequest::Stop => unreachable!("stop handled above"),
             ControlRequest::Extend {
                 add_minutes,
                 budget_dollars,
@@ -4446,19 +4062,27 @@ impl Supervisor {
         Ok(())
     }
 
-    fn control_poll(&mut self) -> Result<(), String> {
-        let mut accepted = Vec::new();
-        if let Some(control) = &self.control {
-            for _ in 0..CONTROL_ACCEPT_MAX_PER_TICK {
-                match control.listener.accept() {
-                    Ok((stream, _)) => accepted.push(stream),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
+    fn control_accept_one(&self) -> Option<UnixStream> {
+        let control = self.control.as_ref()?;
+        loop {
+            match control.listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return None,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
             }
         }
-        for stream in accepted {
+    }
+
+    fn control_poll(&mut self) -> Result<(), String> {
+        if let Some(stream) = self.control_accept_one() {
+            self.control_handle(stream)?;
+        }
+        Ok(())
+    }
+
+    fn control_drain_ending(&mut self) -> Result<(), String> {
+        while let Some(stream) = self.control_accept_one() {
             self.control_handle(stream)?;
         }
         Ok(())
@@ -4474,598 +4098,11 @@ impl Supervisor {
         interrupted
     }
 
-    fn model_endpoint_for_referee(&self, agent: u32) -> ModelEndpoint {
-        let native = self.setup.effective_runner(agent);
-        let effort = if self.setup.config.relay.is_some() {
-            RELAY_REFEREE_REASONING_EFFORT
-        } else {
-            native.reasoning_effort
-        };
-        let timeout_secs = self
-            .setup
-            .config
-            .agent
-            .get("model_call_seconds_max")
-            .and_then(Value::as_u64)
-            .filter(|&secs| secs > 0)
-            .unwrap_or(600);
-        ModelEndpoint {
-            provider: native.provider,
-            model: native.model.to_owned(),
-            reasoning_effort: effort.to_owned(),
-            api_base: native.api_base.to_owned(),
-            auth_file: native.auth_file.to_path_buf(),
-            max_output_tokens: native.max_output_tokens,
-            timeout: Duration::from_secs(timeout_secs),
-        }
-    }
-
-    fn record_referee_tokens(&mut self, agent: u32, tokens: TokenCounts) -> Result<f64, String> {
-        tokens.validate(&format!("agent {agent} referee usage"))?;
-        let prices = self.setup.effective_prices(agent);
-        let call_dollars = tokens.dollars(prices)?;
-        self.referee_spent = add_finite_dollars(self.referee_spent, call_dollars, "referee spend")?;
-        Ok(call_dollars)
-    }
-
-    fn has_unsettled_submission(&self, agent: u32, leg: u64) -> bool {
-        self.preflight_pending
-            .iter()
-            .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .preflighting
-                .iter()
-                .any(|item| item.accepted.agent == agent && item.accepted.leg == leg)
-            || self
-                .pending
-                .values()
-                .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .judging
-                .iter()
-                .any(|item| item.accepted.agent == agent && item.accepted.leg == leg)
-            || self
-                .ready
-                .values()
-                .any(|item| item.agent == agent && item.leg == leg)
-            || self
-                .rechecking
-                .as_ref()
-                .is_some_and(|active| active.agent == agent && active.leg == leg)
-            || self
-                .usage_limited
-                .iter()
-                .any(|&(_, owner, sub_leg, _)| owner == agent && sub_leg == leg)
-    }
-
-    fn hard_leg_cap_reason(&mut self, index: usize) -> Result<Option<LegResetReason>, String> {
-        let Some(relay) = &self.setup.config.relay else {
-            return Ok(None);
-        };
-        let leg_budget_dollars = relay.leg_budget_dollars;
-        self.agent_journal_read(index)?;
-        let number = self.agents[index].number;
-        let tokens = self.agents[index].journal.tokens();
-        let prices = self.setup.effective_prices(number);
-        let leg_dollars = self.agents[index]
-            .spend_state
-            .current_session_dollars(tokens, prices, number)?;
-        if reached_budget_cap(leg_dollars, leg_budget_dollars) {
-            return Ok(Some(LegResetReason::LegBudget));
-        }
-        let window = self.setup.config.context_window_for_agent(number);
-        if self.agents[index].journal.peak_context_tokens() >= window {
-            return Ok(Some(LegResetReason::ContextWindow));
-        }
-        Ok(None)
-    }
-
-    fn begin_or_defer_cap_reset(
-        &mut self,
-        index: usize,
-        reason: LegResetReason,
-        initial_modify_notice: Option<String>,
-    ) -> Result<Option<Reason>, String> {
-        let agent = self.agents[index].number;
-        let current_leg = self.agents[index].current_leg;
-        self.agents[index].in_flight_referee = None;
-        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
-        {
-            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-        }
-        self.agent_journal_read(index)?;
-        self.spool_accept()?;
-        if self.spend()? >= self.budget_dollars {
-            self.agents[index].life = Life::WaitingCapReset {
-                reason,
-                notice: initial_modify_notice,
-            };
-            return Ok(Some(Reason::Budget));
-        }
-        if Instant::now() >= self.deadline {
-            self.agents[index].life = Life::WaitingCapReset {
-                reason,
-                notice: initial_modify_notice,
-            };
-            return Ok(Some(Reason::Time));
-        }
-        if self.has_unsettled_submission(agent, current_leg) {
-            self.agents[index].life = Life::WaitingCapReset {
-                reason,
-                notice: initial_modify_notice,
-            };
-            return Ok(None);
-        }
-        self.reset_agent_leg_with_notice(index, reason, initial_modify_notice.as_deref())?;
-        Ok(None)
-    }
-
-    fn can_trigger_referee(&self, index: usize) -> bool {
-        if self.setup.config.relay.is_none() {
-            return false;
-        }
-        let agent = &self.agents[index];
-        agent.in_flight_referee.is_none()
-            && agent.journal.tool_calls >= RELAY_MIN_TOOL_CALLS
-            && !self.has_unsettled_submission(agent.number, agent.current_leg)
-    }
-
-    fn spawn_referee_check(&mut self, index: usize, trigger: RefereeTrigger) {
-        assert!(
-            self.agents[index].in_flight_referee.is_none(),
-            "at most one referee check in flight per agent"
-        );
-        let agent = self.agents[index].number;
-        let current_leg = self.agents[index].current_leg;
-        let leg_trace_start_offset = self.agents[index].leg_trace_start_offset;
-        let leg_start_at = self.agents[index].leg_start_at;
-        let agent_is_running = matches!(self.agents[index].life, Life::Running(_));
-        let tool_calls_at_trigger = self.agents[index].journal.tool_calls;
-        let trace_path = self
-            .setup
-            .run
-            .join(TRACES_DIRECTORY_NAME)
-            .join(format!("{agent}.jsonl"));
-        let isolated = self.setup.config.isolated;
-        let objective = self.setup.package.judge.objective.clone();
-        let all_results = self.results.clone();
-        let problem = self.setup.package.problem.clone();
-        let endpoint = self.model_endpoint_for_referee(agent);
-
-        let handle = std::thread::spawn(move || {
-            let digest = referee::build_leg_digest(
-                &trace_path,
-                leg_trace_start_offset,
-                leg_start_at,
-                agent_is_running,
-                agent,
-                current_leg,
-                isolated,
-                &objective,
-                &all_results,
-            );
-            referee::evaluate_referee(&endpoint, &problem, &objective, &digest)
-        });
-
-        self.agents[index].in_flight_referee = Some(InFlightReferee {
-            leg: current_leg,
-            trigger,
-            tool_calls_at_trigger,
-            handle,
-        });
-    }
-
-    fn resume_after_referee_continue(&mut self, index: usize) -> Result<Option<Reason>, String> {
-        let Life::WaitingRefereeContinue { after } = self.agents[index].life else {
-            return Ok(None);
-        };
-        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
-            return self.begin_or_defer_cap_reset(index, hard_reason, None);
-        }
-        let number = self.agents[index].number;
-        let now = Instant::now();
-        let left = self.deadline.saturating_duration_since(now);
-        if left < self.setup.config.continue_min() {
-            self.agents[index].life = Life::Finished;
-            self.agents[index].continue_streak = 0;
-            self.journal.event(json!({
-                "event": EVENT_AGENT_FINISHED,
-                "agent": number,
-            }))?;
-            return Ok(None);
-        }
-        if let Some(after) = after
-            && now < after
-        {
-            self.agents[index].life = Life::WaitingContinue { after };
-            return Ok(None);
-        }
-        if now < self.deadline {
-            let text = if self.agents[index].continue_streak > 0 {
-                INBOX_CONTINUES_BACKOFF
-            } else if after.is_some() {
-                INBOX_CONTINUES
-            } else {
-                INBOX_CONTINUE_IMMEDIATE
-            };
-            inbox_put_to(&self.agents[index], EXIT_CONTINUE, text)?;
-            self.agents[index].leg_resumed = true;
-            self.agent_start(index)?;
-        }
-        Ok(None)
-    }
-
-    fn seed_leg_workspace(&mut self, index: usize) -> Result<(), String> {
-        let agent = self.agents[index].number;
-        let new_leg = self.agents[index].current_leg;
-        let work_dir = session_directory(&self.setup.run, agent).join(WORK_DIRECTORY_NAME);
-        if self.setup.config.isolated {
-            if let Some(seed) = self.results.iter().find(|result| {
-                result.number == STARTING_RECORD_NUMBER
-                    && result.agent.is_none()
-                    && result.is_valid()
-            }) {
-                let names: Vec<String> = seed
-                    .files
-                    .iter()
-                    .filter(|name| {
-                        !matches!(
-                            self.setup.package.judge.objective,
-                            Objective::SingleDirection { .. }
-                        ) || name.as_str() != RECORD_FILE_NAME
-                    })
-                    .cloned()
-                    .collect();
-                if !names.is_empty() {
-                    files_copy(
-                        &files_directory(&self.setup.run, None, STARTING_RECORD_NUMBER),
-                        &names,
-                        &work_dir,
-                    )?;
-                    match &self.setup.package.judge.objective {
-                        Objective::SingleDirection { .. } => {
-                            let Some(measure) = seed.measure() else {
-                                unreachable!(
-                                    "valid single-direction starting record has a measure"
-                                );
-                            };
-                            self.agents[index].task_hints.seeded_line = Some(format!(
-                                "- Your working directory was seeded with the starting record files (measure: {measure})."
-                            ));
-                        }
-                        Objective::ParetoFrontier { .. } => {
-                            let Some(metrics) = seed.metrics() else {
-                                unreachable!("valid pareto-frontier starting record has metrics");
-                            };
-                            let formatted = results::format_metrics(metrics);
-                            self.agents[index].task_hints.seeded_line = Some(format!(
-                                "- Your working directory was seeded with the starting record files ({formatted})."
-                            ));
-                        }
-                        Objective::Catalog => {}
-                    }
-                }
-            }
-            return Ok(());
-        }
-        match &self.setup.package.judge.objective {
-            Objective::SingleDirection {
-                direction,
-                min_delta,
-            } => {
-                if let Some(best) = results::record(&self.results, *direction, *min_delta) {
-                    let Some(measure) = best.measure() else {
-                        unreachable!(
-                            "valid single-direction record {} has a measure",
-                            best.number
-                        );
-                    };
-                    let names: Vec<String> = best
-                        .files
-                        .iter()
-                        .filter(|name| name.as_str() != RECORD_FILE_NAME)
-                        .cloned()
-                        .collect();
-                    if !names.is_empty() {
-                        files_copy(
-                            &files_directory(&self.setup.run, best.agent, best.number),
-                            &names,
-                            &work_dir,
-                        )?;
-                        self.agents[index].task_hints.seeded_line = Some(format!(
-                            "- Your working directory was seeded with the current record files (measure: {measure})."
-                        ));
-                    }
-                }
-            }
-            Objective::ParetoFrontier { .. } => {
-                let ordered = results::frontier_by_crowding(
-                    &self.results,
-                    &self.setup.package.judge.objective,
-                );
-                if !ordered.is_empty() {
-                    let pick = ((agent as usize - 1) + (new_leg as usize - 1)) % ordered.len();
-                    let chosen = ordered[pick];
-                    let Some(metrics) = chosen.metrics() else {
-                        unreachable!("valid frontier result {} has metrics", chosen.number);
-                    };
-                    let formatted = results::format_metrics(metrics);
-                    files_copy(
-                        &files_directory(&self.setup.run, chosen.agent, chosen.number),
-                        &chosen.files,
-                        &work_dir,
-                    )?;
-                    self.agents[index].task_hints.seeded_line = Some(format!(
-                        "- Your working directory was seeded with the files of frontier entry {} ({formatted}).",
-                        chosen.number
-                    ));
-                }
-            }
-            Objective::Catalog => {}
-        }
-        Ok(())
-    }
-
-    fn reset_agent_leg(&mut self, index: usize, reason: LegResetReason) -> Result<(), String> {
-        self.reset_agent_leg_with_notice(index, reason, None)
-    }
-
-    fn reset_agent_leg_with_notice(
-        &mut self,
-        index: usize,
-        reason: LegResetReason,
-        initial_modify_notice: Option<&str>,
-    ) -> Result<(), String> {
-        let agent = self.agents[index].number;
-        let old_leg = self.agents[index].current_leg;
-        let Some(new_leg) = old_leg.checked_add(1) else {
-            return Err("agent leg counter reached maximum value".to_owned());
-        };
-        self.agents[index].in_flight_referee = None;
-        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
-        {
-            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
-        }
-        self.agent_journal_read(index)?;
-        self.spool_accept()?;
-        reset_agent_spool_directory(&self.setup.run, agent)?;
-        self.agents[index].leg_resumed = false;
-        let tokens = self.agents[index].journal.tokens();
-        let prices = self.setup.effective_prices(agent).clone();
-        let fallback_model = self.setup.effective_model(agent).to_owned();
-        let session_dollars = self.agents[index]
-            .spend_state
-            .current_session_dollars(tokens, &prices, agent)?;
-        let (active_model, active_prices) = match self.agents[index].spend_state.active_epoch() {
-            Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
-            None => (fallback_model.clone(), prices.clone()),
-        };
-        let session = session_directory(&self.setup.run, agent);
-        write_session_leg(&self.setup.run, agent, old_leg)?;
-        let trace_path = self
-            .setup
-            .run
-            .join(TRACES_DIRECTORY_NAME)
-            .join(format!("{agent}.jsonl"));
-        let trace_offset = std::fs::metadata(&trace_path).map_or(0, |meta| meta.len());
-        let new_epoch = AgentEpoch {
-            agent,
-            model: fallback_model,
-            prices,
-            tokens: TokenCounts::default(),
-        };
-        if self.agents[index].journal.tool_calls > 0
-            || self.agents[index].leg_submissions > 0
-            || self.agents[index].journal.tokens() != TokenCounts::default()
-        {
-            self.agents[index].had_prior_activity = true;
-        }
-        self.agents[index].current_leg = new_leg;
-        self.agents[index].leg_submissions = 0;
-        self.agents[index].leg_trace_start_offset = trace_offset;
-        self.agents[index].leg_start_at = since_epoch().as_secs();
-        self.agents[index].last_referee_tool_calls = 0;
-        self.agents[index].last_referee_at = Instant::now();
-        self.agents[index].task_hints = LegTaskHints::default();
-        self.agents[index].journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-        self.agents[index]
-            .spend_state
-            .apply_replaced(session_dollars, Some(&new_epoch), agent)?;
-        self.agents[index].has_session = false;
-        self.agents[index].restart_times.clear();
-        self.agents[index].continue_streak = 0;
-        self.agents[index].unhealthy_streak = 0;
-
-        let mut event = json!({
-            "event": EVENT_LEG_RESET,
-            "agent": agent,
-            "from_leg": old_leg,
-            "leg": new_leg,
-            "reason": reason.as_str(),
-            "model": active_model,
-            "prices": active_prices,
-            "input_tokens": tokens.input_tokens,
-            "cached_input_tokens": tokens.cached_input_tokens,
-            "output_tokens": tokens.output_tokens,
-            "dollars": session_dollars,
-            "new_epoch": new_epoch,
-            "trace_offset": trace_offset,
-        });
-        if let LegResetReason::Referee {
-            plateau_score,
-            diagnosis,
-        } = &reason
-        {
-            event["plateau_score"] = json!(plateau_score);
-            event["diagnosis"] = json!(diagnosis);
-        }
-        self.journal.event(event)?;
-        retire_session_directory(&self.setup.run, agent)?;
-        if let Some(proxy) = &self.setup.proxy {
-            proxy.reset_agent_usage(agent)?;
-        }
-        write_session_leg_unseeded(&self.setup.run, agent)?;
-
-        self.setup.session_create_dirs(agent)?;
-        self.seed_leg_workspace(index)?;
-        self.setup
-            .session_refresh_with_hints(agent, &self.agents[index].task_hints)?;
-        write_session_leg(&self.setup.run, agent, new_leg)?;
-        self.agents[index].has_session = true;
-        if let Some(notice) = initial_modify_notice {
-            inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
-        }
-        self.agent_start(index)
-    }
-
-    fn relay_poll(&mut self) -> Result<Option<Reason>, String> {
-        let Some(relay) = self.setup.config.relay.clone() else {
-            return Ok(None);
-        };
-        for index in 0..self.agents.len() {
-            let finished_ref = self.agents[index]
-                .in_flight_referee
-                .as_ref()
-                .is_some_and(|inflight| inflight.handle.is_finished());
-            if finished_ref {
-                let Some(inflight) = self.agents[index].in_flight_referee.take() else {
-                    unreachable!("checked in_flight_referee");
-                };
-                let number = self.agents[index].number;
-                let outcome = inflight
-                    .handle
-                    .join()
-                    .map_err(|_| format!("referee worker thread panicked for agent {number}"))?;
-                self.agent_journal_read(index)?;
-                match outcome {
-                    Ok(verdict) => {
-                        let call_dollars = self.record_referee_tokens(number, verdict.usage)?;
-                        self.journal.event(json!({
-                            "event": EVENT_REFEREE_CHECK,
-                            "agent": number,
-                            "leg": inflight.leg,
-                            "trigger": inflight.trigger.as_str(),
-                            "decision": verdict.decision.as_str(),
-                            "plateau_score": verdict.plateau_score,
-                            "diagnosis": verdict.diagnosis,
-                            "input_tokens": verdict.usage.input_tokens,
-                            "cached_input_tokens": verdict.usage.cached_input_tokens,
-                            "output_tokens": verdict.usage.output_tokens,
-                            "referee_spend_dollars": call_dollars,
-                        }))?;
-                        if self.spend()? >= self.budget_dollars {
-                            return Ok(Some(Reason::Budget));
-                        }
-                        if Instant::now() >= self.deadline {
-                            return Ok(Some(Reason::Time));
-                        }
-                        if self.agents[index].current_leg != inflight.leg
-                            || !self.agents[index].is_active()
-                        {
-                            continue;
-                        }
-                        self.spool_accept()?;
-                        let should_reset = verdict.decision == RefereeDecision::Reset
-                            && verdict.plateau_score >= RELAY_PLATEAU_THRESHOLD
-                            && !self.has_unsettled_submission(number, inflight.leg);
-                        if should_reset {
-                            self.reset_agent_leg(
-                                index,
-                                LegResetReason::Referee {
-                                    plateau_score: verdict.plateau_score,
-                                    diagnosis: verdict.diagnosis,
-                                },
-                            )?;
-                            continue;
-                        }
-                        self.agents[index].last_referee_tool_calls = self.agents[index]
-                            .journal
-                            .tool_calls
-                            .max(inflight.tool_calls_at_trigger);
-                        self.agents[index].last_referee_at = Instant::now();
-                        if let Some(reason) = self.resume_after_referee_continue(index)? {
-                            return Ok(Some(reason));
-                        }
-                    }
-                    Err(RefereeError::UsageLimit(msg)) => {
-                        if let Some(reason) = self.handle_usage_limit(index, Some(msg))? {
-                            return Ok(Some(reason));
-                        }
-                        continue;
-                    }
-                    Err(RefereeError::Transient) => {
-                        if self.agents[index].current_leg == inflight.leg
-                            && self.agents[index].is_active()
-                        {
-                            self.agents[index].last_referee_tool_calls = self.agents[index]
-                                .journal
-                                .tool_calls
-                                .max(inflight.tool_calls_at_trigger);
-                            self.agents[index].last_referee_at = Instant::now();
-                            if let Some(reason) = self.resume_after_referee_continue(index)? {
-                                return Ok(Some(reason));
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !self.agents[index].is_active() {
-                continue;
-            }
-
-            if matches!(self.agents[index].life, Life::WaitingCapReset { .. }) {
-                let number = self.agents[index].number;
-                let current_leg = self.agents[index].current_leg;
-                if !self.has_unsettled_submission(number, current_leg) {
-                    if self.spend()? >= self.budget_dollars {
-                        return Ok(Some(Reason::Budget));
-                    }
-                    if Instant::now() >= self.deadline {
-                        return Ok(Some(Reason::Time));
-                    }
-                    let Life::WaitingCapReset { reason, notice } =
-                        std::mem::replace(&mut self.agents[index].life, Life::Ended)
-                    else {
-                        unreachable!("matched WaitingCapReset");
-                    };
-                    self.reset_agent_leg_with_notice(index, reason, notice.as_deref())?;
-                }
-                continue;
-            }
-
-            if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
-                if self.spend()? >= self.budget_dollars {
-                    return Ok(Some(Reason::Budget));
-                }
-                if Instant::now() >= self.deadline {
-                    return Ok(Some(Reason::Time));
-                }
-                if let Some(reason) = self.begin_or_defer_cap_reset(index, hard_reason, None)? {
-                    return Ok(Some(reason));
-                }
-                continue;
-            }
-
-            if !self.can_trigger_referee(index) {
-                continue;
-            }
-
-            let interval_elapsed = Instant::now()
-                .saturating_duration_since(self.agents[index].last_referee_at)
-                >= Duration::from_secs(relay.referee_interval_seconds);
-            if interval_elapsed
-                && self.agents[index].journal.tool_calls
-                    > self.agents[index].last_referee_tool_calls
-            {
-                self.spawn_referee_check(index, RefereeTrigger::Interval);
-            }
-        }
-        Ok(None)
-    }
-
     fn supervise(&mut self) -> Result<Reason, String> {
         loop {
+            if self.interrupted.load(Ordering::Relaxed) {
+                return Ok(Reason::Interrupted);
+            }
             self.control_poll()?;
             if self.interrupted.load(Ordering::Relaxed) {
                 return Ok(Reason::Interrupted);
@@ -5097,18 +4134,21 @@ impl Supervisor {
         } else {
             Phase::DrainingJudges
         };
-        self.control_poll()?;
         self.agents_end()?;
         self.spool_accept()?;
+        let mut skip_referee_grace = false;
         if matches!(reason, Reason::JudgeUsageLimit { .. }) {
+            self.control_poll()?;
             self.judging_end()?;
         } else {
             let preflight_enabled = self.setup.package.judge.preflight.is_some();
             let mut drain_interrupted = false;
             loop {
                 self.control_poll()?;
+                self.poll_draining_referees()?;
                 if !drain_interrupted && self.interrupted.load(Ordering::Relaxed) {
                     drain_interrupted = true;
+                    skip_referee_grace = true;
                     self.phase = Phase::Ending;
                     reason = Reason::Interrupted;
                 }
@@ -5151,7 +4191,7 @@ impl Supervisor {
                 );
             }
         }
-        self.complete(reason)
+        self.complete(reason, skip_referee_grace)
     }
 
     fn drain(&mut self, max_submissions: Option<NonZeroUsize>) -> Result<(), String> {
@@ -5208,10 +4248,13 @@ impl Supervisor {
             }
             std::thread::sleep(POLL_PAUSE);
         };
-        self.complete(reason)
+        self.complete(reason, was_interrupted)
     }
 
-    fn complete(&mut self, reason: Reason) -> Result<(), String> {
+    fn complete(&mut self, mut reason: Reason, skip_referee_grace: bool) -> Result<(), String> {
+        if self.drain_referees_bounded_on_shutdown(skip_referee_grace)? {
+            reason = Reason::Interrupted;
+        }
         self.phase = Phase::Ending;
         spool::clear_work_directory(&self.setup.run)?;
         clear_agent_tmp_root(&self.setup.run)?;
@@ -5245,10 +4288,14 @@ impl Supervisor {
             | Reason::Drained
             | Reason::DrainLimit => {}
         }
-        self.control_poll()?;
+        self.control_drain_ending()?;
         self.control = None;
         self.journal.event(event)?;
-        println!("smenos: the run ended: {}", reason.name());
+        let _ = writeln!(
+            std::io::stdout(),
+            "smenos: the run ended: {}",
+            reason.name()
+        );
         if self.is_first_part
             && matches!(reason, Reason::AgentsEnded)
             && !self.agents.is_empty()
@@ -5461,94 +4508,6 @@ impl Drop for Supervisor {
     }
 }
 
-fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    if !arg.starts_with("--") || arg == "--" {
-        return None;
-    }
-    match arg.split_once('=') {
-        Some((flag, value)) => Some((flag, Some(value))),
-        None => Some((arg, None)),
-    }
-}
-
-fn take_flag_value<'a>(
-    flag: &str,
-    inline: Option<&'a str>,
-    args: &'a [String],
-    index: &mut usize,
-) -> Result<&'a str, String> {
-    if let Some(value) = inline {
-        if value.is_empty() {
-            return Err(format!("{flag} requires a value"));
-        }
-        return Ok(value);
-    }
-    let Some(value) = args.get(*index) else {
-        return Err(format!("{flag} requires a value"));
-    };
-    *index += 1;
-    Ok(value.as_str())
-}
-
-fn parse_positive_f64(flag: &str, raw: &str) -> Result<f64, String> {
-    let value: f64 = raw
-        .parse()
-        .map_err(|_| format!("{flag} is {raw:?}; give a finite number above zero"))?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(format!("{flag} is {raw}; give a finite number above zero"));
-    }
-    Ok(value)
-}
-
-fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, String> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("{flag} is {raw:?}; give an integer of at least 1"));
-    }
-    let value: u32 = raw
-        .parse()
-        .map_err(|_| format!("{flag} is {raw:?}; give an integer of at least 1"))?;
-    if value == 0 {
-        return Err(format!("{flag} is {raw}; give an integer of at least 1"));
-    }
-    Ok(value)
-}
-
-fn parse_positive_usize(flag: &str, raw: &str) -> Result<NonZeroUsize, String> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("{flag} is {raw:?}; give an integer of at least 1"));
-    }
-    let value: usize = raw
-        .parse()
-        .map_err(|_| format!("{flag} is {raw:?}; give an integer of at least 1"))?;
-    NonZeroUsize::new(value)
-        .ok_or_else(|| format!("{flag} is {raw}; give an integer of at least 1"))
-}
-
-pub fn parse_drain_args(arguments: &[String]) -> Result<Option<NonZeroUsize>, String> {
-    let mut max_submissions: Option<NonZeroUsize> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        let arg = &arguments[index];
-        index += 1;
-        let Some((flag, inline)) = split_flag(arg) else {
-            return Err(format!("unexpected argument {arg:?}; use `{DRAIN_USAGE}`"));
-        };
-        match flag {
-            "--max-submissions" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if max_submissions.is_some() {
-                    return Err("--max-submissions was given more than once".to_owned());
-                }
-                max_submissions = Some(parse_positive_usize("--max-submissions", raw)?);
-            }
-            _ => {
-                return Err(format!("unknown flag {flag:?}; use `{DRAIN_USAGE}`"));
-            }
-        }
-    }
-    Ok(max_submissions)
-}
-
 fn not_active_error(run: &Path) -> String {
     format!(
         "run {} is not active; edit {} and run `smenos continue` instead",
@@ -5670,388 +4629,6 @@ fn control_send_raw(
     })
 }
 
-fn parse_agent_number(agent: &str) -> Result<u32, String> {
-    let number: u32 = agent.parse().map_err(|_| {
-        format!("{agent:?} is not an agent's number; give one that `smenos status` lists")
-    })?;
-    if number == 0 {
-        return Err(
-            "\"0\" is not an agent's number; agent numbers start at 1 (see `smenos status`)"
-                .to_owned(),
-        );
-    }
-    Ok(number)
-}
-
-fn normalize_cli_path(raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
-        return Err("--brief is blank; give a readable UTF-8 brief file".to_owned());
-    }
-    let joined = if raw == "~" {
-        home_dir()?
-    } else if let Some(rest) = raw.strip_prefix("~/") {
-        home_dir()?.join(rest)
-    } else {
-        let path = PathBuf::from(raw);
-        if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()
-                .map_err(|error| format!("cannot read working directory: {error}"))?
-                .join(path)
-        }
-    };
-    let mut normalized = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    Ok(normalized)
-}
-
-fn parse_provider_flag(raw: &str) -> Result<Provider, String> {
-    match raw {
-        "openai" | "openai-responses" => Ok(Provider::OpenAiResponses),
-        "anthropic" => Ok(Provider::Anthropic),
-        "openrouter" => Ok(Provider::OpenRouter),
-        _ => Err(format!(
-            "unknown --provider {raw:?}; use openai-responses, anthropic or openrouter"
-        )),
-    }
-}
-
-struct AgentUpdateFlags {
-    name: Option<String>,
-    brief: Option<BriefUpdate>,
-    provider: Option<Provider>,
-    model: Option<String>,
-    reasoning_effort: Option<String>,
-    prices: Option<Prices>,
-    account: Option<String>,
-    message: Option<String>,
-    restart: bool,
-}
-
-impl AgentUpdateFlags {
-    fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.brief.is_none()
-            && self.provider.is_none()
-            && self.model.is_none()
-            && self.reasoning_effort.is_none()
-            && self.prices.is_none()
-            && self.account.is_none()
-            && self.message.is_none()
-            && !self.restart
-    }
-}
-
-fn parse_agent_update_flags(
-    arguments: &[String],
-    allow_restart: bool,
-    allow_account_and_provider: bool,
-    usage: &str,
-) -> Result<AgentUpdateFlags, String> {
-    let mut name: Option<String> = None;
-    let mut brief: Option<BriefUpdate> = None;
-    let mut provider: Option<Provider> = None;
-    let mut model: Option<String> = None;
-    let mut reasoning_effort: Option<String> = None;
-    let mut prices: Option<Prices> = None;
-    let mut account: Option<String> = None;
-    let mut message: Option<String> = None;
-    let mut restart = false;
-    let mut index = 0;
-    while index < arguments.len() {
-        let arg = &arguments[index];
-        index += 1;
-        let Some((flag, inline)) = split_flag(arg) else {
-            return Err(format!("unexpected argument {arg:?}; use `{usage}`"));
-        };
-        match flag {
-            "--name" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if name.is_some() {
-                    return Err("--name was given more than once".to_owned());
-                }
-                name = Some(raw.to_owned());
-            }
-            "--brief" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                match &brief {
-                    Some(BriefUpdate::Set(_)) => {
-                        return Err("--brief was given more than once".to_owned());
-                    }
-                    Some(BriefUpdate::Clear) => {
-                        return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
-                                .to_owned(),
-                        );
-                    }
-                    None => {
-                        brief = Some(BriefUpdate::Set(normalize_cli_path(raw)?));
-                    }
-                }
-            }
-            "--no-brief" => {
-                if inline.is_some() {
-                    return Err("--no-brief does not take a value".to_owned());
-                }
-                match &brief {
-                    Some(BriefUpdate::Clear) => {
-                        return Err("--no-brief was given more than once".to_owned());
-                    }
-                    Some(BriefUpdate::Set(_)) => {
-                        return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
-                                .to_owned(),
-                        );
-                    }
-                    None => {
-                        brief = Some(BriefUpdate::Clear);
-                    }
-                }
-            }
-            "--provider" if allow_account_and_provider => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if provider.is_some() {
-                    return Err("--provider was given more than once".to_owned());
-                }
-                provider = Some(parse_provider_flag(raw)?);
-            }
-            "--model" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if model.is_some() {
-                    return Err("--model was given more than once".to_owned());
-                }
-                model = Some(raw.to_owned());
-            }
-            "--reasoning-effort" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if reasoning_effort.is_some() {
-                    return Err("--reasoning-effort was given more than once".to_owned());
-                }
-                reasoning_effort = Some(raw.to_owned());
-            }
-            "--prices" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if prices.is_some() {
-                    return Err("--prices was given more than once".to_owned());
-                }
-                prices = Some(parse_prices_flag(raw)?);
-            }
-            "--account" if allow_account_and_provider => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if account.is_some() {
-                    return Err("--account was given more than once".to_owned());
-                }
-                validate_account_name(raw)?;
-                account = Some(raw.to_owned());
-            }
-            "--message" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if message.is_some() {
-                    return Err("--message was given more than once".to_owned());
-                }
-                message = Some(raw.to_owned());
-            }
-            "--restart" if allow_restart => {
-                if inline.is_some() {
-                    return Err("--restart does not take a value".to_owned());
-                }
-                if restart {
-                    return Err("--restart was given more than once".to_owned());
-                }
-                restart = true;
-            }
-            _ => {
-                return Err(format!("unknown flag {flag:?}; use `{usage}`"));
-            }
-        }
-    }
-    Ok(AgentUpdateFlags {
-        name,
-        brief,
-        provider,
-        model,
-        reasoning_effort,
-        prices,
-        account,
-        message,
-        restart,
-    })
-}
-
-fn canonicalize_run_arg(run: &Path) -> Result<PathBuf, String> {
-    let raw = run
-        .to_str()
-        .ok_or_else(|| format!("run directory {} is not valid UTF-8", run.display()))?;
-    let resolved = resolve_cli_path(raw, "run directory")?;
-    resolved.canonicalize().map_err(|error| {
-        format!(
-            "cannot use the run directory {}: {error}",
-            resolved.display()
-        )
-    })
-}
-
-pub fn stop(run_raw: &str, arguments: &[String]) -> Result<(), String> {
-    if let Some(extra) = arguments.first() {
-        return Err(format!("unexpected argument {extra:?}; use `{STOP_USAGE}`"));
-    }
-    let resolved = resolve_cli_path(run_raw, "run directory")?;
-    let run = resolved.canonicalize().map_err(|error| {
-        format!(
-            "cannot use the run directory {}: {error}",
-            resolved.display()
-        )
-    })?;
-    match control_send_with_inactive(&run, &ControlRequest::Stop, stop_not_active_error)? {
-        ControlReply::Stopped => {
-            println!("smenos: stopping run {}", run.display());
-            Ok(())
-        }
-        ControlReply::Error { error } => Err(error),
-        _ => Err("unexpected control reply from supervisor".to_owned()),
-    }
-}
-
-pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
-    let mut add_minutes: Option<f64> = None;
-    let mut budget_dollars: Option<f64> = None;
-    let mut judge_concurrency: Option<u32> = None;
-    let mut index = 0;
-    while index < arguments.len() {
-        let arg = &arguments[index];
-        index += 1;
-        let Some((flag, inline)) = split_flag(arg) else {
-            return Err(format!("unexpected argument {arg:?}; use `{EXTEND_USAGE}`"));
-        };
-        match flag {
-            "--add-minutes" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if add_minutes.is_some() {
-                    return Err("--add-minutes was given more than once".to_owned());
-                }
-                let value = parse_positive_f64("--add-minutes", raw)?;
-                let delta = validate_add_minutes(value)?;
-                if Instant::now().checked_add(delta).is_none()
-                    || since_epoch().checked_add(delta).is_none()
-                {
-                    return Err(format!(
-                        "--add-minutes is {value}, which is too large to time; give fewer minutes"
-                    ));
-                }
-                add_minutes = Some(value);
-            }
-            "--budget-dollars" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if budget_dollars.is_some() {
-                    return Err("--budget-dollars was given more than once".to_owned());
-                }
-                budget_dollars = Some(parse_positive_f64("--budget-dollars", raw)?);
-            }
-            "--judge-concurrency" => {
-                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
-                if judge_concurrency.is_some() {
-                    return Err("--judge-concurrency was given more than once".to_owned());
-                }
-                judge_concurrency = Some(parse_positive_u32("--judge-concurrency", raw)?);
-            }
-            _ => {
-                return Err(format!("unknown flag {flag:?}; use `{EXTEND_USAGE}`"));
-            }
-        }
-    }
-    if add_minutes.is_none() && budget_dollars.is_none() && judge_concurrency.is_none() {
-        return Err(format!(
-            "give at least one of --add-minutes <minutes>, --budget-dollars <dollars> or --judge-concurrency <n>; use `{EXTEND_USAGE}`"
-        ));
-    }
-    let run = canonicalize_run_arg(run)?;
-    let request = ControlRequest::Extend {
-        add_minutes,
-        budget_dollars,
-        judge_concurrency,
-    };
-    match control_send(&run, &request)? {
-        ControlReply::Ok {
-            ends_at: _,
-            remaining_minutes,
-            part_minutes,
-            budget_dollars,
-            judge_concurrency,
-        } => {
-            println!(
-                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_concurrency {judge_concurrency}"
-            );
-            Ok(())
-        }
-        ControlReply::Error { error } => Err(error),
-        _ => Err("unexpected control reply from supervisor".to_owned()),
-    }
-}
-
-pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
-    let number = parse_agent_number(agent)?;
-    let flags = parse_agent_update_flags(arguments, true, false, MODIFY_USAGE)?;
-    if flags.is_empty() {
-        return Err(format!(
-            "give at least one of --name, --brief, --no-brief, --model, --reasoning-effort, --prices, --message or --restart; use `{MODIFY_USAGE}`"
-        ));
-    }
-    let model_without_prices = flags.model.is_some() && flags.prices.is_none();
-    let run = canonicalize_run_arg(run)?;
-    let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
-    let request = ControlRequest::Modify {
-        agent: number,
-        name: flags.name,
-        brief,
-        no_brief,
-        model: flags.model,
-        reasoning_effort: flags.reasoning_effort,
-        prices: flags.prices,
-        message: flags.message,
-        restart: flags.restart,
-    };
-    match control_send(&run, &request)? {
-        ControlReply::AgentModified {
-            agent,
-            name,
-            model,
-            prices,
-            task_changed,
-            restarted,
-        } => {
-            let name_label = name.as_deref().unwrap_or("-");
-            let action = if restarted {
-                "restarted in place"
-            } else {
-                "updated in place"
-            };
-            let price_note = if model_without_prices {
-                format!(
-                    "; kept prices ({},{},{}) - pass --prices to reprice",
-                    prices.input, prices.cached_input, prices.output
-                )
-            } else {
-                String::new()
-            };
-            println!(
-                "smenos: agent {agent} {action} (name {name_label}, model {model}, task_changed {task_changed}{price_note})"
-            );
-            Ok(())
-        }
-        ControlReply::Error { error } => Err(error),
-        _ => Err("unexpected control reply from supervisor".to_owned()),
-    }
-}
-
 fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
     let config = Config::read(run)?;
     let events = status::events(run)?;
@@ -6078,8 +4655,8 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         write_session_leg_unseeded(run, number)?;
     }
     let session = session_directory(run, number);
-    let session_meta = match std::fs::symlink_metadata(&session) {
-        Ok(meta) => meta,
+    match std::fs::symlink_metadata(&session) {
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(format!(
                 "agent {number} has no session in {}: it was replaced already or the run never had it; `smenos status` lists the agents",
@@ -6089,18 +4666,6 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         Err(error) => {
             return Err(format!("cannot inspect {}: {error}", session.display()));
         }
-    };
-    if session_meta.file_type().is_symlink() {
-        return Err(format!(
-            "{} is a symlink; session directory must be a directory",
-            session.display()
-        ));
-    }
-    if !session_meta.file_type().is_dir() {
-        return Err(format!(
-            "{} is not a directory; session directory must be a directory",
-            session.display()
-        ));
     }
     let fallback_prices = if number >= 1 && number <= config.agents {
         config.prices_for_agent(number)
@@ -6119,7 +4684,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
             .unwrap_or(&config.groups[0].slot.model)
     };
     let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-    agent_journal.read()?;
+    agent_journal.read_for_replace()?;
     let tokens = agent_journal.tokens();
     let spend_state = agent_spend_state(run, &events, number)?;
     let session_dollars = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
@@ -6127,6 +4692,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
         None => (fallback_model.to_owned(), fallback_prices.clone()),
     };
+    let trace_offset = trace_file_len(run, number);
     reset_agent_spool_directory(run, number)?;
     write_session_leg(run, number, old_leg)?;
     journal.event(json!({
@@ -6139,6 +4705,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         "cached_input_tokens": tokens.cached_input_tokens,
         "output_tokens": tokens.output_tokens,
         "dollars": session_dollars,
+        "trace_offset": trace_offset,
     }))?;
     retire_session_directory(run, number)?;
     write_session_leg_unseeded(run, number)?;
@@ -6456,7 +5023,12 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         prior.as_ref().map_or(&[], |prior| prior.events.as_slice());
     if !is_drain {
         let expected_legs: Vec<u64> = (0..config.agents as usize)
-            .map(|idx| prior.as_ref().map_or(1, |prior| prior.current_legs[idx]))
+            .map(|idx| {
+                prior
+                    .as_ref()
+                    .and_then(|prior| prior.current_legs.get(idx).copied())
+                    .unwrap_or(1)
+            })
             .collect();
         sweep_agents_directory(&run, &expected_legs)?;
     }
@@ -6467,10 +5039,18 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let boot_at = since_epoch().as_secs();
     let boot_instant = Instant::now();
     for number in 1..=config.agents {
+        let idx = number as usize - 1;
+        let is_grown_slot = prior.as_ref().is_some_and(|prior| number > prior.agents);
+        if !is_drain && is_grown_slot {
+            retire_session_directory(&run, number)?;
+            reset_agent_spool_directory(&run, number)?;
+        }
         let current_leg = prior
             .as_ref()
-            .map_or(1, |prior| prior.current_legs[number as usize - 1]);
-        let session_matches_leg = session_matches_expected_leg(&run, number, current_leg)?;
+            .and_then(|prior| prior.current_legs.get(idx).copied())
+            .unwrap_or(1);
+        let session_matches_leg =
+            !is_grown_slot && session_matches_expected_leg(&run, number, current_leg)?;
         let session = session_directory(&run, number);
         let mut journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
         if matches!(part, Part::Next | Part::Drain { .. }) && session_matches_leg {
@@ -6503,25 +5083,25 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         };
         spend_state.apply_start_epoch(&epoch)?;
         agent_epochs.push(epoch);
-        let fresh = part == Part::First || !session_matches_leg || !session.is_dir();
+        let fresh =
+            part == Part::First || is_grown_slot || !session_matches_leg || !session.is_dir();
         let has_session = if is_drain { !fresh } else { true };
         let credential = (!is_drain).then(|| agent_credential(&config, number));
         let leg_submissions = prior
             .as_ref()
-            .map_or(0, |prior| prior.leg_submissions[number as usize - 1]);
+            .and_then(|prior| prior.leg_submissions.get(idx).copied())
+            .unwrap_or(0);
         let leg_resumed = !fresh;
         if !fresh && !is_drain {
             sweep_inbox_atomic_temp_files(&session);
         }
-        let trace_path = run
-            .join(TRACES_DIRECTORY_NAME)
-            .join(format!("{number}.jsonl"));
         let leg_trace_start_offset = if fresh {
-            std::fs::metadata(&trace_path).map_or(0, |meta| meta.len())
+            trace_file_len(&run, number)
         } else {
             prior
                 .as_ref()
-                .map_or(0, |prior| prior.leg_trace_offsets[number as usize - 1])
+                .and_then(|prior| prior.leg_trace_offsets.get(idx).copied())
+                .unwrap_or(0)
         };
         let task_hints = if fresh || is_drain {
             LegTaskHints::default()
@@ -6540,6 +5120,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 last_referee_tool_calls: initial_tools,
                 last_referee_at: boot_instant,
                 in_flight_referee: None,
+                pending_referee_reset: None,
+                referee_disabled: false,
                 task_hints,
                 credential,
                 journal,
@@ -6548,7 +5130,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 has_session,
                 starts: prior
                     .as_ref()
-                    .map_or(0, |prior| prior.starts[number as usize - 1]),
+                    .and_then(|prior| prior.starts.get(idx).copied())
+                    .unwrap_or(0),
                 restart_times: VecDeque::new(),
                 continue_streak: 0,
                 unhealthy_streak: 0,
@@ -6556,6 +5139,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 had_prior_activity: false,
                 last_exit_failed: false,
                 last_failure_detail: None,
+                last_journal_error: None,
+                journal_rejections_this_start: 0,
                 life: Life::Ended,
             },
             fresh,
@@ -6638,71 +5223,81 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let starting = match (&setup.package.record, part) {
         (Some(files), Part::First) => {
             let kept = files_directory(&setup.run, None, STARTING_RECORD_NUMBER);
-            files_copy(&setup.package.record_directory(), files, &kept)?;
-            let runtime = setup.judge_runtime();
-            let preflight_rejection = if setup.package.judge.preflight.is_some() {
-                match Preflighting::start(
-                    &setup.run,
-                    &setup.package,
+            remove_dir_all_safe(&kept)?;
+            let eval_starting = || -> Result<Judgment, String> {
+                files_copy(&setup.package.record_directory(), files, &kept)?;
+                let runtime = setup.judge_runtime();
+                let preflight_rejection = if setup.package.judge.preflight.is_some() {
+                    match Preflighting::start(
+                        &setup.run,
+                        &setup.package,
+                        STARTING_RECORD_NUMBER,
+                        &kept,
+                        files,
+                        &runtime,
+                    )?
+                    .wait(&runtime)?
+                    {
+                        PreflightOutcome::Passed => None,
+                        PreflightOutcome::Rejected(judgment) => Some(judgment),
+                    }
+                } else {
+                    None
+                };
+                let judgment = match preflight_rejection {
+                    Some(judgment) => judgment,
+                    None => match Judging::start(
+                        &setup.run,
+                        &setup.package,
+                        STARTING_RECORD_NUMBER,
+                        &kept,
+                        files,
+                        false,
+                        &runtime,
+                    )?
+                    .wait(&runtime)?
+                    {
+                        Outcome::Judged(judgment) => judgment,
+                        Outcome::UsageLimit(Some(line)) => {
+                            return Err(format!(
+                                "the judge reached its usage limit on the package's starting record ({line}); try again later"
+                            ));
+                        }
+                        Outcome::UsageLimit(None) => {
+                            return Err(
+                                "the judge reached its usage limit on the package's starting record; try again later"
+                                    .to_owned(),
+                            );
+                        }
+                    },
+                };
+                let judgment = settled(
+                    &[],
                     STARTING_RECORD_NUMBER,
-                    &kept,
-                    files,
-                    &runtime,
-                )?
-                .wait(&runtime)?
+                    None,
+                    setup.config.isolated,
+                    judgment,
+                );
+                if let Verdict::Invalid {
+                    failure_reason,
+                    notes,
+                } = &judgment.verdict
                 {
-                    PreflightOutcome::Passed => None,
-                    PreflightOutcome::Rejected(judgment) => Some(judgment),
+                    return Err(format!(
+                        "the judge does not accept the package's starting record ({notes}); fix {} or remove it (failure_reason: {})",
+                        setup.package.record_directory().display(),
+                        failure_reason.as_str()
+                    ));
                 }
-            } else {
-                None
+                Ok(judgment)
             };
-            let judgment = match preflight_rejection {
-                Some(judgment) => judgment,
-                None => match Judging::start(
-                    &setup.run,
-                    &setup.package,
-                    STARTING_RECORD_NUMBER,
-                    &kept,
-                    files,
-                    false,
-                    &runtime,
-                )?
-                .wait(&runtime)?
-                {
-                    Outcome::Judged(judgment) => judgment,
-                    Outcome::UsageLimit(Some(line)) => {
-                        return Err(format!(
-                            "the judge reached its usage limit on the package's starting record ({line}); try again later"
-                        ));
-                    }
-                    Outcome::UsageLimit(None) => {
-                        return Err(
-                            "the judge reached its usage limit on the package's starting record; try again later"
-                                .to_owned(),
-                        );
-                    }
-                },
-            };
-            let judgment = settled(
-                &[],
-                STARTING_RECORD_NUMBER,
-                None,
-                setup.config.isolated,
-                judgment,
-            );
-            if let Verdict::Invalid {
-                failure_reason,
-                notes,
-            } = &judgment.verdict
-            {
-                return Err(format!(
-                    "the judge does not accept the package's starting record ({notes}); fix {} or remove it (failure_reason: {})",
-                    setup.package.record_directory().display(),
-                    failure_reason.as_str()
-                ));
+            match eval_starting() {
+                Ok(judgment) => Some((files.clone(), judgment)),
+                Err(error) => {
+                    let _ = remove_dir_all_safe(&kept);
+                    return Err(error);
+                }
             }
-            Some((files.clone(), judgment))
         }
         (Some(_), Part::Next | Part::Drain { .. }) | (None, _) => None,
     };
@@ -6711,6 +5306,9 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         notices.reserve(agents.len());
         for (agent, fresh) in &agents {
             let notice = if *fresh {
+                if part != Part::First {
+                    retire_session_directory(&setup.run, agent.number)?;
+                }
                 write_session_leg_unseeded(&setup.run, agent.number)?;
                 setup.session_create_with_hints(agent.number, &agent.task_hints)?;
                 if setup.config.relay.is_none() {
@@ -6767,8 +5365,11 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let mut supervisor = Supervisor {
         setup,
         is_first_part: part == Part::First,
+        is_drain,
         journal,
         agents: Vec::new(),
+        draining_referees: Vec::new(),
+        quiesced_credentials: Vec::new(),
         results: Vec::new(),
         standing: initial_standing,
         submissions: STARTING_RECORD_NUMBER,
@@ -6793,15 +5394,92 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         control: Some(control),
         _lock: lock,
     };
-    if let Some(prior) = prior.as_ref().filter(|prior| !prior.ended) {
-        supervisor.journal.event_at(
-            json!({
-                "event": EVENT_END,
-                "reason": Reason::Interrupted.name(),
-                "spend_dollars": spent,
-            }),
-            prior.last_event_at.unwrap_or(now_secs),
-        )?;
+    if let Some(prior) = prior.as_ref() {
+        let logged_results: HashSet<u64> = prior
+            .events
+            .iter()
+            .filter(|ev| ev.event == EVENT_RESULT || ev.event == EVENT_RETRACTED)
+            .filter_map(|ev| ev.number)
+            .collect();
+        let logged_withdrawals: HashSet<(u64, u64)> = prior
+            .events
+            .iter()
+            .filter(|ev| ev.event == EVENT_WITHDRAWN)
+            .filter_map(|ev| ev.number.zip(ev.withdrawn_by))
+            .collect();
+        let mut prior_cmd_spends: BTreeMap<u64, f64> = BTreeMap::new();
+        for ev in &prior.events {
+            if ev.event == EVENT_JUDGE_COMMAND
+                && let (Some(num), Some(d)) = (ev.number, ev.judge_spend_dollars)
+            {
+                prior_cmd_spends.insert(num, d);
+            } else if ev.event == EVENT_RECHECK
+                && let (Some(num), Some(d)) = (ev.number, ev.command_spend_dollars)
+            {
+                prior_cmd_spends.entry(num).or_insert(d);
+            }
+        }
+        let mut max_reconciled_at = prior.last_event_at.unwrap_or(now_secs);
+        for res in &prior.results {
+            if !logged_results.contains(&res.number) {
+                max_reconciled_at = max_reconciled_at.max(res.at);
+                if let Verdict::Retracted { replaced_by, .. } = &res.verdict {
+                    supervisor.journal.event_at(
+                        json!({
+                            "event": EVENT_RETRACTED,
+                            "number": res.number,
+                            "agent": res.agent,
+                            "leg": res.leg,
+                            "leg_number": res.leg_number,
+                            "replaced_by": replaced_by,
+                        }),
+                        res.at,
+                    )?;
+                } else {
+                    let mut ev = res.to_json_value();
+                    ev["event"] = json!(EVENT_RESULT);
+                    if let Some(&d) = prior
+                        .unlogged_spends
+                        .get(&res.number)
+                        .or_else(|| prior_cmd_spends.get(&res.number))
+                    {
+                        ev["judge_spend_dollars"] = json!(d);
+                    }
+                    supervisor.journal.event_at(ev, res.at)?;
+                }
+            }
+        }
+        for res in &prior.results {
+            if let Verdict::Withdrawn { withdrawn_by, .. } = &res.verdict
+                && !logged_withdrawals.contains(&(res.number, *withdrawn_by))
+            {
+                let w_at = prior
+                    .results
+                    .iter()
+                    .find(|item| item.number == *withdrawn_by)
+                    .map_or(res.at, |item| item.at);
+                max_reconciled_at = max_reconciled_at.max(w_at);
+                supervisor.journal.event_at(
+                    json!({
+                        "event": EVENT_WITHDRAWN,
+                        "number": res.number,
+                        "agent": res.agent,
+                        "withdrawn_by": withdrawn_by,
+                    }),
+                    w_at,
+                )?;
+            }
+        }
+        if !prior.ended {
+            supervisor.journal.event_at(
+                json!({
+                    "event": EVENT_END,
+                    "reason": Reason::Interrupted.name(),
+                    "spend_dollars": spent,
+                }),
+                max_reconciled_at,
+            )?;
+        }
     }
     let start_agents = if is_drain {
         prior
@@ -6818,13 +5496,15 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let mut start = json!({
         "event": EVENT_START,
         "part": part_number,
-        "ends_at": supervisor.ends_at.as_secs(),
         "budget_dollars": supervisor.budget_dollars,
         "agents": start_agents,
         "isolated": supervisor.setup.config.isolated,
         "sandbox": supervisor.setup.config.sandbox,
         "agent_epochs": start_epochs,
     });
+    if !is_drain {
+        start["ends_at"] = json!(supervisor.ends_at.as_secs());
+    }
     let start_roles = if is_drain {
         prior.as_ref().and_then(|prior| {
             if prior.effective_names.iter().all(Option::is_none) {

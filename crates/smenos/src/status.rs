@@ -1,17 +1,19 @@
 use crate::config::{
     AGENTS_DIRECTORY_NAME, Config, Direction, JOURNAL_FILE_NAME, Objective, Package, SandboxMode,
-    resolve_cli_path, text_read,
 };
+use crate::fs_safe::visit_regular_lines_streaming;
 use crate::results::{self, Judged, Verdict, author};
 use crate::spend::{
     AgentEpoch, AgentJournal, add_finite_dollars, agent_spend_state, referee_spend_total,
 };
 use crate::supervise::{
-    AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_FINISHED, EVENT_AGENT_MODIFIED, EVENT_AGENT_QUIESCED,
-    EVENT_AGENT_REPLACED, EVENT_AGENT_START, EVENT_CATALOG, EVENT_END, EVENT_FRONTIER,
-    EVENT_LEG_RESET, EVENT_RECORD, EVENT_RECORD_NONE, EVENT_RESULT, EVENT_RUN_EXTENDED,
+    AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_EXIT, EVENT_AGENT_FINISHED, EVENT_AGENT_MODIFIED,
+    EVENT_AGENT_QUIESCED, EVENT_AGENT_REPLACED, EVENT_AGENT_START, EVENT_AGENT_WAITING_CAP,
+    EVENT_CATALOG, EVENT_END, EVENT_FRONTIER, EVENT_JUDGE_COMMAND, EVENT_LEG_RESET, EVENT_RECHECK,
+    EVENT_RECORD, EVENT_RECORD_NONE, EVENT_RESULT, EVENT_RETRACTED, EVENT_RUN_EXTENDED,
     EVENT_START, EVENT_SUBMISSION, EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED,
-    EXIT_JUDGE_USAGE_LIMIT, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT, read_session_leg,
+    EXIT_JUDGE_USAGE_LIMIT, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT, SESSION_FAULT_REASON,
+    canonicalize_run_cli, read_session_leg,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -47,7 +49,9 @@ pub struct Event {
     pub agent_epoch: Option<AgentEpoch>,
     pub dollars: Option<f64>,
     pub judge_spend_dollars: Option<f64>,
+    pub command_spend_dollars: Option<f64>,
     pub referee_spend_dollars: Option<f64>,
+    pub withdrawn_by: Option<u64>,
     pub trace_offset: Option<u64>,
     #[serde(default)]
     pub drain: bool,
@@ -105,6 +109,9 @@ enum AgentState {
     #[default]
     Running,
     NotStarted,
+    WaitingCapReset {
+        reason: String,
+    },
     PendingContinue {
         how: String,
         output: OutputDisplay,
@@ -257,7 +264,7 @@ pub fn frontier_movement(events: &[Event], running_until: Option<u64>) -> (u64, 
     (accumulated, last_move)
 }
 
-fn read_complete_journal_text(run: &Path) -> Result<String, String> {
+fn read_events_streaming(run: &Path) -> Result<(u64, Vec<Event>), String> {
     let path = run.join(JOURNAL_FILE_NAME);
     if !path.exists() {
         return Err(format!(
@@ -265,34 +272,22 @@ fn read_complete_journal_text(run: &Path) -> Result<String, String> {
             run.display()
         ));
     }
-    let text = text_read(&path)?;
-    let complete = text.rfind('\n').map_or("", |end| &text[..end]);
-    Ok(complete.to_owned())
-}
-
-fn parse_events_text(run: &Path, complete: &str) -> Result<Vec<Event>, String> {
-    let path = run.join(JOURNAL_FILE_NAME);
-    complete
-        .lines()
-        .map(|line| {
-            serde_json::from_str(line).map_err(|error| {
-                format!(
-                    "{} has a line that is not an event: {error}",
-                    path.display()
-                )
-            })
-        })
-        .collect()
-}
-
-fn read_events_raw(run: &Path) -> Result<(String, Vec<Event>), String> {
-    let complete = read_complete_journal_text(run)?;
-    let parsed = parse_events_text(run, &complete)?;
-    Ok((complete, parsed))
+    let mut parsed = Vec::new();
+    let (complete_bytes, _) = visit_regular_lines_streaming(&path, |_, line| {
+        let ev: Event = serde_json::from_str(line).map_err(|error| {
+            format!(
+                "{} has a line that is not an event: {error}",
+                path.display()
+            )
+        })?;
+        parsed.push(ev);
+        Ok(())
+    })?;
+    Ok((complete_bytes, parsed))
 }
 
 pub fn events(run: &Path) -> Result<Vec<Event>, String> {
-    read_events_raw(run).map(|(_, parsed)| parsed)
+    read_events_streaming(run).map(|(_, parsed)| parsed)
 }
 
 fn expected_agent_legs(agents: u32, events: &[Event]) -> Vec<u64> {
@@ -336,23 +331,35 @@ struct StatusSnapshot {
     supervisor_alive: bool,
     judged: Vec<Judged>,
     journals: Vec<AgentJournal>,
+    journal_errors: Vec<Option<String>>,
+}
+
+fn has_unflushed_result_event(judged: &[Judged], events: &[Event]) -> bool {
+    let seen: HashSet<u64> = events
+        .iter()
+        .filter(|ev| ev.event == EVENT_RESULT || ev.event == EVENT_RETRACTED)
+        .filter_map(|ev| ev.number)
+        .collect();
+    judged.iter().any(|res| !seen.contains(&res.number))
 }
 
 fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String> {
     assert!(agents >= 1, "validated agents is at least one");
     let max_attempts = (agents as usize).saturating_add(1).saturating_mul(8);
+    let mut last_snapshot: Option<StatusSnapshot> = None;
     for _ in 0..max_attempts {
-        let (mut raw_before, mut events) = read_events_raw(run)?;
+        let (mut bytes_before, mut events) = read_events_streaming(run)?;
         let mut supervisor_alive = true;
         if let Some((_, None)) = part_last(&events)
             && let Some(shared_lock) = try_shared_lock(run)?
         {
-            (raw_before, events) = read_events_raw(run)?;
+            (bytes_before, events) = read_events_streaming(run)?;
             drop(shared_lock);
             supervisor_alive = false;
         }
         let expected_legs = expected_agent_legs(agents, &events);
         let mut journals = Vec::with_capacity(agents as usize);
+        let mut journal_errors = Vec::with_capacity(agents as usize);
         let mut leg_changed = false;
         for (index, &expected_leg) in expected_legs.iter().enumerate() {
             let number = index as u32 + 1;
@@ -362,29 +369,47 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
                     .join(number.to_string())
                     .join(AGENT_JOURNAL_FILE_NAME),
             );
-            if leg_before.is_none_or(|dir_leg| dir_leg == expected_leg) {
-                journal.read()?;
-            }
+            let slot_err = if leg_before.is_none_or(|dir_leg| dir_leg == expected_leg) {
+                journal.read_for_status()?
+            } else {
+                None
+            };
             let leg_after = read_session_leg(run, number)?;
             if leg_after != leg_before {
                 leg_changed = true;
                 break;
             }
             journals.push(journal);
+            journal_errors.push(slot_err);
         }
         if leg_changed {
             continue;
         }
         let judged = results::read_all(run)?;
-        let raw_after = read_complete_journal_text(run)?;
-        if raw_after == raw_before {
+        let (bytes_after, events_after) = read_events_streaming(run)?;
+        if bytes_after == bytes_before {
+            if supervisor_alive && has_unflushed_result_event(&judged, &events) {
+                let (_, reread_events) = read_events_streaming(run)?;
+                events = reread_events;
+            }
             return Ok(StatusSnapshot {
                 events,
                 supervisor_alive,
                 judged,
                 journals,
+                journal_errors,
             });
         }
+        last_snapshot = Some(StatusSnapshot {
+            events: events_after,
+            supervisor_alive,
+            judged,
+            journals,
+            journal_errors,
+        });
+    }
+    if let Some(snapshot) = last_snapshot {
+        return Ok(snapshot);
     }
     Err(format!(
         "{} kept changing across {max_attempts} concurrent status reads; run `smenos status {}` again",
@@ -395,21 +420,30 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
 
 pub(crate) fn read_results_snapshot(run: &Path) -> Result<(Vec<Event>, bool, Vec<Judged>), String> {
     let max_attempts = 32_usize;
+    let mut last_snapshot: Option<(Vec<Event>, bool, Vec<Judged>)> = None;
     for _ in 0..max_attempts {
-        let (mut raw_before, mut events) = read_events_raw(run)?;
+        let (mut bytes_before, mut events) = read_events_streaming(run)?;
         let mut supervisor_alive = true;
         if let Some((_, None)) = part_last(&events)
             && let Some(shared_lock) = try_shared_lock(run)?
         {
-            (raw_before, events) = read_events_raw(run)?;
+            (bytes_before, events) = read_events_streaming(run)?;
             drop(shared_lock);
             supervisor_alive = false;
         }
         let judged = results::read_all(run)?;
-        let raw_after = read_complete_journal_text(run)?;
-        if raw_after == raw_before {
+        let (bytes_after, events_after) = read_events_streaming(run)?;
+        if bytes_after == bytes_before {
+            if supervisor_alive && has_unflushed_result_event(&judged, &events) {
+                let (_, reread_events) = read_events_streaming(run)?;
+                events = reread_events;
+            }
             return Ok((events, supervisor_alive, judged));
         }
+        last_snapshot = Some((events_after, supervisor_alive, judged));
+    }
+    if let Some(snapshot) = last_snapshot {
+        return Ok(snapshot);
     }
     Err(format!(
         "{} kept changing across {max_attempts} concurrent reads; run `smenos results {}` again",
@@ -418,8 +452,113 @@ pub(crate) fn read_results_snapshot(run: &Path) -> Result<(Vec<Event>, bool, Vec
     ))
 }
 
+pub(crate) fn fold_judge_spend(
+    run: &Path,
+    events: &[Event],
+    judged: &[Judged],
+) -> Result<(Option<f64>, BTreeMap<u64, f64>), String> {
+    let journal_path = run.join(JOURNAL_FILE_NAME);
+    let mut total: Option<f64> = None;
+    let mut by_id: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut pending_cmd: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut logged_results: HashSet<u64> = HashSet::new();
+
+    let mut commit_spend =
+        |number: Option<u64>, dollars: f64, ev_name: &str| -> Result<(), String> {
+            if !dollars.is_finite() || dollars < 0.0 {
+                return Err(format!(
+                    "{} has a {ev_name} event with invalid judge_spend_dollars {dollars}",
+                    journal_path.display()
+                ));
+            }
+            let next = total.unwrap_or(0.0) + dollars;
+            if !next.is_finite() {
+                return Err(format!(
+                    "{} has overflowing judge_spend_dollars total",
+                    journal_path.display()
+                ));
+            }
+            total = Some(next);
+            if let Some(id) = number {
+                let entry = by_id.entry(id).or_insert(0.0);
+                let next_id = *entry + dollars;
+                if !next_id.is_finite() {
+                    return Err(format!(
+                        "{} has overflowing judge_spend_dollars for submission {id}",
+                        journal_path.display()
+                    ));
+                }
+                *entry = next_id;
+            }
+            Ok(())
+        };
+
+    for event in events {
+        match event.event.as_str() {
+            EVENT_START => {
+                for (id, dollars) in std::mem::take(&mut pending_cmd) {
+                    commit_spend(Some(id), dollars, EVENT_JUDGE_COMMAND)?;
+                }
+            }
+            EVENT_JUDGE_COMMAND => {
+                if let Some(dollars) = event.judge_spend_dollars {
+                    if !dollars.is_finite() || dollars < 0.0 {
+                        return Err(format!(
+                            "{} has a {EVENT_JUDGE_COMMAND} event with invalid judge_spend_dollars {dollars}",
+                            journal_path.display()
+                        ));
+                    }
+                    if let Some(number) = event.number {
+                        pending_cmd.insert(number, dollars);
+                    }
+                }
+            }
+            EVENT_RECHECK => {
+                if let Some(dollars) = event.command_spend_dollars {
+                    if !dollars.is_finite() || dollars < 0.0 {
+                        return Err(format!(
+                            "{} has a {EVENT_RECHECK} event with invalid command_spend_dollars {dollars}",
+                            journal_path.display()
+                        ));
+                    }
+                    if let Some(number) = event.number {
+                        pending_cmd.entry(number).or_insert(dollars);
+                    }
+                }
+            }
+            EVENT_RESULT => {
+                if let Some(number) = event.number {
+                    logged_results.insert(number);
+                    pending_cmd.remove(&number);
+                }
+                if let Some(dollars) = event.judge_spend_dollars {
+                    commit_spend(event.number, dollars, EVENT_RESULT)?;
+                }
+            }
+            EVENT_RETRACTED => {
+                if let Some(number) = event.number {
+                    logged_results.insert(number);
+                }
+            }
+            _ => {}
+        }
+    }
+    for res in judged {
+        if !logged_results.contains(&res.number)
+            && let Some(dollars) = results::read_unlogged_result_spend(run, res.agent, res.number)?
+        {
+            pending_cmd.remove(&res.number);
+            commit_spend(Some(res.number), dollars, EVENT_RESULT)?;
+        }
+    }
+    for (id, dollars) in pending_cmd {
+        commit_spend(Some(id), dollars, EVENT_JUDGE_COMMAND)?;
+    }
+    Ok((total, by_id))
+}
+
 pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
-    let run = resolve_cli_path(run_raw, "run directory")?;
+    let run = canonicalize_run_cli(run_raw)?;
     let mut json_mode = false;
     for arg in arguments {
         if arg == "--json" {
@@ -444,6 +583,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         supervisor_alive,
         judged,
         journals,
+        journal_errors,
     } = consistent_snapshot(run, config.agents)?;
     results::check_objective(&judged, &package.judge.objective)?;
     let Some(start_index) = events.iter().rposition(|event| event.event == EVENT_START) else {
@@ -586,6 +726,8 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 if event.live {
                     row.restarts = 0;
                     row.restart_ats.clear();
+                    row.last_start_at = None;
+                    row.state = AgentState::NotStarted;
                 }
             }
             (EVENT_LEG_RESET, _) => {
@@ -593,6 +735,16 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 row.leg_resets = row.leg_resets.saturating_add(1);
                 row.restarts = 0;
                 row.restart_ats.clear();
+                row.last_start_at = None;
+                row.state = AgentState::NotStarted;
+            }
+            (EVENT_AGENT_WAITING_CAP, _) => {
+                let reason = event
+                    .reason
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| "leg_cap".to_owned());
+                row.state = AgentState::WaitingCapReset { reason };
             }
             (EVENT_AGENT_MODIFIED, _) => {
                 if let Some(role) = &event.role {
@@ -623,18 +775,23 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 let Some(reason) = event.reason.as_deref() else {
                     unreachable!("validated agent_quiesced event has a reason");
                 };
-                let output = match &row.state {
-                    AgentState::Terminal { output, .. } if event.triggered_by == Some(agent) => {
-                        output.clone()
-                    }
-                    _ => OutputDisplay::NotShown,
+                let output = match event.output_last_line.as_deref() {
+                    Some(line) => OutputDisplay::from_line(Some(line)),
+                    None => match &row.state {
+                        AgentState::Terminal { output, .. }
+                            if event.triggered_by == Some(agent) =>
+                        {
+                            output.clone()
+                        }
+                        _ => OutputDisplay::NotShown,
+                    },
                 };
                 row.state = AgentState::Quiesced {
                     reason: reason.to_owned(),
                     output,
                 };
             }
-            ("agent_exit", Some(then)) => {
+            (EVENT_AGENT_EXIT, Some(then)) => {
                 if then == EXIT_RESTART {
                     row.restarts += 1;
                     row.restart_ats.push_back(event.at);
@@ -647,6 +804,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 let how = match (event.exit, event.signal) {
                     (Some(code), _) => format!("exit {code}"),
                     (None, Some(signal)) => format!("signal {signal}"),
+                    (None, None) if event.reason.as_deref() == Some(SESSION_FAULT_REASON) => {
+                        "session fault".to_owned()
+                    }
                     (None, None) => "no status".to_owned(),
                 };
                 let output = match then {
@@ -743,27 +903,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 .and_then(serde_json::Value::as_u64),
         )
         .map(|(bash_max, model_max)| bash_max.saturating_add(model_max));
-    let mut judge_spend_total: Option<f64> = None;
-    for event in &events {
-        if event.event == EVENT_RESULT
-            && let Some(dollars) = event.judge_spend_dollars
-        {
-            if !dollars.is_finite() || dollars < 0.0 {
-                return Err(format!(
-                    "{} has a result event with invalid judge_spend_dollars {dollars}",
-                    run.join(JOURNAL_FILE_NAME).display()
-                ));
-            }
-            let next = judge_spend_total.unwrap_or(0.0) + dollars;
-            if !next.is_finite() {
-                return Err(format!(
-                    "{} has overflowing judge_spend_dollars total",
-                    run.join(JOURNAL_FILE_NAME).display()
-                ));
-            }
-            judge_spend_total = Some(next);
-        }
-    }
+    let (judge_spend_total, _) = fold_judge_spend(run, &events, &judged)?;
     let referee_spend = referee_spend_total(run, &events)?;
     let mut spend_total = referee_spend;
     let mut submissions = 0;
@@ -785,7 +925,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     };
     let mut lines = vec![header.to_owned()];
     let mut json_agents: Vec<Value> = Vec::with_capacity(config.agents as usize);
-    for ((number, row), journal) in (1..=config.agents).zip(&rows).zip(&journals) {
+    for (((number, row), journal), slot_journal_err) in (1..=config.agents)
+        .zip(&rows)
+        .zip(&journals)
+        .zip(&journal_errors)
+    {
         let prices = config.prices_for_agent(number);
         let spend_state = agent_spend_state(run, &events, number)?;
         let spend = spend_state.total_dollars(journal.tokens(), prices, number)?;
@@ -816,7 +960,13 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             (AgentState::Quiesced { reason, output }, _) => {
                 (format!("quiesced ({reason})"), output)
             }
-            (AgentState::NotStarted, _) => ("stopped".to_owned(), &OutputDisplay::NotShown),
+            (AgentState::WaitingCapReset { reason }, true) => (
+                format!("waiting reset ({reason})"),
+                &OutputDisplay::NotShown,
+            ),
+            (AgentState::WaitingCapReset { .. } | AgentState::NotStarted, _) => {
+                ("stopped".to_owned(), &OutputDisplay::NotShown)
+            }
             (AgentState::PendingContinue { how, output }, true) => {
                 (format!("starting after {how}"), output)
             }
@@ -886,6 +1036,13 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 (label, json!(count))
             }
         };
+        let journal_err_display = slot_journal_err
+            .as_deref()
+            .map(|msg| OutputDisplay::from_line(Some(msg)));
+        let effective_output = match &journal_err_display {
+            Some(err_disp) => err_disp,
+            None => output_display,
+        };
         if json_mode {
             json_agents.push(json!({
                 "id": number,
@@ -901,7 +1058,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 "idle_seconds": idle_seconds_opt,
                 "restarts": row.restarts,
                 "last_event": last_event,
-                "output": output_display.json(),
+                "output": effective_output.json(),
             }));
         } else {
             lines.push(format!(
@@ -909,7 +1066,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 row.model,
                 row.starts,
                 own.len(),
-                output_display.human(),
+                effective_output.human(),
             ));
         }
     }
@@ -925,12 +1082,18 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             .count() as u64
     });
     let part_elapsed_seconds = until.saturating_sub(started.at);
-    let part_limit_seconds = effective_ends_at
-        .map(|ends_at| ends_at.saturating_sub(started.at))
-        .unwrap_or_else(|| (config.minutes * SECONDS_PER_MINUTE as f64).round() as u64);
-    let remaining_seconds = is_live.then(|| {
+    let part_limit_seconds = (!started.drain).then(|| {
+        effective_ends_at
+            .map(|ends_at| ends_at.saturating_sub(started.at))
+            .unwrap_or_else(|| (config.minutes * SECONDS_PER_MINUTE as f64).round() as u64)
+    });
+    let remaining_seconds = (is_live && !started.drain).then(|| {
         effective_ends_at.map_or_else(
-            || part_limit_seconds.saturating_sub(part_elapsed_seconds),
+            || {
+                part_limit_seconds
+                    .unwrap_or(0)
+                    .saturating_sub(part_elapsed_seconds)
+            },
             |ends_at| ends_at.saturating_sub(until),
         )
     });
@@ -1068,7 +1231,20 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         RunState::Crashed => "crashed".to_owned(),
     };
     println!("run\t{state}");
-    if part_num > 1 {
+    if started.drain {
+        if part_num > 1 {
+            println!(
+                "time\tpart {part_num} · {:.1} min (total {:.1} min)",
+                part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
+                active_secs as f64 / SECONDS_PER_MINUTE as f64,
+            );
+        } else {
+            println!(
+                "time\t{:.1} min",
+                part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
+            );
+        }
+    } else if part_num > 1 {
         println!(
             "time\tpart {part_num} · {:.1} / {:.1} min (total {:.1} min)",
             part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,

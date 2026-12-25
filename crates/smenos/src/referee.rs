@@ -1,15 +1,16 @@
 use crate::config::{Direction, Objective, Provider, duration_fits_instant};
+use crate::fs_safe::open_regular_nofollow;
 use crate::results::{self, Judged, Score, Verdict};
 use crate::spend::TokenCounts;
 use agent::TraceTurn;
-use agent::auth::resolve_token;
+use agent::auth::{AuthError, resolve_token};
 use agent::model::{Failure, Request, Target, call_request, reply_text};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,7 +40,14 @@ pub struct ModelEndpoint {
 #[derive(Debug)]
 pub enum RefereeError {
     UsageLimit(String),
-    Transient,
+    Transient {
+        detail: String,
+        usage: Option<TokenCounts>,
+    },
+    Fatal {
+        detail: String,
+        usage: Option<TokenCounts>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,30 +73,144 @@ pub struct RefereeVerdict {
     pub usage: TokenCounts,
 }
 
+fn match_currency_suffix(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut k = start;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    for word in ["dollars", "dollar", "usd"] {
+        let end = k + word.len();
+        if end <= bytes.len()
+            && bytes[k..end].eq_ignore_ascii_case(word.as_bytes())
+            && !bytes
+                .get(end)
+                .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$')
+        {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn has_following_budget_word(bytes: &[u8], start: usize) -> bool {
+    let mut k = start;
+    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+        k += 1;
+    }
+    if k == start {
+        return bytes.get(start) == Some(&b'/');
+    }
+    for word in [
+        "left",
+        "remaining",
+        "budget",
+        "spent",
+        "cost",
+        "cap",
+        "limit",
+    ] {
+        let end = k + word.len();
+        if end <= bytes.len()
+            && bytes[k..end].eq_ignore_ascii_case(word.as_bytes())
+            && !bytes
+                .get(end)
+                .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_inline_latex_math(bytes: &[u8], dollar_start: usize, after_digits: usize) -> bool {
+    let mut k = after_digits;
+    let mut saw_math_op = false;
+    while k < bytes.len() {
+        let ch = bytes[k];
+        if ch == b'\n' || ch == b'\r' {
+            return false;
+        }
+        if matches!(ch, b'+' | b'=' | b'^' | b'<' | b'>' | b'\\') {
+            saw_math_op = true;
+        }
+        if ch == b'$' {
+            let next = bytes.get(k + 1).copied();
+            if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'$') {
+                return false;
+            }
+            return k == after_digits || (saw_math_op && k - dollar_start <= 64);
+        }
+        k += 1;
+    }
+    false
+}
+
+fn match_usd_span(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i] != b'$' || i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+        return None;
+    }
+    if i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'\\' | b'$'))
+    {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    let int_digits = j - (i + 1);
+    let mut has_thousands = false;
+    if int_digits <= 3 {
+        while j + 4 <= bytes.len()
+            && bytes[j] == b','
+            && bytes[j + 1..j + 4].iter().all(u8::is_ascii_digit)
+            && !bytes.get(j + 4).is_some_and(u8::is_ascii_digit)
+        {
+            has_thousands = true;
+            j += 4;
+        }
+    }
+    let mut has_decimal = false;
+    if j + 1 < bytes.len() && bytes[j] == b'.' && bytes[j + 1].is_ascii_digit() {
+        has_decimal = true;
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    if bytes
+        .get(j)
+        .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$')
+    {
+        return None;
+    }
+    if let Some(suffix_end) = match_currency_suffix(bytes, j) {
+        return Some(suffix_end);
+    }
+    if has_decimal || has_thousands {
+        return Some(j);
+    }
+    if bytes
+        .get(j)
+        .is_some_and(|&ch| matches!(ch, b'+' | b'^' | b'='))
+        || looks_like_inline_latex_math(bytes, i, j)
+    {
+        return None;
+    }
+    if int_digits >= 2 || has_following_budget_word(bytes, j) {
+        return Some(j);
+    }
+    None
+}
+
 pub fn redact_usd(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() {
-                if bytes[j].is_ascii_digit()
-                    || (bytes[j] == b',' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit())
-                {
-                    j += 1;
-                } else if bytes[j] == b'.' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    break;
-                } else {
-                    break;
-                }
-            }
+        if let Some(end) = match_usd_span(bytes, i) {
             out.push_str("[redacted]");
-            i = j;
+            i = end;
         } else {
             let Some(ch) = input[i..].chars().next() else {
                 unreachable!("byte index {i} is on a valid UTF-8 char boundary");
@@ -144,13 +266,14 @@ struct DigestStep {
     output: String,
 }
 
-fn collect_input_tool_outputs(items: &[Value], outputs: &mut HashMap<String, String>) {
+fn collect_input_tool_outputs(items: &[Value]) -> Vec<(String, String)> {
+    let mut outputs = Vec::new();
     for item in items {
         if item["type"] == "function_call_output" {
             if let (Some(call_id), Some(output)) =
                 (item["call_id"].as_str(), item["output"].as_str())
             {
-                outputs.insert(call_id.to_owned(), output.to_owned());
+                outputs.push((call_id.to_owned(), output.to_owned()));
             }
             continue;
         }
@@ -158,7 +281,7 @@ fn collect_input_tool_outputs(items: &[Value], outputs: &mut HashMap<String, Str
             if let (Some(call_id), Some(output)) =
                 (item["tool_call_id"].as_str(), item["content"].as_str())
             {
-                outputs.insert(call_id.to_owned(), output.to_owned());
+                outputs.push((call_id.to_owned(), output.to_owned()));
             }
             continue;
         }
@@ -179,11 +302,12 @@ fn collect_input_tool_outputs(items: &[Value], outputs: &mut HashMap<String, Str
                     } else {
                         String::new()
                     };
-                    outputs.insert(call_id.to_owned(), text);
+                    outputs.push((call_id.to_owned(), text));
                 }
             }
         }
     }
+    outputs
 }
 
 fn parse_bash_command_from_args(raw: &Value) -> String {
@@ -323,47 +447,44 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
     (thoughts.join(" "), calls)
 }
 
-fn read_leg_trace_steps(
-    trace_path: &Path,
-    leg_trace_start_offset: u64,
-    agent_is_running: bool,
-) -> Vec<DigestStep> {
-    let Ok(mut file) = File::open(trace_path) else {
-        return Vec::new();
-    };
-    let Ok(meta) = file.metadata() else {
-        return Vec::new();
-    };
-    if meta.len() <= leg_trace_start_offset {
-        return Vec::new();
-    }
-    if file.seek(SeekFrom::Start(leg_trace_start_offset)).is_err() {
-        return Vec::new();
-    }
-    let mut raw = Vec::new();
-    if file.read_to_end(&mut raw).is_err() || raw.is_empty() {
-        return Vec::new();
-    }
-    let Some(last_newline) = raw.iter().rposition(|&b| b == b'\n') else {
-        return Vec::new();
-    };
-    let entries: Vec<TraceTurn> = raw[..last_newline]
-        .split(|&b| b == b'\n')
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_slice::<TraceTurn>(line).ok())
-        .collect();
+fn trace_entries_to_steps(entries: &[TraceTurn], agent_is_running: bool) -> Vec<DigestStep> {
     if entries.is_empty() {
         return Vec::new();
     }
-
-    let mut tool_outputs = HashMap::new();
-    for entry in &entries {
-        collect_input_tool_outputs(&entry.input, &mut tool_outputs);
-    }
-
-    let mut steps = Vec::new();
+    let mut steps: Vec<DigestStep> = Vec::new();
+    let mut step_calls: Vec<(String, usize, bool, bool)> = Vec::new();
     let total_entries = entries.len();
+
     for (entry_idx, entry) in entries.iter().enumerate() {
+        let outputs = collect_input_tool_outputs(&entry.input);
+        if !outputs.is_empty() && !step_calls.is_empty() {
+            let unanswered_count = step_calls.iter().filter(|(_, _, ans, _)| !*ans).count();
+            if entry.afresh && outputs.len() > unanswered_count {
+                let mut replay_consumed = vec![false; step_calls.len()];
+                for (call_id, out_text) in outputs {
+                    if let Some((slot_idx, (_, step_idx, answered, _))) = step_calls
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(idx, (id, _, _, _))| !replay_consumed[*idx] && id == &call_id)
+                    {
+                        replay_consumed[slot_idx] = true;
+                        *answered = true;
+                        steps[*step_idx].output = out_text;
+                    }
+                }
+            } else {
+                for (call_id, out_text) in outputs {
+                    if let Some((_, step_idx, answered, _)) = step_calls
+                        .iter_mut()
+                        .find(|(id, _, ans, _)| !*ans && id == &call_id)
+                    {
+                        *answered = true;
+                        steps[*step_idx].output = out_text;
+                    }
+                }
+            }
+        }
+
         let at = entry.at;
         let (thought, calls) = extract_entry_thoughts_and_calls(&entry.output);
         if calls.is_empty() {
@@ -384,20 +505,106 @@ fn read_leg_trace_steps(
             } else {
                 String::new()
             };
-            let output = match tool_outputs.get(&call_id) {
-                Some(out) => out.clone(),
-                None if is_last_entry && agent_is_running => "[currently running]".to_owned(),
-                None => "[no output traced]".to_owned(),
-            };
+            let step_idx = steps.len();
             steps.push(DigestStep {
                 at,
                 thought: step_thought,
                 command,
-                output,
+                output: String::new(),
             });
+            step_calls.push((call_id, step_idx, false, is_last_entry));
+        }
+    }
+
+    for (_, step_idx, answered, is_last_entry) in step_calls {
+        if !answered {
+            steps[step_idx].output = if is_last_entry && agent_is_running {
+                "[currently running]".to_owned()
+            } else {
+                "[no output traced]".to_owned()
+            };
         }
     }
     steps
+}
+
+const LEG_TRACE_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const TRACE_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+fn read_leg_trace_steps(
+    trace_path: &Path,
+    leg_trace_start_offset: u64,
+    agent_is_running: bool,
+) -> Vec<DigestStep> {
+    let Ok(mut file) = open_regular_nofollow(trace_path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    if file_len <= leg_trace_start_offset {
+        return Vec::new();
+    }
+    let available = file_len - leg_trace_start_offset;
+    let start = if available > LEG_TRACE_READ_BYTES_MAX {
+        file_len - LEG_TRACE_READ_BYTES_MAX
+    } else {
+        leg_trace_start_offset
+    };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut reader = std::io::BufReader::new(file.take(file_len - start));
+    let mut skip_until_newline = start > leg_trace_start_offset;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut oversized = false;
+    let mut entries: Vec<TraceTurn> = Vec::new();
+    loop {
+        let consumed = {
+            let Ok(chunk) = std::io::BufRead::fill_buf(&mut reader) else {
+                break;
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if !skip_until_newline
+                    && !oversized
+                    && line_buf.len().saturating_add(pos) <= TRACE_LINE_BYTES_MAX
+                {
+                    let slice = if line_buf.is_empty() {
+                        &chunk[..pos]
+                    } else {
+                        line_buf.extend_from_slice(&chunk[..pos]);
+                        line_buf.as_slice()
+                    };
+                    if !slice.is_empty()
+                        && let Ok(turn) = serde_json::from_slice::<TraceTurn>(slice)
+                    {
+                        entries.push(turn);
+                    }
+                }
+                line_buf.clear();
+                oversized = false;
+                skip_until_newline = false;
+                pos + 1
+            } else {
+                let chunk_len = chunk.len();
+                if !skip_until_newline && !oversized {
+                    if line_buf.len().saturating_add(chunk_len) <= TRACE_LINE_BYTES_MAX {
+                        line_buf.extend_from_slice(chunk);
+                    } else {
+                        line_buf.clear();
+                        oversized = true;
+                    }
+                }
+                chunk_len
+            }
+        };
+        std::io::BufRead::consume(&mut reader, consumed);
+    }
+    trace_entries_to_steps(&entries, agent_is_running)
 }
 
 fn is_submit_command(command: &str) -> bool {
@@ -710,14 +917,28 @@ pub fn parse_referee_verdict(
 ) -> Result<RefereeVerdict, RefereeError> {
     let json_slice = strip_code_fences(raw);
     let parsed: RawRefereeVerdict =
-        serde_json::from_str(json_slice).map_err(|_| RefereeError::Transient)?;
+        serde_json::from_str(json_slice).map_err(|error| RefereeError::Transient {
+            detail: format!("invalid referee verdict JSON: {error}"),
+            usage: Some(usage),
+        })?;
     let decision = match parsed.decision.trim() {
         "CONTINUE" => RefereeDecision::Continue,
         "RESET" => RefereeDecision::Reset,
-        _ => return Err(RefereeError::Transient),
+        other => {
+            return Err(RefereeError::Transient {
+                detail: format!("invalid referee decision {other:?}; expected CONTINUE or RESET"),
+                usage: Some(usage),
+            });
+        }
     };
     if parsed.plateau_score > 100 {
-        return Err(RefereeError::Transient);
+        return Err(RefereeError::Transient {
+            detail: format!(
+                "invalid referee plateau_score {}; expected 0..=100",
+                parsed.plateau_score
+            ),
+            usage: Some(usage),
+        });
     }
     Ok(RefereeVerdict {
         decision,
@@ -740,6 +961,8 @@ pub fn evaluate_referee(
     parse_referee_verdict(&text, usage)
 }
 
+static HTTP_AGENTS: OnceLock<Mutex<HashMap<Option<Duration>, ureq::Agent>>> = OnceLock::new();
+
 fn build_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -753,15 +976,37 @@ fn build_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
     )
 }
 
+fn cached_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
+    let pool = HTTP_AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match pool.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .entry(global_timeout)
+        .or_insert_with(|| build_http_agent(global_timeout))
+        .clone()
+}
+
 pub fn call_model(
     endpoint: &ModelEndpoint,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<(String, TokenCounts), RefereeError> {
     let global_timeout = duration_fits_instant(endpoint.timeout).then_some(endpoint.timeout);
-    let http = build_http_agent(global_timeout);
-    let token = resolve_token(&http, endpoint.provider, None, &endpoint.auth_file, None)
-        .map_err(|_| RefereeError::Transient)?;
+    let http = cached_http_agent(global_timeout);
+    let token = resolve_token(&http, endpoint.provider, None, &endpoint.auth_file, None).map_err(
+        |error| match error {
+            AuthError::Connection(detail) | AuthError::Retry(detail) => RefereeError::Transient {
+                detail,
+                usage: None,
+            },
+            AuthError::Fatal(detail) => RefereeError::Fatal {
+                detail,
+                usage: None,
+            },
+        },
+    )?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
     let max_output_tokens = match (endpoint.provider, endpoint.max_output_tokens) {
         (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_TOKENS),
@@ -783,17 +1028,34 @@ pub fn call_model(
         call_request(&http, &request, Target::Direct { token: &token }).map_err(|failure| {
             match failure {
                 Failure::UsageLimit(msg) => RefereeError::UsageLimit(msg),
-                Failure::Rejected(_)
-                | Failure::Connection(_)
-                | Failure::Retry(_)
-                | Failure::Fatal(_) => RefereeError::Transient,
+                Failure::Rejected(detail) | Failure::Fatal(detail) => RefereeError::Fatal {
+                    detail,
+                    usage: None,
+                },
+                Failure::Connection(detail) => RefereeError::Transient {
+                    detail,
+                    usage: None,
+                },
+                Failure::Retry(retry) => {
+                    let usage = retry
+                        .usage
+                        .map(TokenCounts::from)
+                        .filter(|counts| counts.validate("referee usage").is_ok());
+                    RefereeError::Transient {
+                        detail: retry.reason,
+                        usage,
+                    }
+                }
             }
         })?;
     let text = reply_text(endpoint.provider, &reply.items);
     let counts = TokenCounts::from(reply.usage);
     counts
         .validate("referee usage")
-        .map_err(|_| RefereeError::Transient)?;
+        .map_err(|detail| RefereeError::Transient {
+            detail,
+            usage: None,
+        })?;
     Ok((text, counts))
 }
 
@@ -802,11 +1064,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redact_usd_redacts_dollar_amounts_and_preserves_env_vars() {
+    fn redact_usd_redacts_dollar_amounts_and_preserves_env_awk_and_latex() {
         assert_eq!(
             redact_usd("spent $42.50 and $1,200.00 in $SMENOS_RUN/$PACKAGE"),
             "spent [redacted] and [redacted] in $SMENOS_RUN/$PACKAGE"
         );
+        assert_eq!(redact_usd("awk '{print $1}'"), "awk '{print $1}'");
+        assert_eq!(redact_usd("awk '{print $1, $2}'"), "awk '{print $1, $2}'");
+        assert_eq!(redact_usd("$3n+1$"), "$3n+1$");
+        assert_eq!(redact_usd("$100$"), "$100$");
+        assert_eq!(redact_usd("$x_1 + x_2$"), "$x_1 + x_2$");
+        assert_eq!(redact_usd("$0.50"), "[redacted]");
+        assert_eq!(redact_usd("$12.34"), "[redacted]");
+        assert_eq!(redact_usd("$1,000"), "[redacted]");
+        assert_eq!(redact_usd("**$12.34**"), "**[redacted]**");
+        assert_eq!(redact_usd("$0.05/run"), "[redacted]/run");
+        assert_eq!(redact_usd("$200 left"), "[redacted] left");
+        assert_eq!(redact_usd("$0.05-$0.10"), "[redacted]-[redacted]");
+        assert_eq!(
+            redact_usd("cost $5 USD or $25 dollars"),
+            "cost [redacted] or [redacted]"
+        );
+    }
+
+    #[test]
+    fn trace_entries_pair_reused_call_ids_per_turn_and_across_afresh_resumes() {
+        let usage = agent::model::Usage::default();
+        let turn1 = TraceTurn {
+            turn: 1,
+            at: 100,
+            afresh: true,
+            input: vec![serde_json::json!({"role": "user", "content": "task"})],
+            output: vec![serde_json::json!({
+                "role": "assistant",
+                "content": "step 1",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"echo first\"}"}
+                }]
+            })],
+            usage,
+            incomplete: None,
+        };
+        let turn2 = TraceTurn {
+            turn: 2,
+            at: 110,
+            afresh: false,
+            input: vec![
+                turn1.output[0].clone(),
+                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "first\n[exit 0, 0.1 s]"}),
+            ],
+            output: vec![serde_json::json!({
+                "role": "assistant",
+                "content": "step 2",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"echo second\"}"}
+                }]
+            })],
+            usage,
+            incomplete: None,
+        };
+        let turn3_resumed = TraceTurn {
+            turn: 3,
+            at: 120,
+            afresh: true,
+            input: vec![
+                serde_json::json!({"role": "user", "content": "task"}),
+                turn1.output[0].clone(),
+                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "first\n[exit 0, 0.1 s]"}),
+                turn2.output[0].clone(),
+                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "second\n[exit 0, 0.1 s]"}),
+                serde_json::json!({"role": "user", "content": "Continue."}),
+            ],
+            output: vec![serde_json::json!({
+                "role": "assistant",
+                "content": "step 3",
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"echo third\"}"}
+                }]
+            })],
+            usage,
+            incomplete: None,
+        };
+
+        let steps = trace_entries_to_steps(&[turn1, turn2, turn3_resumed], true);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0].command, "echo first");
+        assert_eq!(steps[0].output, "first\n[exit 0, 0.1 s]");
+        assert_eq!(steps[1].command, "echo second");
+        assert_eq!(steps[1].output, "second\n[exit 0, 0.1 s]");
+        assert_eq!(steps[2].command, "echo third");
+        assert_eq!(steps[2].output, "[currently running]");
     }
 
     #[test]

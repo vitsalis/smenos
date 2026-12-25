@@ -419,6 +419,80 @@ class BoundaryRatchetTests(unittest.TestCase):
             line_errs = check_boundaries.check_boundaries(root, baseline)
             self.assertTrue(any("1500" in err for err in line_errs))
 
+            (smenos_src / "sandbox.rs").write_text(
+                "use std::io::Read;\n"
+                "pub fn ok_bounded(mut f: &[u8]) {\n"
+                "    let mut buf = Vec::new();\n"
+                "    let _ = f.by_ref().take(64).read_to_end(&mut buf);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_boundaries.check_boundaries(root, baseline), [])
+
+            agent_src = root / "crates" / "agent" / "src"
+            agent_src.mkdir(parents=True)
+            for bad_case in [
+                (
+                    "use std::io::Read;\n"
+                    "pub fn bad_prev_stmt(mut f: &[u8]) {\n"
+                    "    let mut buf = Vec::new();\n"
+                    "    let _ = f.take(1);\n"
+                    "    let _ = f.read_to_end(&mut buf);\n"
+                    "}\n"
+                ),
+                (
+                    "use std::io::Read;\n"
+                    "pub fn bad_tuple(mut x: &[u8], mut f: &[u8]) {\n"
+                    "    let mut buf = Vec::new();\n"
+                    "    let _ = (x.take(1), f.read_to_end(&mut buf));\n"
+                    "}\n"
+                ),
+                (
+                    "use std::io::Read;\n"
+                    "pub fn bad_option_take(mut s: Option<u8>, mut f: &[u8]) {\n"
+                    "    let mut buf = Vec::new();\n"
+                    "    let _ = s.take().is_some() && f.read_to_end(&mut buf).is_ok();\n"
+                    "}\n"
+                ),
+                (
+                    "pub fn bad_zero_arg_take<T: Default>(x: &mut Option<&[u8]>) {\n"
+                    "    let mut buf = Vec::new();\n"
+                    "    let _ = std::io::Read::read_to_end(&mut x.take().unwrap_or_default(), &mut buf);\n"
+                    "}\n"
+                ),
+                (
+                    "pub fn bad_ufcs(mut f: &[u8]) {\n"
+                    "    let mut buf = Vec::new();\n"
+                    "    let _ = std::io::Read::read_to_end(&mut f, &mut buf);\n"
+                    "}\n"
+                ),
+                (
+                    "use std::io::Read;\n"
+                    "pub fn bad_read_to_string(mut f: &[u8]) {\n"
+                    "    let mut s = String::new();\n"
+                    "    let _ = f.read_to_string(&mut s);\n"
+                    "}\n"
+                ),
+            ]:
+                (agent_src / "lib.rs").write_text(bad_case, encoding="utf-8")
+                unbounded_errs = check_boundaries.check_boundaries(root, baseline)
+                self.assertTrue(
+                    any("unbounded_read_to_end" in err for err in unbounded_errs),
+                    bad_case,
+                )
+
+            (agent_src / "lib.rs").write_text(
+                "use std::io::Read;\n"
+                "pub fn good_bounded(mut f: &[u8]) {\n"
+                "    let mut buf = Vec::new();\n"
+                "    let mut s = String::new();\n"
+                "    let _ = f.by_ref().take(128).read_to_end(&mut buf);\n"
+                "    let _ = f.take(64).read_to_string(&mut s);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_boundaries.check_boundaries(root, baseline), [])
+
 
 class TestSleepRatchetTests(unittest.TestCase):
     def test_sleeps_aliases_and_sub_3s_minutes_ratchet(self):

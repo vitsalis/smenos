@@ -225,7 +225,7 @@ Relay execution enforces three mechanisms:
 |---|---|
 | `config.json` | Active run configuration, updated atomically on live steering (hidden from `"bwrap"` sandboxes). |
 | `control.sock` | Host Unix socket for live `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes; `status` and `results` read run files directly). |
-| `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `agent_exit`, `agent_finished`, `agent_journal_rejected`, `submission`, `result`, `record`, `record_none`, `frontier`, `catalog`, `withdrawn`, `retracted`, `recheck`, `leg_reset`, `referee_check`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
+| `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `agent_exit`, `agent_finished`, `agent_waiting_cap`, `agent_journal_rejected`, `submission`, `judge_command`, `result`, `record`, `record_none`, `frontier`, `catalog`, `withdrawn`, `retracted`, `recheck`, `leg_reset`, `referee_check`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
 | `bin/` | Helper command symlinks (`submit`, `results`) mounted read-only and placed first on every worker's `PATH`. |
 | `proxy-usage/` | Host-metered cumulative token counts per worker slot (`proxy-usage/<n>.json`), authoritative for spend and context-window enforcement (hidden from `"bwrap"` sandboxes). |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
@@ -278,13 +278,14 @@ smenos --help | -h
 smenos --version | -V
 ```
 
-- **`smenos init <run> --package <dir>`**: Scaffolds a 7-key `<run>/config.json`
-  (plus `account` when `--account` is supplied), defaulting `--agents 4`,
-  `--minutes 30`, `--budget-dollars 25`, and `--provider` to
-  `"openai-responses"` (accepting `"openai"` as shorthand). Per-provider
-  `--model` and `--prices` defaults are `"gpt-5"` (`1.25, 0.125, 10.0`) on
-  `"openai-responses"`, `"claude-opus-4-6"` (`5.0, 0.5, 25.0`) on `"anthropic"`,
-  and `"openai/gpt-5"` (`1.25, 0.125, 10.0`) on `"openrouter"`.
+- **`smenos init <run> --package <dir>`**: Validates `<package>` and scaffolds a
+  7-key `<run>/config.json` (plus `account` when `--account` is supplied),
+  defaulting `--agents 4`, `--minutes 30`, `--budget-dollars 25`, and
+  `--provider` to `"openai-responses"` (accepting `"openai"` as shorthand;
+  passing `--model` requires `--prices`). Per-provider `--model` and `--prices`
+  defaults are `"gpt-5"` (`1.25, 0.125, 10.0`) on `"openai-responses"`,
+  `"claude-opus-4-6"` (`5.0, 0.5, 25.0`) on `"anthropic"`, and `"openai/gpt-5"`
+  (`1.25, 0.125, 10.0`) on `"openrouter"`.
 - **`smenos run <run>`**: Runs in the foreground until a terminal condition is
   reached and prints `smenos: the run ended: <reason>` (`time`, `budget`,
   `usage_limit`, `judge_usage_limit`, `interrupted`, `agents_ended`, or

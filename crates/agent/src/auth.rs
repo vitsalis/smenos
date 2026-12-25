@@ -1,10 +1,17 @@
 use crate::session::{Config, Provider, file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const AUTH_FILE_BYTES_MAX: u64 = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4_000;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2_000_000;
 
 const REFRESH_WITHIN_SECONDS: u64 = 300;
 const REFRESH_TIMEOUT_MAX: Duration = Duration::from_secs(60);
@@ -410,13 +417,36 @@ fn read_auth_object(
     expected_schema: &str,
 ) -> Result<Map<String, Value>, String> {
     let label = auth_file_label(path, expose_path);
-    let bytes = std::fs::read(path).map_err(|error| {
+    let read_err = |error: std::io::Error| {
         if expose_path {
             format!("{label} cannot be read: {error}; {expected_schema}")
         } else {
             format!("{label} cannot be read on the host; {expected_schema}")
         }
-    })?;
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(O_NONBLOCK | O_CLOEXEC);
+    let file = opts.open(path).map_err(read_err)?;
+    let meta = file.metadata().map_err(read_err)?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} is not a regular file; {expected_schema}"));
+    }
+    if meta.len() > AUTH_FILE_BYTES_MAX {
+        return Err(format!(
+            "{label} exceeds {AUTH_FILE_BYTES_MAX} bytes; {expected_schema}"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(AUTH_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_err)?;
+    if bytes.len() as u64 > AUTH_FILE_BYTES_MAX {
+        return Err(format!(
+            "{label} exceeds {AUTH_FILE_BYTES_MAX} bytes; {expected_schema}"
+        ));
+    }
     serde_json::from_slice::<Map<String, Value>>(&bytes)
         .map_err(|_| format!("{label} is not a JSON object; {expected_schema}"))
 }
@@ -675,12 +705,17 @@ fn refresh_openai(
     let wrong_message = format!(
         "the login refresh at {url} did not answer with access_token, refresh_token and expires_in"
     );
-    let body = response.into_body().read_to_string().map_err(|error| {
-        classify_transport_error(
-            &format!("the login refresh at {url} failed while reading the reply"),
-            error,
-        )
-    })?;
+    let body = response
+        .into_body()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_string()
+        .map_err(|error| {
+            classify_transport_error(
+                &format!("the login refresh at {url} failed while reading the reply"),
+                error,
+            )
+        })?;
     let (access_token, refresh_token, expires_at) =
         parse_oauth_refresh_response(&body, &login.refresh_token, &wrong_message)
             .map_err(AuthError::Fatal)?;

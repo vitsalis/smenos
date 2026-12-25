@@ -539,15 +539,35 @@ impl AgentJournal {
         self.last_end_reason == Some(EndReason::Failed) && self.last_end_fatal
     }
 
+    pub fn read_for_replace(&mut self) -> Result<(), String> {
+        self.sync_proxy_usage()?;
+        let _ = self.read_journal_only();
+        Ok(())
+    }
+
+    pub fn read_for_status(&mut self) -> Result<Option<String>, String> {
+        self.sync_proxy_usage()?;
+        match self.read_journal_only() {
+            Ok(_) => Ok(None),
+            Err(error) => {
+                self.clear_last_end();
+                Ok(Some(error))
+            }
+        }
+    }
+
     pub fn read(&mut self) -> Result<Vec<String>, String> {
+        self.sync_proxy_usage()?;
+        self.read_journal_only()
+    }
+
+    fn read_journal_only(&mut self) -> Result<Vec<String>, String> {
         let Some((mut file, len)) = open_agent_journal_nofollow(&self.path)? else {
             self.clear_last_end();
-            self.sync_proxy_usage()?;
             return Ok(Vec::new());
         };
         if len < self.offset {
             self.clear_last_end();
-            self.sync_proxy_usage()?;
             return Ok(Vec::new());
         }
         file.seek(SeekFrom::Start(self.offset))

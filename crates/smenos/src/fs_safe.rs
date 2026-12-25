@@ -369,6 +369,166 @@ pub(crate) fn read_regular_nofollow(path: &Path, limit: u64) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
+pub(crate) fn read_regular_nofollow_optional(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(ELOOP) => {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let length = metadata.len();
+    if length > limit {
+        return Err(format!(
+            "{} exceeds the {limit}-byte limit ({length} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn read_regular_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let length = metadata.len();
+    if length > limit {
+        return Err(format!(
+            "{} exceeds the {limit}-byte limit ({length} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
+    }
+    Ok(bytes)
+}
+
+const STREAM_JOURNAL_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+pub(crate) fn visit_regular_lines_streaming(
+    path: &Path,
+    mut on_line: impl FnMut(usize, &str) -> Result<(), String>,
+) -> Result<(u64, bool), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_CLOEXEC)
+        .open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let mut reader = std::io::BufReader::with_capacity(65_536, file);
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut line_no: usize = 1;
+    let mut complete_bytes: u64 = 0;
+    loop {
+        let consumed = {
+            let chunk = std::io::BufRead::fill_buf(&mut reader)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if line_buf.len().saturating_add(pos) > STREAM_JOURNAL_LINE_BYTES_MAX {
+                    return Err(format!(
+                        "{} line {line_no} exceeds the {STREAM_JOURNAL_LINE_BYTES_MAX}-byte line limit",
+                        path.display()
+                    ));
+                }
+                let raw_line = if line_buf.is_empty() {
+                    &chunk[..pos]
+                } else {
+                    line_buf.extend_from_slice(&chunk[..pos]);
+                    line_buf.as_slice()
+                };
+                let text = std::str::from_utf8(raw_line)
+                    .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
+                on_line(line_no, text)?;
+                complete_bytes = complete_bytes.saturating_add(raw_line.len() as u64 + 1);
+                line_buf.clear();
+                line_no = line_no.saturating_add(1);
+                pos + 1
+            } else {
+                let chunk_len = chunk.len();
+                if line_buf.len().saturating_add(chunk_len) > STREAM_JOURNAL_LINE_BYTES_MAX {
+                    return Err(format!(
+                        "{} line {line_no} exceeds the {STREAM_JOURNAL_LINE_BYTES_MAX}-byte line limit",
+                        path.display()
+                    ));
+                }
+                line_buf.extend_from_slice(chunk);
+                chunk_len
+            }
+        };
+        std::io::BufRead::consume(&mut reader, consumed);
+    }
+    if !line_buf.is_empty() {
+        let _ = std::str::from_utf8(&line_buf)
+            .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
+    }
+    Ok((complete_bytes, !line_buf.is_empty()))
+}
+
+pub(crate) fn ensure_not_directory_at(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<(), String> {
+    validate_filename(name)?;
+    let entry_path = proc_fd_child_path(dir, name);
+    match std::fs::symlink_metadata(&entry_path) {
+        Ok(meta) if meta.file_type().is_dir() => Err(format!(
+            "{} in {} is a directory; session files must not be directories",
+            name,
+            display_dir.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot inspect {} in {}: {error}",
+            name,
+            display_dir.display()
+        )),
+    }
+}
+
 pub(crate) fn read_regular_at_capped(
     dir: &File,
     display_dir: &Path,
