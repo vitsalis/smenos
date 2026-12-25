@@ -2057,7 +2057,7 @@ idle"#,
     assert!(!swarm.root.join("forged").exists());
     assert!(!swarm.run.join("results/forged").exists());
     assert!(!swarm.run.join("agents/2/work/forged").exists());
-    assert_eq!(read(&swarm.run.join("agents/1/tmp/scratch")), "scratch\n");
+    assert_eq!(read(&swarm.run.join("agent-tmp/1/scratch")), "scratch\n");
     signal(&child, "TERM");
     finished(child);
     swarm.wait_end("interrupted");

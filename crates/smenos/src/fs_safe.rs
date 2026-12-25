@@ -1,13 +1,17 @@
 use crate::judge::POLL_PAUSE;
-use std::fs::{File, OpenOptions, Permissions, ReadDir};
+use std::fmt::Write as _;
+use std::fs::{DirBuilder, File, OpenOptions, Permissions, ReadDir};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 const OWNER_RWX_MODE: u32 = 0o700;
+const ANY_EXECUTE_BITS: u32 = 0o111;
+const AGENT_TMP_DIRECTORY_NAME: &str = "agent-tmp";
+const DEV_URANDOM: &str = "/dev/urandom";
 const UNTRUSTED_CLEANUP_PREFIX: &str = "cleanup-";
 const SAFE_CLEANUP_PREFIX: &str = ".cleanup-";
 const ATOMIC_WRITE_TEMP_PREFIX: &str = ".smenos-tmp-";
@@ -622,4 +626,133 @@ pub(crate) fn remove_dir_all_safe(path: &Path) -> Result<(), String> {
         return Err(format!("cannot remove root directory {}", path.display()));
     };
     flatten_remove_dir(parent, path)
+}
+
+pub(crate) fn read_urandom_hex(byte_len: usize) -> String {
+    let mut bytes = vec![0_u8; byte_len];
+    let mut urandom = File::open(DEV_URANDOM)
+        .unwrap_or_else(|error| panic!("cannot open {DEV_URANDOM}: {error}"));
+    urandom
+        .read_exact(&mut bytes)
+        .unwrap_or_else(|error| panic!("cannot read {DEV_URANDOM}: {error}"));
+    let mut hex = String::with_capacity(byte_len * 2);
+    for byte in bytes {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+pub(crate) fn is_executable_regular_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.permissions().mode() & ANY_EXECUTE_BITS != 0
+    })
+}
+
+pub(crate) fn is_non_dir_entry_nofollow(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_dir())
+}
+
+pub(crate) fn agent_tmp_directory(run: &Path, agent: u32) -> PathBuf {
+    run.join(AGENT_TMP_DIRECTORY_NAME).join(agent.to_string())
+}
+
+pub(crate) fn prepare_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
+    let root = run.join(AGENT_TMP_DIRECTORY_NAME);
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory", root.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            DirBuilder::new()
+                .mode(OWNER_RWX_MODE)
+                .create(&root)
+                .map_err(|error| format!("cannot create {}: {error}", root.display()))?;
+        }
+        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+    std::fs::set_permissions(&root, Permissions::from_mode(OWNER_RWX_MODE))
+        .map_err(|error| format!("cannot chmod {}: {error}", root.display()))?;
+    let _root_dir = open_dir_nofollow(&root)?;
+    let slot = agent_tmp_directory(run, agent);
+    remove_untrusted_dir(&root, &slot, CleanupMode::Stopped)?;
+    DirBuilder::new()
+        .mode(OWNER_RWX_MODE)
+        .create(&slot)
+        .map_err(|error| format!("cannot create {}: {error}", slot.display()))?;
+    let _slot_dir = open_dir_nofollow(&slot)?;
+    Ok(())
+}
+
+pub(crate) fn remove_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
+    let root = run.join(AGENT_TMP_DIRECTORY_NAME);
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Err(format!("{} is not a directory", root.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+    ensure_owner_rwx_io(&root)
+        .map_err(|error| format!("cannot prepare {}: {error}", root.display()))?;
+    remove_untrusted_dir(
+        &root,
+        &agent_tmp_directory(run, agent),
+        CleanupMode::Stopped,
+    )
+}
+
+pub(crate) fn clear_agent_tmp_root(run: &Path) -> Result<(), String> {
+    let root = run.join(AGENT_TMP_DIRECTORY_NAME);
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return std::fs::remove_file(&root)
+                .map_err(|error| format!("cannot remove {}: {error}", root.display()));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+    ensure_owner_rwx_io(&root)
+        .map_err(|error| format!("cannot prepare {}: {error}", root.display()))?;
+    let entries = std::fs::read_dir(&root)
+        .map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot read {}: {error}", root.display()))?;
+        remove_untrusted_dir(&root, &entry.path(), CleanupMode::Stopped)?;
+    }
+    match std::fs::remove_dir(&root) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove {}: {error}", root.display())),
+    }
+}
+
+pub(crate) fn sweep_quarantined_children(parent_dir: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(parent_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", parent_dir.display())),
+    }
+    ensure_owner_rwx_io(parent_dir)
+        .map_err(|error| format!("cannot prepare {}: {error}", parent_dir.display()))?;
+    let entries = std::fs::read_dir(parent_dir)
+        .map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
+        if let Ok(name) = entry.file_name().into_string()
+            && is_untrusted_cleanup_name(&name)
+        {
+            remove_untrusted_dir(parent_dir, &entry.path(), CleanupMode::Stopped)?;
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn sweep_agent_tmp_quarantines(run: &Path) -> Result<(), String> {
+    let _ = sweep_quarantined_children(&run.join(AGENT_TMP_DIRECTORY_NAME))?;
+    Ok(())
 }

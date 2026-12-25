@@ -1,29 +1,87 @@
 use crate::config::{JUDGE_DIRECTORY_NAME, JUDGE_FILE_NAME};
+use crate::fs_safe::{
+    is_executable_regular_file, is_non_dir_entry_nofollow, is_regular_file, read_urandom_hex,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub const PACKAGE_INSIDE: &str = "/package";
 const DEV_NULL: &str = "/dev/null";
-const MASKED_PACKAGE_ENTRIES: [&str; 2] = [JUDGE_FILE_NAME, JUDGE_DIRECTORY_NAME];
+const GIT_ENTRY_NAME: &str = ".git";
+const MASKED_PACKAGE_ENTRIES: [&str; 3] = [JUDGE_FILE_NAME, JUDGE_DIRECTORY_NAME, GIT_ENTRY_NAME];
 const BWRAP_PROGRAM: &str = "bwrap";
 const SYSTEMD_RUN_PROGRAM: &str = "systemd-run";
 const SYSTEMCTL_PROGRAM: &str = "systemctl";
+const USR_BIN_ENV: &str = "/usr/bin/env";
 pub const SANDBOX_TMP: &str = "/tmp";
-const SYSTEM_DIRECTORIES: [&str; 4] = ["/usr", "/etc", "/nix/store", "/run/systemd/resolve"];
+const SYSTEM_DIRECTORIES: [&str; 3] = ["/usr", "/etc", "/nix/store"];
 const SYSTEM_LINKS: [&str; 5] = ["/bin", "/sbin", "/lib", "/lib64", "/lib32"];
-const ANY_EXECUTE_BITS: u32 = 0o111;
+const RESOLVE_DIRECTORY: &str = "/run/systemd/resolve";
+const HOST_RESOLVE_FILES: [&str; 2] = [
+    "/run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+];
+const BWRAP_MOUNT_RESERVED_PATHS: [&str; 7] = [
+    "/dev",
+    "/proc",
+    "/results",
+    "/run/smenos-proxy",
+    "/run/smenos-recheck",
+    "/run/smenos-proxy.sock",
+    "/run/smenos-stage.sh",
+];
+const BWRAP_TARGET_FORBIDDEN_PREFIXES: [&str; 3] = ["/dev", "/proc", RESOLVE_DIRECTORY];
+const SCOPE_TASKS_MAX_PROPERTY: &str = "TasksMax=4096";
+const SCOPE_RANDOM_BYTES: usize = 8;
+const SYSTEMCTL_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+const SYSTEMCTL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-fn path_in_bwrap_reserved_prefix(path: &Path) -> bool {
+static SCOPE_RANDOM_TAG: OnceLock<String> = OnceLock::new();
+
+fn scope_random_tag() -> &'static str {
+    SCOPE_RANDOM_TAG.get_or_init(|| read_urandom_hex(SCOPE_RANDOM_BYTES))
+}
+
+pub fn next_scope_unit_name(role: &str, seq: u64) -> String {
+    format!(
+        "smenos-{role}-{}-{}-{seq}.scope",
+        std::process::id(),
+        scope_random_tag()
+    )
+}
+
+fn qualify_scope_unit_name(unit: &str) -> String {
+    let tag = scope_random_tag();
+    let pid = std::process::id();
+    for role in ["judge", "agent"] {
+        let prefix = format!("smenos-{role}-{pid}-");
+        if let Some(rest) = unit.strip_prefix(&prefix) {
+            if rest.starts_with(&format!("{tag}-")) {
+                return unit.to_owned();
+            }
+            return format!("{prefix}{tag}-{rest}");
+        }
+    }
+    unit.to_owned()
+}
+
+pub fn path_in_bwrap_reserved_prefix(path: &Path) -> bool {
     path.starts_with(SANDBOX_TMP)
         || path.starts_with(PACKAGE_INSIDE)
+        || path.starts_with(RESOLVE_DIRECTORY)
         || SYSTEM_DIRECTORIES
             .iter()
             .any(|directory| path.starts_with(directory))
         || SYSTEM_LINKS.iter().any(|link| path.starts_with(link))
+        || BWRAP_MOUNT_RESERVED_PATHS
+            .iter()
+            .any(|reserved| path.starts_with(reserved))
 }
 
 pub fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
@@ -159,14 +217,26 @@ fn sorted_dir_children(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(children)
 }
 
+fn masked_hardlink_error(child: &Path, masked_path: &Path, is_git: bool) -> String {
+    let what = if is_git { ".git files" } else { "judge files" };
+    format!(
+        "{} is hardlinked to {}, which would expose {what} inside the \"bwrap\" agent sandbox; replace the hardlink with a separate copy or remove {}",
+        child.display(),
+        masked_path.display(),
+        child.display()
+    )
+}
+
 pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, String> {
     assert!(
         package_directory.is_absolute(),
         "package directory must be absolute"
     );
     let mut direct_masks: Vec<(PathBuf, bool)> = Vec::new();
-    let mut judge_inodes: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+    let mut masked_inodes: BTreeMap<(u64, u64), (PathBuf, bool)> = BTreeMap::new();
     for name in MASKED_PACKAGE_ENTRIES {
+        let is_git = name == GIT_ENTRY_NAME;
+        let check_internal_symlinks = name == JUDGE_DIRECTORY_NAME;
         let host_path = package_directory.join(name);
         match std::fs::symlink_metadata(&host_path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -176,9 +246,13 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
                 ));
             }
             Ok(metadata) if metadata.file_type().is_dir() => {
-                let canonical_judge_dir = host_path
-                    .canonicalize()
-                    .map_err(|error| format!("cannot resolve {}: {error}", host_path.display()))?;
+                let canonical_dir = if check_internal_symlinks {
+                    Some(host_path.canonicalize().map_err(|error| {
+                        format!("cannot resolve {}: {error}", host_path.display())
+                    })?)
+                } else {
+                    None
+                };
                 direct_masks.push((Path::new(PACKAGE_INSIDE).join(name), true));
                 let mut queue = VecDeque::from([host_path.clone()]);
                 while let Some(directory) = queue.pop_front() {
@@ -190,26 +264,28 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
                         if kind.is_dir() {
                             queue.push_back(child);
                         } else if kind.is_symlink() {
-                            let resolved = std::fs::canonicalize(&child).map_err(|error| {
-                                format!(
-                                    "{} is a broken symlink ({error}); place real judge files directly inside {} or remove the broken symlink",
-                                    child.display(),
-                                    host_path.display()
-                                )
-                            })?;
-                            if !resolved.starts_with(&canonical_judge_dir) {
-                                return Err(format!(
-                                    "{} is a symlink outside {} (resolves to {}); place judge files directly inside {}, or set sandbox to \"none\"",
-                                    child.display(),
-                                    host_path.display(),
-                                    resolved.display(),
-                                    host_path.display()
-                                ));
+                            if let Some(canonical_judge_dir) = canonical_dir.as_ref() {
+                                let resolved = std::fs::canonicalize(&child).map_err(|error| {
+                                    format!(
+                                        "{} is a broken symlink ({error}); place real judge files directly inside {} or remove the broken symlink",
+                                        child.display(),
+                                        host_path.display()
+                                    )
+                                })?;
+                                if !resolved.starts_with(canonical_judge_dir) {
+                                    return Err(format!(
+                                        "{} is a symlink outside {} (resolves to {}); place judge files directly inside {}, or set sandbox to \"none\"",
+                                        child.display(),
+                                        host_path.display(),
+                                        resolved.display(),
+                                        host_path.display()
+                                    ));
+                                }
                             }
                         } else if child_meta.nlink() > 1 {
-                            judge_inodes
+                            masked_inodes
                                 .entry((child_meta.dev(), child_meta.ino()))
-                                .or_insert(child);
+                                .or_insert((child, is_git));
                         }
                     }
                 }
@@ -217,9 +293,9 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
             Ok(metadata) => {
                 direct_masks.push((Path::new(PACKAGE_INSIDE).join(name), false));
                 if metadata.nlink() > 1 {
-                    judge_inodes
+                    masked_inodes
                         .entry((metadata.dev(), metadata.ino()))
-                        .or_insert(host_path);
+                        .or_insert((host_path, is_git));
                 }
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -229,7 +305,7 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
         }
     }
 
-    if !judge_inodes.is_empty() {
+    if !masked_inodes.is_empty() {
         let mut queue: VecDeque<PathBuf> = VecDeque::new();
         for child in sorted_dir_children(package_directory)? {
             if child
@@ -244,14 +320,10 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
             if kind.is_dir() {
                 queue.push_back(child);
             } else if !kind.is_symlink()
-                && let Some(judge_path) = judge_inodes.get(&(metadata.dev(), metadata.ino()))
+                && let Some((masked_path, is_git)) =
+                    masked_inodes.get(&(metadata.dev(), metadata.ino()))
             {
-                return Err(format!(
-                    "{} is hardlinked to {}, which would expose judge files inside the \"bwrap\" agent sandbox; replace the hardlink with a separate copy or remove {}",
-                    child.display(),
-                    judge_path.display(),
-                    child.display()
-                ));
+                return Err(masked_hardlink_error(&child, masked_path, *is_git));
             }
         }
         while let Some(directory) = queue.pop_front() {
@@ -262,14 +334,10 @@ pub fn package_binds_for_agent(package_directory: &Path) -> Result<Vec<Bind>, St
                 if kind.is_dir() {
                     queue.push_back(child);
                 } else if !kind.is_symlink()
-                    && let Some(judge_path) = judge_inodes.get(&(metadata.dev(), metadata.ino()))
+                    && let Some((masked_path, is_git)) =
+                        masked_inodes.get(&(metadata.dev(), metadata.ino()))
                 {
-                    return Err(format!(
-                        "{} is hardlinked to {}, which would expose judge files inside the \"bwrap\" agent sandbox; replace the hardlink with a separate copy or remove {}",
-                        child.display(),
-                        judge_path.display(),
-                        child.display()
-                    ));
+                    return Err(masked_hardlink_error(&child, masked_path, *is_git));
                 }
             }
         }
@@ -315,7 +383,7 @@ impl OomPolicy {
 
 pub struct MemoryLimit {
     program: PathBuf,
-    systemctl: Option<PathBuf>,
+    systemctl: PathBuf,
     bytes: u64,
     policy: OomPolicy,
     runtime_dir: Option<PathBuf>,
@@ -332,6 +400,21 @@ fn runtime_dir_fallback() -> Option<PathBuf> {
     directory.join("bus").exists().then_some(directory)
 }
 
+fn apply_systemd_user_env(command: &mut Command, runtime_dir: Option<&Path>) {
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    if let Some(directory) = runtime_dir {
+        command.env("XDG_RUNTIME_DIR", directory);
+    } else if let Some(directory) = std::env::var_os("XDG_RUNTIME_DIR") {
+        command.env("XDG_RUNTIME_DIR", directory);
+    }
+    if let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+    }
+}
+
 impl MemoryLimit {
     pub fn probe(bytes: u64, key: &str, policy: OomPolicy) -> Result<Self, String> {
         assert!(bytes > 0, "{key} was checked to be above zero");
@@ -346,15 +429,21 @@ impl MemoryLimit {
                 "{key} is set but {SYSTEMD_RUN_PROGRAM} is not on PATH; install systemd{remedy}"
             ));
         };
+        let Some(systemctl) = program_find(SYSTEMCTL_PROGRAM, &path_variable) else {
+            return Err(format!(
+                "{key} is set but {SYSTEMCTL_PROGRAM} is not on PATH; install systemd{remedy}"
+            ));
+        };
         let limit = Self {
             program,
-            systemctl: program_find(SYSTEMCTL_PROGRAM, &path_variable),
+            systemctl,
             bytes,
             policy,
             runtime_dir: runtime_dir_fallback(),
         };
-        let output = limit
-            .command(Path::new("true"))
+        let mut probe_cmd = limit.command(Path::new("true"));
+        apply_systemd_user_env(&mut probe_cmd, limit.runtime_dir.as_deref());
+        let output = probe_cmd
             .output()
             .map_err(|error| format!("cannot run {SYSTEMD_RUN_PROGRAM}: {error}"))?;
         if !output.status.success() {
@@ -388,13 +477,16 @@ impl MemoryLimit {
         }
         command.args(["--user", "--scope", "--quiet", "--collect"]);
         if let Some(unit) = unit {
-            command.arg(format!("--unit={unit}"));
+            let qualified = qualify_scope_unit_name(unit);
+            command.arg(format!("--unit={qualified}"));
         }
         command.args([
             "-p",
             &format!("MemoryMax={}", self.bytes),
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            SCOPE_TASKS_MAX_PROPERTY,
             "-p",
             self.policy.systemd_value(),
         ]);
@@ -406,24 +498,45 @@ impl MemoryLimit {
     }
 
     pub fn kill_unit(&self, unit: &str) {
-        let Some(systemctl) = &self.systemctl else {
-            return;
-        };
-        let mut command = Command::new(systemctl);
-        if let Some(directory) = &self.runtime_dir {
-            command.env("XDG_RUNTIME_DIR", directory);
-        }
-        let _ = command
-            .args(["--user", "kill", "--kill-whom=all", "-s", "KILL", unit])
+        let qualified = qualify_scope_unit_name(unit);
+        let mut command = Command::new(&self.systemctl);
+        apply_systemd_user_env(&mut command, self.runtime_dir.as_deref());
+        let Ok(mut child) = command
+            .args([
+                "--user",
+                "kill",
+                "--kill-whom=all",
+                "-s",
+                "KILL",
+                &qualified,
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+        else {
+            return;
+        };
+        let deadline = Instant::now() + SYSTEMCTL_KILL_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    std::thread::sleep(SYSTEMCTL_POLL_INTERVAL);
+                }
+            }
+        }
     }
 }
 
 pub struct Bwrap {
     program: PathBuf,
+    env_program: Option<PathBuf>,
     system: Vec<SystemMount>,
     path: Vec<PathBuf>,
 }
@@ -440,11 +553,7 @@ fn program_find(name: &str, path_variable: &str) -> Option<PathBuf> {
         .split(':')
         .filter(|directory| !directory.is_empty())
         .map(|directory| Path::new(directory).join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & ANY_EXECUTE_BITS != 0
-            })
-        })
+        .find(|candidate| is_executable_regular_file(candidate))
 }
 
 fn system_mounts() -> Result<Vec<SystemMount>, String> {
@@ -474,6 +583,52 @@ fn system_mounts() -> Result<Vec<SystemMount>, String> {
     Ok(mounts)
 }
 
+fn validate_confinement_sources(tmp: &Path, binds: &[Bind]) -> Result<(), String> {
+    assert!(tmp.is_absolute(), "a sandbox tmp path is relative");
+    if is_non_dir_entry_nofollow(tmp) {
+        return Err(format!(
+            "sandbox /tmp source {} is not a directory",
+            tmp.display()
+        ));
+    }
+    let resolved_tmp = resolve_via_existing_ancestor(tmp);
+    let mut writable_sources: Vec<(&Path, PathBuf)> = Vec::new();
+    let mut readonly_sources: Vec<(&Path, PathBuf)> = Vec::new();
+    for bind in binds {
+        if let BindSource::Host { source, access } = &bind.source {
+            assert!(source.is_absolute(), "a sandbox bind source is relative");
+            let resolved = resolve_via_existing_ancestor(source);
+            match access {
+                Access::ReadWrite => writable_sources.push((source.as_path(), resolved)),
+                Access::ReadOnly => readonly_sources.push((source.as_path(), resolved)),
+            }
+        }
+    }
+    for (rw_raw, rw_resolved) in &writable_sources {
+        if tmp.starts_with(rw_raw)
+            || rw_raw.starts_with(tmp)
+            || resolved_tmp.starts_with(rw_resolved)
+            || rw_resolved.starts_with(&resolved_tmp)
+        {
+            return Err(format!(
+                "sandbox /tmp source {} overlaps writable bind source {}",
+                tmp.display(),
+                rw_raw.display()
+            ));
+        }
+        for (ro_raw, ro_resolved) in &readonly_sources {
+            if ro_raw.starts_with(rw_raw) || ro_resolved.starts_with(rw_resolved) {
+                return Err(format!(
+                    "read-only sandbox bind source {} lies inside writable bind source {}",
+                    ro_raw.display(),
+                    rw_raw.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Bwrap {
     pub fn find() -> Result<Self, String> {
         let path_variable = std::env::var("PATH").unwrap_or_default();
@@ -482,6 +637,10 @@ impl Bwrap {
                 "sandbox is \"bwrap\" but {BWRAP_PROGRAM} is not on PATH; install bubblewrap, or set sandbox to \"none\" to run every agent with the supervisor's own access"
             ));
         };
+        let env_candidate = Path::new(USR_BIN_ENV);
+        let env_program = is_executable_regular_file(env_candidate)
+            .then(|| env_candidate.to_path_buf())
+            .or_else(|| program_find("env", &path_variable));
         let system = system_mounts()?;
         let mut path: Vec<PathBuf> = Vec::new();
         for entry in path_variable.split(':').filter(|entry| !entry.is_empty()) {
@@ -498,6 +657,7 @@ impl Bwrap {
         }
         Ok(Self {
             program,
+            env_program,
             system,
             path,
         })
@@ -511,16 +671,23 @@ impl Bwrap {
     }
 
     pub fn overlaps_system(&self, path: &Path) -> bool {
-        self.system.iter().any(|mount| match mount {
-            SystemMount::Directory(directory) => {
-                path.starts_with(directory) || directory.starts_with(path)
-            }
-            SystemMount::Link { link, .. } => path.starts_with(link) || link.starts_with(path),
-        })
+        let resolve = Path::new(RESOLVE_DIRECTORY);
+        path.starts_with(resolve)
+            || resolve.starts_with(path)
+            || BWRAP_MOUNT_RESERVED_PATHS.iter().any(|reserved| {
+                let reserved = Path::new(reserved);
+                path.starts_with(reserved) || reserved.starts_with(path)
+            })
+            || self.system.iter().any(|mount| match mount {
+                SystemMount::Directory(directory) => {
+                    path.starts_with(directory) || directory.starts_with(path)
+                }
+                SystemMount::Link { link, .. } => path.starts_with(link) || link.starts_with(path),
+            })
     }
 
     pub fn is_system_or_tmp(&self, path: &Path) -> bool {
-        path.starts_with(SANDBOX_TMP) || self.system_holds(path)
+        is_bwrap_reserved_path(path) || self.system_holds(path)
     }
 
     pub fn command(
@@ -563,7 +730,10 @@ impl Bwrap {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal command builder takes full sandbox specification"
+    )]
     fn build_command(
         &self,
         confinement: Confinement,
@@ -574,6 +744,7 @@ impl Bwrap {
         program: &Path,
         arguments: &[&OsStr],
     ) -> Result<Command, String> {
+        validate_confinement_sources(confinement.tmp, &confinement.binds)?;
         let mut binds = confinement.binds;
         binds.retain(|bind| bind.is_read_write() || !self.system_holds(&bind.target));
         binds.sort_by_key(|bind| bind.target.components().count());
@@ -588,10 +759,26 @@ impl Bwrap {
             );
         };
         let mut command = match memory {
-            Some(limit) => limit.command_in_unit(&self.program, unit),
-            None => Command::new(&self.program),
+            Some(limit) => match &self.env_program {
+                Some(env_prog) => {
+                    let mut command = limit.command_in_unit(env_prog, unit);
+                    apply_systemd_user_env(&mut command, limit.runtime_dir.as_deref());
+                    command.arg("-i").arg(&self.program);
+                    command
+                }
+                None => {
+                    let mut command = limit.command_in_unit(&self.program, unit);
+                    apply_systemd_user_env(&mut command, limit.runtime_dir.as_deref());
+                    command
+                }
+            },
+            None => {
+                let mut command = Command::new(&self.program);
+                command.env_clear();
+                command
+            }
         };
-        command.arg("--unshare-pid");
+        command.args(["--unshare-pid", "--unshare-ipc", "--new-session"]);
         if matches!(network, NetworkPolicy::Isolated) {
             command.arg("--unshare-net");
         }
@@ -603,6 +790,14 @@ impl Bwrap {
                 }
                 SystemMount::Link { target, link } => {
                     command.arg("--symlink").arg(target).arg(link);
+                }
+            }
+        }
+        if matches!(network, NetworkPolicy::Host) {
+            for resolve_file in HOST_RESOLVE_FILES {
+                let resolve_path = Path::new(resolve_file);
+                if is_regular_file(resolve_path) {
+                    command.arg("--ro-bind").arg(resolve_path).arg(resolve_path);
                 }
             }
         }
@@ -630,7 +825,12 @@ impl Bwrap {
                     bind.target.display()
                 ));
             }
-            if bind.target.starts_with(SANDBOX_TMP) || self.system_holds(&bind.target) {
+            if bind.target.starts_with(SANDBOX_TMP)
+                || BWRAP_TARGET_FORBIDDEN_PREFIXES
+                    .iter()
+                    .any(|prefix| bind.target.starts_with(prefix))
+                || self.system_holds(&bind.target)
+            {
                 return Err(format!(
                     "{} is inside {SANDBOX_TMP} or a system directory, which the sandbox mounts itself; move it, or set sandbox to \"none\"",
                     bind.target.display()
@@ -665,5 +865,121 @@ impl Bwrap {
         command.arg("--chdir").arg(confinement.workdir).arg("--");
         command.arg(program).args(arguments);
         Ok(command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_safe::remove_dir_all_safe;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn build_command_rejects_tmp_or_readonly_overlap_with_writable_source() {
+        let Ok(bwrap) = Bwrap::find() else {
+            return;
+        };
+        let base = Path::new("/var/tmp").join(format!(
+            "smenos-sandbox-unit-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rw = base.join("session");
+        let inside_tmp = rw.join("tmp");
+        let sibling_tmp = base.join("agent-tmp");
+        let inside_ro = rw.join("readonly-dir");
+        let symlink_tmp = base.join("symlink-tmp");
+        for dir in [&rw, &inside_tmp, &sibling_tmp, &inside_ro] {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::os::unix::fs::symlink(&sibling_tmp, &symlink_tmp);
+
+        let err_tmp_inside = bwrap.command(
+            Confinement {
+                binds: vec![Bind::read_write(rw.clone())],
+                tmp: &inside_tmp,
+                workdir: &rw,
+                path_first: None,
+            },
+            &[],
+            None,
+            None,
+            Path::new("/bin/true"),
+            &[],
+        );
+        assert!(
+            matches!(&err_tmp_inside, Err(msg) if msg.contains("overlaps writable bind source"))
+        );
+
+        let err_tmp_ancestor = bwrap.command(
+            Confinement {
+                binds: vec![Bind::read_write(rw.clone())],
+                tmp: &base,
+                workdir: &rw,
+                path_first: None,
+            },
+            &[],
+            None,
+            None,
+            Path::new("/bin/true"),
+            &[],
+        );
+        assert!(
+            matches!(&err_tmp_ancestor, Err(msg) if msg.contains("overlaps writable bind source"))
+        );
+
+        let err_tmp_symlink = bwrap.command(
+            Confinement {
+                binds: vec![Bind::read_write(rw.clone())],
+                tmp: &symlink_tmp,
+                workdir: &rw,
+                path_first: None,
+            },
+            &[],
+            None,
+            None,
+            Path::new("/bin/true"),
+            &[],
+        );
+        assert!(matches!(&err_tmp_symlink, Err(msg) if msg.contains("is not a directory")));
+
+        let err_ro_inside_rw = bwrap.command(
+            Confinement {
+                binds: vec![
+                    Bind::read_write(rw.clone()),
+                    Bind::read_only_mapped(inside_ro, PathBuf::from("/results")),
+                ],
+                tmp: &sibling_tmp,
+                workdir: &rw,
+                path_first: None,
+            },
+            &[],
+            None,
+            None,
+            Path::new("/bin/true"),
+            &[],
+        );
+        assert!(
+            matches!(&err_ro_inside_rw, Err(msg) if msg.contains("lies inside writable bind source"))
+        );
+
+        let ok_disjoint = bwrap.command(
+            Confinement {
+                binds: vec![Bind::read_write(rw.clone())],
+                tmp: &sibling_tmp,
+                workdir: &rw,
+                path_first: None,
+            },
+            &[],
+            None,
+            None,
+            Path::new("/bin/true"),
+            &[],
+        );
+        assert!(ok_disjoint.is_ok());
+
+        let _ = remove_dir_all_safe(&base);
     }
 }
