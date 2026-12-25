@@ -19,38 +19,40 @@
   <text x="104" y="26" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" letter-spacing="0.5" fill="#111111">CLI WORKFLOW</text>
   <text x="856" y="26" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" font-weight="600" fill="#52525B">SINGLE SELF-CONTAINED BINARY</text>
 
-  <rect x="24" y="62" width="336" height="220" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
-  <text x="40" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#52525B">1. SETUP &amp; LAUNCH</text>
+  <rect x="24" y="62" width="320" height="220" rx="4" fill="#FAFAFA" stroke="#D4D4D8" stroke-width="1.2"/>
+  <text x="38" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#52525B">1. SETUP &amp; LAUNCH</text>
 
-  <rect x="40" y="96" width="304" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
-  <text x="52" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#111111">smenos auth login anthropic</text>
-  <text x="52" y="128" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Stores API keys or ChatGPT OAuth accounts</text>
+  <rect x="38" y="96" width="292" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <text x="50" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#111111">smenos auth login anthropic</text>
+  <text x="50" y="128" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Stores API keys or ChatGPT OAuth accounts</text>
 
-  <rect x="40" y="142" width="304" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
-  <text x="52" y="160" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#111111">smenos init-package ./my-problem</text>
-  <text x="52" y="174" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Scaffolds problem.md + sandboxed judge</text>
+  <rect x="38" y="142" width="292" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <text x="50" y="160" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#111111">smenos init-package ./my-problem</text>
+  <text x="50" y="174" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Scaffolds problem.md + sandboxed judge</text>
 
-  <rect x="40" y="188" width="304" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
-  <text x="52" y="206" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#111111">smenos init ./run-1 --package ...</text>
-  <text x="52" y="220" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Writes minimal 7-key config.json</text>
+  <rect x="38" y="188" width="292" height="38" rx="3" fill="#FFFFFF" stroke="#D4D4D8" stroke-width="1.1"/>
+  <text x="50" y="206" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#111111">smenos init ./run-1 --package ...</text>
+  <text x="50" y="220" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#52525B">Scaffolds 7-key config.json</text>
 
-  <rect x="40" y="234" width="304" height="36" rx="3" fill="#111111"/>
-  <text x="52" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#FFFFFF">smenos run ./run-1</text>
+  <rect x="38" y="234" width="292" height="36" rx="3" fill="#111111"/>
+  <text x="50" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.2" font-weight="700" fill="#FFFFFF">smenos run ./run-1</text>
 
-  <line x1="360" y1="172" x2="394" y2="172" stroke="#111111" stroke-width="1.4" marker-end="url(#cw-arrow)"/>
+  <line x1="344" y1="172" x2="378" y2="172" stroke="#111111" stroke-width="1.4" marker-end="url(#cw-arrow)"/>
 
-  <rect x="396" y="62" width="460" height="220" rx="4" fill="#FFFFFF" stroke="#111111" stroke-width="1.3"/>
-  <text x="412" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#111111">2. MONITOR &amp; STEER ($ smenos status ./run-1)</text>
+  <rect x="380" y="62" width="476" height="220" rx="4" fill="#FFFFFF" stroke="#111111" stroke-width="1.3"/>
+  <text x="396" y="83" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#111111">2. MONITOR &amp; STEER ($ smenos status ./run-1)</text>
 
-  <rect x="412" y="96" width="428" height="122" rx="3" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1.1"/>
-  <text x="426" y="116" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8" font-weight="700" fill="#2563EB">state: running · 42m / 120m · $18.40 / $80.00 · record: 0.942</text>
-  <line x1="426" y1="126" x2="826" y2="126" stroke="#E4E4E7" stroke-width="1"/>
-  <text x="426" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#111111">1  claude-a   running   leg 3   calls 28   $5.80</text>
-  <text x="426" y="162" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#111111">2  claude-b   running   leg 2   calls 21   $5.10</text>
-  <text x="426" y="180" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#111111">3  gpt-5      running   leg 2   calls 19   $4.90</text>
-  <text x="426" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#111111">4  r1         running   leg 4   calls 34   $2.60</text>
+  <rect x="396" y="94" width="444" height="126" rx="3" fill="#FAFAFA" stroke="#E4E4E7" stroke-width="1.1"/>
+  <text x="408" y="111" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#2563EB">run  running   time  42.0 / 120.0 min   spend  $18.40 / $80.00</text>
+  <text x="408" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8" font-weight="700" fill="#2563EB">record  result 7, agent 1, measure 0.942   last_move  4m ago</text>
+  <line x1="408" y1="134" x2="828" y2="134" stroke="#E4E4E7" stroke-width="1"/>
+  <text x="408" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" font-weight="700" fill="#52525B">agent  role     model            state    starts  spend  valid  best   idle</text>
+  <text x="408" y="165" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" fill="#111111">1      opus-a   claude-opus-4-6  running  3       $6.80  3      0.942  0m</text>
+  <text x="408" y="181" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" fill="#111111">2      opus-b   claude-opus-4-6  running  2       $5.40  2      0.918  1m</text>
+  <text x="408" y="197" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" fill="#111111">3      gpt-b    gpt-5.4          running  2       $3.60  2      0.905  0m</text>
+  <text x="408" y="213" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.4" fill="#111111">4      r1       deepseek-r1      running  4       $2.60  1      0.884  2m</text>
 
-  <rect x="412" y="228" width="428" height="42" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.2"/>
-  <text x="626" y="246" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#1D4ED8">status · modify · replace · extend · stop</text>
-  <text x="626" y="261" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">Stopped runs resume or settle via smenos continue and smenos drain</text>
+  <rect x="396" y="228" width="444" height="42" rx="3" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.2"/>
+  <text x="618" y="246" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.3" font-weight="700" fill="#1D4ED8">status · results · modify · replace · extend · stop</text>
+  <text x="618" y="261" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="10.2" fill="#52525B">Stopped runs resume or settle via smenos continue and smenos drain</text>
 </svg>

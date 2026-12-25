@@ -173,15 +173,15 @@ customize (see [docs/configuration.md](docs/configuration.md)):
 
   // Define each agent slot across model families, named accounts, and focus briefs
   "agents": [
-    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-5-5" },
+    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-4-6" },
     {
       "name": "opus-focus-a", "provider": "anthropic",
-      "model": "claude-opus-5-5", "account": "anthropic-2", "brief": "../../focus/lens-a.md"
+      "model": "claude-opus-4-6", "account": "anthropic-2", "brief": "../../focus/lens-a.md"
     },
     {
-      "name": "astra-focus-b", "provider": "openai-responses",
-      "model": "gpt-6.3-astra", "brief": "../../focus/lens-b.md",
-      "prices": { "input": 8.0, "cached_input": 0.4, "output": 40.0 }
+      "name": "gpt-focus-b", "provider": "openai-responses",
+      "model": "gpt-5.4", "brief": "../../focus/lens-b.md",
+      "prices": { "input": 2.5, "cached_input": 0.25, "output": 15.0 }
     },
     {
       "name": "glm", "provider": "openrouter",
@@ -217,7 +217,7 @@ live monitoring, steering, and crash-safe resumption:
 smenos auth login anthropic --account anthropic-2
 smenos auth list
 
-# Scaffold a starter package and a minimal 7-key run directory
+# Scaffold a starter package and a 7-key run directory
 smenos init-package ./my-problem --objective catalog
 smenos init ./runs/run-1 --package ./my-problem --provider anthropic --model claude-opus-4-6
 
@@ -225,7 +225,7 @@ smenos init ./runs/run-1 --package ./my-problem --provider anthropic --model cla
 smenos status ./runs/run-1
 smenos results ./runs/run-1
 smenos modify ./runs/run-1 2 --message "Focus on boundary cases" --brief ./focus/lens-a.md
-smenos replace ./runs/run-1 1 --provider anthropic --model claude-opus-5-5 --account anthropic-2
+smenos replace ./runs/run-1 1 --provider anthropic --model claude-opus-4-6 --account anthropic-2
 smenos extend ./runs/run-1 --add-minutes 60 --budget-dollars 120
 smenos stop ./runs/run-1
 
@@ -276,9 +276,10 @@ smenos status ./runs/run-1
 smenos stop ./runs/run-1
 ```
 
-A minimal run configuration requires seven keys; sandboxing, saved accounts,
-upstream URLs, reasoning effort, and session timeouts fill in automatically
-(see [docs/configuration.md](docs/configuration.md)):
+A minimal run configuration requires six keys (`provider` defaults to
+`"openai-responses"`, while `smenos init` scaffolds seven keys); sandboxing,
+saved accounts, upstream URLs, reasoning effort, and session timeouts fill in
+automatically (see [docs/configuration.md](docs/configuration.md)):
 
 ```json
 {
@@ -296,8 +297,9 @@ upstream URLs, reasoning effort, and session timeouts fill in automatically
 
 ```sh
 cargo build --release --locked   # builds target/release/smenos
-make check                       # policy, rustfmt, clippy
-make ci                          # checks + full end-to-end test suites
+make lint                        # policy, boundaries, surface, rustfmt, clippy
+make check                       # static gates + diff-scoped tests
+make ci                          # full checks, release build, and metrics
 ```
 
 ## License

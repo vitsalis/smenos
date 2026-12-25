@@ -1,0 +1,8 @@
+{
+  "max_cargo_lock_packages": 65,
+  "max_duplicate_crates": 1,
+  "duplicate_crates": {
+    "getrandom": 2
+  },
+  "max_release_binary_bytes": 8388608
+}

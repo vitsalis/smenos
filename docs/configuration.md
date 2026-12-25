@@ -7,8 +7,9 @@ document specifies `<run>/config.json`, named credential accounts, `agents`,
 
 ## Minimal and Progressive `config.json`
 
-A minimal `<run>/config.json` requires seven keys (`provider` is optional and
-defaults to `"openai-responses"`):
+A minimal `<run>/config.json` requires six keys (`provider` is optional and
+defaults to `"openai-responses"`, while `smenos init` scaffolds seven keys
+including `provider`):
 
 ```json
 {
@@ -89,16 +90,16 @@ than exposing them in `config.json`:
   "budget_dollars": 80,
   "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 },
   "agents": [
-    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-5-5", "count": 2 },
+    { "name": "opus-general", "provider": "anthropic", "model": "claude-opus-4-6", "count": 2 },
     {
       "name": "opus-focus-a", "provider": "anthropic",
-      "model": "claude-opus-5-5", "account": "anthropic-2",
+      "model": "claude-opus-4-6", "account": "anthropic-2",
       "brief": "../../focus/lens-a.md"
     },
     {
-      "name": "astra-focus-b", "provider": "openai-responses",
-      "model": "gpt-6.3-astra", "brief": "../../focus/lens-b.md",
-      "prices": { "input": 8.0, "cached_input": 0.4, "output": 40.0 }
+      "name": "gpt-focus-b", "provider": "openai-responses",
+      "model": "gpt-5.4", "brief": "../../focus/lens-b.md",
+      "prices": { "input": 2.5, "cached_input": 0.25, "output": 15.0 }
     }
   ]
 }
@@ -125,7 +126,10 @@ Each entry in an `agents` array supports:
 `smenos auth` stores named credentials under `$SMENOS_CONFIG_DIR/accounts/`,
 `$XDG_CONFIG_HOME/smenos/accounts/`, or `~/.config/smenos/accounts/`: each
 account lives in its own `0700` directory as a `0600` `auth.json` file. Run
-configurations reference credentials exclusively by `account` name.
+configurations reference credentials exclusively by `account` name. On the CLI,
+`smenos auth login`, `smenos init --provider`, `smenos replace --provider`, and
+`smenos test-judge --proxy` accept `"openai"` as a shorthand for
+`"openai-responses"`.
 
 | Provider (`provider`) | Default `account` | Default `api_base` + path | Credential formats & behavior |
 |---|---|---|---|
@@ -164,7 +168,7 @@ stages (never inside `preflight` or workers):
 | `provider` | `"openai-responses"` | `"openai-responses"`, `"anthropic"`, or `"openrouter"`. |
 | `account` | from `provider` | Named credential account under `accounts/<account>/auth.json`. |
 | `api_base` | from `provider` | Upstream base URL without query or fragment. |
-| `timeout_seconds` | `judge.time_limit_seconds` | Per-request upstream timeout in seconds (`> 0`). |
+| `timeout_seconds` | `max(judge.time_limit_seconds, recheck.time_limit_seconds)` (`judge.time_limit_seconds` in `test-judge`) | Per-request upstream timeout in seconds (`> 0`). |
 
 Inside `command` and `recheck`, `smenos` exports `SMENOS_PROXY_SOCKET_<UPPER>`
 (hyphens converted to `_`), `SMENOS_PROXY_SOCKETS` (JSON map `{ "<name>":
@@ -192,14 +196,17 @@ Relay execution enforces three mechanisms:
    from that `(agent, leg)` to settle before resetting the leg.
 2. **Stateless Two-Gate Referee**: Once a leg has at least `8` tool calls and
    holds no unsettled submission in `preflight`, `command`, or `recheck`, the
-   host runs two stateless referee gates (using `"medium"` reasoning effort)
-   periodically after `referee_interval_seconds` (when new tool calls have
-   occurred) or on a held `status 0` continuation. The referee sees only the
-   current leg's trace slice (retaining `submit` and non-zero exit turns plus
-   sampled earlier turns and full recent turns, with `$USD` amounts redacted)
-   and settled verdicts, logs `referee_check`, and triggers a `"referee"` reset
-   when both gates return `"RESET"` with `plateau_score >= 80`. Referee calls
-   count toward `budget_dollars` and report as `referee_spend`.
+   host makes a single stateless two-gate LLM call (using `"medium"` reasoning
+   effort) periodically after `referee_interval_seconds` (when new tool calls
+   have occurred) or on a held `status 0` continuation. Gate 1 requires the leg
+   to be past initial setup and its first concrete probe; Gate 2 requires the
+   leg to be locked in a local idea basin or diminishing-returns grind. The
+   referee sees only the current leg's trace slice (retaining `submit` and
+   non-zero exit turns plus sampled earlier turns and full recent turns, with
+   `$USD` amounts redacted) and settled verdicts, logs `referee_check`, returns
+   `"RESET"` only when both gates hold, and triggers a `"referee"` reset when
+   `"RESET"` has `plateau_score >= 80`. Referee calls count toward
+   `budget_dollars` and report as `referee_spend`.
 3. **Clean `work/` seeding and consistent baton visibility**: All three
    objectives mount their active baton directory (`record/`, `frontier/`, or
    `catalog/`) read-only into `"bwrap"` agent sandboxes whenever `"isolated"`
@@ -215,8 +222,8 @@ Relay execution enforces three mechanisms:
 | Path in `<run>/` | Contents |
 |---|---|
 | `config.json` | Active run configuration, updated atomically on live steering (hidden from `"bwrap"` sandboxes). |
-| `control.sock` | Host Unix socket for live `status`, `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes). |
-| `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `submission`, `result`, `record`, `frontier`, `catalog`, `leg_reset`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
+| `control.sock` | Host Unix socket for live `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes; `status` and `results` read run files directly). |
+| `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `agent_exit`, `agent_finished`, `agent_journal_rejected`, `submission`, `result`, `record`, `record_none`, `frontier`, `catalog`, `withdrawn`, `retracted`, `recheck`, `leg_reset`, `referee_check`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
 | `bin/` | Helper command symlinks (`submit`, `results`) mounted read-only and placed first on every worker's `PATH`. |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
 | `agents/<n>/` | Current leg's session (`config.json`, `prompt.md`, `task.md`, `journal.jsonl`, `transcript.json`, `inbox/`, `work/`). |
@@ -229,52 +236,74 @@ Relay execution enforces three mechanisms:
 
 ```sh
 # Credential accounts
-smenos auth login <openai|anthropic|openrouter> [--account <name>] \
+smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] \
   [--chatgpt --client-id <id> [--auth-base <url>]]
 smenos auth list
 smenos auth remove <account>
 
-# Scaffolding
-smenos init-package <dir> [--objective single-direction|pareto-frontier|catalog]
+# Scaffolding and local judge verification
+smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]
 smenos init <run> --package <dir> \
-  [--provider <openai-responses|anthropic|openrouter>] [--model <model>] \
+  [--provider <openai|openai-responses|anthropic|openrouter>] [--model <model>] \
   [--account <name>] [--agents <n>] [--minutes <min>] \
   [--budget-dollars <usd>] [--prices <in,cached,out>]
+smenos test-judge <package> [<submission-dir>] \
+  [--proxy <name>=<provider>[:<account>]] [--json]
 
-# Run lifecycle
+# Run lifecycle and inspection
 smenos run <run>
 smenos status <run> [--json]
+smenos results <run> [--valid | --invalid | --id <n> | --json]
 smenos stop <run>
 smenos continue <run>
 smenos drain <run> [--max-submissions <n>]
 
-# Live steering over <run>/control.sock (persisted to <run>/config.json)
-smenos extend <run> [--add-minutes <min>] [--budget-dollars <usd>] \
+# Steering (live over <run>/control.sock; replace also supports stopped runs)
+smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] \
   [--judge-concurrency <n>]
 smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] \
   [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] \
   [--message <text>] [--restart]
 smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] \
-  [--provider <openai-responses|anthropic|openrouter>] [--account <name>] \
-  [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] \
+  [--provider <openai|openai-responses|anthropic|openrouter>] [--model <model>] \
+  [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] \
   [--message <text>]
 
-# Standalone single-agent harness
+# Standalone single-agent harness and metadata
 smenos agent run <session>
+smenos --help | -h
+smenos --version | -V
 ```
 
-- **`smenos init <run> --package <dir>`**: Scaffolds `<run>/config.json`
-  (defaulting `--provider` to `"openai-responses"` with `"gpt-5"`, `--agents 4`,
-  `--minutes 30`, and `--budget-dollars 25`).
+- **`smenos init <run> --package <dir>`**: Scaffolds a 7-key `<run>/config.json`
+  (plus `account` when `--account` is supplied), defaulting `--agents 4`,
+  `--minutes 30`, `--budget-dollars 25`, and `--provider` to
+  `"openai-responses"` (accepting `"openai"` as shorthand). Per-provider
+  `--model` and `--prices` defaults are `"gpt-5"` (`1.25, 0.125, 10.0`) on
+  `"openai-responses"`, `"claude-opus-4-6"` (`5.0, 0.5, 25.0`) on `"anthropic"`,
+  and `"openai/gpt-5"` (`1.25, 0.125, 10.0`) on `"openrouter"`.
 - **`smenos run <run>`**: Runs in the foreground until a terminal condition is
   reached and prints `smenos: the run ended: <reason>` (`time`, `budget`,
   `usage_limit`, `judge_usage_limit`, `interrupted`, `agents_ended`, or
   `agents_finished`).
-- **`smenos status <run> [--json]`**: Summarizes run state (`running`, `ended`,
-  or `crashed`), elapsed/remaining time, worker spend, `referee_spend`,
-  `judge_spend`, baton state and last movement, per-slot leg/restart counts, and
-  judgment counts; `--json` emits machine-readable JSON for external coding
-  agents and automation.
+- **`smenos status <run> [--json]`**: Reads run files directly without
+  connecting to `<run>/control.sock` and summarizes run state (`running`,
+  `draining`, `ended`, or `crashed`), elapsed/remaining time, worker spend,
+  `referee_spend`, `judge_spend`, baton state and last movement, per-slot
+  leg/restart counts, and judgment counts. `--json` emits `state`, optional
+  `ended_reason` and `last_error`, `part`, timing fields (`elapsed_seconds`,
+  `part_elapsed_seconds`, `total_elapsed_seconds`, `part_limit_seconds`, and
+  live `remaining_seconds`), spend fields (`spend_dollars`, `budget_dollars`,
+  `referee_spend_dollars`, `judge_spend_dollars`), `objective`, `submissions`,
+  and per-slot `agents` objects (`id`, `role`, `model`, `state`, `leg`, `calls`,
+  `spend_dollars`, `submissions`, `valid`, `standing`, `idle_seconds`,
+  `restarts`, `last_event`, `output`).
+- **`smenos results <run> [--valid | --invalid | --id <n> | --json]`**: Reads
+  run files directly to list settled and pending submissions across `"package"`
+  and worker slots. `--valid` and `--invalid` filter the table; `--id <n>`
+  prints full details for submission `<n>` (author, `leg`, `status`, `verdict`,
+  score, `standing`, optional `spend_dollars`, submitted `files`, and full
+  multi-line `notes`); `--json` emits machine-readable JSON.
 - **`smenos stop <run>`**: Requests a graceful shutdown over
   `<run>/control.sock`, stopping workers and draining queued judgments; running
   `smenos stop <run>` a second time halts new queued judge dispatches so
@@ -296,27 +325,41 @@ smenos agent run <session>
   updated configuration to `<run>/config.json`, delivers `--message` to
   `$SMENOS_SESSION/inbox`, and restarts only that process when `--restart`,
   `--model`, `--reasoning-effort`, or `--prices` requires it.
-- **`smenos replace <run> <agent>`**: Stops slot `<agent>` (or prepares a
-  stopped slot), freezes its epoch-priced spend, deletes `agents/<agent>/` while
-  preserving `traces/<agent>.jsonl` and `results/`, increments `leg`
-  (`agent_replaced`), atomically persists the updated configuration to
-  `<run>/config.json`, and launches a clean session with any supplied `--name`,
-  `--brief`, `--no-brief`, `--provider` (requires `--model` when switching
-  providers and updates the host proxy upstream live), `--account`, `--model`,
-  `--reasoning-effort`, `--prices`, or `--message`.
+- **`smenos replace <run> <agent>`**: On a live run, stops slot `<agent>`,
+  freezes its epoch-priced spend, retires `agents/<agent>/` while preserving
+  `traces/<agent>.jsonl` and `results/`, increments `leg` (`agent_replaced`),
+  atomically persists any supplied `--name`, `--brief`, `--no-brief`,
+  `--provider` (accepting `"openai"` shorthand, requiring `--model` when
+  switching providers, and updating the host proxy upstream live), `--account`,
+  `--model`, `--reasoning-effort`, `--prices`, or `--message` to
+  `<run>/config.json`, and launches a clean session. On a stopped run, running
+  `smenos replace <run> <agent>` with zero flags freezes the slot's epoch
+  spend, retires `agents/<agent>/`, resets `submit/<agent>/`, logs
+  `agent_replaced`, and prepares the slot to start clean on the next
+  `smenos continue` (edit `<run>/config.json` directly when changing slot fields
+  offline).
 - **`smenos continue <run>`**: Resumes an `ended` or `crashed` run in the same
   directory, preserving `results/`, baton files, spend history, surviving
   sessions, and any live steering persisted to `<run>/config.json`. Before
   continuing, `config.json` may update `minutes` (for the new part), raise
   `budget_dollars` (cumulative), or grow `agents`; `sandbox` and `isolated` must
   match the initial run, and surviving slots must keep their name and `provider`
-  unless reset first with `smenos replace`.
+  unless reset first with `smenos replace <run> <agent>`.
 - **`smenos drain <run> [--max-submissions <n>]`**: Judges pending queued
   submissions on a stopped run (such as after `judge_usage_limit` or an
-  interrupted supervisor) using `judge_proxy` and `judge_concurrency` without
-  starting workers, ending with `drained`, `drain_limit`, `judge_usage_limit`,
-  or `interrupted`.
+  interrupted supervisor, reporting state `draining` in `smenos status`) using
+  `judge_proxy` and `judge_concurrency` without starting workers, ending with
+  `drained`, `drain_limit`, `judge_usage_limit`, or `interrupted`.
+- **`smenos test-judge <package> [<submission-dir>]`**: Runs `preflight` (if
+  configured) and `command` inside the package's configured sandbox (defaulting
+  `<submission-dir>` to `<package>/record/`, with repeatable
+  `--proxy <name>=<provider>[:<account>]` accepting `"openai"` as shorthand for
+  `"openai-responses"`), printing stage outcomes, scores, optional
+  `spend_dollars`, and untruncated `notes` (or JSON with `--json`) and exiting
+  `0` when `valid` (`1` otherwise; see [packages.md](packages.md)).
 - **`smenos agent run <session>`**: Runs one standalone `bash`-only worker loop
   without the swarm supervisor. Populate `<session>/` with `prompt.md`,
   `task.md`, and `config.json` (agent session keys plus `workdir` and either
   `auth_file` or `proxy_socket`) and stream trace lines from standard output.
+- **`smenos --help | -h` and `smenos --version | -V`**: Print CLI usage (every
+  subcommand also accepts `--help` or `-h`) or `smenos <version>`.
