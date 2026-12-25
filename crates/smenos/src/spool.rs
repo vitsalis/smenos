@@ -409,13 +409,13 @@ pub fn format_leg_results(
     };
     let mut own_leg: Vec<&Judged> = judged
         .iter()
-        .filter(|result| result.agent == Some(agent) && result.leg == Some(current_leg))
+        .filter(|result| result.agent() == Some(agent) && result.leg() == Some(current_leg))
         .collect();
-    own_leg.sort_by_key(|result| Reverse(result.leg_number));
+    own_leg.sort_by_key(|result| Reverse(result.leg_number()));
     let mut output = format!("{header}\n");
     if matches!(objective, Objective::Catalog) {
         for result in own_leg {
-            let Some(leg_number) = result.leg_number else {
+            let Some(leg_number) = result.leg_number() else {
                 unreachable!("agent submission has leg_number");
             };
             let Ok(notes) = serde_json::to_string(result.notes()) else {
@@ -449,8 +449,8 @@ pub fn format_leg_results(
     let top: HashSet<u64> = if isolated {
         results::frontier(
             judged.iter().filter(|result| {
-                result.agent.is_none()
-                    || (result.agent == Some(agent) && result.leg == Some(current_leg))
+                result.agent().is_none()
+                    || (result.agent() == Some(agent) && result.leg() == Some(current_leg))
             }),
             objective,
         )
@@ -469,7 +469,7 @@ pub fn format_leg_results(
         Objective::Catalog => unreachable!("catalog handled above"),
     };
     for result in own_leg {
-        let Some(leg_number) = result.leg_number else {
+        let Some(leg_number) = result.leg_number() else {
             unreachable!("agent submission has leg_number");
         };
         let Ok(notes) = serde_json::to_string(result.notes()) else {

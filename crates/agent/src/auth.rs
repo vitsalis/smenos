@@ -247,7 +247,7 @@ fn validate_provider_field(
     label: &str,
 ) -> Result<(), String> {
     match fields.get("provider") {
-        None | Some(Value::Null) => Ok(()),
+        None => Ok(()),
         Some(value) => {
             let found = serde_json::from_value::<Provider>(value.clone()).map_err(|_| {
                 format!(
@@ -263,6 +263,21 @@ fn validate_provider_field(
                 ));
             }
             Ok(())
+        }
+    }
+}
+
+enum AuthValidationError {
+    Expired(String),
+    Invalid(String),
+}
+
+impl AuthValidationError {
+    fn into_message(self) -> String {
+        match self {
+            AuthValidationError::Expired(message) | AuthValidationError::Invalid(message) => {
+                message
+            }
         }
     }
 }
@@ -304,18 +319,21 @@ fn validate_static_token_fields_labeled(
     label: &str,
     fields: &Map<String, Value>,
     key: &str,
-) -> Result<String, String> {
+    now: u64,
+) -> Result<String, AuthValidationError> {
     let wrong = |what: &str| {
-        format!(
+        AuthValidationError::Invalid(format!(
             "{label} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)"
-        )
+        ))
     };
-    match check_static_token_fields(fields, key, unix_seconds()) {
+    match check_static_token_fields(fields, key, now) {
         StaticTokenCheck::Valid(token) => Ok(token.to_owned()),
-        StaticTokenCheck::Expired => Err(format!("{label} has expired; sign in again")),
-        StaticTokenCheck::HasOAuth => Err(format!(
+        StaticTokenCheck::Expired => Err(AuthValidationError::Expired(format!(
+            "{label} has expired; sign in again"
+        ))),
+        StaticTokenCheck::HasOAuth => Err(AuthValidationError::Invalid(format!(
             "{label} contains OAuth fields (access_token, refresh_token, client_id); this provider requires a static {key}"
-        )),
+        ))),
         StaticTokenCheck::MissingToken => {
             Err(wrong(&format!("has no valid non-empty string {key}")))
         }
@@ -372,43 +390,75 @@ fn parse_openai_oauth_fields(
     })
 }
 
+fn parse_credential_fields(
+    fields: &Map<String, Value>,
+    provider: Provider,
+    now: u64,
+    label: &str,
+    oauth_schema: &str,
+) -> Result<OpenAiCredential, AuthValidationError> {
+    let has_api_key = fields.contains_key("api_key");
+    let has_oauth = has_oauth_fields(fields);
+    if has_api_key && has_oauth {
+        return Err(AuthValidationError::Invalid(format!(
+            "{label} mixes api_key with OAuth fields (access_token, refresh_token, client_id); keep only api_key or only OAuth credentials"
+        )));
+    }
+    match provider {
+        Provider::Anthropic | Provider::OpenRouter => {
+            validate_static_token_fields_labeled(label, fields, "api_key", now)
+                .map(OpenAiCredential::ApiKey)
+        }
+        Provider::OpenAiResponses if has_api_key => {
+            validate_static_token_fields_labeled(label, fields, "api_key", now)
+                .map(OpenAiCredential::ApiKey)
+        }
+        Provider::OpenAiResponses => parse_openai_oauth_fields(label, oauth_schema, fields.clone())
+            .map(OpenAiCredential::OAuth)
+            .map_err(AuthValidationError::Invalid),
+    }
+}
+
 pub fn classify_account_fields(
     fields: &Map<String, Value>,
     now: u64,
 ) -> (Option<Provider>, CredentialKind, AccountAuthStatus) {
+    let has_api_key = fields.contains_key("api_key");
+    let has_oauth = has_oauth_fields(fields);
+    let fallback_kind = if !has_api_key && has_oauth {
+        CredentialKind::OAuth
+    } else {
+        CredentialKind::ApiKey
+    };
     let provider = fields
         .get("provider")
         .and_then(|raw| serde_json::from_value::<Provider>(raw.clone()).ok());
-    let has_api_key = fields.contains_key("api_key");
-    let has_oauth = has_oauth_fields(fields);
-    if has_api_key && has_oauth {
-        return (provider, CredentialKind::ApiKey, AccountAuthStatus::Invalid);
-    }
-    if has_api_key {
-        if provider.is_none() {
-            return (provider, CredentialKind::ApiKey, AccountAuthStatus::Invalid);
+    let Some(provider) = provider else {
+        return (None, fallback_kind, AccountAuthStatus::Invalid);
+    };
+    match parse_credential_fields(fields, provider, now, "account", "oauth") {
+        Ok(OpenAiCredential::ApiKey(_)) => (
+            Some(provider),
+            CredentialKind::ApiKey,
+            AccountAuthStatus::Valid,
+        ),
+        Ok(OpenAiCredential::OAuth(login)) => {
+            let status = if login.expires_at <= now {
+                AccountAuthStatus::Refreshable
+            } else {
+                AccountAuthStatus::Valid
+            };
+            (Some(provider), CredentialKind::OAuth, status)
         }
-        let status = match check_static_token_fields(fields, "api_key", now) {
-            StaticTokenCheck::Valid(_) => AccountAuthStatus::Valid,
-            StaticTokenCheck::Expired => AccountAuthStatus::Expired,
-            StaticTokenCheck::HasOAuth
-            | StaticTokenCheck::MissingToken
-            | StaticTokenCheck::BadExpiry => AccountAuthStatus::Invalid,
-        };
-        return (provider, CredentialKind::ApiKey, status);
-    }
-    if has_oauth {
-        if provider != Some(Provider::OpenAiResponses) {
-            return (provider, CredentialKind::OAuth, AccountAuthStatus::Invalid);
+        Err(AuthValidationError::Expired(_)) => (
+            Some(provider),
+            CredentialKind::ApiKey,
+            AccountAuthStatus::Expired,
+        ),
+        Err(AuthValidationError::Invalid(_)) => {
+            (Some(provider), fallback_kind, AccountAuthStatus::Invalid)
         }
-        let status = match parse_openai_oauth_fields("account", "oauth", fields.clone()) {
-            Ok(login) if login.expires_at <= now => AccountAuthStatus::Refreshable,
-            Ok(_) => AccountAuthStatus::Valid,
-            Err(_) => AccountAuthStatus::Invalid,
-        };
-        return (provider, CredentialKind::OAuth, status);
     }
-    (provider, CredentialKind::ApiKey, AccountAuthStatus::Invalid)
 }
 
 fn read_auth_object(
@@ -451,50 +501,32 @@ fn read_auth_object(
         .map_err(|_| format!("{label} is not a JSON object; {expected_schema}"))
 }
 
-fn static_token_read_for_provider(
-    path: &Path,
-    provider: Provider,
-    key: &str,
-    expose_path: bool,
-) -> Result<String, String> {
-    let label = auth_file_label(path, expose_path);
-    let schema = format!(
-        "it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)"
-    );
-    let fields = read_auth_object(path, expose_path, &schema)?;
-    validate_provider_field(&fields, provider, &label)?;
-    validate_static_token_fields_labeled(&label, &fields, key)
+fn credential_schema_for_provider(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Anthropic | Provider::OpenRouter => {
+            "it must be a JSON object with a non-empty string api_key (and optional integer expires_at in unix seconds)"
+        }
+        Provider::OpenAiResponses => {
+            "it must be a JSON object with api_key or with access_token, refresh_token, client_id and expires_at (unix seconds)"
+        }
+    }
 }
 
-fn openai_credential_read_inner(
+fn read_credential_for_provider(
     path: &Path,
+    provider: Provider,
     expose_path: bool,
 ) -> Result<OpenAiCredential, String> {
     let label = auth_file_label(path, expose_path);
-    let schema = "it must be a JSON object with api_key or with access_token, refresh_token, client_id and expires_at (unix seconds)";
+    let schema = credential_schema_for_provider(provider);
     let fields = read_auth_object(path, expose_path, schema)?;
-    validate_provider_field(&fields, Provider::OpenAiResponses, &label)?;
-    let has_api_key = fields.contains_key("api_key");
-    let has_oauth = has_oauth_fields(&fields);
-    if has_api_key && has_oauth {
-        return Err(format!(
-            "{label} mixes api_key with OAuth fields (access_token, refresh_token, client_id); keep only api_key or only OAuth credentials"
-        ));
-    }
-    if has_api_key {
-        return validate_static_token_fields_labeled(&label, &fields, "api_key")
-            .map(OpenAiCredential::ApiKey);
-    }
-    parse_openai_oauth_fields(&label, schema, fields).map(OpenAiCredential::OAuth)
+    validate_provider_field(&fields, provider, &label)?;
+    parse_credential_fields(&fields, provider, unix_seconds(), &label, schema)
+        .map_err(AuthValidationError::into_message)
 }
 
 pub fn validate_auth_file_for_provider(path: &Path, provider: Provider) -> Result<(), String> {
-    match provider {
-        Provider::Anthropic | Provider::OpenRouter => {
-            static_token_read_for_provider(path, provider, "api_key", true).map(|_| ())
-        }
-        Provider::OpenAiResponses => openai_credential_read_inner(path, true).map(|_| ()),
-    }
+    read_credential_for_provider(path, provider, true).map(|_| ())
 }
 
 pub fn parse_oauth_token_response(
@@ -558,14 +590,9 @@ fn resolve_token_inner(
     timeout: Option<Duration>,
     expose_path: bool,
 ) -> Result<String, AuthError> {
-    match provider {
-        Provider::Anthropic | Provider::OpenRouter => {
-            return static_token_read_for_provider(auth_file, provider, "api_key", expose_path)
-                .map_err(AuthError::Fatal);
-        }
-        Provider::OpenAiResponses => {}
-    }
-    match openai_credential_read_inner(auth_file, expose_path).map_err(AuthError::Fatal)? {
+    match read_credential_for_provider(auth_file, provider, expose_path)
+        .map_err(AuthError::Fatal)?
+    {
         OpenAiCredential::ApiKey(key) => return Ok(key),
         OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
         OpenAiCredential::OAuth(_) => {}
@@ -582,12 +609,13 @@ fn resolve_token_inner(
             AuthError::Fatal("cannot lock the configured login file on the host".to_owned())
         }
     })?;
-    let login =
-        match openai_credential_read_inner(auth_file, expose_path).map_err(AuthError::Fatal)? {
-            OpenAiCredential::ApiKey(key) => return Ok(key),
-            OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
-            OpenAiCredential::OAuth(login) => login,
-        };
+    let login = match read_credential_for_provider(auth_file, provider, expose_path)
+        .map_err(AuthError::Fatal)?
+    {
+        OpenAiCredential::ApiKey(key) => return Ok(key),
+        OpenAiCredential::OAuth(login) if fresh(&login) => return Ok(login.access_token),
+        OpenAiCredential::OAuth(login) => login,
+    };
     let file_auth_base = login
         .fields
         .get("auth_base")

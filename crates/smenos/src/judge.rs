@@ -5,7 +5,7 @@ use crate::config::{
     COMMIT_DELTA_VARIABLE, DEFAULT_JUDGE_PROXY_ENDPOINT, JUDGE_DIRECTORY_NAME, JUDGMENT_VARIABLE,
     Objective, PACKAGE_VARIABLE, PREFLIGHT_VARIABLE, PROXY_SOCKET_VARIABLE, PROXY_SOCKETS_VARIABLE,
     Package, RESULTS_DIRECTORY_NAME, RESULTS_VARIABLE, RUN_VARIABLE, SUBMISSION_VARIABLE,
-    SandboxMode, directory_create, files_copy, judge_proxy_env_var, scrub_proxy_env,
+    SandboxMode, StageLimits, directory_create, files_copy, judge_proxy_env_var, scrub_proxy_env,
 };
 use crate::fs_safe::{open_regular_nofollow, remove_dir_all_safe};
 use crate::proxy::{JUDGE_PROXY_DIR_INSIDE, judge_proxy_socket_inside};
@@ -74,6 +74,13 @@ static UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 fn next_unit_name() -> String {
     let seq = UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("smenos-judge-{}-{seq}.scope", std::process::id())
+}
+
+#[derive(Clone, Copy)]
+pub struct SubmissionFiles<'a> {
+    pub number: u64,
+    pub directory: &'a Path,
+    pub names: &'a [String],
 }
 
 pub struct Judgment {
@@ -176,17 +183,12 @@ pub struct JudgeRuntime<'a> {
     pub recheck_memory: Option<&'a MemoryLimit>,
 }
 
-pub struct Judging {
-    objective: Objective,
-    scratch: PathBuf,
-    keep_recheck_scratch: bool,
-    child: Child,
-    unit: String,
-    time_limit_seconds: u64,
-    deadline: Option<Instant>,
+enum StageExit {
+    Exited(ExitStatus),
+    TimedOut,
 }
 
-pub struct Preflighting {
+struct StageProcess {
     scratch: PathBuf,
     child: Child,
     unit: String,
@@ -194,13 +196,103 @@ pub struct Preflighting {
     deadline: Instant,
 }
 
+impl StageProcess {
+    fn start(
+        scratch: PathBuf,
+        limits: &StageLimits,
+        time_limit_key: &str,
+        spec: SpawnSpec<'_>,
+    ) -> Result<Self, String> {
+        let Some(deadline) =
+            Instant::now().checked_add(Duration::from_secs(limits.time_limit_seconds))
+        else {
+            return Err(format!(
+                "{time_limit_key} is {}, which is too large to time; give fewer",
+                limits.time_limit_seconds
+            ));
+        };
+        let unit = spec.unit.to_owned();
+        let child = spawn_stage(spec)?;
+        Ok(Self {
+            scratch,
+            child,
+            unit,
+            time_limit_seconds: limits.time_limit_seconds,
+            deadline,
+        })
+    }
+
+    fn kill(&mut self, memory: &MemoryLimit, stage_label: &str) -> Result<(), String> {
+        memory.kill_unit(&self.unit);
+        group_kill(self.child.id())?;
+        self.child
+            .wait()
+            .map_err(|error| format!("cannot wait for the {stage_label}: {error}"))?;
+        remove_dir_all_safe(&self.scratch)
+    }
+
+    fn poll_exit(
+        &mut self,
+        memory: &MemoryLimit,
+        stage_label: &str,
+    ) -> Result<Option<StageExit>, String> {
+        let waited = self
+            .child
+            .try_wait()
+            .map_err(|error| format!("cannot wait for the {stage_label}: {error}"))?;
+        match waited {
+            Some(status) => {
+                memory.kill_unit(&self.unit);
+                Ok(Some(StageExit::Exited(status)))
+            }
+            None if Instant::now() < self.deadline => Ok(None),
+            None => {
+                memory.kill_unit(&self.unit);
+                group_kill(self.child.id())?;
+                self.child
+                    .wait()
+                    .map_err(|error| format!("cannot wait for the {stage_label}: {error}"))?;
+                Ok(Some(StageExit::TimedOut))
+            }
+        }
+    }
+}
+
+fn wait_stage_interruptible<S, T>(
+    stage: &mut S,
+    interrupted: &AtomicBool,
+    mut poll_fn: impl FnMut(&mut S) -> Result<Option<T>, String>,
+    kill_fn: impl FnOnce(&mut S),
+) -> Result<T, String> {
+    loop {
+        if interrupted.load(Ordering::Relaxed) {
+            kill_fn(stage);
+            return Err("test-judge interrupted".to_owned());
+        }
+        match poll_fn(stage) {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Ok(None) => std::thread::sleep(POLL_PAUSE),
+            Err(error) => {
+                kill_fn(stage);
+                return Err(error);
+            }
+        }
+    }
+}
+
+pub struct Judging {
+    objective: Objective,
+    keep_recheck_scratch: bool,
+    process: StageProcess,
+}
+
+pub struct Preflighting {
+    process: StageProcess,
+}
+
 pub struct Rechecking {
     objective: Objective,
-    scratch: PathBuf,
-    child: Child,
-    unit: String,
-    time_limit_seconds: u64,
-    deadline: Option<Instant>,
+    process: StageProcess,
 }
 
 fn status_description(status: ExitStatus) -> String {
@@ -511,145 +603,122 @@ fn write_readonly_json(path: &Path, value: &impl Serialize) -> Result<(), String
         .map_err(|error| format!("cannot chmod {}: {error}", path.display()))
 }
 
+fn stage_results_and_proxies<'a>(
+    run: &'a Path,
+    package: &Package,
+    runtime: &JudgeRuntime<'a>,
+    results_buf: &'a Path,
+) -> (Option<&'a Path>, Option<&'a BTreeMap<String, PathBuf>>) {
+    let _ = run;
+    let results_dir = match package.judge.sandbox {
+        SandboxMode::None => Some(results_buf),
+        SandboxMode::Bwrap => package.judge.mount_results.then_some(results_buf),
+    };
+    let proxy_sockets = match package.judge.sandbox {
+        SandboxMode::None => {
+            assert!(
+                runtime.judge_proxy_sockets.is_none(),
+                "judge_proxy requires judge sandbox bwrap"
+            );
+            None
+        }
+        SandboxMode::Bwrap => runtime.judge_proxy_sockets,
+    };
+    (results_dir, proxy_sockets)
+}
+
 impl Judging {
     pub fn start(
         run: &Path,
         package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
+        submission: SubmissionFiles<'_>,
         keep_recheck_scratch: bool,
         runtime: &JudgeRuntime<'_>,
     ) -> Result<Self, String> {
-        let scratch = run.join(JUDGE_DIRECTORY_NAME).join(number.to_string());
-        assert!(!scratch.exists(), "submission {number} is judged once");
+        let scratch = run
+            .join(JUDGE_DIRECTORY_NAME)
+            .join(submission.number.to_string());
+        assert!(
+            !scratch.exists(),
+            "submission {} is judged once",
+            submission.number
+        );
         directory_create(&scratch)?;
-        match Self::start_in_scratch(
-            run,
-            package,
-            number,
-            files_directory,
-            files,
-            &scratch,
-            keep_recheck_scratch,
-            runtime,
-        ) {
-            Ok(judging) => Ok(judging),
-            Err(error) => {
-                let _ = remove_dir_all_safe(&scratch);
-                Err(error)
-            }
+        let start = (|| -> Result<Self, String> {
+            let judge = &package.judge;
+            let work = scratch.join(WORK_DIRECTORY_NAME);
+            let tmp = scratch.join(TMP_DIRECTORY_NAME);
+            let home = scratch.join(HOME_DIRECTORY_NAME);
+            directory_create(&work)?;
+            files_copy(submission.directory, submission.names, &work)?;
+            let stdout_path = scratch.join(STDOUT_FILE_NAME);
+            let stderr_path = scratch.join(STDERR_FILE_NAME);
+            let unit = next_unit_name();
+            let results_path = run.join(RESULTS_DIRECTORY_NAME);
+            let (results_dir, proxy_sockets) =
+                stage_results_and_proxies(run, package, runtime, &results_path);
+            let process = StageProcess::start(
+                scratch.clone(),
+                &judge.limits,
+                "time_limit_seconds",
+                SpawnSpec {
+                    command: &judge.limits.command,
+                    script_name: JUDGE_SCRIPT_NAME,
+                    unit: &unit,
+                    sandbox: judge.sandbox,
+                    memory: runtime.judge_memory,
+                    bwrap: runtime.bwrap,
+                    package_directory: &package.directory,
+                    scratch: &scratch,
+                    work: &work,
+                    work_access: Access::ReadWrite,
+                    tmp: &tmp,
+                    home: &home,
+                    run_env: Some(run),
+                    results_dir,
+                    proxy_sockets,
+                    number: submission.number,
+                    is_preflight: false,
+                    recheck_inputs: None,
+                    stdout_path: &stdout_path,
+                    stderr_path: &stderr_path,
+                },
+            )?;
+            Ok(Self {
+                objective: judge.objective.clone(),
+                keep_recheck_scratch,
+                process,
+            })
+        })();
+        if start.is_err() {
+            let _ = remove_dir_all_safe(&scratch);
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_in_scratch(
-        run: &Path,
-        package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
-        scratch: &Path,
-        keep_recheck_scratch: bool,
-        runtime: &JudgeRuntime<'_>,
-    ) -> Result<Self, String> {
-        let judge = &package.judge;
-        let work = scratch.join(WORK_DIRECTORY_NAME);
-        let tmp = scratch.join(TMP_DIRECTORY_NAME);
-        let home = scratch.join(HOME_DIRECTORY_NAME);
-        directory_create(&work)?;
-        files_copy(files_directory, files, &work)?;
-        let stdout_path = scratch.join(STDOUT_FILE_NAME);
-        let stderr_path = scratch.join(STDERR_FILE_NAME);
-        let unit = next_unit_name();
-        let results_path = run.join(RESULTS_DIRECTORY_NAME);
-        let results_dir = match judge.sandbox {
-            SandboxMode::None => Some(results_path.as_path()),
-            SandboxMode::Bwrap => judge.mount_results.then_some(results_path.as_path()),
-        };
-        let proxy_sockets = match judge.sandbox {
-            SandboxMode::None => {
-                assert!(
-                    runtime.judge_proxy_sockets.is_none(),
-                    "judge_proxy requires judge sandbox bwrap"
-                );
-                None
-            }
-            SandboxMode::Bwrap => runtime.judge_proxy_sockets,
-        };
-        let child = spawn_stage(SpawnSpec {
-            command: &judge.command,
-            script_name: JUDGE_SCRIPT_NAME,
-            unit: &unit,
-            sandbox: judge.sandbox,
-            memory: runtime.judge_memory,
-            bwrap: runtime.bwrap,
-            package_directory: &package.directory,
-            scratch,
-            work: &work,
-            work_access: Access::ReadWrite,
-            tmp: &tmp,
-            home: &home,
-            run_env: Some(run),
-            results_dir,
-            proxy_sockets,
-            number,
-            is_preflight: false,
-            recheck_inputs: None,
-            stdout_path: &stdout_path,
-            stderr_path: &stderr_path,
-        })?;
-        Ok(Self {
-            objective: judge.objective.clone(),
-            scratch: scratch.to_path_buf(),
-            keep_recheck_scratch,
-            child,
-            unit,
-            time_limit_seconds: judge.time_limit_seconds,
-            deadline: Instant::now().checked_add(Duration::from_secs(judge.time_limit_seconds)),
-        })
+        start
     }
 
     pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
-        runtime.judge_memory.kill_unit(&self.unit);
-        group_kill(self.child.id())?;
-        self.child
-            .wait()
-            .map_err(|error| format!("cannot wait for the judge: {error}"))?;
-        remove_dir_all_safe(&self.scratch)
+        self.process.kill(runtime.judge_memory, "judge")
     }
 
     pub fn poll(&mut self, runtime: &JudgeRuntime<'_>) -> Result<Option<JudgingOutcome>, String> {
-        let waited = self
-            .child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for the judge: {error}"))?;
-        let outcome = match waited {
-            Some(status) => {
-                runtime.judge_memory.kill_unit(&self.unit);
-                parse_stage_outcome(
-                    "judge",
-                    status,
-                    &self.scratch.join(STDOUT_FILE_NAME),
-                    &self.scratch.join(STDERR_FILE_NAME),
-                    &self.objective,
-                )?
-            }
-            None if self.deadline.is_none_or(|limit| Instant::now() < limit) => return Ok(None),
-            None => {
-                runtime.judge_memory.kill_unit(&self.unit);
-                group_kill(self.child.id())?;
-                self.child
-                    .wait()
-                    .map_err(|error| format!("cannot wait for the judge: {error}"))?;
-                Outcome::Judged(invalid(
-                    FailureReason::JudgeTimeout,
-                    format!(
-                        "the judge ran past its time limit of {} s (time_limit_seconds in judge.json)",
-                        self.time_limit_seconds
-                    ),
-                ))
-            }
+        let Some(exit) = self.process.poll_exit(runtime.judge_memory, "judge")? else {
+            return Ok(None);
+        };
+        let outcome = match exit {
+            StageExit::Exited(status) => parse_stage_outcome(
+                "judge",
+                status,
+                &self.process.scratch.join(STDOUT_FILE_NAME),
+                &self.process.scratch.join(STDERR_FILE_NAME),
+                &self.objective,
+            )?,
+            StageExit::TimedOut => Outcome::Judged(invalid(
+                FailureReason::JudgeTimeout,
+                format!(
+                    "the judge ran past its time limit of {} s (time_limit_seconds in judge.json)",
+                    self.process.time_limit_seconds
+                ),
+            )),
         };
         match outcome {
             Outcome::Judged(judgment) if self.keep_recheck_scratch && judgment.allows_recheck() => {
@@ -661,24 +730,24 @@ impl Judging {
                     STDERR_FILE_NAME,
                     JUDGE_SCRIPT_NAME,
                 ] {
-                    remove_dir_all_safe(&self.scratch.join(entry))?;
+                    remove_dir_all_safe(&self.process.scratch.join(entry))?;
                 }
                 Ok(Some(JudgingOutcome::Judged {
                     judgment,
                     recheck_scratch: Some(RecheckScratch {
-                        scratch: self.scratch.clone(),
+                        scratch: self.process.scratch.clone(),
                     }),
                 }))
             }
             Outcome::Judged(judgment) => {
-                remove_dir_all_safe(&self.scratch)?;
+                remove_dir_all_safe(&self.process.scratch)?;
                 Ok(Some(JudgingOutcome::Judged {
                     judgment,
                     recheck_scratch: None,
                 }))
             }
             Outcome::UsageLimit(line) => {
-                remove_dir_all_safe(&self.scratch)?;
+                remove_dir_all_safe(&self.process.scratch)?;
                 Ok(Some(JudgingOutcome::UsageLimit(line)))
             }
         }
@@ -689,20 +758,14 @@ impl Judging {
         runtime: &JudgeRuntime<'_>,
         interrupted: &AtomicBool,
     ) -> Result<JudgingOutcome, String> {
-        loop {
-            if interrupted.load(Ordering::Relaxed) {
-                let _ = self.kill(runtime);
-                return Err("test-judge interrupted".to_owned());
-            }
-            match self.poll(runtime) {
-                Ok(Some(outcome)) => return Ok(outcome),
-                Ok(None) => std::thread::sleep(POLL_PAUSE),
-                Err(error) => {
-                    let _ = self.kill(runtime);
-                    return Err(error);
-                }
-            }
-        }
+        wait_stage_interruptible(
+            &mut self,
+            interrupted,
+            |stage| stage.poll(runtime),
+            |stage| {
+                let _ = stage.kill(runtime);
+            },
+        )
     }
 
     pub fn wait(self, runtime: &JudgeRuntime<'_>) -> Result<Outcome, String> {
@@ -727,170 +790,112 @@ impl Judging {
 }
 
 impl Rechecking {
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
         run: &Path,
         package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
+        submission: SubmissionFiles<'_>,
         recheck_scratch: RecheckScratch,
-        preliminary: &Judgment,
-        delta: &CommitDelta,
+        preliminary_and_delta: (&Judgment, &CommitDelta),
         runtime: &JudgeRuntime<'_>,
     ) -> Result<Self, String> {
         let scratch = recheck_scratch.scratch;
+        let (preliminary, delta) = preliminary_and_delta;
         assert!(
             scratch.is_dir(),
-            "preserved recheck scratch directory exists for submission {number}"
+            "preserved recheck scratch directory exists for submission {}",
+            submission.number
         );
-        match Self::start_in_scratch(
-            run,
-            package,
-            number,
-            files_directory,
-            files,
-            &scratch,
-            preliminary,
-            delta,
-            runtime,
-        ) {
-            Ok(rechecking) => Ok(rechecking),
-            Err(error) => {
-                let _ = remove_dir_all_safe(&scratch);
-                Err(error)
-            }
+        let start = (|| -> Result<Self, String> {
+            let Some(recheck) = &package.judge.recheck else {
+                unreachable!("recheck stage is configured when starting recheck");
+            };
+            let Some(memory) = runtime.recheck_memory else {
+                unreachable!("recheck memory limit was probed for recheck stage");
+            };
+            let work = scratch.join(RECHECK_WORK_DIRECTORY_NAME);
+            let tmp = scratch.join(RECHECK_TMP_DIRECTORY_NAME);
+            let home = scratch.join(RECHECK_HOME_DIRECTORY_NAME);
+            directory_create(&work)?;
+            files_copy(submission.directory, submission.names, &work)?;
+            let judgment_path = scratch.join(RECHECK_JUDGMENT_FILE_NAME);
+            let delta_path = scratch.join(RECHECK_DELTA_FILE_NAME);
+            write_readonly_json(&judgment_path, &preliminary.to_recheck_json())?;
+            write_readonly_json(&delta_path, delta)?;
+            let stdout_path = scratch.join(RECHECK_STDOUT_FILE_NAME);
+            let stderr_path = scratch.join(RECHECK_STDERR_FILE_NAME);
+            let unit = next_unit_name();
+            let results_path = run.join(RESULTS_DIRECTORY_NAME);
+            let (results_dir, proxy_sockets) =
+                stage_results_and_proxies(run, package, runtime, &results_path);
+            let process = StageProcess::start(
+                scratch.clone(),
+                recheck,
+                "recheck.time_limit_seconds",
+                SpawnSpec {
+                    command: &recheck.command,
+                    script_name: RECHECK_SCRIPT_NAME,
+                    unit: &unit,
+                    sandbox: package.judge.sandbox,
+                    memory,
+                    bwrap: runtime.bwrap,
+                    package_directory: &package.directory,
+                    scratch: &scratch,
+                    work: &work,
+                    work_access: Access::ReadWrite,
+                    tmp: &tmp,
+                    home: &home,
+                    run_env: Some(run),
+                    results_dir,
+                    proxy_sockets,
+                    number: submission.number,
+                    is_preflight: false,
+                    recheck_inputs: Some((judgment_path.as_path(), delta_path.as_path())),
+                    stdout_path: &stdout_path,
+                    stderr_path: &stderr_path,
+                },
+            )?;
+            Ok(Self {
+                objective: package.judge.objective.clone(),
+                process,
+            })
+        })();
+        if start.is_err() {
+            let _ = remove_dir_all_safe(&scratch);
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_in_scratch(
-        run: &Path,
-        package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
-        scratch: &Path,
-        preliminary: &Judgment,
-        delta: &CommitDelta,
-        runtime: &JudgeRuntime<'_>,
-    ) -> Result<Self, String> {
-        let Some(recheck) = &package.judge.recheck else {
-            unreachable!("recheck stage is configured when starting recheck");
-        };
-        let Some(memory) = runtime.recheck_memory else {
-            unreachable!("recheck memory limit was probed for recheck stage");
-        };
-        let work = scratch.join(RECHECK_WORK_DIRECTORY_NAME);
-        let tmp = scratch.join(RECHECK_TMP_DIRECTORY_NAME);
-        let home = scratch.join(RECHECK_HOME_DIRECTORY_NAME);
-        directory_create(&work)?;
-        files_copy(files_directory, files, &work)?;
-        let judgment_path = scratch.join(RECHECK_JUDGMENT_FILE_NAME);
-        let delta_path = scratch.join(RECHECK_DELTA_FILE_NAME);
-        write_readonly_json(&judgment_path, &preliminary.to_recheck_json())?;
-        write_readonly_json(&delta_path, delta)?;
-        let stdout_path = scratch.join(RECHECK_STDOUT_FILE_NAME);
-        let stderr_path = scratch.join(RECHECK_STDERR_FILE_NAME);
-        let unit = next_unit_name();
-        let results_path = run.join(RESULTS_DIRECTORY_NAME);
-        let results_dir = match package.judge.sandbox {
-            SandboxMode::None => Some(results_path.as_path()),
-            SandboxMode::Bwrap => package
-                .judge
-                .mount_results
-                .then_some(results_path.as_path()),
-        };
-        let proxy_sockets = match package.judge.sandbox {
-            SandboxMode::None => {
-                assert!(
-                    runtime.judge_proxy_sockets.is_none(),
-                    "judge_proxy requires judge sandbox bwrap"
-                );
-                None
-            }
-            SandboxMode::Bwrap => runtime.judge_proxy_sockets,
-        };
-        let child = spawn_stage(SpawnSpec {
-            command: &recheck.command,
-            script_name: RECHECK_SCRIPT_NAME,
-            unit: &unit,
-            sandbox: package.judge.sandbox,
-            memory,
-            bwrap: runtime.bwrap,
-            package_directory: &package.directory,
-            scratch,
-            work: &work,
-            work_access: Access::ReadWrite,
-            tmp: &tmp,
-            home: &home,
-            run_env: Some(run),
-            results_dir,
-            proxy_sockets,
-            number,
-            is_preflight: false,
-            recheck_inputs: Some((judgment_path.as_path(), delta_path.as_path())),
-            stdout_path: &stdout_path,
-            stderr_path: &stderr_path,
-        })?;
-        Ok(Self {
-            objective: package.judge.objective.clone(),
-            scratch: scratch.to_path_buf(),
-            child,
-            unit,
-            time_limit_seconds: recheck.time_limit_seconds,
-            deadline: Instant::now().checked_add(Duration::from_secs(recheck.time_limit_seconds)),
-        })
+        start
     }
 
     pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
         let Some(memory) = runtime.recheck_memory else {
             unreachable!("recheck memory limit was probed for recheck stage");
         };
-        memory.kill_unit(&self.unit);
-        group_kill(self.child.id())?;
-        self.child
-            .wait()
-            .map_err(|error| format!("cannot wait for the recheck stage: {error}"))?;
-        remove_dir_all_safe(&self.scratch)
+        self.process.kill(memory, "recheck stage")
     }
 
     pub fn poll(&mut self, runtime: &JudgeRuntime<'_>) -> Result<Option<Outcome>, String> {
         let Some(memory) = runtime.recheck_memory else {
             unreachable!("recheck memory limit was probed for recheck stage");
         };
-        let waited = self
-            .child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for the recheck stage: {error}"))?;
-        let outcome = match waited {
-            Some(status) => {
-                memory.kill_unit(&self.unit);
-                parse_stage_outcome(
-                    "recheck stage",
-                    status,
-                    &self.scratch.join(RECHECK_STDOUT_FILE_NAME),
-                    &self.scratch.join(RECHECK_STDERR_FILE_NAME),
-                    &self.objective,
-                )?
-            }
-            None if self.deadline.is_none_or(|limit| Instant::now() < limit) => return Ok(None),
-            None => {
-                memory.kill_unit(&self.unit);
-                group_kill(self.child.id())?;
-                self.child
-                    .wait()
-                    .map_err(|error| format!("cannot wait for the recheck stage: {error}"))?;
-                Outcome::Judged(invalid(
-                    FailureReason::JudgeTimeout,
-                    format!(
-                        "the recheck stage ran past its time limit of {} s (recheck.time_limit_seconds in judge.json)",
-                        self.time_limit_seconds
-                    ),
-                ))
-            }
+        let Some(exit) = self.process.poll_exit(memory, "recheck stage")? else {
+            return Ok(None);
         };
-        remove_dir_all_safe(&self.scratch)?;
+        let outcome = match exit {
+            StageExit::Exited(status) => parse_stage_outcome(
+                "recheck stage",
+                status,
+                &self.process.scratch.join(RECHECK_STDOUT_FILE_NAME),
+                &self.process.scratch.join(RECHECK_STDERR_FILE_NAME),
+                &self.objective,
+            )?,
+            StageExit::TimedOut => Outcome::Judged(invalid(
+                FailureReason::JudgeTimeout,
+                format!(
+                    "the recheck stage ran past its time limit of {} s (recheck.time_limit_seconds in judge.json)",
+                    self.process.time_limit_seconds
+                ),
+            )),
+        };
+        remove_dir_all_safe(&self.process.scratch)?;
         Ok(Some(outcome))
     }
 
@@ -899,20 +904,14 @@ impl Rechecking {
         runtime: &JudgeRuntime<'_>,
         interrupted: &AtomicBool,
     ) -> Result<Outcome, String> {
-        loop {
-            if interrupted.load(Ordering::Relaxed) {
-                let _ = self.kill(runtime);
-                return Err("test-judge interrupted".to_owned());
-            }
-            match self.poll(runtime) {
-                Ok(Some(outcome)) => return Ok(outcome),
-                Ok(None) => std::thread::sleep(POLL_PAUSE),
-                Err(error) => {
-                    let _ = self.kill(runtime);
-                    return Err(error);
-                }
-            }
-        }
+        wait_stage_interruptible(
+            &mut self,
+            interrupted,
+            |stage| stage.poll(runtime),
+            |stage| {
+                let _ = stage.kill(runtime);
+            },
+        )
     }
 }
 
@@ -920,155 +919,111 @@ impl Preflighting {
     pub fn start(
         run: &Path,
         package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
+        submission: SubmissionFiles<'_>,
         runtime: &JudgeRuntime<'_>,
     ) -> Result<Self, String> {
         let scratch = run
             .join(JUDGE_DIRECTORY_NAME)
-            .join(format!("{PREFLIGHT_DIRECTORY_PREFIX}{number}"));
-        assert!(!scratch.exists(), "submission {number} is preflighted once");
-        directory_create(&scratch)?;
-        match Self::start_in_scratch(
-            run,
-            package,
-            number,
-            files_directory,
-            files,
-            &scratch,
-            runtime,
-        ) {
-            Ok(preflighting) => Ok(preflighting),
-            Err(error) => {
-                let _ = remove_dir_all_safe(&scratch);
-                Err(error)
-            }
-        }
-    }
-
-    fn start_in_scratch(
-        run: &Path,
-        package: &Package,
-        number: u64,
-        files_directory: &Path,
-        files: &[String],
-        scratch: &Path,
-        runtime: &JudgeRuntime<'_>,
-    ) -> Result<Self, String> {
-        let Some(preflight) = &package.judge.preflight else {
-            unreachable!("preflight stage is configured when starting preflight");
-        };
-        let Some(memory) = runtime.preflight_memory else {
-            unreachable!("preflight memory limit was probed for preflight stage");
-        };
-        let work = scratch.join(WORK_DIRECTORY_NAME);
-        let tmp = scratch.join(TMP_DIRECTORY_NAME);
-        let home = scratch.join(HOME_DIRECTORY_NAME);
-        directory_create(&work)?;
-        files_copy(files_directory, files, &work)?;
-        let stdout_path = scratch.join(PREFLIGHT_STDOUT_FILE_NAME);
-        let stderr_path = scratch.join(PREFLIGHT_STDERR_FILE_NAME);
-        let unit = next_unit_name();
-        let results_path = run.join(RESULTS_DIRECTORY_NAME);
-        let results_dir = package
-            .judge
-            .mount_results
-            .then_some(results_path.as_path());
+            .join(format!("{PREFLIGHT_DIRECTORY_PREFIX}{}", submission.number));
         assert!(
-            package.judge.sandbox == SandboxMode::Bwrap || runtime.judge_proxy_sockets.is_none(),
-            "judge_proxy requires judge sandbox bwrap"
+            !scratch.exists(),
+            "submission {} is preflighted once",
+            submission.number
         );
-        let Some(deadline) =
-            Instant::now().checked_add(Duration::from_secs(preflight.time_limit_seconds))
-        else {
-            return Err(format!(
-                "preflight.time_limit_seconds is {}, which is too large to time; give fewer",
-                preflight.time_limit_seconds
-            ));
-        };
-        let child = spawn_stage(SpawnSpec {
-            command: &preflight.command,
-            script_name: PREFLIGHT_SCRIPT_NAME,
-            unit: &unit,
-            sandbox: package.judge.sandbox,
-            memory,
-            bwrap: runtime.bwrap,
-            package_directory: &package.directory,
-            scratch,
-            work: &work,
-            work_access: Access::ReadOnly,
-            tmp: &tmp,
-            home: &home,
-            run_env: None,
-            results_dir,
-            proxy_sockets: None,
-            number,
-            is_preflight: true,
-            recheck_inputs: None,
-            stdout_path: &stdout_path,
-            stderr_path: &stderr_path,
-        })?;
-        Ok(Self {
-            scratch: scratch.to_path_buf(),
-            child,
-            unit,
-            time_limit_seconds: preflight.time_limit_seconds,
-            deadline,
-        })
+        directory_create(&scratch)?;
+        let start = (|| -> Result<Self, String> {
+            let Some(preflight) = &package.judge.preflight else {
+                unreachable!("preflight stage is configured when starting preflight");
+            };
+            let Some(memory) = runtime.preflight_memory else {
+                unreachable!("preflight memory limit was probed for preflight stage");
+            };
+            let work = scratch.join(WORK_DIRECTORY_NAME);
+            let tmp = scratch.join(TMP_DIRECTORY_NAME);
+            let home = scratch.join(HOME_DIRECTORY_NAME);
+            directory_create(&work)?;
+            files_copy(submission.directory, submission.names, &work)?;
+            let stdout_path = scratch.join(PREFLIGHT_STDOUT_FILE_NAME);
+            let stderr_path = scratch.join(PREFLIGHT_STDERR_FILE_NAME);
+            let unit = next_unit_name();
+            let results_path = run.join(RESULTS_DIRECTORY_NAME);
+            let results_dir = package
+                .judge
+                .mount_results
+                .then_some(results_path.as_path());
+            assert!(
+                package.judge.sandbox == SandboxMode::Bwrap
+                    || runtime.judge_proxy_sockets.is_none(),
+                "judge_proxy requires judge sandbox bwrap"
+            );
+            let process = StageProcess::start(
+                scratch.clone(),
+                preflight,
+                "preflight.time_limit_seconds",
+                SpawnSpec {
+                    command: &preflight.command,
+                    script_name: PREFLIGHT_SCRIPT_NAME,
+                    unit: &unit,
+                    sandbox: package.judge.sandbox,
+                    memory,
+                    bwrap: runtime.bwrap,
+                    package_directory: &package.directory,
+                    scratch: &scratch,
+                    work: &work,
+                    work_access: Access::ReadOnly,
+                    tmp: &tmp,
+                    home: &home,
+                    run_env: None,
+                    results_dir,
+                    proxy_sockets: None,
+                    number: submission.number,
+                    is_preflight: true,
+                    recheck_inputs: None,
+                    stdout_path: &stdout_path,
+                    stderr_path: &stderr_path,
+                },
+            )?;
+            Ok(Self { process })
+        })();
+        if start.is_err() {
+            let _ = remove_dir_all_safe(&scratch);
+        }
+        start
     }
 
     pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
         let Some(memory) = runtime.preflight_memory else {
             unreachable!("preflight memory limit was probed for preflight stage");
         };
-        memory.kill_unit(&self.unit);
-        group_kill(self.child.id())?;
-        self.child
-            .wait()
-            .map_err(|error| format!("cannot wait for the preflight stage: {error}"))?;
-        remove_dir_all_safe(&self.scratch)
+        self.process.kill(memory, "preflight stage")
     }
 
     pub fn poll(&mut self, runtime: &JudgeRuntime<'_>) -> Result<Option<PreflightOutcome>, String> {
         let Some(memory) = runtime.preflight_memory else {
             unreachable!("preflight memory limit was probed for preflight stage");
         };
-        let waited = self
-            .child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for the preflight stage: {error}"))?;
-        let outcome = match waited {
-            Some(status) if status.success() => {
-                memory.kill_unit(&self.unit);
-                PreflightOutcome::Passed
-            }
-            Some(status) => {
-                memory.kill_unit(&self.unit);
+        let Some(exit) = self.process.poll_exit(memory, "preflight stage")? else {
+            return Ok(None);
+        };
+        let outcome = match exit {
+            StageExit::Exited(status) if status.success() => PreflightOutcome::Passed,
+            StageExit::Exited(status) => {
                 let notes = preflight_notes(
                     status,
-                    &self.scratch.join(PREFLIGHT_STDOUT_FILE_NAME),
-                    &self.scratch.join(PREFLIGHT_STDERR_FILE_NAME),
+                    &self.process.scratch.join(PREFLIGHT_STDOUT_FILE_NAME),
+                    &self.process.scratch.join(PREFLIGHT_STDERR_FILE_NAME),
                 )?;
                 PreflightOutcome::Rejected(invalid(FailureReason::Preflight, notes))
             }
-            None if Instant::now() < self.deadline => return Ok(None),
-            None => {
-                memory.kill_unit(&self.unit);
-                group_kill(self.child.id())?;
-                self.child
-                    .wait()
-                    .map_err(|error| format!("cannot wait for the preflight stage: {error}"))?;
-                PreflightOutcome::Rejected(invalid(
-                    FailureReason::JudgeTimeout,
-                    format!(
-                        "the preflight stage ran past its time limit of {} s (preflight.time_limit_seconds in judge.json)",
-                        self.time_limit_seconds
-                    ),
-                ))
-            }
+            StageExit::TimedOut => PreflightOutcome::Rejected(invalid(
+                FailureReason::JudgeTimeout,
+                format!(
+                    "the preflight stage ran past its time limit of {} s (preflight.time_limit_seconds in judge.json)",
+                    self.process.time_limit_seconds
+                ),
+            )),
         };
-        remove_dir_all_safe(&self.scratch)?;
+        remove_dir_all_safe(&self.process.scratch)?;
         Ok(Some(outcome))
     }
 
@@ -1077,20 +1032,14 @@ impl Preflighting {
         runtime: &JudgeRuntime<'_>,
         interrupted: &AtomicBool,
     ) -> Result<PreflightOutcome, String> {
-        loop {
-            if interrupted.load(Ordering::Relaxed) {
-                let _ = self.kill(runtime);
-                return Err("test-judge interrupted".to_owned());
-            }
-            match self.poll(runtime) {
-                Ok(Some(outcome)) => return Ok(outcome),
-                Ok(None) => std::thread::sleep(POLL_PAUSE),
-                Err(error) => {
-                    let _ = self.kill(runtime);
-                    return Err(error);
-                }
-            }
-        }
+        wait_stage_interruptible(
+            &mut self,
+            interrupted,
+            |stage| stage.poll(runtime),
+            |stage| {
+                let _ = stage.kill(runtime);
+            },
+        )
     }
 
     pub fn wait(self, runtime: &JudgeRuntime<'_>) -> Result<PreflightOutcome, String> {

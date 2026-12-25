@@ -1,13 +1,10 @@
 use crate::config::{AGENTS_DIRECTORY_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Prices};
+use crate::events::{JournalRecord, RunEvent};
 use crate::fs_safe::{
     agent_journal_len_nofollow, open_agent_journal_nofollow, read_optional_regular_nofollow,
 };
-use crate::status::Event as RunEvent;
-use crate::supervise::{
-    AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_MODIFIED, EVENT_AGENT_REPLACED, EVENT_LEG_RESET,
-    EVENT_REFEREE_CHECK, EVENT_START,
-};
-use agent::{EndReason, JournalEvent, JournalRecord};
+use crate::supervise::AGENT_JOURNAL_FILE_NAME;
+use agent::{EndReason, JournalEvent, JournalRecord as AgentJournalRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
@@ -312,103 +309,131 @@ impl AgentSpendState {
 
 pub fn agent_spend_state(
     run: &Path,
-    events: &[RunEvent],
+    events: &[JournalRecord],
     agent: u32,
 ) -> Result<AgentSpendState, String> {
     assert!(agent >= 1, "agent numbers start at 1");
     let mut state = AgentSpendState::default();
-    for event in events {
-        if event.event == EVENT_START {
-            let Some(epochs) = &event.agent_epochs else {
-                return Err(format!(
-                    "{} has a start event without agent_epochs",
-                    run.join(JOURNAL_FILE_NAME).display()
-                ));
-            };
-            let mut seen_agents = HashSet::with_capacity(epochs.len());
-            let mut matched: Option<&AgentEpoch> = None;
-            for epoch in epochs {
-                if epoch.agent == 0 {
+    for record in events {
+        match &record.event {
+            RunEvent::Start { agent_epochs, .. } => {
+                let mut seen_agents = HashSet::with_capacity(agent_epochs.len());
+                let mut matched: Option<&AgentEpoch> = None;
+                for epoch in agent_epochs {
+                    if epoch.agent == 0 {
+                        return Err(format!(
+                            "{} has a start event with agent_epochs entry for agent 0",
+                            run.join(JOURNAL_FILE_NAME).display()
+                        ));
+                    }
+                    if !seen_agents.insert(epoch.agent) {
+                        return Err(format!(
+                            "{} has duplicate agent_epochs entry for agent {}",
+                            run.join(JOURNAL_FILE_NAME).display(),
+                            epoch.agent
+                        ));
+                    }
+                    if epoch.agent == agent {
+                        matched = Some(epoch);
+                    }
+                }
+                if let Some(epoch) = matched {
+                    state.apply_start_epoch(epoch)?;
+                }
+            }
+            RunEvent::AgentReplaced {
+                agent: ev_agent,
+                dollars,
+                new_epoch,
+                ..
+            } if *ev_agent == agent => {
+                let event_name = record.event.event_name();
+                if !dollars.is_finite() || *dollars < 0.0 {
                     return Err(format!(
-                        "{} has a start event with agent_epochs entry for agent 0",
+                        "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
                         run.join(JOURNAL_FILE_NAME).display()
                     ));
                 }
-                if !seen_agents.insert(epoch.agent) {
+                state.replaced_dollars = add_finite_dollars(
+                    state.replaced_dollars,
+                    *dollars,
+                    &format!("agent {agent} replaced spend"),
+                )?;
+                state.prior_session_dollars = 0.0;
+                state.active_epoch = None;
+                if let Some(epoch) = new_epoch {
+                    if epoch.agent != agent {
+                        return Err(format!(
+                            "{} has a {event_name} event for agent {agent} with mismatched new_epoch agent {}",
+                            run.join(JOURNAL_FILE_NAME).display(),
+                            epoch.agent
+                        ));
+                    }
+                    state.apply_start_epoch(epoch)?;
+                }
+            }
+            RunEvent::LegReset {
+                agent: ev_agent,
+                dollars,
+                new_epoch,
+                ..
+            } if *ev_agent == agent => {
+                let event_name = record.event.event_name();
+                if !dollars.is_finite() || *dollars < 0.0 {
                     return Err(format!(
-                        "{} has duplicate agent_epochs entry for agent {}",
-                        run.join(JOURNAL_FILE_NAME).display(),
-                        epoch.agent
+                        "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
+                        run.join(JOURNAL_FILE_NAME).display()
                     ));
                 }
-                if epoch.agent == agent {
-                    matched = Some(epoch);
-                }
-            }
-            if let Some(epoch) = matched {
-                state.apply_start_epoch(epoch)?;
-            }
-        } else if (event.event == EVENT_AGENT_REPLACED || event.event == EVENT_LEG_RESET)
-            && event.agent == Some(agent)
-        {
-            let event_name = event.event.as_str();
-            let Some(dollars) = event.dollars else {
-                return Err(format!(
-                    "{} has a {event_name} event for agent {agent} without dollars",
-                    run.join(JOURNAL_FILE_NAME).display()
-                ));
-            };
-            if !dollars.is_finite() || dollars < 0.0 {
-                return Err(format!(
-                    "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
-                    run.join(JOURNAL_FILE_NAME).display()
-                ));
-            }
-            state.replaced_dollars = add_finite_dollars(
-                state.replaced_dollars,
-                dollars,
-                &format!("agent {agent} replaced spend"),
-            )?;
-            state.prior_session_dollars = 0.0;
-            state.active_epoch = None;
-            if let Some(epoch) = &event.new_epoch {
-                if epoch.agent != agent {
+                state.replaced_dollars = add_finite_dollars(
+                    state.replaced_dollars,
+                    *dollars,
+                    &format!("agent {agent} replaced spend"),
+                )?;
+                state.prior_session_dollars = 0.0;
+                state.active_epoch = None;
+                if new_epoch.agent != agent {
                     return Err(format!(
                         "{} has a {event_name} event for agent {agent} with mismatched new_epoch agent {}",
                         run.join(JOURNAL_FILE_NAME).display(),
+                        new_epoch.agent
+                    ));
+                }
+                state.apply_start_epoch(new_epoch)?;
+            }
+            RunEvent::AgentModified {
+                agent: ev_agent,
+                agent_epoch: Some(epoch),
+                ..
+            } if *ev_agent == agent => {
+                if epoch.agent != agent {
+                    return Err(format!(
+                        "{} has an agent_modified event for agent {agent} with mismatched agent_epoch agent {}",
+                        run.join(JOURNAL_FILE_NAME).display(),
                         epoch.agent
                     ));
                 }
                 state.apply_start_epoch(epoch)?;
             }
-        } else if event.event == EVENT_AGENT_MODIFIED
-            && event.agent == Some(agent)
-            && let Some(epoch) = &event.agent_epoch
-        {
-            if epoch.agent != agent {
-                return Err(format!(
-                    "{} has an agent_modified event for agent {agent} with mismatched agent_epoch agent {}",
-                    run.join(JOURNAL_FILE_NAME).display(),
-                    epoch.agent
-                ));
-            }
-            state.apply_start_epoch(epoch)?;
+            _ => {}
         }
     }
     Ok(state)
 }
 
-pub fn referee_spend_total(run: &Path, events: &[RunEvent]) -> Result<f64, String> {
+pub fn referee_spend_total(run: &Path, events: &[JournalRecord]) -> Result<f64, String> {
     let mut total = 0.0_f64;
-    for event in events {
-        if event.event == EVENT_REFEREE_CHECK
-            && let Some(dollars) = event.referee_spend_dollars
+    for record in events {
+        if let RunEvent::RefereeCheck {
+            referee_spend_dollars: dollars,
+            ..
+        } = record.event
         {
             if !dollars.is_finite() || dollars < 0.0 {
                 return Err(format!(
                     "{} has a {} event with invalid referee_spend_dollars {dollars}",
                     run.join(JOURNAL_FILE_NAME).display(),
-                    event.event
+                    record.event.event_name()
                 ));
             }
             total = add_finite_dollars(total, dollars, "referee spend")?;
@@ -674,7 +699,7 @@ impl AgentJournal {
     }
 
     fn line(&mut self, line: &[u8], allow_end: bool) -> Result<(), String> {
-        let record: JournalRecord = serde_json::from_slice(line).map_err(|error| {
+        let record: AgentJournalRecord = serde_json::from_slice(line).map_err(|error| {
             let kind = match error.classify() {
                 serde_json::error::Category::Syntax => "invalid JSON syntax",
                 serde_json::error::Category::Data => "invalid journal event schema",

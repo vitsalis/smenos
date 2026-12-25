@@ -1,13 +1,13 @@
 mod metering;
 
 use crate::config::{
-    Config, JudgeProxy, NativeRunner, Provider, duration_fits_instant, is_valid_judge_proxy_name,
+    Config, DEFAULT_MODEL_CALL_SECONDS_MAX, JudgeProxy, NativeRunner, Provider,
+    duration_fits_instant, is_valid_judge_proxy_name,
 };
 use crate::fs_safe::proc_fd_child_path;
 use crate::spend::TokenCounts;
 use agent::auth::{AuthError, classify_transport_error, resolve_token_for_proxy};
 use metering::{ResponseMeter, SlotUsageLedger, normalize_agent_request_body};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File};
@@ -33,7 +33,6 @@ const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_UPSTREAM_TIMEOUT_SECONDS: u64 = 600;
 const POST_DISCONNECT_DRAIN_BYTES_MAX: u64 = 32 * 1024 * 1024;
 const MAX_CONNECTIONS_PER_AGENT: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -196,7 +195,7 @@ fn build_http_pool(timeout: Duration) -> ureq::Agent {
 }
 
 fn agent_upstream(
-    config: &Config,
+    _config: &Config,
     native: &NativeRunner<'_>,
     ledger: Option<SlotUsageLedger>,
 ) -> Result<AgentUpstream, String> {
@@ -205,13 +204,7 @@ fn agent_upstream(
         native.api_base,
         native.auth_file.to_path_buf(),
     )?;
-    let timeout_seconds = config
-        .agent
-        .get("model_call_seconds_max")
-        .and_then(Value::as_u64)
-        .filter(|seconds| *seconds > 0)
-        .unwrap_or(DEFAULT_UPSTREAM_TIMEOUT_SECONDS);
-    let timeout = Duration::from_secs(timeout_seconds);
+    let timeout = Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX);
     Ok(AgentUpstream {
         target: RwLock::new(target),
         timeout,
@@ -1396,8 +1389,8 @@ mod tests {
     #[test]
     fn effective_upstream_timeout_omits_near_instant_max_and_keeps_normal_timeouts() {
         assert_eq!(
-            effective_upstream_timeout(Duration::from_secs(DEFAULT_UPSTREAM_TIMEOUT_SECONDS)),
-            Some(Duration::from_secs(DEFAULT_UPSTREAM_TIMEOUT_SECONDS))
+            effective_upstream_timeout(Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX)),
+            Some(Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX))
         );
         assert_eq!(
             effective_upstream_timeout(Duration::from_secs(u64::MAX)),

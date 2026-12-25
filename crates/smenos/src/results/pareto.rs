@@ -784,6 +784,7 @@ pub fn frontier<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::SubmissionAuthor;
 
     fn mk_measure(number: u64, measure: f64, withdrawn_by: Option<u64>) -> Judged {
         let score = Score::Measure { measure };
@@ -800,9 +801,11 @@ mod tests {
         };
         Judged {
             number,
-            agent: Some(1),
-            leg: Some(1),
-            leg_number: Some(number),
+            author: Some(SubmissionAuthor {
+                agent: 1,
+                leg: 1,
+                leg_number: number,
+            }),
             at: number,
             files: vec!["a".to_owned()],
             verdict,
@@ -826,9 +829,11 @@ mod tests {
         };
         Judged {
             number,
-            agent: Some(1),
-            leg: Some(1),
-            leg_number: Some(number),
+            author: Some(SubmissionAuthor {
+                agent: 1,
+                leg: 1,
+                leg_number: number,
+            }),
             at: number,
             files: vec!["a".to_owned()],
             verdict,

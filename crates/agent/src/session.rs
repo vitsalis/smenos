@@ -199,21 +199,112 @@ pub enum Stop {
     Fatal(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Credentials {
+    AuthFile(PathBuf),
+    ProxySocket(PathBuf),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+struct RawSessionConfig {
     #[serde(default)]
+    provider: Option<Provider>,
+    model: String,
+    reasoning_effort: String,
+    #[serde(default)]
+    max_output_tokens: Option<u64>,
+    workdir: PathBuf,
+    api_base: String,
+    #[serde(default)]
+    auth_file: Option<PathBuf>,
+    #[serde(default)]
+    proxy_socket: Option<PathBuf>,
+    bash_timeout_seconds: u64,
+    bash_timeout_seconds_max: u64,
+    bash_output_bytes_max: u64,
+    context_window_tokens: u64,
+    model_call_seconds_max: u64,
+    retries: u64,
+    retry_wait_seconds: u64,
+    refusals_max: u64,
+}
+
+fn is_blank_path(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path.to_str().is_some_and(|value| value.trim().is_empty())
+}
+
+impl TryFrom<RawSessionConfig> for Config {
+    type Error = String;
+
+    fn try_from(raw: RawSessionConfig) -> Result<Self, Self::Error> {
+        let credentials = match (raw.auth_file, raw.proxy_socket) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "auth_file and proxy_socket cannot both be set; omit auth_file when proxy_socket injects credentials on the host"
+                        .to_owned(),
+                );
+            }
+            (None, Some(proxy_socket)) => {
+                if is_blank_path(&proxy_socket) {
+                    return Err(
+                        "proxy_socket is blank; give the proxy socket path or omit proxy_socket"
+                            .to_owned(),
+                    );
+                }
+                Credentials::ProxySocket(proxy_socket)
+            }
+            (Some(auth_file), None) => {
+                if is_blank_path(&auth_file) {
+                    return Err(
+                        "auth_file is blank; give the login file path or use proxy_socket"
+                            .to_owned(),
+                    );
+                }
+                Credentials::AuthFile(auth_file)
+            }
+            (None, None) => {
+                return Err("auth_file is missing; give auth_file or proxy_socket".to_owned());
+            }
+        };
+        let provider = raw.provider.unwrap_or_default();
+        Ok(Self {
+            configured_provider: raw.provider,
+            provider,
+            model: raw.model,
+            reasoning_effort: raw.reasoning_effort,
+            max_output_tokens: raw.max_output_tokens,
+            workdir: raw.workdir,
+            api_base: raw.api_base,
+            credentials,
+            bash_timeout_seconds: raw.bash_timeout_seconds,
+            bash_timeout_seconds_max: raw.bash_timeout_seconds_max,
+            bash_output_bytes_max: raw.bash_output_bytes_max,
+            context_window_tokens: raw.context_window_tokens,
+            model_call_seconds_max: raw.model_call_seconds_max,
+            retries: raw.retries,
+            retry_wait_seconds: raw.retry_wait_seconds,
+            refusals_max: raw.refusals_max,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "RawSessionConfig")]
+pub struct Config {
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub configured_provider: Option<Provider>,
+    #[serde(skip)]
     pub provider: Provider,
     pub model: String,
     pub reasoning_effort: String,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
     pub workdir: PathBuf,
     pub api_base: String,
-    #[serde(default)]
-    pub auth_file: Option<PathBuf>,
-    #[serde(default)]
-    pub proxy_socket: Option<PathBuf>,
+    #[serde(flatten)]
+    pub credentials: Credentials,
     pub bash_timeout_seconds: u64,
     pub bash_timeout_seconds_max: u64,
     pub bash_output_bytes_max: u64,
@@ -235,7 +326,6 @@ pub enum TranscriptPhase {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
-    #[serde(default)]
     provider: Provider,
     session_id: String,
     turns: u64,
@@ -682,38 +772,10 @@ impl Session {
             ));
         }
         config.workdir = directory.join(&config.workdir);
-        if let Some(proxy_socket) = &config.proxy_socket {
-            if config.auth_file.is_some() {
-                return Err(
-                    "auth_file and proxy_socket cannot both be set; omit auth_file when proxy_socket injects credentials on the host"
-                        .to_owned(),
-                );
+        match &mut config.credentials {
+            Credentials::AuthFile(path) | Credentials::ProxySocket(path) => {
+                *path = directory.join(&*path);
             }
-            if proxy_socket.as_os_str().is_empty()
-                || proxy_socket
-                    .to_str()
-                    .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(
-                    "proxy_socket is blank; give the proxy socket path or omit proxy_socket"
-                        .to_owned(),
-                );
-            }
-            config.proxy_socket = Some(directory.join(proxy_socket));
-        } else {
-            let Some(auth_file) = &config.auth_file else {
-                return Err("auth_file is missing; give auth_file or proxy_socket".to_owned());
-            };
-            if auth_file.as_os_str().is_empty()
-                || auth_file
-                    .to_str()
-                    .is_some_and(|value| value.trim().is_empty())
-            {
-                return Err(
-                    "auth_file is blank; give the login file path or use proxy_socket".to_owned(),
-                );
-            }
-            config.auth_file = Some(directory.join(auth_file));
         }
         let prompt = text_read(&directory.join(PROMPT_FILE_NAME))?;
         let journal_path = directory.join(JOURNAL_FILE_NAME);

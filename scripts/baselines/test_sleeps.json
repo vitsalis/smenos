@@ -1,14 +1,30 @@
 {
   "thread_sleep": {
-    "crates/agent/tests/end_to_end/main.rs": 2,
-    "crates/smenos/tests/end_to_end/main.rs": 2
+    "crates/agent/tests/end_to_end/harness.rs": 1,
+    "crates/smenos/tests/end_to_end/harness.rs": 1
   },
   "shell_sleep": {
-    "crates/agent/tests/end_to_end/main.rs": 5,
+    "crates/agent/tests/end_to_end/bash_inbox.rs": 4,
+    "crates/agent/tests/end_to_end/harness.rs": 1,
     "crates/smenos/src/referee.rs": 1,
-    "crates/smenos/tests/end_to_end/main.rs": 91
+    "crates/smenos/tests/end_to_end/batons_objectives.rs": 2,
+    "crates/smenos/tests/end_to_end/cli_auth_scaffold.rs": 3,
+    "crates/smenos/tests/end_to_end/cli_results_status.rs": 1,
+    "crates/smenos/tests/end_to_end/continue_parts.rs": 1,
+    "crates/smenos/tests/end_to_end/drain_verdicts.rs": 6,
+    "crates/smenos/tests/end_to_end/harness.rs": 9,
+    "crates/smenos/tests/end_to_end/judge_preflight.rs": 15,
+    "crates/smenos/tests/end_to_end/judge_proxy_endpoints.rs": 2,
+    "crates/smenos/tests/end_to_end/judge_recheck.rs": 11,
+    "crates/smenos/tests/end_to_end/judge_sandbox.rs": 2,
+    "crates/smenos/tests/end_to_end/lifecycle_restarts.rs": 1,
+    "crates/smenos/tests/end_to_end/relay_recovery.rs": 5,
+    "crates/smenos/tests/end_to_end/relay_reset.rs": 20,
+    "crates/smenos/tests/end_to_end/sandbox_judge_isolation.rs": 2,
+    "crates/smenos/tests/end_to_end/sandbox_proxy.rs": 1,
+    "crates/smenos/tests/end_to_end/spend_quiesce.rs": 6,
+    "crates/smenos/tests/end_to_end/spool_hardening.rs": 2,
+    "crates/smenos/tests/end_to_end/steering_replace_briefs.rs": 1
   },
-  "sub_3s_minutes": {
-    "crates/smenos/tests/end_to_end/main.rs": 4
-  }
+  "sub_3s_minutes": {}
 }

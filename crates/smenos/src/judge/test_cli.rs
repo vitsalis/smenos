@@ -1,11 +1,13 @@
 use super::{
     CommitDelta, JUDGE_BWRAP_RESERVED_PATHS, JudgeRuntime, Judging, JudgingOutcome, Outcome,
-    PreflightOutcome, Preflighting, Rechecking, combine_recheck_spend, withdraws_wrong,
+    PreflightOutcome, Preflighting, Rechecking, SubmissionFiles, combine_recheck_spend,
+    withdraws_wrong,
 };
 use crate::auth::{
-    default_account_for_provider, login_command_hint, resolve_account_auth_file,
-    validate_account_name,
+    default_account_for_provider, resolve_account_auth_file, validate_account_name,
+    validate_and_canonicalize_account_auth,
 };
+use crate::cli::{TEST_JUDGE_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{
     JudgeProxy, Objective, PROXY_SOCKET_PREFIX, Package, Provider, RECORD_FILE_NAME,
     RESULTS_DIRECTORY_NAME, SandboxMode, directory_create, files_regular,
@@ -19,7 +21,6 @@ use crate::sandbox::{
     resolve_via_existing_ancestor,
 };
 use crate::status::{format_measure, format_sub_cent_dollars};
-use agent::auth::validate_auth_file_for_provider;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::DirBuilder;
@@ -29,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-const TEST_JUDGE_USAGE: &str = "smenos test-judge <package> [<submission-dir>] [--proxy <name>=<provider>[:<account>]] [--json]";
 const TEST_JUDGE_SCRATCH_PREFIX: &str = "smenos-test-judge";
 const TEST_JUDGE_DIR_MODE: u32 = 0o700;
 const VAR_TMP_DIRECTORY: &str = "/var/tmp";
@@ -46,14 +46,11 @@ impl Drop for ScratchGuard {
 }
 
 fn parse_provider_cli(raw: &str) -> Result<Provider, String> {
-    match raw {
-        "openai" | "openai-responses" => Ok(Provider::OpenAiResponses),
-        "anthropic" => Ok(Provider::Anthropic),
-        "openrouter" => Ok(Provider::OpenRouter),
-        other => Err(format!(
-            "unknown provider {other:?} in --proxy; expected openai, openai-responses, anthropic or openrouter"
-        )),
-    }
+    parse_provider_shorthand(raw).ok_or_else(|| {
+        format!(
+            "unknown provider {raw:?} in --proxy; expected openai, openai-responses, anthropic or openrouter"
+        )
+    })
 }
 
 fn parse_proxy_spec(raw: &str) -> Result<(String, Provider, String), String> {
@@ -327,9 +324,7 @@ fn baseline_record_placeholder(package: &Package) -> Option<Judged> {
     };
     Some(Judged {
         number: 0,
-        agent: None,
-        leg: None,
-        leg_number: None,
+        author: None,
         at: 0,
         files: record_files.clone(),
         verdict: Verdict::Valid {
@@ -361,28 +356,35 @@ fn test_judge_cli_with_interrupt(
     let mut index = 0;
     while index < arguments.len() {
         let arg = arguments[index].as_str();
-        if arg == "--json" {
-            if json_mode {
-                return Err("--json was given more than once".to_owned());
+        index += 1;
+        if let Some((flag, inline)) = split_flag(arg) {
+            match flag {
+                "--json" => {
+                    if inline.is_some() {
+                        return Err("--json does not take a value".to_owned());
+                    }
+                    if json_mode {
+                        return Err("--json was given more than once".to_owned());
+                    }
+                    json_mode = true;
+                }
+                "--proxy" => {
+                    let value =
+                        take_flag_value(flag, inline, arguments, &mut index).map_err(|_| {
+                            format!(
+                                "--proxy requires <name>=<provider>[:<account>]; use `{TEST_JUDGE_USAGE}`"
+                            )
+                        })?;
+                    proxy_specs.push(value.to_owned());
+                }
+                _ => {
+                    return Err(format!("unknown flag {arg:?}; use `{TEST_JUDGE_USAGE}`"));
+                }
             }
-            json_mode = true;
-            index += 1;
-        } else if arg == "--proxy" {
-            let Some(value) = arguments.get(index + 1) else {
-                return Err(format!(
-                    "--proxy requires <name>=<provider>[:<account>]; use `{TEST_JUDGE_USAGE}`"
-                ));
-            };
-            proxy_specs.push(value.clone());
-            index += 2;
-        } else if let Some(value) = arg.strip_prefix("--proxy=") {
-            proxy_specs.push(value.to_owned());
-            index += 1;
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag {arg:?}; use `{TEST_JUDGE_USAGE}`"));
         } else if submission_raw.is_none() {
             submission_raw = Some(arg.to_owned());
-            index += 1;
         } else {
             return Err(format!(
                 "unexpected argument {arg:?}; use `{TEST_JUDGE_USAGE}`"
@@ -468,28 +470,15 @@ fn test_judge_cli_with_interrupt(
     let mut judge_proxies: BTreeMap<String, JudgeProxy> = BTreeMap::new();
     for (name, provider, account) in parsed_proxies {
         let auth_file = resolve_account_auth_file(&account)?;
-        if !auth_file.exists() {
-            return Err(format!(
-                "account {account:?} for --proxy {name} is not signed in ({}); run `{}`",
-                auth_file.display(),
-                login_command_hint(provider, &account)
-            ));
-        }
-        validate_auth_file_for_provider(&auth_file, provider).map_err(|error| {
-            format!(
-                "account {account:?} for --proxy {name} failed validation: {error}; run `{}`",
-                login_command_hint(provider, &account)
-            )
-        })?;
+        let canonical = validate_and_canonicalize_account_auth(&auth_file, &account, provider)
+            .map_err(|error| format!("--proxy {name}: {error}"))?;
         judge_proxies.insert(
             name,
             JudgeProxy {
                 provider,
                 api_base: provider.default_api_base().to_owned(),
-                api_base_configured: false,
                 auth_account: account,
-                account_configured: true,
-                auth_file,
+                auth_file: canonical,
                 timeout_seconds: None,
             },
         );
@@ -508,8 +497,11 @@ fn test_judge_cli_with_interrupt(
             package.directory.display()
         ));
     }
-    let judge_memory =
-        MemoryLimit::probe(package.judge.memory_bytes, "memory_bytes", OomPolicy::Kill)?;
+    let judge_memory = MemoryLimit::probe(
+        package.judge.limits.memory_bytes,
+        "memory_bytes",
+        OomPolicy::Kill,
+    )?;
     let preflight_memory = match &package.judge.preflight {
         Some(preflight) => Some(MemoryLimit::probe(
             preflight.memory_bytes,
@@ -528,7 +520,7 @@ fn test_judge_cli_with_interrupt(
     };
 
     let scratch = create_test_judge_scratch(&package.directory, bwrap.as_ref())?;
-    let proxy_timeout = package.judge.time_limit_seconds.max(
+    let proxy_timeout = package.judge.limits.time_limit_seconds.max(
         package
             .judge
             .recheck
@@ -555,16 +547,14 @@ fn test_judge_cli_with_interrupt(
         baseline_record_placeholder(&package).into_iter().collect()
     };
 
+    let sub_files = SubmissionFiles {
+        number: sub_number,
+        directory: &submission_dir,
+        names: &files,
+    };
     let preflight_result = if package.judge.preflight.is_some() {
-        match Preflighting::start(
-            &scratch.path,
-            &package,
-            sub_number,
-            &submission_dir,
-            &files,
-            &runtime,
-        )?
-        .wait_interruptible(&runtime, interrupted)?
+        match Preflighting::start(&scratch.path, &package, sub_files, &runtime)?
+            .wait_interruptible(&runtime, interrupted)?
         {
             PreflightOutcome::Passed => PreflightStageResult::Ok,
             PreflightOutcome::Rejected(judgment) => {
@@ -591,9 +581,7 @@ fn test_judge_cli_with_interrupt(
     let outcome = Judging::start(
         &scratch.path,
         &package,
-        sub_number,
-        &submission_dir,
-        &files,
+        sub_files,
         keep_recheck_scratch,
         &runtime,
     )?
@@ -613,12 +601,9 @@ fn test_judge_cli_with_interrupt(
                 match Rechecking::start(
                     &scratch.path,
                     &package,
-                    sub_number,
-                    &submission_dir,
-                    &files,
+                    sub_files,
                     recheck_scratch,
-                    &judgment,
-                    &delta,
+                    (&judgment, &delta),
                     &runtime,
                 )?
                 .wait_interruptible(&runtime, interrupted)?

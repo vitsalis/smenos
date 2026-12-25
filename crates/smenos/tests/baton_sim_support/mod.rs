@@ -315,7 +315,9 @@ pub fn write_snapshot_and_query_standing(
         &harness.package.join("judge.json"),
         judge.to_string().as_bytes(),
     );
-    let mut journal = String::from("{\"event\":\"start\",\"at\":1000}\n");
+    let mut journal = String::from(
+        "{\"event\":\"start\",\"at\":1000,\"agents\":3,\"isolated\":false,\"sandbox\":\"none\",\"agent_epochs\":[],\"names\":[null,null,null]}\n",
+    );
     for (id, agent, result_val) in entries {
         journal.push_str(&format!(
             "{{\"event\":\"submission\",\"number\":{id},\"agent\":{agent},\"leg\":1,\"leg_number\":{id},\"at\":{}}}\n",

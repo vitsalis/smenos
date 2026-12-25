@@ -1,0 +1,1100 @@
+use super::{
+    AGENT_JOURNAL_FILE_NAME, Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT,
+    INBOX_CONTINUE_IMMEDIATE, INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, LegResetReason, LegState,
+    Life, Phase, Reason, Running, Setup, Supervisor, WORK_DIRECTORY_NAME, continue_wait_seconds,
+    shares_credential,
+};
+use crate::config::{
+    AGENT_VARIABLE, BIN_DIRECTORY_NAME, CATALOG_DIRECTORY_NAME, CATALOG_FILE_NAME,
+    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, FRONTIER_DIRECTORY_NAME,
+    FRONTIER_FILE_NAME, Objective, PACKAGE_VARIABLE, Prices, RECORD_DIRECTORY_NAME,
+    RECORD_FILE_NAME, RESTART_WINDOW, RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND, SandboxMode,
+    scrub_proxy_env,
+};
+use crate::events::{
+    EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT,
+    RunEvent, SESSION_FAULT_REASON, since_epoch,
+};
+use crate::fs_safe::{agent_tmp_directory, prepare_agent_tmp_directory};
+use crate::proxy::PROXY_SOCKET_INSIDE;
+use crate::sandbox::{
+    Bind, Confinement, MemoryLimit, PACKAGE_INSIDE, SANDBOX_TMP, host_command,
+    next_scope_unit_name, package_binds_for_agent,
+};
+use crate::session_dir::{
+    HOME_DIRECTORY_NAME, LegTaskHints, begin_disk_leg_retirement, create_session_subdirs,
+    finish_disk_leg_retirement, inbox_put_to_session, open_agent_command_io,
+    open_output_tail_handle, prepare_session_for_start, restore_session_files, session_directory,
+    write_session_files,
+};
+use crate::spend::{AgentEpoch, AgentJournal, TokenCounts};
+use crate::spool;
+use agent::kill_process_group as group_kill;
+use std::ffi::OsStr;
+use std::num::NonZeroUsize;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const CONTINUE_RAPID_FACTOR: u64 = 4;
+const CONTINUE_BACKOFF_MAX_SHIFT: u32 = 5;
+const AGENT_REPLIED_STATUS: i32 = 0;
+const AGENT_FAILED_STATUS: i32 = 1;
+const AGENT_USAGE_LIMIT_STATUS: i32 = 3;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+const AGENT_JOURNAL_REJECTED_PER_START_MAX: usize = 8;
+
+static AGENT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_agent_unit_name() -> String {
+    let seq = AGENT_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    next_scope_unit_name("agent", seq)
+}
+
+fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
+    assert!(wait_base > 0, "backoff requires a positive wait base");
+    assert!(streak > 0, "backoff requires a positive streak");
+    let shift = (streak - 1).min(CONTINUE_BACKOFF_MAX_SHIFT);
+    wait_base.saturating_mul(1_u64 << shift)
+}
+
+pub(super) fn inbox_put_to(agent: &Agent, kind: &str, text: &str) -> Result<(), String> {
+    inbox_put_to_session(&agent.session, kind, text)
+}
+
+pub(super) fn inbox_deliver(agent: &mut Agent, kind: &str, text: &str) -> Result<(), String> {
+    if !agent.has_session {
+        return Ok(());
+    }
+    inbox_put_to(agent, kind, text)?;
+    agent.continue_streak = 0;
+    match &mut agent.life {
+        Life::WaitingContinue { after } => *after = Instant::now(),
+        Life::WaitingRefereeContinue { after } => *after = None,
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn stop_running_agent(
+    memory: Option<&MemoryLimit>,
+    number: u32,
+    mut running: Running,
+) -> Result<(), String> {
+    if let (Some(memory), Some(unit)) = (memory, running.unit.as_deref()) {
+        memory.kill_unit(unit);
+    }
+    let _ = running.child.kill();
+    group_kill(running.child.id())?;
+    running
+        .child
+        .wait()
+        .map_err(|error| format!("cannot wait for agent {number}: {error}"))?;
+    Ok(())
+}
+
+pub(super) struct RetiredLegSnapshot {
+    pub(super) agent: u32,
+    pub(super) old_leg: u64,
+    pub(super) new_leg: u64,
+    pub(super) tokens: TokenCounts,
+    pub(super) session_dollars: f64,
+    pub(super) active_model: String,
+    pub(super) active_prices: Prices,
+    pub(super) trace_offset: u64,
+}
+
+impl Setup {
+    fn package_seen(&self) -> &Path {
+        match self.config.sandbox {
+            SandboxMode::Bwrap => Path::new(PACKAGE_INSIDE),
+            SandboxMode::None => &self.package.directory,
+        }
+    }
+
+    pub(super) fn task(&self, agent: u32, hints: &LegTaskHints) -> String {
+        let config = &self.config;
+        let run = &self.run;
+        let brief = self.effective_brief(agent);
+        let submit_fact = format!(
+            "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
+        );
+        let results_fact = format!(
+            "- `{RESULTS_COMMAND}` lists your settled submissions from this leg, newest first."
+        );
+        let end_fact = format!(
+            "- Every agent is stopped when the run ends. Every submission whose files `{SUBMIT_COMMAND}` has copied by then and that was not retracted is still judged."
+        );
+        let work = session_directory(run, agent).join(WORK_DIRECTORY_NAME);
+        let work_fact = match config.sandbox {
+            SandboxMode::Bwrap => format!(
+                "- Commands start in {}. Keep your files there or in {SANDBOX_TMP}.",
+                work.display()
+            ),
+            SandboxMode::None => format!(
+                "- Commands start in {}. Keep your files there.",
+                work.display()
+            ),
+        };
+        let mut facts = vec![
+            format!(
+                "- The problem package is in {}.",
+                self.package_seen().display()
+            ),
+            work_fact,
+            submit_fact,
+            results_fact,
+            end_fact,
+        ];
+        facts.push(if DEFAULT_CONTINUE_MINUTES_MIN >= config.minutes {
+            "- A reply without a tool call ends your work: no message tells you to continue."
+                .to_owned()
+        } else {
+            format!(
+                "- A reply without a tool call does not end your work: a message then tells you to continue, until the last {} min of the run.",
+                DEFAULT_CONTINUE_MINUTES_MIN
+            )
+        });
+        if config.sandbox == SandboxMode::Bwrap {
+            facts.push(
+                "- A job you leave running in the background is stopped when you reply without a tool call."
+                    .to_owned(),
+            );
+        }
+        facts.push(
+            "- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it."
+                .to_owned(),
+        );
+        if self.expose_live_baton() {
+            let baton_fact = match &self.package.judge.objective {
+                Objective::SingleDirection { .. } => format!(
+                    "- The current record metadata ({RECORD_FILE_NAME}) and winning files are read-only in {}.",
+                    run.join(RECORD_DIRECTORY_NAME).display()
+                ),
+                Objective::ParetoFrontier { .. } => format!(
+                    "- The current non-dominated frontier metadata ({FRONTIER_FILE_NAME}) and entry directories (<id>/) are read-only in {}.",
+                    run.join(FRONTIER_DIRECTORY_NAME).display()
+                ),
+                Objective::Catalog => format!(
+                    "- The current catalog of accepted findings ({CATALOG_FILE_NAME}) and entry directories (<id>/) are read-only in {}. Check dedup_key entries in {CATALOG_FILE_NAME} first to avoid duplicate work; inspect an entry directory only when challenging or extending it.",
+                    run.join(CATALOG_DIRECTORY_NAME).display()
+                ),
+            };
+            facts.push(baton_fact);
+        }
+        if let Some(seeded_line) = &hints.seeded_line {
+            facts.push(seeded_line.clone());
+        }
+        let cpus = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1);
+        facts.push(format!("- The machine has {cpus} CPUs."));
+        if let Some(bytes) = config.agent_memory_bytes {
+            let limit = if bytes >= BYTES_PER_MIB {
+                format!("{} MiB of memory ({bytes} bytes)", bytes / BYTES_PER_MIB)
+            } else {
+                format!("{bytes} bytes of memory")
+            };
+            facts.push(format!(
+                "- Each agent is limited to {limit}; a process that exceeds it is killed."
+            ));
+        }
+        let mut task = format!(
+            "{}\n\n## Facts\n\n{}\n",
+            self.package.problem.trim_end(),
+            facts.join("\n")
+        );
+        if let Some(brief) = brief {
+            task.push_str("\n## Brief\n\n");
+            task.push_str(brief.trim());
+            task.push('\n');
+        }
+        task
+    }
+
+    pub(super) fn session_create_dirs(&self, agent: u32) -> Result<(), String> {
+        create_session_subdirs(&self.run, agent)
+    }
+
+    pub(super) fn session_create_with_hints(
+        &self,
+        agent: u32,
+        hints: &LegTaskHints,
+    ) -> Result<(), String> {
+        self.session_create_dirs(agent)?;
+        self.session_refresh_with_hints(agent, hints)?;
+        Ok(())
+    }
+
+    fn proxy_socket_for_session(&self, agent: u32) -> Option<&Path> {
+        match self.config.sandbox {
+            SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
+            SandboxMode::None => self.proxy.as_ref().and_then(|p| p.agent_socket(agent)),
+        }
+    }
+
+    pub(super) fn session_refresh_with_hints(
+        &self,
+        agent: u32,
+        hints: &LegTaskHints,
+    ) -> Result<bool, String> {
+        let native = self.runner(agent);
+        let session_config = self
+            .config
+            .agent_config(&native, self.proxy_socket_for_session(agent));
+        let next_task = self.task(agent, hints);
+        write_session_files(
+            &self.run,
+            agent,
+            &next_task,
+            DEFAULT_AGENT_PROMPT,
+            &session_config,
+        )
+    }
+
+    pub(super) fn restore_session_config(&self, agent: u32) {
+        let native = self.runner(agent);
+        let session_config = self
+            .config
+            .agent_config(&native, self.proxy_socket_for_session(agent));
+        restore_session_files(&self.run, agent, DEFAULT_AGENT_PROMPT, &session_config);
+    }
+
+    pub(super) fn command(&self, agent: u32, unit: Option<&str>) -> Result<Command, String> {
+        let run = &self.run;
+        let session = session_directory(run, agent);
+        let work = session.join(WORK_DIRECTORY_NAME);
+        let bin = run.join(BIN_DIRECTORY_NAME);
+        let agent_value = agent.to_string();
+        let package = self.package_seen();
+        let native = self.runner(agent);
+        let Some(launch) = &self.launch else {
+            unreachable!("validated run has agent launch");
+        };
+        let (program, built_in) = match launch {
+            AgentLaunch::BuiltIn => (self.executable.as_path(), true),
+            AgentLaunch::Custom(custom) => (custom.as_path(), false),
+        };
+        let mut command = match self.config.sandbox {
+            SandboxMode::None => {
+                let mut path = vec![bin];
+                if let Some(inherited) = std::env::var_os("PATH") {
+                    path.extend(std::env::split_paths(&inherited));
+                }
+                let Ok(path) = std::env::join_paths(path) else {
+                    return Err(format!(
+                        "{} holds a colon, so it cannot be on PATH; move the run directory",
+                        run.display()
+                    ));
+                };
+                let mut command = host_command(program, self.memory.as_ref(), unit);
+                if built_in {
+                    command.arg("agent");
+                }
+                command
+                    .arg("run")
+                    .arg(&session)
+                    .env("PATH", path)
+                    .env(RUN_VARIABLE, run)
+                    .env(PACKAGE_VARIABLE, package)
+                    .env(AGENT_VARIABLE, &agent_value);
+                scrub_proxy_env(&mut command);
+                command
+            }
+            SandboxMode::Bwrap => {
+                let Some(bwrap) = &self.bwrap else {
+                    unreachable!("bwrap was probed for sandboxed agents");
+                };
+                let Some(proxy) = &self.proxy else {
+                    unreachable!("bwrap agent runs with a host proxy");
+                };
+                let home = session.join(HOME_DIRECTORY_NAME);
+                let tmp = agent_tmp_directory(run, agent);
+                let mut binds = package_binds_for_agent(&self.package.directory)?;
+                binds.extend([
+                    Bind::read_only(bin.clone()),
+                    Bind::read_only(self.executable.clone()),
+                    Bind::read_write(session.clone()),
+                    Bind::read_write(spool::directory(run, agent)),
+                ]);
+                if self.expose_live_baton() {
+                    binds.push(Bind::read_only(
+                        run.join(self.package.judge.objective.baton_directory_name()),
+                    ));
+                }
+                binds.push(Bind::read_only_mapped(
+                    proxy.socket_for_agent(agent).to_path_buf(),
+                    PathBuf::from(PROXY_SOCKET_INSIDE),
+                ));
+                if !built_in && program != self.executable.as_path() {
+                    binds.push(Bind::read_only(program.to_path_buf()));
+                }
+                let env = [
+                    ("HOME", home.as_os_str()),
+                    (RUN_VARIABLE, run.as_os_str()),
+                    (PACKAGE_VARIABLE, package.as_os_str()),
+                    (AGENT_VARIABLE, OsStr::new(&agent_value)),
+                ];
+                let confinement = Confinement {
+                    binds,
+                    tmp: &tmp,
+                    workdir: &work,
+                    path_first: Some(&bin),
+                };
+                let built_in_args = [OsStr::new("agent"), OsStr::new("run"), session.as_os_str()];
+                let custom_args = [OsStr::new("run"), session.as_os_str()];
+                let arguments: &[&OsStr] = if built_in {
+                    &built_in_args
+                } else {
+                    &custom_args
+                };
+                if native.allow_host_network {
+                    bwrap.command_with_host_network(
+                        confinement,
+                        &env,
+                        self.memory.as_ref(),
+                        unit,
+                        program,
+                        arguments,
+                    )?
+                } else {
+                    bwrap.command(
+                        confinement,
+                        &env,
+                        self.memory.as_ref(),
+                        unit,
+                        program,
+                        arguments,
+                    )?
+                }
+            }
+        };
+        let (trace, output) = open_agent_command_io(run, agent)?;
+        command
+            .current_dir(&work)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(trace)
+            .stderr(output);
+        Ok(command)
+    }
+}
+
+impl Supervisor {
+    pub(super) fn stop_and_drain_for_leg_retirement(
+        &mut self,
+        index: usize,
+    ) -> Result<RetiredLegSnapshot, String> {
+        let agent = self.agents[index].number;
+        let old_leg = self.agents[index].leg.current;
+        let Some(new_leg) = old_leg.checked_add(1) else {
+            return Err("agent leg counter reached maximum value".to_owned());
+        };
+        self.cancel_in_flight_referee(index);
+        self.agents[index].leg.pending_referee_reset = None;
+        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
+        {
+            stop_running_agent(self.setup.memory.as_ref(), agent, running)?;
+        }
+        self.agent_journal_read(index)?;
+        self.spool_accept()?;
+        let tokens = self.agents[index].journal.tokens();
+        let fallback_prices = self.setup.config.prices_for_agent(agent).clone();
+        let fallback_model = self.setup.config.model_for_agent(agent).to_owned();
+        let session_dollars = self.agents[index].spend_state.current_session_dollars(
+            tokens,
+            &fallback_prices,
+            agent,
+        )?;
+        let (active_model, active_prices) = match self.agents[index].spend_state.active_epoch() {
+            Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
+            None => (fallback_model, fallback_prices),
+        };
+        let trace_offset = begin_disk_leg_retirement(&self.setup.run, agent, old_leg)?;
+        if self.agents[index].journal.tool_calls > 0
+            || self.agents[index].leg.submissions > 0
+            || tokens != TokenCounts::default()
+        {
+            self.agents[index].had_prior_activity = true;
+        }
+        Ok(RetiredLegSnapshot {
+            agent,
+            old_leg,
+            new_leg,
+            tokens,
+            session_dollars,
+            active_model,
+            active_prices,
+            trace_offset,
+        })
+    }
+
+    pub(super) fn complete_live_leg_retirement(
+        &mut self,
+        index: usize,
+        snapshot: &RetiredLegSnapshot,
+        new_epoch: &AgentEpoch,
+    ) -> Result<(), String> {
+        let session = session_directory(&self.setup.run, snapshot.agent);
+        self.agents[index].leg = LegState::fresh(
+            snapshot.new_leg,
+            snapshot.trace_offset,
+            since_epoch().as_secs(),
+            Instant::now(),
+        );
+        self.agents[index].journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
+        self.agents[index].last_journal_error = None;
+        self.agents[index].journal_rejections_this_start = 0;
+        self.agents[index].spend_state.apply_replaced(
+            snapshot.session_dollars,
+            Some(new_epoch),
+            snapshot.agent,
+        )?;
+        self.agents[index].has_session = false;
+        self.agents[index].restart_times.clear();
+        self.agents[index].continue_streak = 0;
+        self.agents[index].unhealthy_streak = 0;
+        finish_disk_leg_retirement(&self.setup.run, snapshot.agent, self.setup.proxy.as_ref())
+    }
+
+    fn emit_journal_rejection(&mut self, index: usize, error: String) -> Result<(), String> {
+        let number = self.agents[index].number;
+        let count = self.agents[index].journal_rejections_this_start;
+        if count < AGENT_JOURNAL_REJECTED_PER_START_MAX {
+            self.agents[index].journal_rejections_this_start = count + 1;
+            self.journal.event(&RunEvent::AgentJournalRejected {
+                agent: number,
+                error,
+            })
+        } else if count == AGENT_JOURNAL_REJECTED_PER_START_MAX {
+            self.agents[index].journal_rejections_this_start = count + 1;
+            self.journal.event(&RunEvent::AgentJournalRejected {
+                agent: number,
+                error: "further rejected journal lines suppressed for this agent start".to_owned(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn record_journal_rejection_once(&mut self, index: usize, error: String) -> Result<(), String> {
+        self.agents[index].journal.clear_last_end();
+        if self.agents[index].last_journal_error.as_deref() == Some(error.as_str()) {
+            return Ok(());
+        }
+        self.agents[index].last_journal_error = Some(error.clone());
+        self.emit_journal_rejection(index, error)
+    }
+
+    pub(super) fn agent_journal_read(&mut self, index: usize) -> Result<(), String> {
+        if !self.agents[index].has_session {
+            return Ok(());
+        }
+        let rejected = match self.agents[index].journal.read() {
+            Ok(rejected) => {
+                self.agents[index].last_journal_error = None;
+                rejected
+            }
+            Err(error) => return self.record_journal_rejection_once(index, error),
+        };
+        for error in rejected {
+            self.emit_journal_rejection(index, error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_agent_session_fault(
+        &mut self,
+        index: usize,
+        detail: String,
+    ) -> Result<(), String> {
+        let number = self.agents[index].number;
+        self.cancel_in_flight_referee(index);
+        self.agents[index].leg.pending_referee_reset = None;
+        if let Life::Running(running) = std::mem::replace(&mut self.agents[index].life, Life::Ended)
+        {
+            stop_running_agent(self.setup.memory.as_ref(), number, running)?;
+        }
+        let now = Instant::now();
+        let restart_times = &mut self.agents[index].restart_times;
+        while restart_times
+            .front()
+            .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
+        {
+            restart_times.pop_front();
+        }
+        let allowed = u64::from(DEFAULT_RESTARTS_MAX);
+        let then = if (restart_times.len() as u64) < allowed {
+            restart_times.push_back(now);
+            EXIT_RESTART
+        } else {
+            EXIT_ENDED
+        };
+        let window_restarts = restart_times.len() as u64;
+        let wait_base = continue_wait_seconds();
+        let wait_seconds = if then == EXIT_RESTART {
+            self.agents[index].continue_streak = 0;
+            if wait_base > 0 {
+                let agent = &mut self.agents[index];
+                agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
+                Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
+            } else {
+                self.agents[index].unhealthy_streak = 0;
+                None
+            }
+        } else {
+            self.agents[index].continue_streak = 0;
+            self.agents[index].unhealthy_streak = 0;
+            None
+        };
+        self.agents[index].last_exit_failed = true;
+        self.agents[index].last_failure_detail = Some(detail.clone());
+        self.journal.event(&RunEvent::AgentExit {
+            agent: number,
+            reason: Some(SESSION_FAULT_REASON.to_owned()),
+            exit: None,
+            signal: None,
+            then: then.to_owned(),
+            window_restarts: Some(window_restarts),
+            wait_seconds,
+            output_last_line: Some(Some(detail)),
+        })?;
+        if then == EXIT_RESTART {
+            let after = wait_seconds
+                .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
+                .unwrap_or(now);
+            self.agents[index].life = Life::WaitingRestart { after };
+        } else {
+            self.agents[index].life = Life::Ended;
+        }
+        Ok(())
+    }
+
+    pub(super) fn put_inbox_or_fault(
+        &mut self,
+        index: usize,
+        kind: &str,
+        text: &str,
+    ) -> Result<bool, String> {
+        match inbox_put_to(&self.agents[index], kind, text) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.handle_agent_session_fault(index, error)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn try_agent_start(&mut self, index: usize) -> Result<Running, String> {
+        let number = self.agents[index].number;
+        let (session_dir, has_journal_entry) = prepare_session_for_start(&self.setup.run, number)?;
+        self.agent_journal_read(index)?;
+        if has_journal_entry {
+            self.agents[index].journal.mark_process_start()?;
+        } else {
+            self.agents[index].journal.clear_last_end();
+        }
+        if self.setup.config.sandbox == SandboxMode::Bwrap {
+            prepare_agent_tmp_directory(&self.setup.run, number)?;
+        }
+        let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
+        let mut command = self.setup.command(number, unit.as_deref())?;
+        let (output, output_start) =
+            open_output_tail_handle(&session_dir, &self.agents[index].session)?;
+        let Some(launch_program) = self.setup.launch_program() else {
+            unreachable!("validated run has agent launch");
+        };
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if let (Some(memory), Some(unit_name)) = (&self.setup.memory, unit.as_deref()) {
+                    memory.kill_unit(unit_name);
+                }
+                return Err(format!(
+                    "cannot start agent {number} with {}: {error}",
+                    launch_program.display()
+                ));
+            }
+        };
+        Ok(Running {
+            child,
+            unit,
+            output,
+            output_start,
+            started_at: Instant::now(),
+            start_tool_calls: self.agents[index].journal.tool_calls,
+        })
+    }
+
+    pub(super) fn agent_start(&mut self, index: usize) -> Result<(), String> {
+        assert_eq!(
+            self.phase,
+            Phase::Running,
+            "agents are only started while running"
+        );
+        let number = self.agents[index].number;
+        match self.try_agent_start(index) {
+            Ok(running) => {
+                let agent = &mut self.agents[index];
+                agent.starts += 1;
+                agent.journal_rejections_this_start = 0;
+                agent.last_exit_failed = false;
+                agent.last_failure_detail = None;
+                agent.life = Life::Running(running);
+                self.journal.event(&RunEvent::AgentStart {
+                    agent: number,
+                    start: agent.starts,
+                })
+            }
+            Err(detail) => self.handle_agent_session_fault(index, detail),
+        }
+    }
+
+    fn agent_exited(&mut self, index: usize, status: ExitStatus) -> Result<Option<Reason>, String> {
+        let Life::Running(mut running) =
+            std::mem::replace(&mut self.agents[index].life, Life::Ended)
+        else {
+            unreachable!("only a running agent exits");
+        };
+        self.agent_journal_read(index)?;
+        let number = self.agents[index].number;
+        let fresh_rejected = status.code() == Some(AGENT_FAILED_STATUS)
+            && self.agents[index].journal.ended_rejected();
+        let fatal_end =
+            status.code() == Some(AGENT_FAILED_STATUS) && self.agents[index].journal.ended_fatal();
+        self.agents[index].journal.clear_last_end();
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
+        let mut window_restarts = None;
+        let then = match status.code() {
+            Some(AGENT_REPLIED_STATUS) if left < self.setup.config.continue_min() => EXIT_FINISHED,
+            Some(AGENT_REPLIED_STATUS) => EXIT_CONTINUE,
+            Some(AGENT_USAGE_LIMIT_STATUS) => EXIT_USAGE_LIMIT,
+            Some(AGENT_FAILED_STATUS) if fresh_rejected => EXIT_REJECTED,
+            Some(AGENT_FAILED_STATUS) if fatal_end => {
+                let restart_times = &mut self.agents[index].restart_times;
+                while restart_times
+                    .front()
+                    .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
+                {
+                    restart_times.pop_front();
+                }
+                window_restarts = Some(restart_times.len() as u64);
+                EXIT_ENDED
+            }
+            Some(_) | None => {
+                let restart_times = &mut self.agents[index].restart_times;
+                while restart_times
+                    .front()
+                    .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
+                {
+                    restart_times.pop_front();
+                }
+                let allowed = u64::from(DEFAULT_RESTARTS_MAX);
+                let then = if (restart_times.len() as u64) < allowed {
+                    restart_times.push_back(now);
+                    EXIT_RESTART
+                } else {
+                    EXIT_ENDED
+                };
+                assert!(
+                    (restart_times.len() as u64) <= allowed,
+                    "granted restarts within window never exceed restarts_max"
+                );
+                window_restarts = Some(restart_times.len() as u64);
+                then
+            }
+        };
+        let wait_base = continue_wait_seconds();
+        let turn_tool_calls = self.agents[index]
+            .journal
+            .tool_calls
+            .saturating_sub(running.start_tool_calls);
+        let wait_seconds = match then {
+            EXIT_CONTINUE => {
+                self.agents[index].unhealthy_streak = 0;
+                let elapsed = now.saturating_duration_since(running.started_at);
+                let rapid_or_idle = elapsed
+                    < Duration::from_secs(wait_base.saturating_mul(CONTINUE_RAPID_FACTOR))
+                    || turn_tool_calls == 0;
+                if wait_base > 0 && rapid_or_idle {
+                    let agent = &mut self.agents[index];
+                    agent.continue_streak = agent.continue_streak.saturating_add(1);
+                    Some(backoff_wait_seconds(wait_base, agent.continue_streak))
+                } else {
+                    self.agents[index].continue_streak = 0;
+                    None
+                }
+            }
+            EXIT_RESTART => {
+                self.agents[index].continue_streak = 0;
+                let elapsed = now.saturating_duration_since(running.started_at);
+                let rapid_or_idle = elapsed
+                    < Duration::from_secs(wait_base.saturating_mul(CONTINUE_RAPID_FACTOR))
+                    || turn_tool_calls == 0;
+                if wait_base > 0 {
+                    let agent = &mut self.agents[index];
+                    if !rapid_or_idle {
+                        agent.unhealthy_streak = 0;
+                    }
+                    agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
+                    Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
+                } else {
+                    self.agents[index].unhealthy_streak = 0;
+                    None
+                }
+            }
+            EXIT_FINISHED | EXIT_ENDED | EXIT_REJECTED | EXIT_USAGE_LIMIT => {
+                self.agents[index].continue_streak = 0;
+                self.agents[index].unhealthy_streak = 0;
+                None
+            }
+            _ => unreachable!("every exit outcome is handled"),
+        };
+        let mut output_last_line = None;
+        let event_output_last_line = if status.code() != Some(AGENT_REPLIED_STATUS) {
+            output_last_line = running
+                .output_last_line()
+                .map_err(|error| format!("cannot read the output of agent {number}: {error}"))?;
+            self.agents[index].last_exit_failed = true;
+            self.agents[index].last_failure_detail =
+                output_last_line
+                    .clone()
+                    .or_else(|| match (status.code(), status.signal()) {
+                        (Some(code), _) => Some(format!("exit {code}")),
+                        (None, Some(sig)) => Some(format!("signal {sig}")),
+                        (None, None) => Some("exited without status".to_owned()),
+                    });
+            Some(output_last_line.clone())
+        } else {
+            self.agents[index].had_success_exit = true;
+            self.agents[index].last_exit_failed = false;
+            self.agents[index].last_failure_detail = None;
+            None
+        };
+        self.journal.event(&RunEvent::AgentExit {
+            agent: number,
+            reason: None,
+            exit: status.code(),
+            signal: status.signal(),
+            then: then.to_owned(),
+            window_restarts,
+            wait_seconds,
+            output_last_line: event_output_last_line,
+        })?;
+        match then {
+            EXIT_USAGE_LIMIT => {
+                return self.handle_usage_limit(index, output_last_line);
+            }
+            EXIT_CONTINUE => {
+                let wait_after = wait_seconds.map(|delay| {
+                    now.checked_add(Duration::from_secs(delay))
+                        .unwrap_or(self.deadline)
+                });
+                if self.spend()? >= self.budget_dollars {
+                    self.agents[index].life = Life::WaitingContinue {
+                        after: wait_after.unwrap_or(now),
+                    };
+                    return Ok(None);
+                }
+                if self.setup.config.relay.is_some() {
+                    self.spool_accept()?;
+                    if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                        return self.begin_or_defer_cap_reset(index, hard_reason, None);
+                    }
+                    let leg_total_tool_calls = self.agents[index].journal.tool_calls;
+                    if self.agents[index].leg.resumed
+                        && turn_tool_calls == 0
+                        && !self.has_unsettled_submission(number, self.agents[index].leg.current)
+                    {
+                        let preserve_streak = (leg_total_tool_calls == 0)
+                            .then_some(self.agents[index].continue_streak);
+                        self.reset_agent_leg(index, LegResetReason::IdleTurn)?;
+                        if let Some(streak) = preserve_streak {
+                            self.agents[index].continue_streak = streak;
+                        }
+                        return Ok(None);
+                    }
+                    if self.agents[index].leg.in_flight_referee.is_some()
+                        || self.can_trigger_referee(index)
+                    {
+                        if self.agents[index].leg.in_flight_referee.is_none() {
+                            self.spawn_referee_check(
+                                index,
+                                super::referee_ops::RefereeTrigger::ExitZero,
+                            );
+                        }
+                        self.agents[index].life =
+                            Life::WaitingRefereeContinue { after: wait_after };
+                        return Ok(None);
+                    }
+                }
+                if let Some(after) = wait_after {
+                    self.agents[index].life = Life::WaitingContinue { after };
+                } else if self.put_inbox_or_fault(index, EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE)? {
+                    self.agents[index].leg.resumed = true;
+                    self.agent_start(index)?;
+                }
+            }
+            EXIT_RESTART => {
+                if self.spend()? >= self.budget_dollars {
+                    let after = wait_seconds
+                        .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
+                        .unwrap_or(now);
+                    self.agents[index].life = Life::WaitingRestart { after };
+                    return Ok(None);
+                }
+                if self.setup.config.relay.is_some() {
+                    self.spool_accept()?;
+                    if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                        return self.begin_or_defer_cap_reset(index, hard_reason, None);
+                    }
+                }
+                if let Some(delay) = wait_seconds {
+                    let after = now
+                        .checked_add(Duration::from_secs(delay))
+                        .unwrap_or(self.deadline);
+                    self.agents[index].life = Life::WaitingRestart { after };
+                } else {
+                    self.agent_start(index)?;
+                }
+            }
+            EXIT_FINISHED => {
+                self.agents[index].life = Life::Finished;
+            }
+            EXIT_ENDED | EXIT_REJECTED => {}
+            _ => unreachable!("every exit outcome is handled"),
+        }
+        Ok(None)
+    }
+
+    fn record_quiesced_credential(
+        &mut self,
+        credential: Option<&CredentialIdentity>,
+        triggered_by: u32,
+    ) {
+        let Some(credential) = credential else {
+            return;
+        };
+        if !self
+            .quiesced_credentials
+            .iter()
+            .any(|(seen, _)| seen == credential)
+        {
+            self.quiesced_credentials
+                .push((credential.clone(), triggered_by));
+        }
+    }
+
+    pub(super) fn quiesced_triggered_by(
+        &self,
+        credential: Option<&CredentialIdentity>,
+    ) -> Option<u32> {
+        let credential = credential?;
+        self.quiesced_credentials
+            .iter()
+            .find_map(|(seen, triggered_by)| (seen == credential).then_some(*triggered_by))
+    }
+
+    pub(super) fn handle_usage_limit(
+        &mut self,
+        index: usize,
+        output_last_line: Option<String>,
+    ) -> Result<Option<Reason>, String> {
+        let trigger_number = self.agents[index].number;
+        let trigger_credential = self.agents[index].credential.clone();
+        self.cancel_in_flight_referee(index);
+        self.agents[index].leg.pending_referee_reset = None;
+        let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
+        self.agents[index].continue_streak = 0;
+        self.agents[index].unhealthy_streak = 0;
+        if let Life::Running(running) = previous {
+            stop_running_agent(self.setup.memory.as_ref(), trigger_number, running)?;
+            self.agent_journal_read(index)?;
+            self.agents[index].journal.clear_last_end();
+        }
+        let has_healthy_other_credential =
+            self.agents.iter().enumerate().any(|(other_index, other)| {
+                other_index != index
+                    && other.is_active()
+                    && !shares_credential(trigger_credential.as_ref(), other.credential.as_ref())
+            });
+        if !has_healthy_other_credential {
+            return Ok(Some(Reason::UsageLimit {
+                agent: trigger_number,
+                output_last_line,
+            }));
+        }
+        self.record_quiesced_credential(trigger_credential.as_ref(), trigger_number);
+        self.journal.event(&RunEvent::AgentQuiesced {
+            agent: trigger_number,
+            reason: EXIT_USAGE_LIMIT.to_owned(),
+            triggered_by: trigger_number,
+            output_last_line,
+        })?;
+        let sibling_indices: Vec<usize> = self
+            .agents
+            .iter()
+            .enumerate()
+            .filter_map(|(other_index, other)| {
+                (other_index != index
+                    && other.is_active()
+                    && shares_credential(trigger_credential.as_ref(), other.credential.as_ref()))
+                .then_some(other_index)
+            })
+            .collect();
+        for sibling_index in sibling_indices {
+            self.quiesce_sibling(sibling_index, trigger_number)?;
+        }
+        assert!(
+            self.agents.iter().any(Agent::is_active),
+            "partial usage_limit quiesce leaves at least one active agent on another credential"
+        );
+        Ok(None)
+    }
+
+    fn quiesce_sibling(&mut self, index: usize, triggered_by: u32) -> Result<(), String> {
+        let number = self.agents[index].number;
+        assert!(
+            self.agents[index].is_active(),
+            "only active siblings are quiesced"
+        );
+        self.cancel_in_flight_referee(index);
+        self.agents[index].leg.pending_referee_reset = None;
+        let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
+        self.agents[index].continue_streak = 0;
+        self.agents[index].unhealthy_streak = 0;
+        if let Life::Running(running) = previous {
+            stop_running_agent(self.setup.memory.as_ref(), number, running)?;
+            self.agent_journal_read(index)?;
+            self.agents[index].journal.clear_last_end();
+        }
+        self.journal.event(&RunEvent::AgentQuiesced {
+            agent: number,
+            reason: EXIT_USAGE_LIMIT.to_owned(),
+            triggered_by,
+            output_last_line: None,
+        })
+    }
+
+    pub(super) fn agents_poll(&mut self) -> Result<Option<Reason>, String> {
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
+        for index in 0..self.agents.len() {
+            let number = self.agents[index].number;
+            match &mut self.agents[index].life {
+                Life::WaitingCapReset { .. } | Life::WaitingRefereeContinue { .. } => {}
+                Life::Running(running) => {
+                    let waited = running
+                        .child
+                        .try_wait()
+                        .map_err(|error| format!("cannot wait for agent {number}: {error}"))?;
+                    if let Some(status) = waited
+                        && let Some(reason) = self.agent_exited(index, status)?
+                    {
+                        return Ok(Some(reason));
+                    }
+                }
+                Life::WaitingContinue { after } => {
+                    let after = *after;
+                    if left < self.setup.config.continue_min() {
+                        self.agents[index].life = Life::Finished;
+                        self.agents[index].continue_streak = 0;
+                        self.journal
+                            .event(&RunEvent::AgentFinished { agent: number })?;
+                    } else if now >= after && now < self.deadline {
+                        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                            if let Some(reason) =
+                                self.begin_or_defer_cap_reset(index, hard_reason, None)?
+                            {
+                                return Ok(Some(reason));
+                            }
+                        } else {
+                            let text = if self.agents[index].continue_streak > 0 {
+                                INBOX_CONTINUES_BACKOFF
+                            } else {
+                                INBOX_CONTINUES
+                            };
+                            if self.put_inbox_or_fault(index, EXIT_CONTINUE, text)? {
+                                self.agents[index].leg.resumed = true;
+                                self.agent_start(index)?;
+                            }
+                        }
+                    }
+                }
+                Life::WaitingRestart { after } => {
+                    let after = *after;
+                    if now >= after && now < self.deadline {
+                        if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                            if let Some(reason) =
+                                self.begin_or_defer_cap_reset(index, hard_reason, None)?
+                            {
+                                return Ok(Some(reason));
+                            }
+                        } else {
+                            self.agent_start(index)?;
+                        }
+                    }
+                }
+                Life::Ended | Life::Finished | Life::UsageLimited => {}
+            }
+        }
+        if self.agents.iter().any(Agent::is_active) {
+            return Ok(None);
+        }
+        if self
+            .agents
+            .iter()
+            .any(|agent| matches!(agent.life, Life::Finished))
+        {
+            return Ok(Some(Reason::AgentsFinished));
+        }
+        Ok(Some(Reason::AgentsEnded))
+    }
+
+    pub(super) fn deliver_to_agent_if_leg(
+        &mut self,
+        agent: u32,
+        leg: u64,
+        kind: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        if let Some(index) = self
+            .agents
+            .iter()
+            .position(|entry| entry.number == agent && entry.leg.current == leg)
+            && let Err(error) = inbox_deliver(&mut self.agents[index], kind, text)
+        {
+            if self.agents[index].is_active() {
+                self.handle_agent_session_fault(index, error)?;
+            } else {
+                self.agents[index].last_failure_detail = Some(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn agents_end(&mut self) -> Result<(), String> {
+        for index in 0..self.agents.len() {
+            self.cancel_in_flight_referee(index);
+            self.agents[index].leg.pending_referee_reset = None;
+            if matches!(self.agents[index].life, Life::Running(_)) {
+                let Life::Running(running) =
+                    std::mem::replace(&mut self.agents[index].life, Life::Ended)
+                else {
+                    unreachable!("matched running agent");
+                };
+                stop_running_agent(
+                    self.setup.memory.as_ref(),
+                    self.agents[index].number,
+                    running,
+                )?;
+            } else if self.agents[index].is_active() {
+                self.agents[index].life = Life::Ended;
+            }
+        }
+        Ok(())
+    }
+}

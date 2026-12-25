@@ -534,6 +534,13 @@ impl MemoryLimit {
     }
 }
 
+pub fn host_command(program: &Path, memory: Option<&MemoryLimit>, unit: Option<&str>) -> Command {
+    match memory {
+        Some(limit) => limit.command_in_unit(program, unit),
+        None => Command::new(program),
+    }
+}
+
 pub struct Bwrap {
     program: PathBuf,
     env_program: Option<PathBuf>,
