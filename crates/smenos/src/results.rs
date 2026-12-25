@@ -1,9 +1,13 @@
+mod pareto;
+
 use crate::config::{
-    Config, Direction, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package,
-    RESULTS_DIRECTORY_NAME, file_read, file_write_atomic, resolve_cli_path,
+    Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, Objective, Package, RESULTS_DIRECTORY_NAME,
+    file_read, file_write_atomic, resolve_cli_path,
 };
 use crate::status::{self, collapse_single_line, format_measure, format_sub_cent_dollars};
 use crate::supervise::{EVENT_RESULT, EVENT_SUBMISSION};
+use pareto::canonical_zero;
+pub use pareto::{frontier, frontier_by_crowding, historical_milestones, record};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cmp::Reverse;
@@ -325,38 +329,20 @@ pub fn withdrawable(results: &[Judged], number: u64, withdraws: &[u64]) -> Resul
     Ok(())
 }
 
-pub fn record<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-    direction: Direction,
-    min_delta: Option<f64>,
-) -> Option<&'a Judged> {
-    let threshold = min_delta.unwrap_or(0.0);
-    assert!(
-        threshold.is_finite() && threshold >= 0.0,
-        "validated min_delta is finite and non-negative"
-    );
-    let mut valid: Vec<(&'a Judged, f64)> = results
-        .into_iter()
-        .filter_map(|result| result.measure().map(|measure| (result, measure)))
-        .collect();
-    valid.sort_by_key(|(result, _)| result.number);
-    let mut best: Option<(&'a Judged, f64)> = None;
-    for (result, measure) in valid {
-        assert!(
-            measure.is_finite(),
-            "valid measure on result {} must be finite",
-            result.number
-        );
-        let better = match (best, direction) {
-            (None, _) => true,
-            (Some((_, held)), Direction::Higher) => measure > held + threshold,
-            (Some((_, held)), Direction::Lower) => measure < held - threshold,
-        };
-        if better {
-            best = Some((result, measure));
+impl Score {
+    fn canonicalize_zeros(&mut self) {
+        match self {
+            Score::Measure { measure } => {
+                *measure = canonical_zero(*measure);
+            }
+            Score::Metrics { metrics } => {
+                for value in metrics.values_mut() {
+                    *value = canonical_zero(*value);
+                }
+            }
+            Score::Finding { .. } => {}
         }
     }
-    best.map(|(result, _)| result)
 }
 
 pub fn duplicate_dedup_key<'a>(
@@ -480,283 +466,26 @@ pub fn format_non_rejected_failures<'a>(
     Some(formatted.join(", "))
 }
 
-fn epsilon_covers(
-    a: &BTreeMap<String, f64>,
-    a_number: u64,
-    b: &BTreeMap<String, f64>,
-    b_number: u64,
-    spec: &BTreeMap<String, Direction>,
-    epsilon: &BTreeMap<String, f64>,
-) -> bool {
-    assert!(
-        a_number < b_number,
-        "epsilon coverage only compares an earlier frontier entry against a later candidate"
-    );
-    for (name, direction) in spec {
-        let Some(&a_value) = a.get(name) else {
-            unreachable!("valid frontier result {a_number} has metric {name}");
-        };
-        let Some(&b_value) = b.get(name) else {
-            unreachable!("valid frontier result {b_number} has metric {name}");
-        };
-        let eps = epsilon.get(name).copied().unwrap_or(0.0);
-        assert!(
-            eps.is_finite() && eps >= 0.0,
-            "validated epsilon for metric {name} is finite and non-negative"
-        );
-        let covered = match direction {
-            Direction::Higher => a_value + eps >= b_value,
-            Direction::Lower => a_value - eps <= b_value,
-        };
-        if !covered {
-            return false;
-        }
-    }
-    true
-}
-
-fn strictly_dominates(
-    a: &BTreeMap<String, f64>,
-    a_number: u64,
-    b: &BTreeMap<String, f64>,
-    b_number: u64,
-    spec: &BTreeMap<String, Direction>,
-) -> bool {
-    let mut strictly_better = false;
-    for (name, direction) in spec {
-        let Some(&a_value) = a.get(name) else {
-            unreachable!("valid frontier result {a_number} has metric {name}");
-        };
-        let Some(&b_value) = b.get(name) else {
-            unreachable!("valid frontier result {b_number} has metric {name}");
-        };
-        let (at_least_as_good, better) = match direction {
-            Direction::Higher => (a_value >= b_value, a_value > b_value),
-            Direction::Lower => (a_value <= b_value, a_value < b_value),
-        };
-        if !at_least_as_good {
-            return false;
-        }
-        if better {
-            strictly_better = true;
-        }
-    }
-    strictly_better
-}
-
-fn crowding_distances(
-    entries: &[(&Judged, &BTreeMap<String, f64>)],
-    spec: &BTreeMap<String, Direction>,
-) -> (Vec<f64>, Vec<bool>) {
-    let len = entries.len();
-    let mut distance = vec![0.0_f64; len];
-    let mut protected = vec![false; len];
-    if len == 0 {
-        return (distance, protected);
-    }
-    let mut sorted: Vec<usize> = (0..len).collect();
-    for (name, direction) in spec {
-        let val = |idx: usize| -> f64 {
-            let Some(&value) = entries[idx].1.get(name) else {
-                unreachable!(
-                    "valid frontier result {} has metric {name}",
-                    entries[idx].0.number
-                );
-            };
-            value
-        };
-        sorted.clear();
-        sorted.extend(0..len);
-        sorted.sort_by(|&a, &b| {
-            let primary = match direction {
-                Direction::Higher => val(b).total_cmp(&val(a)),
-                Direction::Lower => val(a).total_cmp(&val(b)),
-            };
-            primary.then_with(|| entries[a].0.number.cmp(&entries[b].0.number))
-        });
-        protected[sorted[0]] = true;
-        let first_val = val(sorted[0]);
-        let last_val = val(sorted[len - 1]);
-        let span = (first_val - last_val).abs();
-        if span > 0.0 {
-            distance[sorted[0]] = f64::INFINITY;
-            distance[sorted[len - 1]] = f64::INFINITY;
-            for k in 1..(len - 1) {
-                let idx = sorted[k];
-                if !distance[idx].is_infinite() {
-                    let ratio = if span.is_finite() {
-                        (val(sorted[k + 1]) - val(sorted[k - 1])).abs() / span
-                    } else {
-                        let half_span = (first_val * 0.5 - last_val * 0.5).abs();
-                        (val(sorted[k + 1]) * 0.5 - val(sorted[k - 1]) * 0.5).abs() / half_span
-                    };
-                    assert!(
-                        !ratio.is_nan(),
-                        "normalized crowding ratio for metric {name} must not be NaN"
-                    );
-                    distance[idx] += ratio;
-                }
-            }
-        }
-    }
-    (distance, protected)
-}
-
-fn thin_crowding(
-    entries: &mut Vec<(&Judged, &BTreeMap<String, f64>)>,
-    spec: &BTreeMap<String, Direction>,
-    cap: usize,
-) {
-    assert!(cap >= 1, "validated max_entries is at least 1");
-    while entries.len() > cap {
-        let len = entries.len();
-        let (distance, protected) = crowding_distances(entries, spec);
-        let any_unprotected = protected.iter().any(|&is_protected| !is_protected);
-        let Some(remove_idx) = (0..len)
-            .filter(|&idx| !any_unprotected || !protected[idx])
-            .min_by(|&a, &b| {
-                distance[a]
-                    .total_cmp(&distance[b])
-                    .then_with(|| entries[b].0.number.cmp(&entries[a].0.number))
-            })
-        else {
-            unreachable!("non-empty frontier has at least one removal candidate");
-        };
-        entries.remove(remove_idx);
-    }
-}
-
-pub fn frontier_by_crowding<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-    objective: &Objective,
-) -> Vec<&'a Judged> {
-    let active = frontier(results, objective);
-    let Objective::ParetoFrontier { metrics: spec, .. } = objective else {
-        return active;
-    };
-    if active.len() <= 1 {
-        return active;
-    }
-    let with_metrics: Vec<(&'a Judged, &BTreeMap<String, f64>)> = active
-        .iter()
-        .map(|&entry| {
-            let Some(metrics) = entry.metrics() else {
-                unreachable!("valid frontier result {} has metrics", entry.number);
-            };
-            (entry, metrics)
-        })
-        .collect();
-    let (distance, _) = crowding_distances(&with_metrics, spec);
-    let mut indices: Vec<usize> = (0..active.len()).collect();
-    indices.sort_by(|&a, &b| {
-        distance[b]
-            .total_cmp(&distance[a])
-            .then_with(|| active[a].number.cmp(&active[b].number))
-    });
-    indices.into_iter().map(|idx| active[idx]).collect()
-}
-
-pub fn frontier<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-    objective: &Objective,
-) -> Vec<&'a Judged> {
-    match objective {
-        Objective::SingleDirection {
-            direction,
-            min_delta,
-        } => record(results, *direction, *min_delta)
-            .into_iter()
-            .collect(),
-        Objective::ParetoFrontier {
-            metrics: spec,
-            epsilon,
-            max_entries,
-        } => {
-            let mut valid: Vec<(&'a Judged, &BTreeMap<String, f64>)> = results
-                .into_iter()
-                .filter_map(|result| result.metrics().map(|metrics| (result, metrics)))
-                .collect();
-            valid.sort_by_key(|(result, _)| result.number);
-            for (result, metrics) in &valid {
-                for name in spec.keys() {
-                    let Some(&value) = metrics.get(name) else {
-                        unreachable!("valid frontier result {} has metric {name}", result.number);
-                    };
-                    assert!(
-                        value.is_finite(),
-                        "valid frontier result {} has non-finite metric {name}",
-                        result.number
-                    );
-                }
-            }
-            let mut active: Vec<(&'a Judged, &BTreeMap<String, f64>)> = Vec::new();
-            for (candidate, candidate_metrics) in valid {
-                if active.iter().any(|(existing, existing_metrics)| {
-                    epsilon_covers(
-                        existing_metrics,
-                        existing.number,
-                        candidate_metrics,
-                        candidate.number,
-                        spec,
-                        epsilon,
-                    )
-                }) {
-                    continue;
-                }
-                active.retain(|(existing, existing_metrics)| {
-                    !strictly_dominates(
-                        candidate_metrics,
-                        candidate.number,
-                        existing_metrics,
-                        existing.number,
-                        spec,
-                    )
-                });
-                active.push((candidate, candidate_metrics));
-            }
-            if let Some(cap) = *max_entries {
-                thin_crowding(&mut active, spec, cap);
-            }
-            let best: Vec<&'a Judged> = active.into_iter().map(|(result, _)| result).collect();
-            assert!(
-                best.is_sorted_by_key(|result| result.number),
-                "pareto frontier entries remain sorted by ascending global number"
-            );
-            best
-        }
-        Objective::Catalog => {
-            let mut valid: Vec<&'a Judged> = results
-                .into_iter()
-                .filter(|result| result.is_valid())
-                .collect();
-            valid.sort_by_key(|result| result.number);
-            let mut seen = HashSet::new();
-            valid.retain(|result| {
-                let Some((dedup_key, _)) = result.finding() else {
-                    unreachable!("valid catalog result {} has a finding", result.number);
-                };
-                seen.insert(dedup_key)
-            });
-            valid
-        }
-    }
-}
-
 pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
     let mut results = Vec::new();
+    let mut seen_numbers: BTreeMap<u64, PathBuf> = BTreeMap::new();
     for directory in directories {
         let unreadable = |error| format!("cannot read {}: {error}", directory.display());
+        let mut paths = Vec::new();
         for entry in std::fs::read_dir(directory).map_err(unreadable)? {
             let path = entry.map_err(unreadable)?.path();
             if path
                 .extension()
-                .is_none_or(|extension| extension != RESULT_EXTENSION)
+                .is_some_and(|extension| extension == RESULT_EXTENSION)
             {
-                continue;
+                paths.push(path);
             }
+        }
+        paths.sort();
+        for path in paths {
             let raw: serde_json::Value = serde_json::from_slice(&file_read(&path)?)
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
-            let result: Judged = serde_json::from_value(raw.clone())
+            let mut result: Judged = serde_json::from_value(raw.clone())
                 .map_err(|error| format!("{} is not a result: {error}", path.display()))?;
             if result.agent.is_some() != result.leg.is_some()
                 || result.agent.is_some() != result.leg_number.is_some()
@@ -812,6 +541,20 @@ pub fn read(directories: &[PathBuf]) -> Result<Vec<Judged>, String> {
                     path.display()
                 ));
             }
+            if let Some(previous) = seen_numbers.insert(result.number, path.clone()) {
+                return Err(format!(
+                    "duplicate result number {} in {} and {}",
+                    result.number,
+                    previous.display(),
+                    path.display()
+                ));
+            }
+            match &mut result.verdict {
+                Verdict::Valid { score, .. } | Verdict::Withdrawn { score, .. } => {
+                    score.canonicalize_zeros();
+                }
+                Verdict::Invalid { .. } | Verdict::Retracted { .. } => {}
+            }
             results.push(result);
         }
     }
@@ -824,8 +567,12 @@ pub fn read_all(run: &Path) -> Result<Vec<Judged>, String> {
     let unreadable = |error| format!("cannot read {}: {error}", root.display());
     let mut directories = Vec::new();
     for entry in std::fs::read_dir(&root).map_err(unreadable)? {
-        directories.push(entry.map_err(unreadable)?.path());
+        let entry = entry.map_err(unreadable)?;
+        if entry.file_type().map_err(unreadable)?.is_dir() {
+            directories.push(entry.path());
+        }
     }
+    directories.sort();
     read(&directories)
 }
 
@@ -1151,8 +898,14 @@ pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     for result in judged {
         let id = result.number;
         settled_ids.insert(id);
-        let dir = files_directory(&run, result.agent, id);
-        let files = read_submission_files_list(&dir, &result.files);
+        let files = if !result.files.is_empty() {
+            let mut names = result.files.clone();
+            names.sort();
+            names
+        } else {
+            let dir = files_directory(&run, result.agent, id);
+            read_submission_files_list(&dir, &result.files)
+        };
         let spend_dollars = spend_by_id.get(&id).copied();
         let standing = active_baton.contains(&id).then_some(baton_label);
         entries.push(HostEntry {

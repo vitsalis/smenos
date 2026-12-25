@@ -6,7 +6,7 @@ use agent::auth::resolve_token;
 use agent::model::{Failure, Request, Target, call_request, reply_text};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -456,62 +456,10 @@ fn compute_milestones(
     isolated: bool,
     objective: &Objective,
 ) -> HashMap<u64, &'static str> {
-    let mut relevant: Vec<&Judged> = all_results
-        .iter()
-        .filter(|r| {
-            !isolated || r.agent.is_none() || (r.agent == Some(agent) && r.leg == Some(current_leg))
-        })
-        .collect();
-    relevant.sort_by_key(|r| r.number);
-
-    let mut milestones = HashMap::new();
-    match objective {
-        Objective::SingleDirection {
-            direction,
-            min_delta,
-        } => {
-            let threshold = min_delta.unwrap_or(0.0);
-            let mut best: Option<f64> = None;
-            for r in relevant {
-                let Some(measure) = r.measure() else {
-                    continue;
-                };
-                let advances = match (best, direction) {
-                    (None, _) => true,
-                    (Some(held), Direction::Higher) => measure > held + threshold,
-                    (Some(held), Direction::Lower) => measure < held - threshold,
-                };
-                if advances {
-                    best = Some(measure);
-                    milestones.insert(r.number, "[NEW BEST]");
-                }
-            }
-        }
-        Objective::ParetoFrontier { .. } => {
-            let mut prefix: Vec<&Judged> = Vec::new();
-            for r in relevant {
-                prefix.push(r);
-                if r.metrics().is_some()
-                    && results::frontier(prefix.iter().copied(), objective)
-                        .iter()
-                        .any(|entry| entry.number == r.number)
-                {
-                    milestones.insert(r.number, "[NEW FRONTIER]");
-                }
-            }
-        }
-        Objective::Catalog => {
-            let mut seen_keys = HashSet::new();
-            for r in relevant {
-                if let Some((dedup_key, _)) = r.finding()
-                    && seen_keys.insert(dedup_key)
-                {
-                    milestones.insert(r.number, "[NEW FINDING]");
-                }
-            }
-        }
-    }
-    milestones
+    let relevant = all_results.iter().filter(|r| {
+        !isolated || r.agent.is_none() || (r.agent == Some(agent) && r.leg == Some(current_leg))
+    });
+    results::historical_milestones(relevant, objective)
 }
 
 fn format_eval_line(result: &Judged, base_at: u64, milestone: Option<&str>) -> String {
@@ -540,7 +488,13 @@ fn format_eval_line(result: &Judged, base_at: u64, milestone: Option<&str>) -> S
             let score_str = match score {
                 Score::Measure { measure } => format!("measure={measure}"),
                 Score::Metrics { metrics } => results::format_metrics(metrics),
-                Score::Finding { dedup_key, .. } => format!("dedup_key={dedup_key}"),
+                Score::Finding { dedup_key, tags } => {
+                    if tags.is_empty() {
+                        format!("dedup_key={dedup_key}")
+                    } else {
+                        format!("dedup_key={dedup_key} {}", results::format_tags(tags))
+                    }
+                }
             };
             format!(
                 "withdrawn ({score_str}){tag} notes=\"{}\"",
@@ -883,5 +837,152 @@ mod tests {
 
         let selected = select_earlier_step_indices(&steps, 5);
         assert_eq!(selected, vec![0, 2, 4, 5, 7]);
+    }
+
+    #[test]
+    fn compute_milestones_aligns_with_withdrawals_ulp_deltas_and_all_objectives() {
+        let mk_measure = |number: u64, measure: f64, withdrawn_by: Option<u64>| Judged {
+            number,
+            agent: Some(1),
+            leg: Some(1),
+            leg_number: Some(number),
+            at: 1000 + number,
+            files: vec!["a".to_owned()],
+            verdict: match withdrawn_by {
+                None => Verdict::Valid {
+                    score: Score::Measure { measure },
+                    notes: "ok".to_owned(),
+                },
+                Some(by) => Verdict::Withdrawn {
+                    score: Score::Measure { measure },
+                    notes: "w".to_owned(),
+                    withdrawn_by: by,
+                },
+            },
+        };
+
+        let withdrawal_seq = vec![
+            mk_measure(1, 10.0, Some(4)),
+            mk_measure(2, 10.8, None),
+            mk_measure(3, 11.5, None),
+            mk_measure(4, 5.0, None),
+        ];
+        let obj_rec = Objective::SingleDirection {
+            direction: Direction::Higher,
+            min_delta: Some(1.0),
+        };
+        let m_rec = compute_milestones(&withdrawal_seq, 1, 1, false, &obj_rec);
+        assert_eq!(m_rec.get(&1), Some(&"[NEW BEST]"));
+        assert_eq!(m_rec.get(&2), None);
+        assert_eq!(m_rec.get(&3), Some(&"[NEW BEST]"));
+        assert_eq!(m_rec.get(&4), None);
+
+        let ulp_seq = vec![
+            mk_measure(1, 9_007_199_254_740_994.0, None),
+            mk_measure(2, 9_007_199_254_740_996.0, None),
+        ];
+        let obj_ulp = Objective::SingleDirection {
+            direction: Direction::Higher,
+            min_delta: Some(1.5),
+        };
+        let m_ulp = compute_milestones(&ulp_seq, 1, 1, false, &obj_ulp);
+        assert_eq!(m_ulp.get(&1), Some(&"[NEW BEST]"));
+        assert_eq!(m_ulp.get(&2), Some(&"[NEW BEST]"));
+
+        let mk_finding = |number: u64, key: &str, sev: &str, withdrawn_by: Option<u64>| Judged {
+            number,
+            agent: Some(1),
+            leg: Some(1),
+            leg_number: Some(number),
+            at: 1000 + number,
+            files: vec!["a".to_owned()],
+            verdict: match withdrawn_by {
+                None => Verdict::Valid {
+                    score: Score::Finding {
+                        dedup_key: key.to_owned(),
+                        tags: std::collections::BTreeMap::from([(
+                            "severity".to_owned(),
+                            sev.to_owned(),
+                        )]),
+                    },
+                    notes: "ok".to_owned(),
+                },
+                Some(by) => Verdict::Withdrawn {
+                    score: Score::Finding {
+                        dedup_key: key.to_owned(),
+                        tags: std::collections::BTreeMap::from([(
+                            "severity".to_owned(),
+                            sev.to_owned(),
+                        )]),
+                    },
+                    notes: "superseded".to_owned(),
+                    withdrawn_by: by,
+                },
+            },
+        };
+        let cat_seq = vec![
+            mk_finding(1, "auth/jwt", "medium", Some(2)),
+            mk_finding(2, "auth/jwt", "critical", None),
+        ];
+        let m_cat = compute_milestones(&cat_seq, 1, 1, false, &Objective::Catalog);
+        assert_eq!(m_cat.get(&1), Some(&"[NEW FINDING]"));
+        assert_eq!(m_cat.get(&2), Some(&"[NEW FINDING]"));
+        let line1 = format_eval_line(&cat_seq[0], 1000, m_cat.get(&1).copied());
+        assert!(
+            line1.contains("severity=medium") && line1.contains("[NEW FINDING]"),
+            "expected tags and milestone on withdrawn catalog eval line: {line1}"
+        );
+
+        let mk_metrics = |number: u64, a: f64, b: f64, withdrawn_by: Option<u64>| Judged {
+            number,
+            agent: Some(1),
+            leg: Some(1),
+            leg_number: Some(number),
+            at: 1000 + number,
+            files: vec!["a".to_owned()],
+            verdict: match withdrawn_by {
+                None => Verdict::Valid {
+                    score: Score::Metrics {
+                        metrics: std::collections::BTreeMap::from([
+                            ("a".to_owned(), a),
+                            ("b".to_owned(), b),
+                        ]),
+                    },
+                    notes: "ok".to_owned(),
+                },
+                Some(by) => Verdict::Withdrawn {
+                    score: Score::Metrics {
+                        metrics: std::collections::BTreeMap::from([
+                            ("a".to_owned(), a),
+                            ("b".to_owned(), b),
+                        ]),
+                    },
+                    notes: "w".to_owned(),
+                    withdrawn_by: by,
+                },
+            },
+        };
+        let par_seq = vec![
+            mk_metrics(1, 10.0, 0.0, Some(4)),
+            mk_metrics(2, 10.8, 0.0, None),
+            mk_metrics(3, 11.5, 0.0, None),
+            mk_metrics(4, 5.0, 0.0, None),
+        ];
+        let obj_par = Objective::ParetoFrontier {
+            metrics: std::collections::BTreeMap::from([
+                ("a".to_owned(), Direction::Higher),
+                ("b".to_owned(), Direction::Higher),
+            ]),
+            epsilon: std::collections::BTreeMap::from([
+                ("a".to_owned(), 1.0),
+                ("b".to_owned(), 1.0),
+            ]),
+            max_entries: None,
+        };
+        let m_par = compute_milestones(&par_seq, 1, 1, false, &obj_par);
+        assert_eq!(m_par.get(&1), Some(&"[NEW FRONTIER]"));
+        assert_eq!(m_par.get(&2), None);
+        assert_eq!(m_par.get(&3), Some(&"[NEW FRONTIER]"));
+        assert_eq!(m_par.get(&4), None);
     }
 }
