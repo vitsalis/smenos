@@ -756,3 +756,22 @@ pub(crate) fn sweep_agent_tmp_quarantines(run: &Path) -> Result<(), String> {
     let _ = sweep_quarantined_children(&run.join(AGENT_TMP_DIRECTORY_NAME))?;
     Ok(())
 }
+
+pub(crate) fn read_confined_account_auth_bytes(auth_path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let parent = auth_path.parent()?;
+    let _dir_fd = open_dir_nofollow(parent).ok()?;
+    let canonical_dir = parent.canonicalize().ok()?;
+    let link_meta = std::fs::symlink_metadata(auth_path).ok()?;
+    let resolved = if link_meta.file_type().is_symlink() {
+        let target = auth_path.canonicalize().ok()?;
+        if !target.starts_with(&canonical_dir) {
+            return None;
+        }
+        target
+    } else if link_meta.file_type().is_file() {
+        auth_path.to_path_buf()
+    } else {
+        return None;
+    };
+    read_regular_nofollow(&resolved, limit).ok()
+}

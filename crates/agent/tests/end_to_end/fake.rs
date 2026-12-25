@@ -1,12 +1,21 @@
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub enum Answer {
     Stream(Vec<Value>),
     RawStream(String),
+    Json(Value),
     Status(u16, Value),
+    Custom {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    },
     Stall(Vec<Value>),
     RawStall(String),
     Hangup,
@@ -119,6 +128,13 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
             )
         }
+        Answer::Json(body) => {
+            let body = body.to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
         Answer::Status(status, body) => {
             let body = body.to_string();
             format!(
@@ -126,9 +142,123 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
                 body.len()
             )
         }
+        Answer::Custom {
+            status,
+            headers,
+            body,
+        } => {
+            let mut head = format!(
+                "HTTP/1.1 {status} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            head.push_str(body);
+            head
+        }
     };
     stream.write_all(text.as_bytes()).expect("write the answer");
     if matches!(answer, Answer::Stall(_) | Answer::RawStall(_)) {
         let _ = stream.read_to_end(&mut Vec::new());
     }
+}
+
+fn newest_source_mtime(path: &Path) -> SystemTime {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return UNIX_EPOCH;
+    };
+    let mut newest = meta.modified().unwrap_or(UNIX_EPOCH);
+    if meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            newest = newest.max(newest_source_mtime(&entry.path()));
+        }
+    }
+    newest
+}
+
+pub fn smenos_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            let test_exe = std::env::current_exe().expect("current test executable");
+            let profile_dir = test_exe
+                .ancestors()
+                .find(|dir| {
+                    matches!(
+                        dir.file_name().and_then(|name| name.to_str()),
+                        Some("debug" | "release")
+                    )
+                })
+                .expect("target profile directory");
+            let profile_name = profile_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("profile directory name");
+            let target_dir = profile_dir.parent().expect("target directory");
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("workspace root");
+            let source_mtime = [
+                workspace_root.join("Cargo.toml"),
+                workspace_root.join("Cargo.lock"),
+                workspace_root.join("crates/agent/Cargo.toml"),
+                workspace_root.join("crates/agent/src"),
+                workspace_root.join("crates/smenos/Cargo.toml"),
+                workspace_root.join("crates/smenos/src"),
+            ]
+            .iter()
+            .map(|path| newest_source_mtime(path))
+            .max()
+            .unwrap_or(UNIX_EPOCH);
+            let is_fresh = |candidate: &Path| {
+                std::fs::metadata(candidate)
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .and_then(|meta| meta.modified().ok())
+                    .is_some_and(|mtime| mtime >= source_mtime)
+            };
+            let shared_binary = profile_dir.join("smenos");
+            if is_fresh(&shared_binary) {
+                return shared_binary;
+            }
+            let isolated_target = target_dir.join("agent-test-bin");
+            let isolated_binary = isolated_target.join(profile_name).join("smenos");
+            if is_fresh(&isolated_binary) {
+                return isolated_binary;
+            }
+            if let Some(cargo) = std::env::var_os("CARGO") {
+                let mut build = Command::new(cargo);
+                build
+                    .current_dir(workspace_root)
+                    .env("CARGO_TARGET_DIR", &isolated_target)
+                    .args([
+                        "build", "--quiet", "--locked", "-p", "smenos", "--bin", "smenos",
+                    ]);
+                if profile_name == "release" {
+                    build.arg("--release");
+                }
+                let status = build
+                    .status()
+                    .expect("build smenos binary for agent end-to-end tests");
+                assert!(status.success(), "cargo build -p smenos failed");
+                assert!(
+                    isolated_binary.is_file(),
+                    "smenos binary missing at {}",
+                    isolated_binary.display()
+                );
+                return isolated_binary;
+            }
+            assert!(
+                shared_binary.is_file(),
+                "smenos binary missing at {}",
+                shared_binary.display()
+            );
+            shared_binary
+        })
+        .as_path()
 }

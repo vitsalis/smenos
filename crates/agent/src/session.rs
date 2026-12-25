@@ -2,7 +2,6 @@ use crate::model::{Reply, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -180,8 +179,6 @@ pub struct Config {
     pub max_output_tokens: Option<u64>,
     pub workdir: PathBuf,
     pub api_base: String,
-    #[serde(default)]
-    pub auth_base: Option<String>,
     #[serde(default)]
     pub auth_file: Option<PathBuf>,
     #[serde(default)]
@@ -393,47 +390,54 @@ fn openrouter_tool_call_ids(item: &Value) -> Vec<&str> {
 }
 
 fn unanswered_call_ids(provider: Provider, items: &[Value]) -> Vec<String> {
+    let mut pending: Vec<String> = Vec::new();
+    let mark_answered = |pending: &mut Vec<String>, call_id: &str| {
+        if let Some(position) = pending.iter().position(|id| id == call_id) {
+            pending.remove(position);
+        }
+    };
     match provider {
         Provider::OpenAiResponses => {
-            let answered: HashSet<&str> = items
-                .iter()
-                .filter(|item| item["type"] == "function_call_output")
-                .filter_map(|item| item["call_id"].as_str())
-                .collect();
-            items
-                .iter()
-                .filter(|item| item["type"] == "function_call")
-                .filter_map(|item| item["call_id"].as_str())
-                .filter(|call_id| !answered.contains(call_id))
-                .map(str::to_owned)
-                .collect()
+            for item in items {
+                match item["type"].as_str() {
+                    Some("function_call") => {
+                        if let Some(call_id) = item["call_id"].as_str() {
+                            pending.push(call_id.to_owned());
+                        }
+                    }
+                    Some("function_call_output") => {
+                        if let Some(call_id) = item["call_id"].as_str() {
+                            mark_answered(&mut pending, call_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
         Provider::Anthropic => {
-            let answered: HashSet<&str> = items
-                .iter()
-                .flat_map(|item| anthropic_block_ids(item, "user", "tool_result", "tool_use_id"))
-                .collect();
-            items
-                .iter()
-                .flat_map(|item| anthropic_block_ids(item, "assistant", "tool_use", "id"))
-                .filter(|call_id| !answered.contains(call_id))
-                .map(str::to_owned)
-                .collect()
+            for item in items {
+                for call_id in anthropic_block_ids(item, "assistant", "tool_use", "id") {
+                    pending.push(call_id.to_owned());
+                }
+                for call_id in anthropic_block_ids(item, "user", "tool_result", "tool_use_id") {
+                    mark_answered(&mut pending, call_id);
+                }
+            }
         }
         Provider::OpenRouter => {
-            let answered: HashSet<&str> = items
-                .iter()
-                .filter(|item| item["role"] == "tool")
-                .filter_map(|item| item["tool_call_id"].as_str())
-                .collect();
-            items
-                .iter()
-                .flat_map(openrouter_tool_call_ids)
-                .filter(|call_id| !answered.contains(call_id))
-                .map(str::to_owned)
-                .collect()
+            for item in items {
+                for call_id in openrouter_tool_call_ids(item) {
+                    pending.push(call_id.to_owned());
+                }
+                if item["role"] == "tool"
+                    && let Some(call_id) = item["tool_call_id"].as_str()
+                {
+                    mark_answered(&mut pending, call_id);
+                }
+            }
         }
     }
+    pending
 }
 
 fn has_tool_output(provider: Provider, items: &[Value]) -> bool {
@@ -554,19 +558,6 @@ impl Session {
         if config.api_base.trim().is_empty() {
             return Err("api_base is blank; give the model API base URL".to_owned());
         }
-        if let Some(auth_base) = &config.auth_base {
-            if config.provider != Provider::OpenAiResponses {
-                return Err(
-                    "auth_base is only used with provider \"openai-responses\"; remove auth_base"
-                        .to_owned(),
-                );
-            }
-            if auth_base.trim().is_empty() {
-                return Err(
-                    "auth_base is blank; give the OAuth base URL or omit auth_base".to_owned(),
-                );
-            }
-        }
         if config.max_output_tokens == Some(0) {
             return Err("max_output_tokens is 0; give tokens above zero".to_owned());
         }
@@ -594,9 +585,6 @@ impl Session {
                     "auth_file and proxy_socket cannot both be set; omit auth_file when proxy_socket injects credentials on the host"
                         .to_owned(),
                 );
-            }
-            if config.auth_base.is_some() {
-                return Err("auth_base is not used with proxy_socket; remove auth_base".to_owned());
             }
             if proxy_socket.as_os_str().is_empty()
                 || proxy_socket
@@ -877,7 +865,7 @@ impl Session {
                     sha256,
                 });
             }
-            if self.config.provider == Provider::Anthropic && text.is_empty() {
+            if self.config.provider == Provider::Anthropic && text.trim().is_empty() {
                 continue;
             }
             messages.push(user_message(self.config.provider, &text));
@@ -976,6 +964,21 @@ impl Session {
         }
         self.state.phase = TranscriptPhase::Active { last_accepted_len };
         self.append(reply.items.clone())
+    }
+
+    pub fn usage_record(&mut self, usage: Usage, seconds: f64) -> Result<(), Stop> {
+        self.state.input_tokens += usage.input_tokens;
+        self.state.cached_input_tokens += usage.cached_input_tokens;
+        self.state.output_tokens += usage.output_tokens;
+        self.journal(JournalEvent::Model {
+            turn: self.state.turns,
+            input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            output_tokens: usage.output_tokens,
+            seconds,
+            incomplete: None,
+        })?;
+        self.save().map_err(Stop::Failed)
     }
 
     pub fn overflow(&mut self, usage: &Usage) -> Result<(), Stop> {

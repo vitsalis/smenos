@@ -1,9 +1,9 @@
 use crate::config::{Provider, clean_absolute_path};
-use crate::fs_safe::remove_dir_all_safe;
+use crate::fs_safe::{chmod_dir_nofollow, read_confined_account_auth_bytes, remove_dir_all_safe};
 use crate::proxy::validate_base_url;
 use agent::auth::{
-    OPENAI_AUTH_BASE_DEFAULT, OPENAI_REFRESH_RESOURCE, is_valid_bearer_token,
-    parse_oauth_token_response,
+    OPENAI_AUTH_BASE_DEFAULT, OPENAI_REFRESH_RESOURCE, classify_account_fields,
+    is_valid_bearer_token, lock_auth_file, parse_oauth_token_response,
 };
 use agent::{file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
@@ -22,8 +22,10 @@ pub const AUTH_FILE_NAME: &str = "auth.json";
 const PRIVATE_DIR_MODE: u32 = 0o700;
 const CALLBACK_OK_BODY: &str = "Sign-in complete; you may close this tab.";
 const OAUTH_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+const OAUTH_CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
 const OAUTH_TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
 const CALLBACK_HEAD_BYTES_MAX: usize = 16 * 1024;
+const AUTH_FILE_BYTES_MAX: u64 = 1024 * 1024;
 const LOGIN_USAGE: &str = "smenos auth login <openai|openai-responses|anthropic|openrouter> [--account <name>] [--chatgpt --client-id <id> [--auth-base <url>]]";
 
 pub fn is_valid_account_name(name: &str) -> bool {
@@ -362,18 +364,16 @@ fn send_http_plain(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-fn read_callback_request_target(stream: &mut TcpStream) -> Result<Option<String>, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+fn read_callback_request_target(stream: &mut TcpStream, remaining: Duration) -> Option<String> {
+    let read_limit = remaining
+        .min(OAUTH_CALLBACK_READ_TIMEOUT)
+        .max(Duration::from_millis(50));
+    let _ = stream.set_read_timeout(Some(read_limit));
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 2048];
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                return Err("incomplete HTTP request on OAuth callback listener".to_owned());
-            }
+            Ok(0) => return None,
             Ok(count) => {
                 buf.extend_from_slice(&chunk[..count]);
                 if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -386,37 +386,34 @@ fn read_callback_request_target(stream: &mut TcpStream) -> Result<Option<String>
                         "431 Request Header Fields Too Large",
                         "Header too large.",
                     );
-                    return Err("OAuth callback HTTP headers exceeded size limit".to_owned());
+                    return None;
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(format!(
-                    "failed reading OAuth callback HTTP request: {error}"
-                ));
-            }
+            Err(_) => return None,
         }
     }
-    let head = std::str::from_utf8(&buf)
-        .map_err(|_| "OAuth callback HTTP request was not valid UTF-8".to_owned())?;
-    let Some(request_line) = head.lines().next() else {
-        return Ok(None);
+    let Ok(head) = std::str::from_utf8(&buf) else {
+        send_http_plain(stream, "400 Bad Request", "Malformed request.");
+        return None;
     };
+    let request_line = head.lines().next()?;
     let parts: Vec<&str> = request_line.trim_end_matches('\r').split(' ').collect();
     let [method, target, _version] = parts.as_slice() else {
         send_http_plain(stream, "400 Bad Request", "Malformed request.");
-        return Err("malformed HTTP request line on OAuth callback listener".to_owned());
+        return None;
     };
     if *method != "GET" {
         send_http_plain(stream, "405 Method Not Allowed", "Expected GET.");
-        return Err(format!(
-            "expected GET on OAuth callback, received {method:?}"
-        ));
+        return None;
     }
-    Ok(Some((*target).to_owned()))
+    Some((*target).to_owned())
 }
 
-fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Result<String, String> {
+fn wait_for_oauth_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+) -> Result<(String, TcpStream), String> {
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("cannot configure OAuth callback listener: {error}"))?;
@@ -435,7 +432,8 @@ fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Resu
             Err(error) => return Err(format!("OAuth callback accept failed: {error}")),
         };
         let _ = stream.set_nonblocking(false);
-        let Some(target) = read_callback_request_target(&mut stream)? else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Some(target) = read_callback_request_target(&mut stream, remaining) else {
             continue;
         };
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
@@ -443,12 +441,9 @@ fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Resu
             send_http_plain(&mut stream, "404 Not Found", "Not found.");
             continue;
         }
-        let params = match parse_query_params(query) {
-            Ok(params) => params,
-            Err(error) => {
-                send_http_plain(&mut stream, "400 Bad Request", "Malformed callback query.");
-                return Err(error);
-            }
+        let Ok(params) = parse_query_params(query) else {
+            send_http_plain(&mut stream, "400 Bad Request", "Malformed callback query.");
+            continue;
         };
         if params.get("state").map(String::as_str) != Some(expected_state) {
             send_http_plain(
@@ -456,7 +451,7 @@ fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Resu
                 "400 Bad Request",
                 "Sign-in failed: OAuth state mismatch.",
             );
-            return Err("OAuth callback state did not match; try signing in again".to_owned());
+            continue;
         }
         if let Some(err) = params.get("error") {
             send_http_plain(
@@ -476,14 +471,13 @@ fn wait_for_oauth_callback(listener: &TcpListener, expected_state: &str) -> Resu
                 "400 Bad Request",
                 "Sign-in failed: missing authorization code.",
             );
-            return Err("OAuth callback did not include an authorization code".to_owned());
+            continue;
         };
-        send_http_plain(&mut stream, "200 OK", CALLBACK_OK_BODY);
-        return Ok(code.clone());
+        return Ok((code.clone(), stream));
     }
 }
 
-fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String> {
+fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<(Value, TcpStream), String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|error| format!("cannot bind loopback OAuth callback listener: {error}"))?;
     let port = listener
@@ -511,7 +505,7 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
     eprintln!("Open this URL to sign in:\n{authorize_url}");
     let _ = std::io::stderr().flush();
 
-    let code = wait_for_oauth_callback(&listener, &state)?;
+    let (code, mut callback_stream) = wait_for_oauth_callback(&listener, &state)?;
     drop(listener);
 
     let token_url = format!("{trimmed_base}/api/accounts/oauth/token");
@@ -524,19 +518,38 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
             .timeout_global(Some(OAUTH_TOKEN_TIMEOUT))
             .build(),
     );
-    let response = http
-        .post(&token_url)
-        .send_form([
-            ("grant_type", "authorization_code"),
-            ("client_id", client_id),
-            ("code", code.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-            ("code_verifier", code_verifier.as_str()),
-            ("resource", OPENAI_REFRESH_RESOURCE),
-        ])
-        .map_err(|error| format!("the OAuth token exchange at {token_url} failed: {error}"))?;
+    let response = match http.post(&token_url).send_form([
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code.as_str()),
+        ("redirect_uri", redirect_uri.as_str()),
+        ("code_verifier", code_verifier.as_str()),
+        ("resource", OPENAI_REFRESH_RESOURCE),
+    ]) {
+        Ok(response) => response,
+        Err(error) => {
+            send_http_plain(
+                &mut callback_stream,
+                "502 Bad Gateway",
+                "Sign-in failed: token exchange failed.",
+            );
+            return Err(format!(
+                "the OAuth token exchange at {token_url} failed: {error}"
+            ));
+        }
+    };
     let status = response.status().as_u16();
     if status != 200 {
+        let cb_status = if (400..500).contains(&status) {
+            "400 Bad Request"
+        } else {
+            "502 Bad Gateway"
+        };
+        send_http_plain(
+            &mut callback_stream,
+            cb_status,
+            "Sign-in failed: token exchange was refused.",
+        );
         return Err(format!(
             "the OAuth token exchange at {token_url} was refused with status {status}"
         ));
@@ -544,12 +557,29 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
     let wrong_message = format!(
         "the OAuth token exchange at {token_url} did not answer with access_token, refresh_token and expires_in"
     );
-    let body = response
-        .into_body()
-        .read_to_string()
-        .map_err(|_| wrong_message.clone())?;
+    let body = match response.into_body().read_to_string() {
+        Ok(body) => body,
+        Err(_) => {
+            send_http_plain(
+                &mut callback_stream,
+                "502 Bad Gateway",
+                "Sign-in failed: invalid token response.",
+            );
+            return Err(wrong_message);
+        }
+    };
     let (access_token, refresh_token, expires_at) =
-        parse_oauth_token_response(&body, &wrong_message)?;
+        match parse_oauth_token_response(&body, &wrong_message) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                send_http_plain(
+                    &mut callback_stream,
+                    "502 Bad Gateway",
+                    "Sign-in failed: invalid token response.",
+                );
+                return Err(error);
+            }
+        };
     let mut payload = json!({
         "provider": Provider::OpenAiResponses.as_str(),
         "access_token": access_token,
@@ -560,7 +590,25 @@ fn login_chatgpt_oauth(client_id: &str, auth_base: &str) -> Result<Value, String
     if trimmed_base != OPENAI_AUTH_BASE_DEFAULT {
         payload["auth_base"] = json!(trimmed_base);
     }
-    Ok(payload)
+    Ok((payload, callback_stream))
+}
+
+fn save_account_payload(root: &Path, account: &str, payload: &Value) -> Result<(), String> {
+    let accounts_dir = root.join(ACCOUNTS_DIR_NAME);
+    let account_dir = accounts_dir.join(account);
+    ensure_private_dir(root)?;
+    ensure_private_dir(&accounts_dir)?;
+    ensure_private_dir(&account_dir)?;
+    let auth_path = account_dir.join(AUTH_FILE_NAME);
+    let lock = lock_auth_file(&auth_path)
+        .map_err(|error| format!("cannot lock {}.lock: {error}", auth_path.display()))?;
+    let Ok(mut bytes) = serde_json::to_vec_pretty(payload) else {
+        unreachable!("login payload serializes to JSON");
+    };
+    bytes.push(b'\n');
+    let result = file_write_atomic(&auth_path, &bytes);
+    drop(lock);
+    result
 }
 
 pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
@@ -630,7 +678,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
     let account = account.unwrap_or_else(|| default_account.to_owned());
     validate_account_name(&account)?;
 
-    let payload = if chatgpt {
+    let (payload, mut callback_stream) = if chatgpt {
         if provider != Provider::OpenAiResponses {
             return Err(format!(
                 "--chatgpt is only supported for openai / openai-responses, not {}",
@@ -643,7 +691,8 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
         let resolved_auth_base = auth_base.as_deref().unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
         validate_base_url(resolved_auth_base)
             .map_err(|error| format!("--auth-base is not a valid URL: {error}"))?;
-        login_chatgpt_oauth(client_id, resolved_auth_base)?
+        let (payload, stream) = login_chatgpt_oauth(client_id, resolved_auth_base)?;
+        (payload, Some(stream))
     } else {
         let key = read_api_key_interactive(provider, &account)?;
         if key.is_empty() {
@@ -655,24 +704,34 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
                     .to_owned(),
             );
         }
-        json!({
-            "provider": provider.as_str(),
-            "api_key": key,
-        })
+        (
+            json!({
+                "provider": provider.as_str(),
+                "api_key": key,
+            }),
+            None,
+        )
     };
 
-    let root = config_root()?;
-    let accounts_dir = root.join(ACCOUNTS_DIR_NAME);
-    let account_dir = accounts_dir.join(&account);
-    ensure_private_dir(&root)?;
-    ensure_private_dir(&accounts_dir)?;
-    ensure_private_dir(&account_dir)?;
-    let auth_path = account_dir.join(AUTH_FILE_NAME);
-    let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) else {
-        unreachable!("login payload serializes to JSON");
-    };
-    bytes.push(b'\n');
-    file_write_atomic(&auth_path, &bytes)?;
+    let save_result =
+        config_root().and_then(|root| save_account_payload(&root, &account, &payload));
+    match save_result {
+        Ok(()) => {
+            if let Some(stream) = callback_stream.as_mut() {
+                send_http_plain(stream, "200 OK", CALLBACK_OK_BODY);
+            }
+        }
+        Err(error) => {
+            if let Some(stream) = callback_stream.as_mut() {
+                send_http_plain(
+                    stream,
+                    "500 Internal Server Error",
+                    "Sign-in failed: could not save login.",
+                );
+            }
+            return Err(error);
+        }
+    }
     println!(
         "smenos: saved login for account {account} ({})",
         provider.as_str()
@@ -681,79 +740,18 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
 }
 
 fn classify_account_file(auth_path: &Path, now: u64) -> (&'static str, &'static str, &'static str) {
-    let Ok(bytes) = std::fs::read(auth_path) else {
+    let Some(bytes) = read_confined_account_auth_bytes(auth_path, AUTH_FILE_BYTES_MAX) else {
         return ("unknown", "api_key", "invalid");
     };
     let Ok(fields) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
         return ("unknown", "api_key", "invalid");
     };
-    let provider = fields
-        .get("provider")
-        .and_then(|raw| serde_json::from_value::<Provider>(raw.clone()).ok());
-    let provider_label = provider.map_or("unknown", Provider::as_str);
-    let has_api_key = fields.contains_key("api_key");
-    let has_oauth = fields.contains_key("access_token")
-        || fields.contains_key("refresh_token")
-        || fields.contains_key("client_id");
-    if has_api_key && has_oauth {
-        return (provider_label, "api_key", "invalid");
-    }
-    if has_api_key {
-        if provider.is_none() {
-            return (provider_label, "api_key", "invalid");
-        }
-        let valid_key = fields
-            .get("api_key")
-            .and_then(Value::as_str)
-            .is_some_and(is_valid_bearer_token);
-        if !valid_key {
-            return (provider_label, "api_key", "invalid");
-        }
-        let status = match fields.get("expires_at") {
-            None | Some(Value::Null) => "valid",
-            Some(value) => match value.as_u64() {
-                Some(exp) if exp <= now => "expired",
-                Some(_) => "valid",
-                None => "invalid",
-            },
-        };
-        return (provider_label, "api_key", status);
-    }
-    if has_oauth {
-        if provider != Some(Provider::OpenAiResponses) {
-            return (provider_label, "oauth", "invalid");
-        }
-        let access_ok = fields
-            .get("access_token")
-            .and_then(Value::as_str)
-            .is_some_and(is_valid_bearer_token);
-        let refresh_ok = fields
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .is_some_and(|val| !val.is_empty());
-        let client_ok = fields
-            .get("client_id")
-            .and_then(Value::as_str)
-            .is_some_and(|val| !val.is_empty());
-        let auth_base_ok = match fields.get("auth_base") {
-            None | Some(Value::Null) => true,
-            Some(Value::String(raw)) => validate_base_url(raw).is_ok(),
-            Some(_) => false,
-        };
-        let Some(expires_at) = fields.get("expires_at").and_then(Value::as_u64) else {
-            return (provider_label, "oauth", "invalid");
-        };
-        if !access_ok || !refresh_ok || !client_ok || !auth_base_ok {
-            return (provider_label, "oauth", "invalid");
-        }
-        let status = if expires_at <= now {
-            "refreshable"
-        } else {
-            "valid"
-        };
-        return (provider_label, "oauth", status);
-    }
-    (provider_label, "api_key", "invalid")
+    let (provider, kind, status) = classify_account_fields(&fields, now);
+    (
+        provider.map_or("unknown", Provider::as_str),
+        kind.as_str(),
+        status.as_str(),
+    )
 }
 
 pub fn list() -> Result<(), String> {
@@ -768,6 +766,10 @@ pub fn list() -> Result<(), String> {
                     continue;
                 };
                 if !is_valid_account_name(&name) {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                    discovered.insert(name, entry.path().join(AUTH_FILE_NAME));
                     continue;
                 }
                 let auth_path = entry.path().join(AUTH_FILE_NAME);
@@ -806,8 +808,8 @@ pub fn remove(account: &str) -> Result<(), String> {
     validate_account_name(account)?;
     let root = config_root()?;
     let target = root.join(ACCOUNTS_DIR_NAME).join(account);
-    match std::fs::symlink_metadata(&target) {
-        Ok(_) => {}
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(format!(
                 "account {account:?} does not exist at {}",
@@ -815,8 +817,20 @@ pub fn remove(account: &str) -> Result<(), String> {
             ));
         }
         Err(error) => return Err(format!("cannot inspect {}: {error}", target.display())),
-    }
-    remove_dir_all_safe(&target)?;
+    };
+    let lock = if meta.file_type().is_dir() {
+        let _ = chmod_dir_nofollow(&target);
+        let auth_path = target.join(AUTH_FILE_NAME);
+        Some(
+            lock_auth_file(&auth_path)
+                .map_err(|error| format!("cannot lock {}.lock: {error}", auth_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let result = remove_dir_all_safe(&target);
+    drop(lock);
+    result?;
     println!("smenos: removed account {account}");
     Ok(())
 }
