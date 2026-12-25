@@ -135,15 +135,24 @@ fn openrouter_usage(usage: &Value) -> Result<Usage, Failure> {
         Value::Null => 0,
         value => read(value)?,
     };
+    let cache_write_input_tokens = match &usage["prompt_tokens_details"]["cache_write_tokens"] {
+        Value::Null => 0,
+        value => read(value)?,
+    };
     let usage = Usage {
         input_tokens: read(&usage["prompt_tokens"])?,
         cached_input_tokens,
+        cache_write_input_tokens,
         output_tokens: read(&usage["completion_tokens"])?,
     };
-    if usage.cached_input_tokens > usage.input_tokens {
+    if usage
+        .cached_input_tokens
+        .checked_add(usage.cache_write_input_tokens)
+        .is_none_or(|sum| sum > usage.input_tokens)
+    {
         return Err(Failure::Fatal(format!(
-            "the reply counted {} cached of {} input tokens",
-            usage.cached_input_tokens, usage.input_tokens
+            "the reply counted {} cached and {} cache_write of {} input tokens",
+            usage.cached_input_tokens, usage.cache_write_input_tokens, usage.input_tokens
         )));
     }
     Ok(usage)

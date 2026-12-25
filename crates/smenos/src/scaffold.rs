@@ -75,6 +75,7 @@ fn parse_prices_flag(raw: &str) -> Result<Prices, String> {
     let prices = Prices {
         input: parse_one("input", parts[0])?,
         cached_input: parse_one("cached_input", parts[1])?,
+        cache_write: None,
         output: parse_one("output", parts[2])?,
     };
     prices_check(&prices, None)?;
@@ -229,6 +230,7 @@ fn default_model_and_prices(provider: Provider) -> (&'static str, Prices) {
             Prices {
                 input: 5.0,
                 cached_input: 0.5,
+                cache_write: None,
                 output: 25.0,
             },
         ),
@@ -237,6 +239,7 @@ fn default_model_and_prices(provider: Provider) -> (&'static str, Prices) {
             Prices {
                 input: 1.25,
                 cached_input: 0.125,
+                cache_write: None,
                 output: 10.0,
             },
         ),
@@ -245,6 +248,7 @@ fn default_model_and_prices(provider: Provider) -> (&'static str, Prices) {
             Prices {
                 input: 1.25,
                 cached_input: 0.125,
+                cache_write: None,
                 output: 10.0,
             },
         ),

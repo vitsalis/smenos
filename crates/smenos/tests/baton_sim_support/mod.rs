@@ -151,7 +151,7 @@ if not done():
             "sandbox": "none",
             "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "api_base": "http://model.invalid",
+            "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60
         });
         write_bytes(&run.join("config.json"), config.to_string().as_bytes());

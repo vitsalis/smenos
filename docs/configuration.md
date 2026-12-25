@@ -39,14 +39,16 @@ the run before any agent starts.
 | `model` | required if `agents` is an integer | Default model identifier called by workers; non-empty. Optional at top level when every entry in an `agents` array provides `model`. |
 | `minutes` | required | Part duration in minutes (`> 0`; fractions allowed). |
 | `budget_dollars` | required | Cumulative worker + referee spend cap in USD (`> 0`). Zero-priced subscription slots (`prices` all `0`) do not count toward `budget_dollars`. |
-| `prices` | required if `agents` is an integer | `{ "input", "cached_input", "output" }` in USD per million tokens (`>= 0`). Optional at top level when every entry in an `agents` array provides `prices`. |
+| `prices` | required if `agents` is an integer | `{ "input", "cached_input", "output", "cache_write" }` in USD per million tokens (`>= 0`). `cache_write` is optional and defaults to `1.25 * prices.input` on `"anthropic"` and `prices.input` elsewhere. Optional at top level when every entry in an `agents` array provides `prices`. |
 | `account` | from `provider` | Named credential account (`"openai"`, `"anthropic"`, or `"openrouter"` by default) resolved under `~/.config/smenos/accounts/<account>/auth.json`. Overridable per agent entry. |
-| `sandbox` | `"bwrap"` | `"bwrap"` confines filesystem, PIDs, and network (by default) and proxies credentials on the host; `"none"` runs workers with host user access (see [security.md](security.md)). |
+| `sandbox` | `"bwrap"` | `"bwrap"` confines filesystem, PIDs, and network (by default) and proxies credentials on the host; `"none"` runs workers with host user access while still routing built-in model calls through the host proxy (see [security.md](security.md)). |
 | `allow_host_network` | `false` | When `true` under `"sandbox": "bwrap"`, omits `--unshare-net` for workers (overridable per agent entry) while keeping credentials on the host and judges `--unshare-net`. Refused with `"sandbox": "none"`. |
 | `reasoning_effort` | `"high"` | Default reasoning effort requested by workers; non-empty. Overridable per agent entry. |
-| `api_base` | from `provider` | Model API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, or `https://openrouter.ai/api/v1`). Overridable per agent entry. |
+| `api_base` | from `provider` | Model API base URL (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`, or `https://openrouter.ai/api/v1`; plain `http://` is permitted only for loopback `127.0.0.1`, `localhost`, or `[::1]`). Overridable per agent entry. |
 | `max_output_tokens` | `32768` on `"anthropic"`, unset otherwise | Positive output-token cap. Defaults to `32768` for `"anthropic"`; optional on `"openai-responses"` and `"openrouter"`. Overridable per agent entry. |
 | `judge_concurrency` | `1` | Parallel `command` judgment limit (`>= 1`). Values above `1` require `recheck` in `judge.json` whenever `judge.json` sets `"mount_results": true`. |
+| `max_submission_bytes` | `67108864` (`64 MiB`) | Maximum total bytes across all files in one submission (`>= 1`); submissions exceeding this limit are rejected without stopping the run. |
+| `max_submission_files` | `64` | Maximum number of files in one submission (`>= 1`); submissions listing more files are rejected without stopping the run. |
 | `isolated` | `false` | When `true`, omits the read-only objective baton directory (`record/`, `frontier/`, or `catalog/`) from `"bwrap"` agent sandboxes and `task.md` while maintaining the baton on the host. |
 | `agent_memory_bytes` | none | Per-agent memory limit in bytes (`> 0`) enforced via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`). |
 | `judge_proxy` | none | Non-empty map of host-authenticated model proxy sockets mounted into `"bwrap"` judge `command` and `recheck` stages (see [Judge Proxy Endpoints](#judge-proxy-endpoints)). |
@@ -225,6 +227,7 @@ Relay execution enforces three mechanisms:
 | `control.sock` | Host Unix socket for live `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes; `status` and `results` read run files directly). |
 | `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `agent_exit`, `agent_finished`, `agent_journal_rejected`, `submission`, `result`, `record`, `record_none`, `frontier`, `catalog`, `withdrawn`, `retracted`, `recheck`, `leg_reset`, `referee_check`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
 | `bin/` | Helper command symlinks (`submit`, `results`) mounted read-only and placed first on every worker's `PATH`. |
+| `proxy-usage/` | Host-metered cumulative token counts per worker slot (`proxy-usage/<n>.json`), authoritative for spend and context-window enforcement (hidden from `"bwrap"` sandboxes). |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
 | `agents/<n>/` | Current leg's session (`config.json`, `prompt.md`, `task.md`, `journal.jsonl`, `transcript.json`, `inbox/`, `work/`). |
 | `submit/<n>/` | Per-worker spool directory for `submit` and `results` requests (mounted read-write only in slot `<n>`). |
@@ -324,7 +327,8 @@ smenos --version | -V
   supported on any run), `--name`, and session config, atomically persists the
   updated configuration to `<run>/config.json`, delivers `--message` to
   `$SMENOS_SESSION/inbox`, and restarts only that process when `--restart`,
-  `--model`, `--reasoning-effort`, or `--prices` requires it.
+  `--model`, `--reasoning-effort`, or `--prices`
+  (`<in,cached,out[,cache_write]>`) requires it.
 - **`smenos replace <run> <agent>`**: On a live run, stops slot `<agent>`,
   freezes its epoch-priced spend, retires `agents/<agent>/` while preserving
   `traces/<agent>.jsonl` and `results/`, increments `leg` (`agent_replaced`),

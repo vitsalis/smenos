@@ -45,10 +45,16 @@ pub struct Request<'a> {
     pub session_id: Option<&'a str>,
 }
 
+pub(crate) fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_write_input_tokens: u64,
     pub output_tokens: u64,
 }
 

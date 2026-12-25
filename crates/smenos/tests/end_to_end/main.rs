@@ -158,7 +158,7 @@ impl Swarm {
             "sandbox": "none",
             "judge_concurrency": 1,
             "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "api_base": "http://model.invalid",
+            "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60,
         });
         Self {
@@ -1164,7 +1164,7 @@ exit 1"#,
             "reasoning_effort": "high",
             "workdir": "work",
             "auth_file": swarm.root.join("smenos-config/accounts/openai/auth.json"),
-            "api_base": "http://model.invalid",
+            "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60,
             "bash_timeout_seconds_max": 300,
             "bash_output_bytes_max": 40000,
@@ -1876,11 +1876,10 @@ idle"#])
     let rejected = swarm.events_named("agent_journal_rejected");
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0]["agent"], 1);
+    let rej_err = rejected[0]["error"].as_str().expect("an error");
     assert!(
-        rejected[0]["error"]
-            .as_str()
-            .expect("an error")
-            .ends_with(": not an event")
+        rej_err.contains("line at byte 0 (12 bytes)") && !rej_err.contains("not an event"),
+        "{rej_err}"
     );
     assert!(swarm.status().contains("\nspend\t$1.00 / $1.00\n"));
 }
@@ -4478,7 +4477,7 @@ exit 1"#
                 "reasoning_effort": expected_effort,
                 "workdir": "work",
                 "auth_file": swarm.root.join("smenos-config/accounts/openai/auth.json"),
-                "api_base": "http://model.invalid",
+                "api_base": "https://model.invalid",
                 "bash_timeout_seconds": 60,
                 "bash_timeout_seconds_max": 300,
                 "bash_output_bytes_max": 40000,
@@ -5228,7 +5227,7 @@ exit 1"#,
     let cfg1: Value =
         serde_json::from_str(&read(&swarm.run.join("agents/1/config.json"))).expect("cfg1");
     assert_eq!(cfg1.get("provider"), None);
-    assert_eq!(cfg1["api_base"], "http://model.invalid");
+    assert_eq!(cfg1["api_base"], "https://model.invalid");
     assert_eq!(cfg1.get("auth_base"), None);
     assert_eq!(cfg1.get("auth_file"), None);
     assert_eq!(cfg1["proxy_socket"], "/run/smenos-proxy.sock");
@@ -5928,13 +5927,13 @@ exit 1"#,
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let r1 = swarm.result("1", 1);
-    let r2 = swarm.result("2", 2);
-    let valid_count = [&r1, &r2]
-        .iter()
-        .filter(|result| result["verdict"] == "valid")
-        .count();
-    assert_eq!(valid_count, 1, "r1={r1}, r2={r2}");
+    let (a1, a2) = if swarm.run.join("results/1/1.json").exists() {
+        ("1", "2")
+    } else {
+        ("2", "1")
+    };
+    let (r1, r2) = (swarm.result(a1, 1), swarm.result(a2, 2));
+    assert_ne!(r1["verdict"] == "valid", r2["verdict"] == "valid");
     let (winner, loser) = if r1["verdict"] == "valid" {
         (1_u64, &r2)
     } else {
@@ -15453,7 +15452,7 @@ exit 0"#,
                     "brief": brief_b,
                     "provider": "anthropic",
                     "model": "claude-under-test",
-                    "api_base": "http://anthropic.invalid",
+                    "api_base": "https://anthropic.invalid",
                     "account": "cohort-b",
                     "max_output_tokens": 1024,
                 },
@@ -15600,7 +15599,7 @@ exit 0"#,
                 "brief": brief_b,
                 "provider": "anthropic",
                 "model": "claude-under-test",
-                "api_base": "http://anthropic.invalid",
+                "api_base": "https://anthropic.invalid",
                 "account": "cohort-b",
                 "max_output_tokens": 1024,
             },
@@ -17659,6 +17658,7 @@ exit 1
         "memory_bytes": 67108864,
     }))
     .with("sandbox", json!("bwrap"))
+    .with("max_submission_files", json!(1500))
     .with("minutes", json!(0.5));
 
     folder_swarm.ended("agents_ended");
@@ -18707,7 +18707,7 @@ idle
             "provider": "anthropic",
             "model": "claude-prover",
             "reasoning_effort": "high",
-            "api_base": "http://anthropic.invalid/v1",
+            "api_base": "https://anthropic.invalid/v1",
             "account": "anthropic",
             "max_output_tokens": 4096,
             "prices": { "input": 3.0, "cached_input": 0.3, "output": 15.0 },
@@ -18821,7 +18821,7 @@ idle
                 "provider": "anthropic",
                 "model": "claude-prover",
                 "reasoning_effort": "high",
-                "api_base": "http://anthropic.invalid/v1",
+                "api_base": "https://anthropic.invalid/v1",
                 "account": "anthropic",
                 "max_output_tokens": 4096,
                 "prices": { "input": 3.0, "cached_input": 0.3, "output": 15.0 },

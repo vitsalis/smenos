@@ -5,7 +5,8 @@ use crate::config::{
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, has_control_char, live_cleanup_mode,
     open_dir_nofollow, open_regular_nofollow, open_staged_regular_at, read_dir_at,
-    read_staged_regular_at, remove_dir_all_safe, remove_untrusted_dir, validate_filename,
+    read_staged_regular_at, remove_dir_all_safe, remove_file_if_exists, remove_untrusted_dir,
+    validate_filename,
 };
 use crate::judge::POLL_PAUSE;
 use crate::results::{self, Judged, Score, Verdict, author_directory, files_directory};
@@ -25,6 +26,7 @@ const REPLY_SUFFIX: &str = ".reply";
 const REPLY_TEMP_INFIX: &str = ".reply.";
 const RESULTS_SUFFIX: &str = ".results";
 const REQUEST_FILE_NAME: &str = "request.json";
+const REQUEST_BYTES_MAX: usize = 1024 * 1024;
 const ATTACHMENT_PREFIX: &str = "att.";
 const SPOOL_NAME_BYTES_MAX: usize = 200;
 const HEADER_SINGLE: &str = "number\tverdict\tmeasure\trecord\tnotes";
@@ -71,6 +73,7 @@ pub enum StageError {
 pub struct StagedPublishDir {
     temp: Option<PathBuf>,
     names: Vec<String>,
+    bytes_copied: u64,
 }
 
 impl Drop for StagedPublishDir {
@@ -93,10 +96,16 @@ impl StagedPublishDir {
         Ok(Self {
             temp: Some(temp),
             names: Vec::new(),
+            bytes_copied: 0,
         })
     }
 
-    pub(crate) fn stream_file(&mut self, name: String, mut source: File) -> Result<(), StageError> {
+    pub(crate) fn stream_file(
+        &mut self,
+        name: String,
+        mut source: File,
+        max_submission_bytes: u64,
+    ) -> Result<(), StageError> {
         assert!(
             validate_filename(&name).is_ok(),
             "staged submission filename {name:?} was validated"
@@ -122,17 +131,34 @@ impl StagedPublishDir {
                 Ok(count) => count,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => {
+                    drop(dst);
+                    let _ = remove_file_if_exists(&target);
                     return Err(StageError::Rejected(format!(
                         "cannot read submission file {name:?}: {error}"
                     )));
                 }
             };
-            dst.write_all(&buf[..read]).map_err(|error| {
-                StageError::Fatal(format!(
+            let next_bytes = self
+                .bytes_copied
+                .checked_add(read as u64)
+                .filter(|&total| total <= max_submission_bytes);
+            let Some(next_bytes) = next_bytes else {
+                drop(dst);
+                drop(source);
+                let _ = remove_file_if_exists(&target);
+                return Err(StageError::Rejected(format!(
+                    "submission exceeds max_submission_bytes ({max_submission_bytes} bytes); submit fewer or smaller files or raise max_submission_bytes in config.json"
+                )));
+            };
+            if let Err(error) = dst.write_all(&buf[..read]) {
+                drop(dst);
+                let _ = remove_file_if_exists(&target);
+                return Err(StageError::Fatal(format!(
                     "cannot write submission file {name:?} to {}: {error}",
                     target.display()
-                ))
-            })?;
+                )));
+            }
+            self.bytes_copied = next_bytes;
         }
         drop(dst);
         drop(source);
@@ -617,7 +643,7 @@ fn check_attachments_and_stage(
     agent: u32,
     expected: &[String],
     forbid_record_json: bool,
-    kind_label: &str,
+    max_submission_bytes: u64,
 ) -> Result<StagedPublishDir, StageError> {
     assert!(
         !expected.is_empty(),
@@ -650,9 +676,9 @@ fn check_attachments_and_stage(
             StageError::Rejected(format!("cannot read {}: {error}", display_dir.display()))
         })?;
         let Ok(entry_name) = entry.file_name().into_string() else {
-            return Err(StageError::Rejected(format!(
-                "{kind_label} request directory holds a non-UTF-8 file name"
-            )));
+            return Err(StageError::Rejected(
+                "spool request directory holds a non-UTF-8 file name".to_owned(),
+            ));
         };
         if entry_name == REQUEST_FILE_NAME {
             let _ = open_staged_regular_at(dir, display_dir, &entry_name)
@@ -673,16 +699,16 @@ fn check_attachments_and_stage(
             }
             let file = open_staged_regular_at(dir, display_dir, &entry_name)
                 .map_err(StageError::Rejected)?;
-            staged_publish.stream_file(att_name.to_owned(), file)?;
+            staged_publish.stream_file(att_name.to_owned(), file, max_submission_bytes)?;
         } else {
             return Err(StageError::Rejected(format!(
-                "unexpected entry {entry_name:?} in {kind_label} request"
+                "unexpected entry {entry_name:?} in spool request"
             )));
         }
     }
     if !saw_request {
         return Err(StageError::Rejected(format!(
-            "missing {REQUEST_FILE_NAME} in {kind_label} request"
+            "missing {REQUEST_FILE_NAME} in spool request"
         )));
     }
     if staged_publish.len() != expected_sorted.len() {
@@ -769,7 +795,12 @@ pub fn read_results(staged: &StagedSpool) -> Result<(), String> {
         "read_results only handles results spool requests"
     );
     let dir = open_dir_nofollow(&staged.staged_directory)?;
-    let bytes = read_staged_regular_at(&dir, &staged.staged_directory, REQUEST_FILE_NAME)?;
+    let bytes = read_staged_regular_at(
+        &dir,
+        &staged.staged_directory,
+        REQUEST_FILE_NAME,
+        REQUEST_BYTES_MAX,
+    )?;
     check_only_request(&dir, &staged.staged_directory)?;
     let _: ResultsRequest = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid results request: {error}"))?;
@@ -780,19 +811,32 @@ pub fn read_submit(
     run: &Path,
     staged: &StagedSpool,
     forbid_record_json: bool,
+    max_submission_bytes: u64,
+    max_submission_files: usize,
 ) -> Result<StagedPublishDir, StageError> {
     assert!(
         staged.kind == SpooledKind::Submit,
         "read_submit only handles submit spool requests"
     );
     let dir = open_dir_nofollow(&staged.staged_directory).map_err(StageError::Rejected)?;
-    let bytes = read_staged_regular_at(&dir, &staged.staged_directory, REQUEST_FILE_NAME)
-        .map_err(StageError::Rejected)?;
+    let bytes = read_staged_regular_at(
+        &dir,
+        &staged.staged_directory,
+        REQUEST_FILE_NAME,
+        REQUEST_BYTES_MAX,
+    )
+    .map_err(StageError::Rejected)?;
     let request: SubmitRequest = serde_json::from_slice(&bytes)
         .map_err(|error| StageError::Rejected(format!("invalid submit request: {error}")))?;
     if request.files.is_empty() {
         return Err(StageError::Rejected(format!(
             "no file was named; use `{SUBMIT_COMMAND} <file>...`"
+        )));
+    }
+    if request.files.len() > max_submission_files {
+        return Err(StageError::Rejected(format!(
+            "submission lists {} files, exceeding max_submission_files ({max_submission_files}); submit at most {max_submission_files} files or raise max_submission_files in config.json",
+            request.files.len()
         )));
     }
     check_attachments_and_stage(
@@ -802,7 +846,7 @@ pub fn read_submit(
         staged.agent,
         &request.files,
         forbid_record_json,
-        "spool",
+        max_submission_bytes,
     )
 }
 

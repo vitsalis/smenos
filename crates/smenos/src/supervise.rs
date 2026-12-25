@@ -7,20 +7,20 @@ use crate::config::{
     CATALOG_FILE_NAME, CONFIG_FILE_NAME, CONTROL_SOCKET_FILE_NAME, Config,
     DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, DEFAULT_CONTINUE_MINUTES_MIN,
     DEFAULT_CONTINUE_WAIT_SECONDS, Direction, FRONTIER_DIRECTORY_NAME, FRONTIER_FILE_NAME,
-    JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, NativeRunner, Objective, PACKAGE_VARIABLE, Package,
-    Prices, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, RELAY_MIN_TOOL_CALLS,
-    RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RESULTS_COMMAND, RUN_VARIABLE,
-    SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE,
+    JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, NativeRunner, Objective, PACKAGE_VARIABLE,
+    PROXY_USAGE_DIRECTORY_NAME, Package, Prices, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME,
+    RELAY_MIN_TOOL_CALLS, RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RESULTS_COMMAND,
+    RUN_VARIABLE, SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SandboxMode, TEST_AGENT_PROGRAM_VARIABLE,
     TEST_CONTINUE_WAIT_SECONDS_VARIABLE, clean_absolute_path, default_context_window_tokens,
-    directory_create, file_read, files_copy, files_regular, prices_check, relative_package_hint,
-    resolve_cli_path, scrub_proxy_env, text_read, validate_agent_name,
+    directory_create, file_read, files_copy, files_regular, parse_prices_flag, prices_check,
+    relative_package_hint, resolve_cli_path, scrub_proxy_env, text_read, validate_agent_name,
 };
 use crate::fs_safe::{
     CleanupMode, agent_tmp_directory, chmod_dir_nofollow, clear_agent_tmp_root,
     ensure_owner_rwx_io, is_atomic_write_temp_name, next_untrusted_cleanup_path,
     open_append_regular_in_dir_nofollow, open_dir_nofollow, prepare_agent_tmp_directory,
     proc_fd_child_path, read_dir_at, read_regular_at_capped, read_regular_nofollow,
-    remove_agent_tmp_directory, remove_dir_all_safe, remove_untrusted_dir,
+    remove_agent_tmp_directory, remove_dir_all_safe, remove_proxy_usage_file, remove_untrusted_dir,
     sweep_agent_tmp_quarantines, sweep_quarantined_children, write_atomic_in_dir_nofollow,
 };
 use crate::judge::{
@@ -1015,6 +1015,7 @@ fn write_session_leg_unseeded(run: &Path, agent: u32) -> Result<(), String> {
 }
 
 fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
+    remove_proxy_usage_file(run, agent)?;
     remove_agent_tmp_directory(run, agent)?;
     let agents_dir = run.join(AGENTS_DIRECTORY_NAME);
     match std::fs::symlink_metadata(&agents_dir) {
@@ -1670,11 +1671,18 @@ impl Setup {
         let Some(prompt) = self.prompt.as_deref() else {
             unreachable!("validated run has agent_prompt");
         };
+        let proxy_socket = match self.config.sandbox {
+            SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
+            SandboxMode::None => self.proxy.as_ref().and_then(|p| p.agent_socket(agent)),
+        };
         write_atomic_in_dir_nofollow(
             &session_dir,
             &session,
             CONFIG_FILE_NAME,
-            self.config.agent_config(&native).to_string().as_bytes(),
+            self.config
+                .agent_config(&native, proxy_socket)
+                .to_string()
+                .as_bytes(),
         )?;
         write_atomic_in_dir_nofollow(&session_dir, &session, PROMPT_FILE_NAME, prompt.as_bytes())?;
         let next_task = self.task(agent, hints);
@@ -2594,6 +2602,8 @@ impl Supervisor {
                         &self.setup.run,
                         &staged_spool,
                         forbid_record_json,
+                        self.setup.config.max_submission_bytes,
+                        self.setup.config.max_submission_files,
                     ) {
                         Ok(staged) => staged,
                         Err(StageError::Rejected(error)) => {
@@ -2907,10 +2917,6 @@ impl Supervisor {
             files,
             verdict: judgment.verdict,
         };
-        judged.write(&self.setup.run)?;
-        let mut event = judged.to_json_value();
-        event["event"] = json!(EVENT_RESULT);
-        self.journal.event_at(event, at)?;
         let text = match &judged.verdict {
             Verdict::Invalid {
                 failure_reason,
@@ -2928,8 +2934,13 @@ impl Supervisor {
                 unreachable!("validated preflight failure is invalid");
             }
         };
+        self.deliver_to_agent_if_leg(agent, leg, &format!("result-{leg_number}"), &text)?;
+        judged.write(&self.setup.run)?;
+        let mut event = judged.to_json_value();
+        event["event"] = json!(EVENT_RESULT);
+        self.journal.event_at(event, at)?;
         self.results.push(judged);
-        self.deliver_to_agent_if_leg(agent, leg, &format!("result-{leg_number}"), &text)
+        Ok(())
     }
 
     fn judge_step(&mut self, mut dispatch: DispatchBudget<'_>) -> Result<Option<Reason>, String> {
@@ -3785,11 +3796,16 @@ impl Supervisor {
                 ));
             }
         }
-        if let Some(prices) = update.prices.as_ref() {
-            prices_check(prices, None)?;
-        }
         let current = self.setup.config.slot(update.agent);
         let target_provider = update.provider.unwrap_or(current.provider);
+        if let Some(prices) = update.prices.as_ref() {
+            prices_check(prices, None)?;
+            prices_check(&prices.resolved_for_provider(target_provider), None)?;
+        }
+        prices_check(
+            &current.prices_raw.resolved_for_provider(target_provider),
+            None,
+        )?;
         let switched_provider = target_provider != current.provider;
         if switched_provider && update.model.is_none() {
             return Err(format!(
@@ -3876,7 +3892,7 @@ impl Supervisor {
         let index = agent as usize - 1;
         if let Some(auth) = resolved_auth {
             if let Some(proxy) = &self.setup.proxy
-                && self.setup.config.sandbox == SandboxMode::Bwrap
+                && proxy.has_agent_sockets()
             {
                 proxy.update_agent_upstream(
                     agent,
@@ -3930,8 +3946,9 @@ impl Supervisor {
             slot.reasoning_effort = effort;
         }
         if let Some(prices) = update.prices {
-            slot.prices = prices;
+            slot.prices_raw = prices;
         }
+        slot.prices = slot.prices_raw.resolved_for_provider(slot.provider);
         Ok(())
     }
 
@@ -4031,6 +4048,9 @@ impl Supervisor {
         }
         self.journal.event(event)?;
         retire_session_directory(&self.setup.run, agent)?;
+        if let Some(proxy) = &self.setup.proxy {
+            proxy.reset_agent_usage(agent)?;
+        }
         write_session_leg_unseeded(&self.setup.run, agent)?;
         let mut initial_notice = String::new();
         if let Some(message) = message {
@@ -4128,7 +4148,7 @@ impl Supervisor {
         let was_active = self.agents[index].is_active();
         let old_model = self.setup.effective_model(agent).to_owned();
         let old_effort = self.setup.effective_reasoning_effort(agent).to_owned();
-        let old_prices = self.setup.effective_prices(agent).clone();
+        let old_prices = self.setup.config.slot(agent).prices_raw.clone();
         let model_changed = update
             .model
             .as_deref()
@@ -4881,6 +4901,9 @@ impl Supervisor {
         }
         self.journal.event(event)?;
         retire_session_directory(&self.setup.run, agent)?;
+        if let Some(proxy) = &self.setup.proxy {
+            proxy.reset_agent_usage(agent)?;
+        }
         write_session_leg_unseeded(&self.setup.run, agent)?;
 
         self.setup.session_create_dirs(agent)?;
@@ -5658,30 +5681,6 @@ fn parse_agent_number(agent: &str) -> Result<u32, String> {
         );
     }
     Ok(number)
-}
-
-fn parse_prices_flag(raw: &str) -> Result<Prices, String> {
-    let parts: Vec<&str> = raw.split(',').collect();
-    if parts.len() != 3 {
-        return Err(format!(
-            "--prices expects three comma-separated numbers <input,cached_input,output>, got {raw:?}"
-        ));
-    }
-    let parse_one = |label: &str, value: &str| -> Result<f64, String> {
-        let parsed: f64 = value.trim().parse().map_err(|_| {
-            format!(
-                "--prices {label} value {value:?} is not a number; give dollars per million tokens"
-            )
-        })?;
-        Ok(parsed)
-    };
-    let prices = Prices {
-        input: parse_one("input", parts[0])?,
-        cached_input: parse_one("cached_input", parts[1])?,
-        output: parse_one("output", parts[2])?,
-    };
-    prices_check(&prices, None)?;
-    Ok(prices)
 }
 
 fn normalize_cli_path(raw: &str) -> Result<PathBuf, String> {
@@ -6596,7 +6595,9 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
             link(&run, &executable, name)?;
         }
     }
-    let start_agent_proxies = !is_drain && config.sandbox == SandboxMode::Bwrap;
+    let authoritative_builtin = matches!(launch, Some(AgentLaunch::BuiltIn));
+    let start_agent_proxies =
+        !is_drain && (config.sandbox == SandboxMode::Bwrap || authoritative_builtin);
     let proxy = if start_agent_proxies || config.judge_proxy.is_some() {
         let judge_timeout = package.judge.time_limit_seconds.max(
             package
@@ -6605,7 +6606,15 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 .as_ref()
                 .map_or(0, |recheck| recheck.time_limit_seconds),
         );
-        Some(Proxy::start(&config, judge_timeout, start_agent_proxies)?)
+        let seed_tokens: Vec<TokenCounts> = agent_epochs.iter().map(|e| e.tokens).collect();
+        Some(Proxy::start(
+            &config,
+            judge_timeout,
+            start_agent_proxies,
+            (!is_drain).then(|| run.join(PROXY_USAGE_DIRECTORY_NAME)),
+            authoritative_builtin,
+            &seed_tokens,
+        )?)
     } else {
         None
     };

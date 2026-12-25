@@ -1,4 +1,7 @@
-use crate::config::{JOURNAL_FILE_NAME, Prices};
+use crate::config::{AGENTS_DIRECTORY_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Prices};
+use crate::fs_safe::{
+    agent_journal_len_nofollow, open_agent_journal_nofollow, read_optional_regular_nofollow,
+};
 use crate::status::Event as RunEvent;
 use crate::supervise::{
     AGENT_JOURNAL_FILE_NAME, EVENT_AGENT_MODIFIED, EVENT_AGENT_REPLACED, EVENT_LEG_RESET,
@@ -7,17 +10,34 @@ use crate::supervise::{
 use agent::{EndReason, JournalEvent, JournalRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const TOKENS_PER_PRICE: f64 = 1_000_000.0;
+const AGENT_JOURNAL_READ_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const AGENT_JOURNAL_LINE_BYTES_MAX: usize = 1024 * 1024;
+const AGENT_JOURNAL_REJECTED_PER_READ_MAX: usize = 1024;
+pub(crate) const PROXY_USAGE_BYTES_MAX: u64 = 64 * 1024;
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCounts {
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cache_write_input_tokens: u64,
     pub output_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyUsageSnapshot {
+    #[serde(flatten)]
+    pub tokens: TokenCounts,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub peak_context_tokens: u64,
 }
 
 impl From<agent::model::Usage> for TokenCounts {
@@ -25,6 +45,7 @@ impl From<agent::model::Usage> for TokenCounts {
         Self {
             input_tokens: usage.input_tokens,
             cached_input_tokens: usage.cached_input_tokens,
+            cache_write_input_tokens: usage.cache_write_input_tokens,
             output_tokens: usage.output_tokens,
         }
     }
@@ -38,61 +59,82 @@ impl TokenCounts {
                 self.cached_input_tokens, self.input_tokens
             ));
         }
+        if self.cache_write_input_tokens > self.input_tokens - self.cached_input_tokens {
+            return Err(format!(
+                "{context} has cached_input_tokens ({}) + cache_write_input_tokens ({}) above input_tokens ({})",
+                self.cached_input_tokens, self.cache_write_input_tokens, self.input_tokens
+            ));
+        }
         Ok(())
     }
 
     pub fn delta_from(self, baseline: TokenCounts, agent: u32) -> Result<TokenCounts, String> {
         self.validate(&format!("agent {agent} token counts"))?;
         baseline.validate(&format!("agent {agent} baseline token counts"))?;
-        let (Some(input), Some(cached), Some(output)) = (
+        let (Some(input), Some(cached), Some(cache_write), Some(output)) = (
             self.input_tokens.checked_sub(baseline.input_tokens),
             self.cached_input_tokens
                 .checked_sub(baseline.cached_input_tokens),
+            self.cache_write_input_tokens
+                .checked_sub(baseline.cache_write_input_tokens),
             self.output_tokens.checked_sub(baseline.output_tokens),
         ) else {
             return Err(format!(
-                "agent {agent} token counts (input={}, cached_input={}, output={}) are below its prior checkpoint (input={}, cached_input={}, output={}); restore agents/{agent}/{AGENT_JOURNAL_FILE_NAME} or fix {JOURNAL_FILE_NAME}",
+                "agent {agent} token counts (input={}, cached_input={}, cache_write_input={}, output={}) are below its prior checkpoint (input={}, cached_input={}, cache_write_input={}, output={}); restore agents/{agent}/{AGENT_JOURNAL_FILE_NAME} or fix {JOURNAL_FILE_NAME}",
                 self.input_tokens,
                 self.cached_input_tokens,
+                self.cache_write_input_tokens,
                 self.output_tokens,
                 baseline.input_tokens,
                 baseline.cached_input_tokens,
+                baseline.cache_write_input_tokens,
                 baseline.output_tokens,
             ));
         };
-        if cached > input {
+        if cached
+            .checked_add(cache_write)
+            .is_none_or(|sum| sum > input)
+        {
             return Err(format!(
-                "agent {agent} token delta has cached_input_tokens ({cached}) above input_tokens ({input}); restore agents/{agent}/{AGENT_JOURNAL_FILE_NAME} or fix {JOURNAL_FILE_NAME}"
+                "agent {agent} token delta has cached_input_tokens ({cached}) + cache_write_input_tokens ({cache_write}) above input_tokens ({input}); restore agents/{agent}/{AGENT_JOURNAL_FILE_NAME} or fix {JOURNAL_FILE_NAME}"
             ));
         }
         let delta = TokenCounts {
             input_tokens: input,
             cached_input_tokens: cached,
+            cache_write_input_tokens: cache_write,
             output_tokens: output,
         };
         assert!(
-            delta.cached_input_tokens <= delta.input_tokens,
-            "validated token delta has cached_input_tokens <= input_tokens"
+            delta.cached_input_tokens + delta.cache_write_input_tokens <= delta.input_tokens,
+            "validated token delta has cached_input_tokens + cache_write_input_tokens <= input_tokens"
         );
         Ok(delta)
     }
 
     pub fn dollars(self, prices: &Prices) -> Result<f64, String> {
         assert!(
-            self.cached_input_tokens <= self.input_tokens,
-            "cached_input_tokens cannot exceed input_tokens"
+            self.cached_input_tokens
+                .checked_add(self.cache_write_input_tokens)
+                .is_some_and(|sum| sum <= self.input_tokens),
+            "cached_input_tokens + cache_write_input_tokens cannot exceed input_tokens"
         );
+        let cache_write_price = prices.cache_write.unwrap_or(prices.input);
         assert!(
             prices.input.is_finite()
                 && prices.input >= 0.0
                 && prices.cached_input.is_finite()
                 && prices.cached_input >= 0.0
+                && cache_write_price.is_finite()
+                && cache_write_price >= 0.0
                 && prices.output.is_finite()
                 && prices.output >= 0.0,
             "prices must be finite and non-negative"
         );
-        let dollars = ((self.input_tokens - self.cached_input_tokens) as f64 * prices.input
+        let uncached = self.input_tokens - self.cached_input_tokens - self.cache_write_input_tokens;
+        let dollars = (uncached as f64 * prices.input
             + self.cached_input_tokens as f64 * prices.cached_input
+            + self.cache_write_input_tokens as f64 * cache_write_price
             + self.output_tokens as f64 * prices.output)
             / TOKENS_PER_PRICE;
         if !dollars.is_finite() || dollars < 0.0 {
@@ -154,6 +196,13 @@ fn validate_epoch_prices(prices: &Prices, context: &str) -> Result<(), String> {
             ));
         }
     }
+    if let Some(cache_write) = prices.cache_write
+        && (!cache_write.is_finite() || cache_write < 0.0)
+    {
+        return Err(format!(
+            "{context} has invalid prices.cache_write ({cache_write}); prices must be finite and non-negative"
+        ));
+    }
     Ok(())
 }
 
@@ -178,9 +227,10 @@ impl AgentSpendState {
             None => {
                 if epoch.tokens != TokenCounts::default() {
                     return Err(format!(
-                        "{context} starts a fresh session with non-zero token counts (input={}, cached_input={}, output={})",
+                        "{context} starts a fresh session with non-zero token counts (input={}, cached_input={}, cache_write_input={}, output={})",
                         epoch.tokens.input_tokens,
                         epoch.tokens.cached_input_tokens,
+                        epoch.tokens.cache_write_input_tokens,
                         epoch.tokens.output_tokens,
                     ));
                 }
@@ -367,12 +417,49 @@ pub fn referee_spend_total(run: &Path, events: &[RunEvent]) -> Result<f64, Strin
     Ok(total)
 }
 
+fn derive_proxy_usage_path(journal_path: &Path) -> Option<PathBuf> {
+    if journal_path.file_name()?.to_str()? != AGENT_JOURNAL_FILE_NAME {
+        return None;
+    }
+    let agent_dir = journal_path.parent()?;
+    let agent_str = agent_dir.file_name()?.to_str()?;
+    let agent_num: u32 = agent_str.parse().ok()?;
+    if agent_num == 0 {
+        return None;
+    }
+    let agents_dir = agent_dir.parent()?;
+    if agents_dir.file_name()?.to_str()? != AGENTS_DIRECTORY_NAME {
+        return None;
+    }
+    let run_dir = agents_dir.parent()?;
+    Some(
+        run_dir
+            .join(PROXY_USAGE_DIRECTORY_NAME)
+            .join(format!("{agent_num}.json")),
+    )
+}
+
+pub(crate) fn read_proxy_usage_snapshot(path: &Path) -> Result<Option<ProxyUsageSnapshot>, String> {
+    let Some(bytes) = read_optional_regular_nofollow(path, PROXY_USAGE_BYTES_MAX)? else {
+        return Ok(None);
+    };
+    let snapshot: ProxyUsageSnapshot = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{} is not valid proxy usage JSON: {error}", path.display()))?;
+    snapshot
+        .tokens
+        .validate(&format!("proxy usage {}", path.display()))?;
+    Ok(Some(snapshot))
+}
+
 pub struct AgentJournal {
     path: PathBuf,
+    proxy_usage_path: Option<PathBuf>,
     offset: u64,
     min_end_offset: u64,
+    oversized_line_start: Option<u64>,
     input_tokens: u64,
     cached_input_tokens: u64,
+    cache_write_input_tokens: u64,
     output_tokens: u64,
     peak_context_tokens: u64,
     pub last_at: Option<u64>,
@@ -384,12 +471,16 @@ pub struct AgentJournal {
 
 impl AgentJournal {
     pub fn new(path: PathBuf) -> Self {
+        let proxy_usage_path = derive_proxy_usage_path(&path);
         Self {
             path,
+            proxy_usage_path,
             offset: 0,
             min_end_offset: 0,
+            oversized_line_start: None,
             input_tokens: 0,
             cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
             output_tokens: 0,
             peak_context_tokens: 0,
             last_at: None,
@@ -400,6 +491,20 @@ impl AgentJournal {
         }
     }
 
+    fn sync_proxy_usage(&mut self) -> Result<(), String> {
+        let Some(path) = self.proxy_usage_path.as_deref() else {
+            return Ok(());
+        };
+        if let Some(snapshot) = read_proxy_usage_snapshot(path)? {
+            self.input_tokens = snapshot.tokens.input_tokens;
+            self.cached_input_tokens = snapshot.tokens.cached_input_tokens;
+            self.cache_write_input_tokens = snapshot.tokens.cache_write_input_tokens;
+            self.output_tokens = snapshot.tokens.output_tokens;
+            self.peak_context_tokens = snapshot.peak_context_tokens;
+        }
+        Ok(())
+    }
+
     pub fn peak_context_tokens(&self) -> u64 {
         self.peak_context_tokens
     }
@@ -408,6 +513,7 @@ impl AgentJournal {
         TokenCounts {
             input_tokens: self.input_tokens,
             cached_input_tokens: self.cached_input_tokens,
+            cache_write_input_tokens: self.cache_write_input_tokens,
             output_tokens: self.output_tokens,
         }
     }
@@ -420,13 +526,7 @@ impl AgentJournal {
     pub fn mark_process_start(&mut self) -> Result<(), String> {
         self.last_end_reason = None;
         self.last_end_fatal = false;
-        let len = match std::fs::metadata(&self.path) {
-            Ok(metadata) => metadata.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => {
-                return Err(format!("cannot read {}: {error}", self.path.display()));
-            }
-        };
+        let len = agent_journal_len_nofollow(&self.path)?;
         self.min_end_offset = self.offset.max(len);
         Ok(())
     }
@@ -440,81 +540,176 @@ impl AgentJournal {
     }
 
     pub fn read(&mut self) -> Result<Vec<String>, String> {
-        let unreadable = |error| format!("cannot read {}: {error}", self.path.display());
-        let mut file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.clear_last_end();
-                return Ok(Vec::new());
-            }
-            Err(error) => return Err(unreadable(error)),
+        let Some((mut file, len)) = open_agent_journal_nofollow(&self.path)? else {
+            self.clear_last_end();
+            self.sync_proxy_usage()?;
+            return Ok(Vec::new());
         };
-        let len = file.metadata().map_err(unreadable)?.len();
         if len < self.offset {
             self.clear_last_end();
+            self.sync_proxy_usage()?;
             return Ok(Vec::new());
         }
         file.seek(SeekFrom::Start(self.offset))
-            .map_err(unreadable)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(unreadable)?;
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
-            self.clear_last_end();
-            return Ok(Vec::new());
-        };
-        let mut line_start = self.offset;
-        self.offset += end as u64 + 1;
+            .map_err(|error| format!("cannot read {}: {error}", self.path.display()))?;
         let mut rejected = Vec::new();
-        for line in bytes[..end].split(|byte| *byte == b'\n') {
-            let allow_end = line_start >= self.min_end_offset;
-            if let Err(error) = self.line(line, allow_end) {
-                self.clear_last_end();
-                rejected.push(format!("{error}: {}", String::from_utf8_lossy(line)));
+        let mut line_buf: Vec<u8> = Vec::new();
+        let mut line_start = self.offset;
+        let mut bytes_scanned: u64 = 0;
+        let mut chunk = [0_u8; 65_536];
+        loop {
+            if bytes_scanned >= AGENT_JOURNAL_READ_BYTES_MAX {
+                break;
             }
-            line_start += line.len() as u64 + 1;
+            let max_chunk = usize::try_from(
+                (AGENT_JOURNAL_READ_BYTES_MAX - bytes_scanned).min(chunk.len() as u64),
+            )
+            .unwrap_or(chunk.len());
+            let count = match file.read(&mut chunk[..max_chunk]) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return Err(format!("cannot read {}: {error}", self.path.display()));
+                }
+            };
+            bytes_scanned += count as u64;
+            let mut slice = &chunk[..count];
+            while !slice.is_empty() {
+                if self.oversized_line_start.is_some() {
+                    if let Some(nl_pos) = slice.iter().position(|byte| *byte == b'\n') {
+                        let line_end = self.offset + nl_pos as u64;
+                        self.offset = line_end + 1;
+                        self.oversized_line_start = None;
+                        self.clear_last_end();
+                        line_start = self.offset;
+                        slice = &slice[nl_pos + 1..];
+                    } else {
+                        self.offset += slice.len() as u64;
+                        self.clear_last_end();
+                        break;
+                    }
+                    continue;
+                }
+
+                if let Some(nl_pos) = slice.iter().position(|byte| *byte == b'\n') {
+                    let part = &slice[..nl_pos];
+                    let consumed_len = line_buf.len() as u64 + part.len() as u64;
+                    if line_buf.len().saturating_add(part.len()) > AGENT_JOURNAL_LINE_BYTES_MAX {
+                        line_buf.clear();
+                        self.clear_last_end();
+                        if rejected.len() < AGENT_JOURNAL_REJECTED_PER_READ_MAX {
+                            rejected.push(format!(
+                                "line at byte {line_start} ({consumed_len} bytes): journal line exceeds the {AGENT_JOURNAL_LINE_BYTES_MAX}-byte line limit"
+                            ));
+                        }
+                    } else {
+                        let full_line: &[u8] = if line_buf.is_empty() {
+                            part
+                        } else {
+                            line_buf.extend_from_slice(part);
+                            line_buf.as_slice()
+                        };
+                        let allow_end = line_start >= self.min_end_offset;
+                        if let Err(error) = self.line(full_line, allow_end) {
+                            self.clear_last_end();
+                            if rejected.len() < AGENT_JOURNAL_REJECTED_PER_READ_MAX {
+                                rejected.push(format!(
+                                    "line at byte {line_start} ({} bytes): {error}",
+                                    full_line.len()
+                                ));
+                            }
+                        }
+                        line_buf.clear();
+                    }
+                    line_start += consumed_len + 1;
+                    if self.offset < line_start {
+                        self.offset = line_start;
+                    }
+                    slice = &slice[nl_pos + 1..];
+                } else {
+                    if line_buf.len().saturating_add(slice.len()) > AGENT_JOURNAL_LINE_BYTES_MAX {
+                        self.oversized_line_start = Some(line_start);
+                        let partial_len = line_buf.len() as u64 + slice.len() as u64;
+                        self.offset = line_start + partial_len;
+                        line_buf.clear();
+                        self.clear_last_end();
+                        if rejected.len() < AGENT_JOURNAL_REJECTED_PER_READ_MAX {
+                            rejected.push(format!(
+                                "line at byte {line_start} (>= {partial_len} bytes): journal line exceeds the {AGENT_JOURNAL_LINE_BYTES_MAX}-byte line limit"
+                            ));
+                        }
+                    } else {
+                        line_buf.extend_from_slice(slice);
+                    }
+                    break;
+                }
+            }
         }
-        assert_eq!(
-            line_start, self.offset,
-            "journal line offsets match read end"
-        );
-        if end + 1 < bytes.len() {
+        if !line_buf.is_empty() || self.oversized_line_start.is_some() {
             self.clear_last_end();
         }
+        self.sync_proxy_usage()?;
         Ok(rejected)
     }
 
     fn line(&mut self, line: &[u8], allow_end: bool) -> Result<(), String> {
-        let record: JournalRecord = serde_json::from_slice(line)
-            .map_err(|error| format!("a journal line is not a JSON event ({error})"))?;
+        let record: JournalRecord = serde_json::from_slice(line).map_err(|error| {
+            let kind = match error.classify() {
+                serde_json::error::Category::Syntax => "invalid JSON syntax",
+                serde_json::error::Category::Data => "invalid journal event schema",
+                serde_json::error::Category::Eof => "unexpected end of JSON",
+                serde_json::error::Category::Io => "I/O error",
+            };
+            format!(
+                "a journal line is not a JSON event ({kind} at column {})",
+                error.column()
+            )
+        })?;
         match &record.event {
             JournalEvent::Model {
                 input_tokens,
                 cached_input_tokens,
+                cache_write_input_tokens,
                 output_tokens,
                 ..
             } => {
-                let (input, cached, output) = (*input_tokens, *cached_input_tokens, *output_tokens);
-                if cached > input {
+                let (input, cached, cache_write, output) = (
+                    *input_tokens,
+                    *cached_input_tokens,
+                    *cache_write_input_tokens,
+                    *output_tokens,
+                );
+                if cached
+                    .checked_add(cache_write)
+                    .is_none_or(|sum| sum > input)
+                {
                     return Err(
-                        "a model event has more cached input tokens than input tokens".to_owned(),
+                        "a model event has cached + cache_write input tokens above input tokens"
+                            .to_owned(),
                     );
                 }
-                let (Some(next_input), Some(next_cached), Some(next_output)) = (
+                let (
+                    Some(next_input),
+                    Some(next_cached),
+                    Some(next_cache_write),
+                    Some(next_output),
+                ) = (
                     self.input_tokens.checked_add(input),
                     self.cached_input_tokens.checked_add(cached),
+                    self.cache_write_input_tokens.checked_add(cache_write),
                     self.output_tokens.checked_add(output),
-                ) else {
+                )
+                else {
                     return Err("a model event overflows token counts".to_owned());
                 };
                 assert!(
-                    next_cached <= next_input,
-                    "checked model token totals preserve cached_input_tokens <= input_tokens"
+                    next_cached + next_cache_write <= next_input,
+                    "checked model token totals preserve cached + cache_write <= input_tokens"
                 );
                 self.input_tokens = next_input;
                 self.cached_input_tokens = next_cached;
+                self.cache_write_input_tokens = next_cache_write;
                 self.output_tokens = next_output;
                 let context_tokens = input.saturating_add(output);
                 self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
