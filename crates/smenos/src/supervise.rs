@@ -16,10 +16,12 @@ use crate::config::{
     resolve_cli_path, scrub_proxy_env, text_read, validate_agent_name,
 };
 use crate::fs_safe::{
-    CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, is_atomic_write_temp_name,
-    is_untrusted_cleanup_name, next_untrusted_cleanup_path, open_append_regular_in_dir_nofollow,
-    open_dir_nofollow, proc_fd_child_path, read_dir_at, read_regular_at_capped,
-    read_regular_nofollow, remove_dir_all_safe, remove_untrusted_dir, write_atomic_in_dir_nofollow,
+    CleanupMode, agent_tmp_directory, chmod_dir_nofollow, clear_agent_tmp_root,
+    ensure_owner_rwx_io, is_atomic_write_temp_name, next_untrusted_cleanup_path,
+    open_append_regular_in_dir_nofollow, open_dir_nofollow, prepare_agent_tmp_directory,
+    proc_fd_child_path, read_dir_at, read_regular_at_capped, read_regular_nofollow,
+    remove_agent_tmp_directory, remove_dir_all_safe, remove_untrusted_dir,
+    sweep_agent_tmp_quarantines, sweep_quarantined_children, write_atomic_in_dir_nofollow,
 };
 use crate::judge::{
     CommitDelta, JudgeRuntime, Judging, JudgingOutcome, Judgment, Outcome, POLL_PAUSE,
@@ -33,7 +35,7 @@ use crate::results::{
 };
 use crate::sandbox::{
     Bind, Bwrap, Confinement, MemoryLimit, OomPolicy, PACKAGE_INSIDE, SANDBOX_TMP,
-    package_binds_for_agent,
+    next_scope_unit_name, package_binds_for_agent,
 };
 use crate::spend::{
     AgentEpoch, AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars, agent_spend_state,
@@ -99,13 +101,12 @@ static AGENT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_agent_unit_name() -> String {
     let seq = AGENT_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("smenos-agent-{}-{seq}.scope", std::process::id())
+    next_scope_unit_name("agent", seq)
 }
 const CONTINUE_RAPID_FACTOR: u64 = 4;
 const CONTINUE_BACKOFF_MAX_SHIFT: u32 = 5;
 const INBOX_DIRECTORY_NAME: &str = "inbox";
 const HOME_DIRECTORY_NAME: &str = "home";
-const TMP_DIRECTORY_NAME: &str = "tmp";
 const OUTPUT_FILE_NAME: &str = "output";
 const TRACES_DIRECTORY_NAME: &str = "traces";
 const PROMPT_FILE_NAME: &str = "prompt.md";
@@ -1014,6 +1015,7 @@ fn write_session_leg_unseeded(run: &Path, agent: u32) -> Result<(), String> {
 }
 
 fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
+    remove_agent_tmp_directory(run, agent)?;
     let agents_dir = run.join(AGENTS_DIRECTORY_NAME);
     match std::fs::symlink_metadata(&agents_dir) {
         Ok(_) => {}
@@ -1062,32 +1064,10 @@ fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
     remove_untrusted_dir(&agents_dir, &quarantined, CleanupMode::Stopped)
 }
 
-fn sweep_quarantined_children(parent_dir: &Path) -> Result<bool, String> {
-    match std::fs::symlink_metadata(parent_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", parent_dir.display())),
-    }
-    ensure_owner_rwx_io(parent_dir)
-        .map_err(|error| format!("cannot prepare {}: {error}", parent_dir.display()))?;
-    let entries = std::fs::read_dir(parent_dir)
-        .map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("cannot read {}: {error}", parent_dir.display()))?;
-        if let Ok(name) = entry.file_name().into_string()
-            && is_untrusted_cleanup_name(&name)
-        {
-            remove_untrusted_dir(parent_dir, &entry.path(), CleanupMode::Stopped)?;
-        }
-    }
-    Ok(true)
-}
-
 fn sweep_run_quarantines(run: &Path) -> Result<bool, String> {
     let has_agents = sweep_quarantined_children(&run.join(AGENTS_DIRECTORY_NAME))?;
     let _ = sweep_quarantined_children(&run.join(SUBMIT_DIRECTORY_NAME))?;
+    sweep_agent_tmp_quarantines(run)?;
     Ok(has_agents)
 }
 
@@ -1671,7 +1651,6 @@ impl Setup {
             WORK_DIRECTORY_NAME,
             INBOX_DIRECTORY_NAME,
             HOME_DIRECTORY_NAME,
-            TMP_DIRECTORY_NAME,
         ] {
             directory_create(&session.join(name))?;
         }
@@ -1764,7 +1743,7 @@ impl Setup {
                     unreachable!("bwrap agent runs with a host proxy");
                 };
                 let home = session.join(HOME_DIRECTORY_NAME);
-                let tmp = session.join(TMP_DIRECTORY_NAME);
+                let tmp = agent_tmp_directory(run, agent);
                 let mut binds = package_binds_for_agent(&self.package.directory)?;
                 binds.extend([
                     Bind::read_only(bin.clone()),
@@ -1925,6 +1904,7 @@ fn stop_running_agent(
     if let (Some(memory), Some(unit)) = (memory, running.unit.as_deref()) {
         memory.kill_unit(unit);
     }
+    let _ = running.child.kill();
     group_kill(running.child.id())?;
     running
         .child
@@ -1958,6 +1938,9 @@ impl Supervisor {
         self.agent_journal_read(index)?;
         self.agents[index].journal.mark_process_start()?;
         let number = self.agents[index].number;
+        if self.setup.config.sandbox == SandboxMode::Bwrap {
+            prepare_agent_tmp_directory(&self.setup.run, number)?;
+        }
         let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
         let mut command = self.setup.command(number, unit.as_deref())?;
         let output_path = self.agents[index].session.join(OUTPUT_FILE_NAME);
@@ -5208,6 +5191,7 @@ impl Supervisor {
     fn complete(&mut self, reason: Reason) -> Result<(), String> {
         self.phase = Phase::Ending;
         spool::clear_work_directory(&self.setup.run)?;
+        clear_agent_tmp_root(&self.setup.run)?;
         remove_dir_all_safe(&self.setup.run.join(BATON_STAGING_NAME))?;
         let spend = self.spend()?;
         let mut event = json!({
