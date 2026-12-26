@@ -112,17 +112,21 @@ impl<'de> Deserialize<'de> for MetricSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Objective {
     SingleDirection {
         direction: Direction,
+        #[serde(skip_serializing_if = "Option::is_none")]
         min_delta: Option<f64>,
     },
     ParetoFrontier {
         metrics: BTreeMap<String, MetricSpec>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         max_entries: Option<usize>,
     },
     Catalog {
+        #[serde(skip_serializing_if = "Option::is_none")]
         rank: Option<MetricSpec>,
     },
 }
@@ -167,22 +171,22 @@ where
     deserializer.deserialize_map(UniqueMapVisitor(std::marker::PhantomData))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum RawObjective {
     SingleDirection {
         direction: Direction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         min_delta: Option<f64>,
     },
     ParetoFrontier {
         #[serde(deserialize_with = "deserialize_unique_btreemap")]
         metrics: BTreeMap<String, MetricSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         max_entries: Option<usize>,
     },
     Catalog {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         rank: Option<MetricSpec>,
     },
 }
@@ -232,29 +236,6 @@ impl RawObjective {
     }
 }
 
-impl Serialize for Objective {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let raw = match self {
-            Objective::SingleDirection {
-                direction,
-                min_delta,
-            } => RawObjective::SingleDirection {
-                direction: *direction,
-                min_delta: *min_delta,
-            },
-            Objective::ParetoFrontier {
-                metrics,
-                max_entries,
-            } => RawObjective::ParetoFrontier {
-                metrics: metrics.clone(),
-                max_entries: *max_entries,
-            },
-            Objective::Catalog { rank } => RawObjective::Catalog { rank: *rank },
-        };
-        raw.serialize(serializer)
-    }
-}
-
 impl<'de> Deserialize<'de> for Objective {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawObjective::deserialize(deserializer)?;
@@ -281,7 +262,7 @@ fn default_judge_concurrency() -> u32 {
     DEFAULT_JUDGE_CONCURRENCY
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawJudge {
     command: String,
@@ -331,7 +312,7 @@ impl RawJudge {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Judge {
     pub command: String,
     pub concurrency: u32,
@@ -343,19 +324,6 @@ pub struct Judge {
 impl Judge {
     pub fn needs_bwrap(&self) -> bool {
         self.sandbox == SandboxMode::Bwrap
-    }
-}
-
-impl Serialize for Judge {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RawJudge {
-            command: self.command.clone(),
-            concurrency: self.concurrency,
-            sandbox: self.sandbox,
-            time_limit_seconds: self.time_limit_seconds,
-            memory_bytes: self.memory_bytes,
-        }
-        .serialize(serializer)
     }
 }
 
@@ -644,18 +612,7 @@ impl<'de> Deserialize<'de> for RefereeSpec {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
 struct OrderedRoles(Vec<(String, BatonMode)>);
-
-impl Serialize for OrderedRoles {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (role, baton) in &self.0 {
-            map.serialize_entry(role, baton)?;
-        }
-        map.end()
-    }
-}
 
 struct OrderedRolesVisitor;
 
@@ -700,12 +657,12 @@ fn default_baton_for_objective(objective: &Objective) -> BatonMode {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawManifest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     roles: Option<OrderedRoles>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     requires: Option<Requires>,
     objective: Objective,
     judge: Judge,
@@ -722,20 +679,8 @@ pub struct Manifest {
     pub referee: RefereeSpec,
 }
 
-impl Manifest {
-    pub fn role_baton(&self, role: &str) -> Option<BatonMode> {
-        self.roles
-            .iter()
-            .find_map(|(name, baton)| (name == role).then_some(*baton))
-    }
-}
-
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
-    if manifest.roles.is_empty() {
-        return Err("roles is empty; declare at least one role in manifest.json".to_owned());
-    }
     for (role, baton) in &manifest.roles {
-        validate_role_name(role)?;
         if *baton == BatonMode::Seed && matches!(manifest.objective, Objective::Catalog { .. }) {
             return Err(format!(
                 "role {role:?} uses baton mode \"seed\" on a catalog objective; catalog packages only support \"blind\" or \"observe\""
@@ -744,7 +689,7 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     }
     if let Some(requires) = &manifest.requires {
         if let Some(cpus) = requires.cpus
-            && (!cpus.is_finite() || cpus < 0.01 || (cpus * 100.0).round() < 1.0)
+            && (!cpus.is_finite() || cpus < 0.01)
         {
             return Err(format!(
                 "requires.cpus is {cpus}; give a finite number of at least 0.01"
@@ -758,19 +703,6 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-impl Serialize for Manifest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RawManifest {
-            roles: Some(OrderedRoles(self.roles.clone())),
-            requires: self.requires.clone(),
-            objective: self.objective.clone(),
-            judge: self.judge.clone(),
-            referee: self.referee.clone(),
-        }
-        .serialize(serializer)
-    }
 }
 
 impl<'de> Deserialize<'de> for Manifest {

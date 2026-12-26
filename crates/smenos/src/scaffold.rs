@@ -1,14 +1,14 @@
-use crate::auth::{accounts_root, validate_account_name, validate_and_canonicalize_account_auth};
+use crate::auth::{validate_account_name, validate_and_canonicalize_account_auth};
 use crate::cli::{
-    CHECK_USAGE, INIT_PACKAGE_USAGE, INIT_RUN_USAGE, parse_positive_f64, parse_positive_u32,
+    CHECK_USAGE, INIT_PACKAGE_USAGE, INIT_RUN_USAGE, parse_positive_f64, parse_positive_usize,
     parse_prices_flag, parse_provider_flag, split_flag, take_flag_value,
 };
 use crate::config::{
     BRIEF_FILE_NAME, CONFIG_FILE_NAME, Config, Direction, JUDGE_DIRECTORY_NAME, Judge,
     MANIFEST_FILE_NAME, ModelSpec, Objective, PUBLIC_DIRECTORY_NAME, Package, Prices, Provider,
-    REFEREE_DIRECTORY_NAME, RefereeSpec, Requires, SandboxMode, WORKSPACE_DIRECTORY_NAME,
-    directory_create, duration_fits_instant, file_write_atomic, relative_package_hint,
-    relative_path_between, resolve_cli_path,
+    REFEREE_DIRECTORY_NAME, RefereeSpec, Requires, SECONDS_PER_MINUTE, SandboxMode,
+    WORKSPACE_DIRECTORY_NAME, directory_create, duration_fits_instant, file_write_atomic,
+    relative_package_hint, relative_path_between, resolve_cli_path,
 };
 use crate::fs_safe::{
     canonicalize_dir_or_file, chmod_executable_nofollow, is_real_dir_nofollow, is_regular_file,
@@ -16,9 +16,9 @@ use crate::fs_safe::{
 };
 use crate::sandbox::{
     Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, is_bwrap_reserved_path,
-    package_binds_for_agent, package_binds_for_judge, package_binds_for_referee,
-    resolve_via_existing_ancestor,
+    package_binds_for_judge, package_binds_for_referee, resolve_via_existing_ancestor,
 };
+use crate::session_dir::paths_overlap;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -30,7 +30,6 @@ const DEFAULT_JUDGE_MEMORY_BYTES: u64 = 536_870_912;
 const DEFAULT_INIT_AGENTS: u32 = 4;
 const DEFAULT_INIT_MINUTES: f64 = 30.0;
 const DEFAULT_INIT_BUDGET_DOLLARS: f64 = 25.0;
-const SECONDS_PER_MINUTE: f64 = 60.0;
 const MAX_CHECK_RENDERED_SLOTS: u32 = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,13 +98,13 @@ fn manifest_json_template(objective: ScaffoldObjective) -> Value {
 fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
     match objective {
         ScaffoldObjective::SingleDirection => {
-            "import json\nimport math\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"solution.json\" if sub_dir.is_dir() else pathlib.Path(\"solution.json\")\nif not path.is_file():\n    path = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict) or \"value\" not in payload:\n    reject(\"solution.json must be an object with a numeric 'value' field\")\n\nraw_val = payload[\"value\"]\nif isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):\n    reject(\"'value' must be a finite number\")\ntry:\n    x = float(raw_val)\nexcept OverflowError:\n    reject(\"'value' must be a finite number\")\nif not math.isfinite(x):\n    reject(\"'value' must be a finite number\")\nif x < -1000.0 or x > 1000.0:\n    reject(\"'value' must be between -1000 and 1000\")\n\nscore = round(100.0 / (1.0 + (x - 42.5) ** 2), 6)\nprint(json.dumps({\"status\": \"valid\", \"score\": score, \"feedback\": f\"evaluated value={x} score={score}\"}))\n"
+            "import json\nimport math\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\") or \".\")\npath = sub_dir / \"solution.json\"\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict) or \"value\" not in payload:\n    reject(\"solution.json must be an object with a numeric 'value' field\")\n\nraw_val = payload[\"value\"]\nif isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):\n    reject(\"'value' must be a finite number\")\ntry:\n    x = float(raw_val)\nexcept OverflowError:\n    reject(\"'value' must be a finite number\")\nif not math.isfinite(x):\n    reject(\"'value' must be a finite number\")\nif x < -1000.0 or x > 1000.0:\n    reject(\"'value' must be between -1000 and 1000\")\n\nscore = round(100.0 / (1.0 + (x - 42.5) ** 2), 6)\nprint(json.dumps({\"status\": \"valid\", \"score\": score, \"feedback\": f\"evaluated value={x} score={score}\"}))\n"
         }
         ScaffoldObjective::ParetoFrontier => {
-            "import json\nimport math\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"solution.json\" if sub_dir.is_dir() else pathlib.Path(\"solution.json\")\nif not path.is_file():\n    path = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"solution.json must be a JSON object\")\n\nmetrics = {}\nfor key in (\"quality\", \"cost\"):\n    if key not in payload:\n        reject(f\"solution.json is missing '{key}'\")\n    val = payload[key]\n    if isinstance(val, bool) or not isinstance(val, (int, float)):\n        reject(f\"'{key}' must be a finite number\")\n    try:\n        num = float(val)\n    except OverflowError:\n        reject(f\"'{key}' must be a finite number\")\n    if not math.isfinite(num):\n        reject(f\"'{key}' must be a finite number\")\n    metrics[key] = num\n\nprint(json.dumps({\"status\": \"valid\", \"score\": metrics, \"feedback\": \"evaluated metrics\"}))\n"
+            "import json\nimport math\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\") or \".\")\npath = sub_dir / \"solution.json\"\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"solution.json must be a JSON object\")\n\nmetrics = {}\nfor key in (\"quality\", \"cost\"):\n    if key not in payload:\n        reject(f\"solution.json is missing '{key}'\")\n    val = payload[key]\n    if isinstance(val, bool) or not isinstance(val, (int, float)):\n        reject(f\"'{key}' must be a finite number\")\n    try:\n        num = float(val)\n    except OverflowError:\n        reject(f\"'{key}' must be a finite number\")\n    if not math.isfinite(num):\n        reject(f\"'{key}' must be a finite number\")\n    metrics[key] = num\n\nprint(json.dumps({\"status\": \"valid\", \"score\": metrics, \"feedback\": \"evaluated metrics\"}))\n"
         }
         ScaffoldObjective::Catalog => {
-            "import json\nimport os\nimport pathlib\nimport sys\n\nALLOWED_KEYS = {\"auth/bypass\", \"finding/example\"}\n\n\ndef reject(feedback, code=\"invalid_submission\"):\n    print(json.dumps({\"status\": \"invalid\", \"code\": code, \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"finding.json\" if sub_dir.is_dir() else pathlib.Path(\"finding.json\")\nif not path.is_file():\n    path = pathlib.Path(\"finding.json\")\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\nkey = payload.get(\"key\")\nif not isinstance(key, str) or not key.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or (128 <= ord(ch) <= 159) for ch in key) or key == \"-\":\n    reject(\"'key' must be a non-empty string without whitespace or control characters\")\n\nif key not in ALLOWED_KEYS:\n    reject(f\"unknown key {key!r}; allowed milestone keys: {sorted(ALLOWED_KEYS)}\", code=\"out_of_envelope\")\n\nbaton_dir = pathlib.Path(os.environ.get(\"SMENOS_BATON\", \"\"))\ncat_path = baton_dir / \"catalog.json\"\nif cat_path.is_file():\n    try:\n        active = json.loads(cat_path.read_text(encoding=\"utf-8\"))\n    except Exception:\n        active = []\n    if isinstance(active, list) and any(isinstance(e, dict) and e.get(\"key\") == key for e in active):\n        reject(f\"key {key!r} is already active in catalog.json\", code=\"duplicate_key\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str) or \"\\x00\" in summary:\n    reject(\"'summary' must be a string without NUL characters\")\n\nprint(json.dumps({\"status\": \"valid\", \"key\": key, \"feedback\": summary}))\n"
+            "import json\nimport os\nimport pathlib\nimport sys\n\nALLOWED_KEYS = {\"auth/bypass\", \"finding/example\"}\n\n\ndef reject(feedback, code=\"invalid_submission\"):\n    print(json.dumps({\"status\": \"invalid\", \"code\": code, \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\") or \".\")\npath = sub_dir / \"finding.json\"\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\nkey = payload.get(\"key\")\nif not isinstance(key, str) or not key.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or (128 <= ord(ch) <= 159) for ch in key) or key == \"-\":\n    reject(\"'key' must be a non-empty string without whitespace or control characters\")\n\nif key not in ALLOWED_KEYS:\n    reject(f\"unknown key {key!r}; allowed milestone keys: {sorted(ALLOWED_KEYS)}\", code=\"out_of_envelope\")\n\nbaton_dir = pathlib.Path(os.environ.get(\"SMENOS_BATON\", \"\"))\ncat_path = baton_dir / \"catalog.json\"\nif cat_path.is_file():\n    try:\n        active = json.loads(cat_path.read_text(encoding=\"utf-8\"))\n    except Exception:\n        active = []\n    if isinstance(active, list) and any(isinstance(e, dict) and e.get(\"key\") == key for e in active):\n        reject(f\"key {key!r} is already active in catalog.json\", code=\"duplicate_key\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str) or \"\\x00\" in summary:\n    reject(\"'summary' must be a string without NUL characters\")\n\nprint(json.dumps({\"status\": \"valid\", \"key\": key, \"feedback\": summary}))\n"
         }
     }
 }
@@ -219,10 +218,6 @@ fn default_model_and_prices(provider: Provider) -> (&'static str, Prices) {
     }
 }
 
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
-}
-
 pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let run = resolve_cli_path(run_raw, "run directory")?;
     check_bwrap_scaffold_dir(&run, "run directory")?;
@@ -281,7 +276,11 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
                 if agents.is_some() {
                     return Err("--agents was given more than once".to_owned());
                 }
-                agents = Some(parse_positive_u32("--agents", raw)?);
+                let parsed = parse_positive_usize("--agents", raw)?;
+                agents =
+                    Some(u32::try_from(parsed.get()).map_err(|_| {
+                        format!("--agents is {raw:?}; give an integer of at least 1")
+                    })?);
             }
             "--minutes" => {
                 let raw = take_flag_value(flag, inline, arguments, &mut index)?;
@@ -417,8 +416,6 @@ pub fn init_run(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     };
     bytes.push(b'\n');
     file_write_atomic(&config_path, &bytes)?;
-    let loaded = Config::read(&run)?;
-    let _ = loaded.validate_against_package(&package)?;
     for warning in warnings {
         eprintln!("smenos: warning: {warning}");
     }
@@ -641,7 +638,6 @@ fn collect_package_warnings(package: &Package) -> Result<Vec<String>, String> {
 
 fn check_package_dir(dir: &Path, json_output: bool) -> Result<(), String> {
     let package = Package::read(dir)?;
-    let _agent_binds = package_binds_for_agent(&package)?;
     if package.manifest.judge.needs_bwrap() {
         let _judge_binds = package_binds_for_judge(&package.directory)?;
     }
@@ -742,40 +738,9 @@ fn check_package_dir(dir: &Path, json_output: bool) -> Result<(), String> {
 fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
     let config = Config::read(dir)?;
     let _briefs = config.briefs_read()?;
-    if let Ok(accounts_dir) = accounts_root() {
-        let accounts_canonical =
-            canonicalize_dir_or_file(&accounts_dir).unwrap_or_else(|_| accounts_dir.clone());
-        let mut first_agent: u32 = 1;
-        for group in &config.groups {
-            let slot = &group.slot;
-            if let Some(brief) = &slot.brief {
-                let label = match &slot.name {
-                    Some(name) => format!("agent \"{name}\""),
-                    None => format!("agent {first_agent}"),
-                };
-                let canonical = canonicalize_dir_or_file(brief).map_err(|error| {
-                    format!(
-                        "cannot resolve brief {} of {label}: {error}",
-                        brief.display()
-                    )
-                })?;
-                if paths_overlap(brief, &accounts_dir)
-                    || paths_overlap(&canonical, &accounts_dir)
-                    || paths_overlap(&canonical, &accounts_canonical)
-                {
-                    return Err(format!(
-                        "brief {} of {label} overlaps the protected accounts directory {}; place briefs outside credential directories",
-                        brief.display(),
-                        accounts_dir.display()
-                    ));
-                }
-            }
-            first_agent = first_agent.saturating_add(group.count);
-        }
-    }
     let package = Package::read_for_run(&config.package, config.package_raw(), dir)?;
-    let canonical_run =
-        canonicalize_dir_or_file(dir).unwrap_or_else(|_| resolve_via_existing_ancestor(dir));
+    let canonical_run = canonicalize_dir_or_file(dir)
+        .map_err(|error| format!("cannot resolve run directory {}: {error}", dir.display()))?;
     if paths_overlap(&canonical_run, &package.directory) {
         let hint = relative_package_hint(config.package_raw(), dir);
         return Err(format!(
@@ -814,9 +779,6 @@ fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
             ));
         }
     }
-    if config.sandbox == SandboxMode::Bwrap {
-        let _ = package_binds_for_agent(&package)?;
-    }
     if package.manifest.judge.needs_bwrap() {
         let _ = package_binds_for_judge(&package.directory)?;
     }
@@ -838,14 +800,11 @@ fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
             }
         }
     }
-    let referee_mem = match effective_referee {
-        RefereeSpec::Command { memory_bytes, .. } => Some(*memory_bytes),
-        RefereeSpec::Relay | RefereeSpec::Plateau { .. } => None,
-    };
-    let probe_mem = config
-        .agent_memory_bytes
-        .or(Some(package.manifest.judge.memory_bytes))
-        .or(referee_mem);
+    let probe_mem = Some(
+        config
+            .agent_memory_bytes
+            .unwrap_or(package.manifest.judge.memory_bytes),
+    );
     let probe_key = match (
         config.agent_memory_bytes.is_some(),
         config.agent_cpus.is_some(),
@@ -860,61 +819,57 @@ fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
     } else {
         OomPolicy::Kill
     };
-    if (probe_mem.is_some() || config.agent_cpus.is_some())
-        && let Err(error) =
-            ResourceLimit::probe_resources(probe_mem, config.agent_cpus, probe_key, probe_policy)
+    if let Err(error) =
+        ResourceLimit::probe_resources(probe_mem, config.agent_cpus, probe_key, probe_policy)
     {
         warnings.push(format!("systemd resource limits are not ready: {error}"));
     }
     let mut checked_accounts = BTreeSet::new();
-    let mut account_checks = Vec::new();
-    for group in &config.groups {
-        account_checks.push((
+    let slot_accounts = config.groups.iter().map(|group| {
+        (
             group.slot.account.as_str(),
             group.slot.provider,
             group.slot.auth_file.as_path(),
-        ));
-    }
-    if let Some(spec) = &config.judge_model {
-        account_checks.push((
-            spec.account.as_str(),
-            spec.provider,
-            spec.auth_file.as_path(),
-        ));
-    }
-    if let Some(spec) = &config.referee_model {
-        account_checks.push((
-            spec.account.as_str(),
-            spec.provider,
-            spec.auth_file.as_path(),
-        ));
-    }
-    for (account, provider, auth_file) in account_checks {
-        if checked_accounts.insert((account.to_owned(), provider.as_str()))
+        )
+    });
+    let model_accounts = config
+        .judge_model
+        .iter()
+        .chain(&config.referee_model)
+        .map(|spec| {
+            (
+                spec.account.as_str(),
+                spec.provider,
+                spec.auth_file.as_path(),
+            )
+        });
+    for (account, provider, auth_file) in slot_accounts.chain(model_accounts) {
+        if checked_accounts.insert((account, provider.as_str()))
             && let Err(error) = validate_and_canonicalize_account_auth(auth_file, account, provider)
         {
             warnings.push(error);
         }
     }
     let render_count = config.agents.min(MAX_CHECK_RENDERED_SLOTS);
-    let mut slots_json = Vec::with_capacity(render_count as usize);
-    for agent in 1..=render_count {
-        let slot = config.slot(agent);
-        let (role, baton, leg_dollars) = config.resolved_slot_role_and_baton(&package, agent)?;
-        slots_json.push(json!({
-            "agent": agent,
-            "name": slot.name,
-            "role": role,
-            "baton": baton.as_str(),
-            "provider": slot.provider.as_str(),
-            "model": slot.model,
-            "account": slot.account,
-            "reasoning_effort": slot.reasoning_effort,
-            "context_window_tokens": slot.context_window_tokens,
-            "leg_dollars": leg_dollars,
-        }));
-    }
     if json_output {
+        let mut slots_json = Vec::with_capacity(render_count as usize);
+        for agent in 1..=render_count {
+            let slot = config.slot(agent);
+            let (role, baton, leg_dollars) =
+                config.resolved_slot_role_and_baton(&package, agent)?;
+            slots_json.push(json!({
+                "agent": agent,
+                "name": slot.name,
+                "role": role,
+                "baton": baton.as_str(),
+                "provider": slot.provider.as_str(),
+                "model": slot.model,
+                "account": slot.account,
+                "reasoning_effort": slot.reasoning_effort,
+                "context_window_tokens": slot.context_window_tokens,
+                "leg_dollars": leg_dollars,
+            }));
+        }
         let report = json!({
             "kind": "run",
             "status": "ok",

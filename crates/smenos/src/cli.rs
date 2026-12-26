@@ -322,19 +322,6 @@ pub fn parse_positive_f64(flag: &str, raw: &str) -> Result<f64, String> {
     Ok(value)
 }
 
-pub fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, String> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!("{flag} is {raw:?}; give an integer of at least 1"));
-    }
-    let value: u32 = raw
-        .parse()
-        .map_err(|_| format!("{flag} is {raw:?}; give an integer of at least 1"))?;
-    if value == 0 {
-        return Err(format!("{flag} is {raw}; give an integer of at least 1"));
-    }
-    Ok(value)
-}
-
 pub fn parse_positive_usize(flag: &str, raw: &str) -> Result<NonZeroUsize, String> {
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("{flag} is {raw:?}; give an integer of at least 1"));

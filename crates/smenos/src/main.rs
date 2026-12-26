@@ -26,71 +26,344 @@ use cli::{
     leading_dash_error, print_help, usage_error,
 };
 use config::{RESULTS_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
+use std::ffi::OsStr;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use supervise::Part;
 
-fn run(part: &str, directory: &str, extra: &[String]) -> Result<(), String> {
-    let resolved = resolve_cli_path(directory, "run directory")?;
+fn run_supervised(
+    part: &str,
+    target: &OsStr,
+    extra: &[String],
+    label: &str,
+) -> Result<ExitCode, String> {
     let executable =
         std::env::current_exe().map_err(|error| format!("cannot find this program: {error}"))?;
-    let mut supervisor = Command::new(executable)
+    let mut child = Command::new(executable)
         .arg(SUPERVISE_COMMAND)
         .arg(part)
-        .arg(&resolved)
+        .arg(target)
         .args(extra)
         .process_group(0)
         .stdin(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot start the supervisor: {error}"))?;
-    let _open_while_alive = supervisor.stdin.take();
-    let status = supervisor
+        .map_err(|error| format!("cannot start {label}: {error}"))?;
+    let _open_while_alive = child.stdin.take();
+    let status = child
         .wait()
-        .map_err(|error| format!("cannot wait for the supervisor: {error}"))?;
+        .map_err(|error| format!("cannot wait for {label}: {error}"))?;
     match status.code() {
-        Some(0) => Ok(()),
-        Some(code) => std::process::exit(code),
-        None => Err(format!("the supervisor ended with {status}")),
+        Some(0) => Ok(ExitCode::SUCCESS),
+        Some(code) => Ok(ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED))),
+        None => Err(format!("{label} ended with {status}")),
     }
 }
 
-fn run_test_judge(package: &str, flags: &[String]) -> ExitCode {
-    let executable = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            eprintln!("smenos: cannot find this program: {error}");
-            return ExitCode::from(EXIT_FAILED);
+fn run(part: &str, directory: &str, extra: &[String]) -> Result<ExitCode, String> {
+    let resolved = resolve_cli_path(directory, "run directory")?;
+    run_supervised(part, resolved.as_os_str(), extra, "the supervisor")
+}
+
+fn finish_exit(result: Result<ExitCode, String>) -> Result<Result<(), String>, ExitCode> {
+    match result {
+        Ok(code) => Err(code),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+fn parse_positionals<'a, const N: usize>(
+    args: &'a [String],
+    expected: [&str; N],
+    value_flags: &[&str],
+    allow_flags: bool,
+    usage: &str,
+) -> Result<([&'a str; N], &'a [String]), ExitCode> {
+    if has_help_flag(args, value_flags) {
+        return Err(print_help(usage));
+    }
+    if !allow_flags && args.len() != N {
+        return Err(usage_error(usage));
+    }
+    for (arg, label) in args.iter().zip(expected) {
+        if arg.starts_with('-') {
+            return Err(leading_dash_error(arg, label, usage));
         }
-    };
-    let mut worker = match Command::new(executable)
-        .arg(SUPERVISE_COMMAND)
-        .arg(TEST_JUDGE_COMMAND)
-        .arg(package)
-        .args(flags)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .spawn()
-    {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("smenos: cannot start test-judge worker: {error}");
-            return ExitCode::from(EXIT_FAILED);
+    }
+    if args.len() < N {
+        return Err(usage_error(usage));
+    }
+    let positionals = std::array::from_fn(|index| args[index].as_str());
+    Ok((positionals, &args[N..]))
+}
+
+fn parse_flexible_positional(
+    args: &[String],
+    expected: &str,
+    bool_flags: &[&str],
+    value_flags: &[&str],
+    usage: &str,
+) -> Result<(String, Vec<String>), ExitCode> {
+    if has_help_flag(args, value_flags) {
+        return Err(print_help(usage));
+    }
+    match args {
+        [target, flags @ ..] if !target.starts_with('-') => Ok((target.clone(), flags.to_vec())),
+        [first, ..] if first.starts_with('-') => {
+            extract_positional_with_known_flags(args, bool_flags, value_flags)
+                .ok_or_else(|| leading_dash_error(first, expected, usage))
         }
-    };
-    let _open_while_alive = worker.stdin.take();
-    match worker.wait() {
-        Ok(status) => match status.code() {
-            Some(0) => ExitCode::SUCCESS,
-            Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
-            None => {
-                eprintln!("smenos: test-judge worker ended with {status}");
-                ExitCode::from(EXIT_FAILED)
+        _ => Err(usage_error(usage)),
+    }
+}
+
+fn dispatch(invoked: &str, rest: &[String]) -> Result<Result<(), String>, ExitCode> {
+    match (invoked, rest) {
+        (SUBMIT_COMMAND, arguments) => Ok(spool::submit(arguments)),
+        (RESULTS_COMMAND, arguments) => Ok(spool::results(arguments)),
+        (_, [flag]) if is_help_flag(flag) => {
+            println!("{USAGE}");
+            Err(ExitCode::SUCCESS)
+        }
+        (_, [flag]) if flag == "-V" || flag == "--version" => {
+            println!("smenos {}", env!("CARGO_PKG_VERSION"));
+            Err(ExitCode::SUCCESS)
+        }
+        (_, [command, arguments @ ..]) if command == AGENT_COMMAND => match arguments {
+            [flag] if is_help_flag(flag) => Err(print_help(AGENT_USAGE)),
+            [sub, tail @ ..] if sub == RUN_COMMAND => {
+                let ([session], _) =
+                    parse_positionals(tail, ["<session>"], &[], false, AGENT_USAGE)?;
+                let resolved = match resolve_cli_path(session, "session directory") {
+                    Ok(path) => path,
+                    Err(error) => {
+                        eprintln!("agent: {error}");
+                        return Err(ExitCode::from(EXIT_FAILED));
+                    }
+                };
+                Err(agent::run_session_cli(&resolved))
             }
+            _ => Err(usage_error(AGENT_USAGE)),
         },
-        Err(error) => {
-            eprintln!("smenos: cannot wait for test-judge worker: {error}");
-            ExitCode::from(EXIT_FAILED)
+        (_, [command, arguments @ ..]) if command == AUTH_COMMAND => match arguments {
+            [flag] if is_help_flag(flag) => Err(print_help(AUTH_USAGE)),
+            [sub, tail @ ..] if sub == "login" => {
+                let ([provider], flags) = parse_positionals(
+                    tail,
+                    ["<provider>"],
+                    &["--account", "--client-id", "--auth-base"],
+                    true,
+                    AUTH_LOGIN_USAGE,
+                )?;
+                Ok(auth::login(provider, flags))
+            }
+            [sub, tail @ ..] if sub == "list" => {
+                let ([], _) = parse_positionals(tail, [], &[], false, AUTH_LIST_USAGE)?;
+                Ok(auth::list())
+            }
+            [sub, tail @ ..] if sub == "remove" => {
+                let ([account], _) =
+                    parse_positionals(tail, ["<account>"], &[], false, AUTH_REMOVE_USAGE)?;
+                Ok(auth::remove(account))
+            }
+            _ => Err(usage_error(AUTH_USAGE)),
+        },
+        (_, [command, arguments @ ..]) if command == INIT_PACKAGE_COMMAND => {
+            let ([directory], flags) = parse_positionals(
+                arguments,
+                ["<dir>"],
+                &["--objective"],
+                true,
+                INIT_PACKAGE_USAGE,
+            )?;
+            Ok(scaffold::init_package(directory, flags))
+        }
+        (_, [command, arguments @ ..]) if command == INIT_COMMAND => {
+            let ([directory], flags) = parse_positionals(
+                arguments,
+                ["<run>"],
+                &[
+                    "--package",
+                    "--provider",
+                    "--model",
+                    "--account",
+                    "--agents",
+                    "--minutes",
+                    "--budget-dollars",
+                    "--prices",
+                ],
+                true,
+                INIT_RUN_USAGE,
+            )?;
+            Ok(scaffold::init_run(directory, flags))
+        }
+        (_, [command, arguments @ ..]) if command == CHECK_COMMAND => {
+            let (target, flags) = parse_flexible_positional(
+                arguments,
+                "<package-or-run>",
+                &["--json"],
+                &[],
+                CHECK_USAGE,
+            )?;
+            let wants_json = flags.iter().any(|arg| arg == "--json");
+            Err(match scaffold::check_cli(&target, &flags) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if wants_json => {
+                    let report = serde_json::json!({
+                        "status": "error",
+                        "error": error,
+                    });
+                    if let Ok(rendered) = serde_json::to_string_pretty(&report) {
+                        println!("{rendered}");
+                    }
+                    ExitCode::from(EXIT_FAILED)
+                }
+                Err(error) => {
+                    eprintln!("smenos: {error}");
+                    ExitCode::from(EXIT_FAILED)
+                }
+            })
+        }
+        (_, [command, arguments @ ..]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
+            let usage = if command == RUN_COMMAND {
+                RUN_USAGE
+            } else {
+                CONTINUE_USAGE
+            };
+            let ([directory], _) = parse_positionals(arguments, ["<run>"], &[], false, usage)?;
+            finish_exit(run(command, directory, &[]))
+        }
+        (_, [command, arguments @ ..]) if command == DRAIN_COMMAND => {
+            let ([directory], flags) = parse_positionals(
+                arguments,
+                ["<run>"],
+                &["--max-submissions"],
+                true,
+                DRAIN_USAGE,
+            )?;
+            finish_exit(
+                supervise::parse_drain_args(flags)
+                    .and_then(|_| run(DRAIN_COMMAND, directory, flags)),
+            )
+        }
+        (_, [command, arguments @ ..]) if command == STOP_COMMAND => {
+            let ([directory], flags) =
+                parse_positionals(arguments, ["<run>"], &[], true, STOP_USAGE)?;
+            Ok(supervise::stop(directory, flags))
+        }
+        (_, [command, part, directory]) if command == SUPERVISE_COMMAND && part == RUN_COMMAND => {
+            Ok(supervise::run(Path::new(directory), Part::First))
+        }
+        (_, [command, part, directory])
+            if command == SUPERVISE_COMMAND && part == CONTINUE_COMMAND =>
+        {
+            Ok(supervise::run(Path::new(directory), Part::Next))
+        }
+        (_, [command, part, directory, arguments @ ..])
+            if command == SUPERVISE_COMMAND && part == DRAIN_COMMAND =>
+        {
+            Ok(
+                supervise::parse_drain_args(arguments).and_then(|max_submissions| {
+                    supervise::run(Path::new(directory), Part::Drain { max_submissions })
+                }),
+            )
+        }
+        (_, [command, part, package, flags @ ..])
+            if command == SUPERVISE_COMMAND && part == TEST_JUDGE_COMMAND =>
+        {
+            finish_exit(judge::test_judge_cli(package, flags).map(|ok| {
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(EXIT_FAILED)
+                }
+            }))
+        }
+        (_, [command, arguments @ ..]) if command == REPLACE_COMMAND => {
+            let ([directory, agent], flags) = parse_positionals(
+                arguments,
+                ["<run>", "<agent>"],
+                &[
+                    "--name",
+                    "--brief",
+                    "--provider",
+                    "--model",
+                    "--reasoning-effort",
+                    "--prices",
+                    "--account",
+                    "--message",
+                ],
+                true,
+                REPLACE_USAGE,
+            )?;
+            Ok(supervise::replace(Path::new(directory), agent, flags))
+        }
+        (_, [command, arguments @ ..]) if command == MODIFY_COMMAND => {
+            let ([directory, agent], flags) = parse_positionals(
+                arguments,
+                ["<run>", "<agent>"],
+                &[
+                    "--name",
+                    "--brief",
+                    "--model",
+                    "--reasoning-effort",
+                    "--prices",
+                    "--message",
+                ],
+                true,
+                MODIFY_USAGE,
+            )?;
+            Ok(supervise::modify(Path::new(directory), agent, flags))
+        }
+        (_, [command, arguments @ ..]) if command == EXTEND_COMMAND => {
+            let ([directory], flags) = parse_positionals(
+                arguments,
+                ["<run>"],
+                &[
+                    "--add-minutes",
+                    "--budget-dollars",
+                    "--judge-budget-dollars",
+                    "--leg-dollars",
+                    "--stall-dollars",
+                ],
+                true,
+                EXTEND_USAGE,
+            )?;
+            Ok(supervise::extend(Path::new(directory), flags))
+        }
+        (_, [command, arguments @ ..]) if command == STATUS_COMMAND => {
+            let (directory, flags) =
+                parse_flexible_positional(arguments, "<run>", &["--json"], &[], STATUS_USAGE)?;
+            Ok(status::print_cli(&directory, &flags))
+        }
+        (_, [command, arguments @ ..]) if command == RESULTS_COMMAND => {
+            let (directory, flags) = parse_flexible_positional(
+                arguments,
+                "<run>",
+                &["--valid", "--invalid", "--json"],
+                &["--id"],
+                RESULTS_USAGE,
+            )?;
+            Ok(results::print_cli(&directory, &flags))
+        }
+        (_, [command, arguments @ ..]) if command == TEST_JUDGE_COMMAND => {
+            let ([package], flags) = parse_positionals(
+                arguments,
+                ["<package>"],
+                &["--model", "--api-base", "--baton", "--role", "--expect"],
+                true,
+                TEST_JUDGE_USAGE,
+            )?;
+            finish_exit(run_supervised(
+                TEST_JUDGE_COMMAND,
+                OsStr::new(package),
+                flags,
+                "test-judge worker",
+            ))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            Err(ExitCode::from(EXIT_USAGE))
         }
     }
 }
@@ -111,389 +384,10 @@ fn main() -> ExitCode {
         };
         rest.push(arg);
     }
-    let outcome = match (invoked.as_str(), rest.as_slice()) {
-        (SUBMIT_COMMAND, arguments) => spool::submit(arguments),
-        (RESULTS_COMMAND, arguments) => spool::results(arguments),
-        (_, [flag]) if is_help_flag(flag) => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        (_, [flag]) if flag == "-V" || flag == "--version" => {
-            println!("smenos {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
-        }
-        (_, [command, arguments @ ..]) if command == AGENT_COMMAND => match arguments {
-            [flag] if is_help_flag(flag) => return print_help(AGENT_USAGE),
-            [sub, tail @ ..] if sub == RUN_COMMAND => {
-                if tail.iter().any(|arg| is_help_flag(arg)) {
-                    return print_help(AGENT_USAGE);
-                }
-                match tail {
-                    [session] => {
-                        if session.starts_with('-') {
-                            return leading_dash_error(session, "<session>", AGENT_USAGE);
-                        }
-                        let resolved = match resolve_cli_path(session, "session directory") {
-                            Ok(path) => path,
-                            Err(error) => {
-                                eprintln!("agent: {error}");
-                                return ExitCode::from(EXIT_FAILED);
-                            }
-                        };
-                        return agent::run_session_cli(&resolved);
-                    }
-                    _ => return usage_error(AGENT_USAGE),
-                }
-            }
-            _ => return usage_error(AGENT_USAGE),
-        },
-        (_, [command, arguments @ ..]) if command == AUTH_COMMAND => match arguments {
-            [flag] if is_help_flag(flag) => return print_help(AUTH_USAGE),
-            [sub, tail @ ..] if sub == "login" => {
-                if has_help_flag(tail, &["--account", "--client-id", "--auth-base"]) {
-                    return print_help(AUTH_LOGIN_USAGE);
-                }
-                match tail {
-                    [provider, flags @ ..] => {
-                        if provider.starts_with('-') {
-                            return leading_dash_error(provider, "<provider>", AUTH_LOGIN_USAGE);
-                        }
-                        auth::login(provider, flags)
-                    }
-                    [] => return usage_error(AUTH_LOGIN_USAGE),
-                }
-            }
-            [sub, tail @ ..] if sub == "list" => {
-                if tail.iter().any(|arg| is_help_flag(arg)) {
-                    return print_help(AUTH_LIST_USAGE);
-                }
-                if !tail.is_empty() {
-                    return usage_error(AUTH_LIST_USAGE);
-                }
-                auth::list()
-            }
-            [sub, tail @ ..] if sub == "remove" => {
-                if tail.iter().any(|arg| is_help_flag(arg)) {
-                    return print_help(AUTH_REMOVE_USAGE);
-                }
-                match tail {
-                    [account] => {
-                        if account.starts_with('-') {
-                            return leading_dash_error(account, "<account>", AUTH_REMOVE_USAGE);
-                        }
-                        auth::remove(account)
-                    }
-                    _ => return usage_error(AUTH_REMOVE_USAGE),
-                }
-            }
-            _ => return usage_error(AUTH_USAGE),
-        },
-        (_, [command, arguments @ ..]) if command == INIT_PACKAGE_COMMAND => {
-            if has_help_flag(arguments, &["--objective"]) {
-                return print_help(INIT_PACKAGE_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<dir>", INIT_PACKAGE_USAGE);
-                    }
-                    scaffold::init_package(directory, flags)
-                }
-                [] => return usage_error(INIT_PACKAGE_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == INIT_COMMAND => {
-            if has_help_flag(
-                arguments,
-                &[
-                    "--package",
-                    "--provider",
-                    "--model",
-                    "--account",
-                    "--agents",
-                    "--minutes",
-                    "--budget-dollars",
-                    "--prices",
-                ],
-            ) {
-                return print_help(INIT_RUN_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", INIT_RUN_USAGE);
-                    }
-                    scaffold::init_run(directory, flags)
-                }
-                [] => return usage_error(INIT_RUN_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == CHECK_COMMAND => {
-            if arguments.iter().any(|arg| is_help_flag(arg)) {
-                return print_help(CHECK_USAGE);
-            }
-            let parsed = match arguments {
-                [target, flags @ ..] if !target.starts_with('-') => {
-                    Some((target.clone(), flags.to_vec()))
-                }
-                [first, ..] if first.starts_with('-') => {
-                    match extract_positional_with_known_flags(arguments, &["--json"], &[]) {
-                        Some(pair) => Some(pair),
-                        None => return leading_dash_error(first, "<package-or-run>", CHECK_USAGE),
-                    }
-                }
-                _ => None,
-            };
-            let Some((target, flags)) = parsed else {
-                return usage_error(CHECK_USAGE);
-            };
-            let wants_json = flags.iter().any(|arg| arg == "--json");
-            return match scaffold::check_cli(&target, &flags) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) if wants_json => {
-                    let report = serde_json::json!({
-                        "status": "error",
-                        "error": error,
-                    });
-                    if let Ok(rendered) = serde_json::to_string_pretty(&report) {
-                        println!("{rendered}");
-                    }
-                    ExitCode::from(EXIT_FAILED)
-                }
-                Err(error) => {
-                    eprintln!("smenos: {error}");
-                    ExitCode::from(EXIT_FAILED)
-                }
-            };
-        }
-        (_, [command, arguments @ ..]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
-            let usage = if command == RUN_COMMAND {
-                RUN_USAGE
-            } else {
-                CONTINUE_USAGE
-            };
-            if arguments.iter().any(|arg| is_help_flag(arg)) {
-                return print_help(usage);
-            }
-            match arguments {
-                [directory] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", usage);
-                    }
-                    run(command, directory, &[])
-                }
-                _ => return usage_error(usage),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == DRAIN_COMMAND => {
-            if has_help_flag(arguments, &["--max-submissions"]) {
-                return print_help(DRAIN_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", DRAIN_USAGE);
-                    }
-                    supervise::parse_drain_args(flags).and_then(|max_submissions| {
-                        let extra: Vec<String> = match max_submissions {
-                            Some(limit) => vec!["--max-submissions".to_owned(), limit.to_string()],
-                            None => Vec::new(),
-                        };
-                        run(DRAIN_COMMAND, directory, &extra)
-                    })
-                }
-                [] => return usage_error(DRAIN_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == STOP_COMMAND => {
-            if arguments.iter().any(|arg| is_help_flag(arg)) {
-                return print_help(STOP_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", STOP_USAGE);
-                    }
-                    supervise::stop(directory, flags)
-                }
-                [] => return usage_error(STOP_USAGE),
-            }
-        }
-        (_, [command, part, directory]) if command == SUPERVISE_COMMAND && part == RUN_COMMAND => {
-            supervise::run(Path::new(directory), Part::First)
-        }
-        (_, [command, part, directory])
-            if command == SUPERVISE_COMMAND && part == CONTINUE_COMMAND =>
-        {
-            supervise::run(Path::new(directory), Part::Next)
-        }
-        (_, [command, part, directory, arguments @ ..])
-            if command == SUPERVISE_COMMAND && part == DRAIN_COMMAND =>
-        {
-            supervise::parse_drain_args(arguments).and_then(|max_submissions| {
-                supervise::run(Path::new(directory), Part::Drain { max_submissions })
-            })
-        }
-        (_, [command, part, package, flags @ ..])
-            if command == SUPERVISE_COMMAND && part == TEST_JUDGE_COMMAND =>
-        {
-            return match judge::test_judge_cli(package, flags) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::from(EXIT_FAILED),
-                Err(error) => {
-                    eprintln!("smenos: {error}");
-                    ExitCode::from(EXIT_FAILED)
-                }
-            };
-        }
-        (_, [command, arguments @ ..]) if command == REPLACE_COMMAND => {
-            if has_help_flag(
-                arguments,
-                &[
-                    "--name",
-                    "--brief",
-                    "--provider",
-                    "--model",
-                    "--reasoning-effort",
-                    "--prices",
-                    "--account",
-                    "--message",
-                ],
-            ) {
-                return print_help(REPLACE_USAGE);
-            }
-            match arguments {
-                [directory, agent, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", REPLACE_USAGE);
-                    }
-                    if agent.starts_with('-') {
-                        return leading_dash_error(agent, "<agent>", REPLACE_USAGE);
-                    }
-                    supervise::replace(Path::new(directory), agent, flags)
-                }
-                [directory] if directory.starts_with('-') => {
-                    return leading_dash_error(directory, "<run>", REPLACE_USAGE);
-                }
-                _ => return usage_error(REPLACE_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == MODIFY_COMMAND => {
-            if has_help_flag(
-                arguments,
-                &[
-                    "--name",
-                    "--brief",
-                    "--model",
-                    "--reasoning-effort",
-                    "--prices",
-                    "--message",
-                ],
-            ) {
-                return print_help(MODIFY_USAGE);
-            }
-            match arguments {
-                [directory, agent, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", MODIFY_USAGE);
-                    }
-                    if agent.starts_with('-') {
-                        return leading_dash_error(agent, "<agent>", MODIFY_USAGE);
-                    }
-                    supervise::modify(Path::new(directory), agent, flags)
-                }
-                [directory] if directory.starts_with('-') => {
-                    return leading_dash_error(directory, "<run>", MODIFY_USAGE);
-                }
-                _ => return usage_error(MODIFY_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == EXTEND_COMMAND => {
-            if has_help_flag(
-                arguments,
-                &[
-                    "--add-minutes",
-                    "--budget-dollars",
-                    "--judge-budget-dollars",
-                    "--leg-dollars",
-                    "--stall-dollars",
-                ],
-            ) {
-                return print_help(EXTEND_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", EXTEND_USAGE);
-                    }
-                    supervise::extend(Path::new(directory), flags)
-                }
-                [] => return usage_error(EXTEND_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == STATUS_COMMAND => {
-            if arguments.iter().any(|arg| is_help_flag(arg)) {
-                return print_help(STATUS_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] if !directory.starts_with('-') => {
-                    status::print_cli(directory, flags)
-                }
-                [first, ..] if first.starts_with('-') => {
-                    match extract_positional_with_known_flags(arguments, &["--json"], &[]) {
-                        Some((directory, flags)) => status::print_cli(&directory, &flags),
-                        None => return leading_dash_error(first, "<run>", STATUS_USAGE),
-                    }
-                }
-                _ => return usage_error(STATUS_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == RESULTS_COMMAND => {
-            if has_help_flag(arguments, &["--id"]) {
-                return print_help(RESULTS_USAGE);
-            }
-            match arguments {
-                [directory, flags @ ..] if !directory.starts_with('-') => {
-                    results::print_cli(directory, flags)
-                }
-                [first, ..] if first.starts_with('-') => {
-                    match extract_positional_with_known_flags(
-                        arguments,
-                        &["--valid", "--invalid", "--json"],
-                        &["--id"],
-                    ) {
-                        Some((directory, flags)) => results::print_cli(&directory, &flags),
-                        None => return leading_dash_error(first, "<run>", RESULTS_USAGE),
-                    }
-                }
-                _ => return usage_error(RESULTS_USAGE),
-            }
-        }
-        (_, [command, arguments @ ..]) if command == TEST_JUDGE_COMMAND => {
-            if has_help_flag(
-                arguments,
-                &["--model", "--api-base", "--baton", "--role", "--expect"],
-            ) {
-                return print_help(TEST_JUDGE_USAGE);
-            }
-            match arguments {
-                [package, flags @ ..] => {
-                    if package.starts_with('-') {
-                        return leading_dash_error(package, "<package>", TEST_JUDGE_USAGE);
-                    }
-                    return run_test_judge(package, flags);
-                }
-                [] => return usage_error(TEST_JUDGE_USAGE),
-            }
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
-    match outcome {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+    match dispatch(&invoked, &rest) {
+        Err(code) => code,
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(error)) => {
             eprintln!("smenos: {error}");
             ExitCode::from(EXIT_FAILED)
         }

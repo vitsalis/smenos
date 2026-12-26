@@ -1,8 +1,8 @@
 use super::{
-    BatonMode, CONFIG_FILE_NAME, Config, ModelSpec, Objective, Package, Prices, Provider,
-    RefereeSpec, SECONDS_PER_MINUTE, SandboxMode,
+    CONFIG_FILE_NAME, Config, ModelSpec, Package, Prices, RefereeSpec, SECONDS_PER_MINUTE,
+    SandboxMode,
 };
-use crate::auth::{home_dir, validate_account_name};
+use crate::auth::home_dir;
 use crate::fs_safe::read_regular_capped;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -78,15 +78,9 @@ fn lexically_normalize_absolute(joined: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::ParentDir => {
                 let _ = normalized.pop();
-                if normalized.as_os_str().is_empty() {
-                    normalized.push(Path::new("/"));
-                }
             }
             other => normalized.push(other.as_os_str()),
         }
-    }
-    if normalized.as_os_str().is_empty() {
-        normalized.push(Path::new("/"));
     }
     normalized
 }
@@ -318,15 +312,9 @@ fn check_model_spec(spec: &ModelSpec, field_name: &str) -> Result<(), String> {
     )?;
     crate::proxy::validate_base_url(&spec.api_base)
         .map_err(|error| format!("{field_name}.api_base is not a valid URL: {error}"))?;
-    validate_account_name(&spec.account).map_err(|error| format!("{field_name}: {error}"))?;
     if spec.max_output_tokens == Some(0) {
         return Err(format!(
             "{field_name}.max_output_tokens is 0; give tokens above zero or omit it"
-        ));
-    }
-    if spec.provider == Provider::Anthropic && spec.max_output_tokens.is_none() {
-        return Err(format!(
-            "{field_name} uses provider \"anthropic\" without max_output_tokens; give a positive integer"
         ));
     }
     if let Some(seconds) = spec.timeout_seconds {
@@ -341,17 +329,12 @@ fn check_model_spec(spec: &ModelSpec, field_name: &str) -> Result<(), String> {
             ));
         }
     }
-    prices_check(&spec.prices_raw, Some(field_name))?;
     prices_check(&spec.prices, Some(field_name))?;
     Ok(())
 }
 
 impl Config {
     pub(super) fn check(&self) -> Result<(), String> {
-        absolute(&self.package, "package")?;
-        if self.agents == 0 || self.groups.is_empty() {
-            return Err("agents is 0; give at least one agent".to_owned());
-        }
         let mut counted: u32 = 0;
         for group in &self.groups {
             assert!(group.count >= 1, "agent group count must be at least 1");
@@ -374,7 +357,7 @@ impl Config {
             return Err("agent_memory_bytes is 0; give bytes above zero".to_owned());
         }
         if let Some(cpus) = self.agent_cpus
-            && (!cpus.is_finite() || cpus < MIN_CPUS || (cpus * 100.0).round() < 1.0)
+            && (!cpus.is_finite() || cpus < MIN_CPUS)
         {
             return Err(format!(
                 "agent_cpus is {cpus}; give a finite number of at least 0.01"
@@ -450,17 +433,8 @@ impl Config {
                 Some(name) => format!("agent \"{name}\""),
                 None => format!("agent {first_agent}"),
             };
-            if let Some(name) = &slot.name {
-                validate_agent_name(name)?;
-            }
-            if let Some(role) = &slot.role {
-                validate_role_name(role).map_err(|error| format!("{label}: {error}"))?;
-            }
             if let Some(leg) = slot.leg_dollars {
                 amount(leg, &format!("leg_dollars of {label}"))?;
-            }
-            if let Some(brief) = &slot.brief {
-                absolute(brief, &format!("the brief of {label}"))?;
             }
             non_empty(
                 &slot.model,
@@ -479,15 +453,9 @@ impl Config {
             )?;
             crate::proxy::validate_base_url(&slot.api_base)
                 .map_err(|error| format!("the api_base of {label} is not a valid URL: {error}"))?;
-            validate_account_name(&slot.account).map_err(|error| format!("{label}: {error}"))?;
             if slot.max_output_tokens == Some(0) {
                 return Err(format!(
                     "the max_output_tokens of {label} is 0; give tokens above zero or omit it"
-                ));
-            }
-            if slot.provider == Provider::Anthropic && slot.max_output_tokens.is_none() {
-                return Err(format!(
-                    "{label} uses provider \"anthropic\" without max_output_tokens; give a positive integer"
                 ));
             }
             if slot.allow_host_network && self.sandbox == SandboxMode::None {
@@ -495,7 +463,6 @@ impl Config {
                     "{label}: allow_host_network: true requires sandbox \"bwrap\" (sandbox \"none\" already has no network isolation); set sandbox to \"bwrap\" or omit allow_host_network"
                 ));
             }
-            prices_check(&slot.prices_raw, Some(&label))?;
             prices_check(&slot.prices, Some(&label))?;
             first_agent = first_agent.saturating_add(group.count);
         }
@@ -521,13 +488,6 @@ impl Config {
             num_roles >= 1,
             "validated package manifest declares at least one role"
         );
-        if self.judge_model.is_some() != self.judge_budget_dollars.is_some() {
-            return Err(
-                "judge_model and judge_budget_dollars must be set together or omitted together"
-                    .to_owned(),
-            );
-        }
-        let is_catalog = matches!(package.manifest.objective, Objective::Catalog { .. });
         let per_agent_budget = self.budget_dollars / (self.agents as f64);
         let mut max_leg_dollars: Option<f64> = None;
         let mut warned_tight_leg = false;
@@ -535,51 +495,20 @@ impl Config {
 
         for group in &self.groups {
             let slot = &group.slot;
-            match slot.role.as_deref() {
-                Some(requested) => {
-                    let Some((_, manifest_baton)) = package
-                        .manifest
-                        .roles
-                        .iter()
-                        .find(|(declared, _)| declared == requested)
-                    else {
-                        let declared: Vec<&str> = package
-                            .manifest
-                            .roles
-                            .iter()
-                            .map(|(name, _)| name.as_str())
-                            .collect();
-                        return Err(format!(
-                            "agent {first_agent} requests unknown role {requested:?}; package declares roles: {}",
-                            declared.join(", ")
-                        ));
-                    };
-                    let resolved_baton = slot.baton.or(self.baton).unwrap_or(*manifest_baton);
-                    if is_catalog && resolved_baton == BatonMode::Seed {
-                        return Err(format!(
-                            "agent {first_agent} (role {requested:?}) resolves to baton mode \"seed\" on a catalog objective; use \"blind\" or \"observe\""
-                        ));
-                    }
-                }
-                None => {
-                    let start_offset = ((first_agent - 1) as usize) % num_roles;
-                    let span = (group.count as usize).min(num_roles);
-                    for step in 0..span {
-                        let (role_name, manifest_baton) =
-                            &package.manifest.roles[(start_offset + step) % num_roles];
-                        let resolved_baton = slot.baton.or(self.baton).unwrap_or(*manifest_baton);
-                        if is_catalog && resolved_baton == BatonMode::Seed {
-                            let offending_agent = first_agent.saturating_add(step as u32);
-                            return Err(format!(
-                                "agent {offending_agent} (role {role_name:?}) resolves to baton mode \"seed\" on a catalog objective; use \"blind\" or \"observe\""
-                            ));
-                        }
-                    }
-                }
+            let span = if slot.role.is_some() {
+                1
+            } else {
+                (group.count as usize).min(num_roles)
+            };
+            for step in 0..span {
+                let _ = self.resolve_slot_role_and_baton(
+                    slot,
+                    package,
+                    first_agent.saturating_add(step as u32),
+                )?;
             }
 
             if let Some(leg) = slot.leg_dollars.or(self.leg_dollars) {
-                amount(leg, "leg_dollars")?;
                 if per_agent_budget + money_tolerance(per_agent_budget, leg) < leg {
                     return Err(format!(
                         "budget_dollars ({:.4}) across {} agent(s) gives {:.4} per agent, below leg_dollars ({:.4}); raise budget_dollars, lower leg_dollars, or reduce agents",
@@ -617,7 +546,6 @@ impl Config {
         }
 
         if let Some(stall) = self.stall_dollars {
-            amount(stall, "stall_dollars")?;
             if let Some(leg) = max_leg_dollars {
                 let min_stall = (self.agents as f64) * leg;
                 if stall + money_tolerance(stall, min_stall) < min_stall {
@@ -738,14 +666,7 @@ impl Config {
                 sandbox: SandboxMode::None,
                 ..
             }
-        ) || matches!(
-            package.manifest.referee,
-            RefereeSpec::Command {
-                sandbox: SandboxMode::None,
-                ..
-            }
-        ) && self.referee.is_none()
-        {
+        ) {
             warnings.push(
                 "referee.sandbox is \"none\"; custom referee commands run without namespace isolation"
                     .to_owned(),
@@ -758,22 +679,14 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
-    use super::super::RawConfig;
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
         match result {
             Ok(value) => value,
             Err(error) => panic!("{context}: {error}"),
         }
-    }
-
-    fn parse_config(value: Value, run: &Path) -> Result<Config, String> {
-        let raw: RawConfig = serde_json::from_value(value).map_err(|error| error.to_string())?;
-        let config = Config::from_raw(raw, run)?;
-        config.check()?;
-        Ok(config)
     }
 
     #[test]
@@ -787,7 +700,10 @@ mod tests {
             "budget_dollars": 1.0,
             "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
         });
-        let mut config = must(parse_config(base, run), "parse u32::MAX agents count");
+        let mut config = must(
+            Config::parse_value_for_run(base, run),
+            "parse u32::MAX agents count",
+        );
         assert_eq!(config.agents, u32::MAX);
         assert_eq!(config.groups.len(), 1);
         assert_eq!(config.groups[0].count, u32::MAX);
@@ -847,7 +763,7 @@ mod tests {
             "budget_dollars": 1.0,
             "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
         });
-        let Some(error) = parse_config(overflow, run).err() else {
+        let Some(error) = Config::parse_value_for_run(overflow, run).err() else {
             panic!("expected overflow error");
         };
         assert!(
@@ -865,7 +781,10 @@ mod tests {
             "budget_dollars": 1.0,
             "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
         });
-        let config = must(parse_config(max_spec, run), "parse u32::MAX spec");
+        let config = must(
+            Config::parse_value_for_run(max_spec, run),
+            "parse u32::MAX spec",
+        );
         assert_eq!(config.agents, u32::MAX);
         assert_eq!(config.groups.len(), 1);
         assert_eq!(config.slot_name(1), Some("scout"));
