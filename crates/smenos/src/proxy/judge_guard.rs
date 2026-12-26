@@ -14,10 +14,12 @@ const MAX_RETAINED_JUDGE_INVOCATIONS: usize = 64;
 const BYTES_PER_CONSERVATIVE_TOKEN: u64 = 3;
 const IN_FLIGHT_POLL_SLICE: Duration = Duration::from_millis(200);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
+const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const PROXY_ERROR_HEADER: &str = "X-Smenos-Proxy-Error";
+const JUDGE_PERSIST_METERING_ERROR: &str = "failed to persist authoritative judge usage ledger";
 pub(super) const HEADER_END: &[u8] = b"\r\n\r\n";
 
 fn budget_cap_reached(spent: f64, budget_dollars: f64) -> bool {
@@ -53,8 +55,10 @@ impl SharedJudgeState {
         expected_model: String,
         budget_dollars: f64,
     ) -> Self {
-        let initial_spent = ledger.spent_dollars(&prices).unwrap_or(f64::INFINITY);
-        let initial_exceeded = budget_cap_reached(initial_spent, budget_dollars);
+        let initial_exceeded = match ledger.persisted_spent_dollars(&prices) {
+            Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
+            None => false,
+        };
         Self {
             ledger,
             prices,
@@ -78,21 +82,34 @@ impl SharedJudgeState {
         self.ledger.spent_dollars(&self.prices)
     }
 
-    pub(super) fn record_tokens(&self, delta: TokenCounts, peak_context: u64) {
-        if delta == TokenCounts::default() {
-            return;
+    pub(super) fn ensure_persisted(&self) -> Result<(), String> {
+        self.ledger.ensure_persisted()
+    }
+
+    fn compute_budget_exceeded(&self, budget_dollars: f64) -> bool {
+        match self.ledger.persisted_spent_dollars(&self.prices) {
+            Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
+            None => false,
         }
-        self.ledger
-            .record_priced_with_peak(0, delta, peak_context, &self.prices);
+    }
+
+    pub(super) fn record_tokens(
+        &self,
+        delta: TokenCounts,
+        peak_context: u64,
+    ) -> Result<(), String> {
+        if delta == TokenCounts::default() {
+            return Ok(());
+        }
+        let persist_result =
+            self.ledger
+                .record_priced_with_peak(0, delta, peak_context, &self.prices);
         let mut guard = match self.budget.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let spent = self
-            .ledger
-            .spent_dollars(&self.prices)
-            .unwrap_or(f64::INFINITY);
-        guard.budget_exceeded = budget_cap_reached(spent, guard.budget_dollars);
+        guard.budget_exceeded = self.compute_budget_exceeded(guard.budget_dollars);
+        persist_result
     }
 
     pub(super) fn set_budget_dollars(&self, budget_dollars: f64) {
@@ -101,11 +118,7 @@ impl SharedJudgeState {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.budget_dollars = budget_dollars;
-        let spent = self
-            .ledger
-            .spent_dollars(&self.prices)
-            .unwrap_or(f64::INFINITY);
-        guard.budget_exceeded = budget_cap_reached(spent, budget_dollars);
+        guard.budget_exceeded = self.compute_budget_exceeded(budget_dollars);
     }
 
     pub(super) fn is_budget_exceeded(&self) -> bool {
@@ -113,11 +126,7 @@ impl SharedJudgeState {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let spent = self
-            .ledger
-            .spent_dollars(&self.prices)
-            .unwrap_or(f64::INFINITY);
-        let exceeded = budget_cap_reached(spent, guard.budget_dollars);
+        let exceeded = self.compute_budget_exceeded(guard.budget_dollars);
         guard.budget_exceeded = exceeded;
         exceeded
     }
@@ -150,6 +159,7 @@ fn conservative_estimate(request_bytes: u64, response_bytes: u64) -> TokenCounts
 
 pub(super) enum InFlightAcquireError {
     Shutdown,
+    InvocationEnded,
     Timeout,
 }
 
@@ -172,6 +182,7 @@ impl Drop for JudgeSlotInFlightGuard<'_> {
 pub(super) struct JudgeSlotState {
     pub(super) shared: Arc<SharedJudgeState>,
     invocation_seq: AtomicU64,
+    active_invocation: AtomicU64,
     request_seq: AtomicU64,
     invocations: Mutex<BTreeMap<u64, InvocationMeter>>,
     in_flight_gate: (Mutex<bool>, Condvar),
@@ -193,14 +204,52 @@ impl JudgeSlotState {
         Self {
             shared,
             invocation_seq: AtomicU64::new(0),
+            active_invocation: AtomicU64::new(0),
             request_seq: AtomicU64::new(0),
             invocations: Mutex::new(BTreeMap::new()),
             in_flight_gate: (Mutex::new(false), Condvar::new()),
         }
     }
 
+    fn notify_in_flight_waiters(&self) {
+        let (lock, cvar) = &self.in_flight_gate;
+        let _guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cvar.notify_all();
+    }
+
+    pub(super) fn active_invocation_id(&self) -> u64 {
+        self.active_invocation.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_invocation_active(&self, invocation_id: u64) -> bool {
+        invocation_id != 0 && self.active_invocation.load(Ordering::SeqCst) == invocation_id
+    }
+
+    pub(super) fn deactivate_active_invocation(&self) {
+        self.active_invocation.store(0, Ordering::SeqCst);
+        self.notify_in_flight_waiters();
+    }
+
+    pub(super) fn end_invocation(&self, invocation_id: u64) -> bool {
+        if invocation_id == 0 {
+            return false;
+        }
+        let ended = self
+            .active_invocation
+            .compare_exchange(invocation_id, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if ended {
+            self.notify_in_flight_waiters();
+        }
+        ended
+    }
+
     pub(super) fn acquire_in_flight(
         &self,
+        invocation_id: u64,
         timeout: Duration,
         shutdown: &AtomicBool,
     ) -> Result<JudgeSlotInFlightGuard<'_>, InFlightAcquireError> {
@@ -210,9 +259,18 @@ impl JudgeSlotState {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(InFlightAcquireError::Shutdown);
+        }
+        if !self.is_invocation_active(invocation_id) {
+            return Err(InFlightAcquireError::InvocationEnded);
+        }
         while *busy {
             if shutdown.load(Ordering::Relaxed) {
                 return Err(InFlightAcquireError::Shutdown);
+            }
+            if !self.is_invocation_active(invocation_id) {
+                return Err(InFlightAcquireError::InvocationEnded);
             }
             let wait_for = match deadline {
                 Some(limit) => {
@@ -234,6 +292,9 @@ impl JudgeSlotState {
         if shutdown.load(Ordering::Relaxed) {
             return Err(InFlightAcquireError::Shutdown);
         }
+        if !self.is_invocation_active(invocation_id) {
+            return Err(InFlightAcquireError::InvocationEnded);
+        }
         *busy = true;
         Ok(JudgeSlotInFlightGuard {
             gate: &self.in_flight_gate,
@@ -242,19 +303,35 @@ impl JudgeSlotState {
 
     pub(super) fn begin_invocation(&self) -> u64 {
         let id = self.invocation_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        map.insert(id, InvocationMeter::default());
-        while map.len() > MAX_RETAINED_JUDGE_INVOCATIONS {
-            let _ = map.pop_first();
+        {
+            let mut map = match self.invocations.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            map.insert(id, InvocationMeter::default());
+            while map.len() > MAX_RETAINED_JUDGE_INVOCATIONS {
+                let _ = map.pop_first();
+            }
         }
+        self.active_invocation.store(id, Ordering::SeqCst);
+        self.notify_in_flight_waiters();
         id
     }
 
     pub(super) fn current_invocation_id(&self) -> u64 {
         self.invocation_seq.load(Ordering::SeqCst)
+    }
+
+    fn record_metering_error_if_absent(&self, invocation_id: u64, message: String) {
+        let mut map = match self.invocations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(meter) = map.get_mut(&invocation_id)
+            && meter.metering_error.is_none()
+        {
+            meter.metering_error = Some(message);
+        }
     }
 
     pub(super) fn begin_upstream_request(&self, invocation_id: u64, request_bytes: u64) -> u64 {
@@ -301,7 +378,7 @@ impl JudgeSlotState {
         req_id: u64,
         chunk_bytes: usize,
         delta: Option<(TokenCounts, u64)>,
-    ) {
+    ) -> Result<(), ()> {
         let mut to_record: Option<(TokenCounts, u64)> = None;
         {
             let mut map = match self.invocations.lock() {
@@ -328,12 +405,22 @@ impl JudgeSlotState {
                 to_record = Some((d, peak));
             }
         }
-        if let Some((unpaid, peak)) = to_record {
-            self.shared.record_tokens(unpaid, peak);
+        if let Some((unpaid, peak)) = to_record
+            && self.shared.record_tokens(unpaid, peak).is_err()
+        {
+            self.record_metering_error_if_absent(
+                invocation_id,
+                JUDGE_PERSIST_METERING_ERROR.to_owned(),
+            );
+            return Err(());
         }
+        Ok(())
     }
 
-    pub(super) fn finalize_upstream_request(&self, fin: FinalizeJudgeRequest<'_>) {
+    pub(super) fn finalize_upstream_request(
+        &self,
+        fin: FinalizeJudgeRequest<'_>,
+    ) -> Result<(), ()> {
         let FinalizeJudgeRequest {
             invocation_id,
             req_id,
@@ -344,8 +431,13 @@ impl JudgeSlotState {
             status_code,
             error_bytes,
         } = fin;
-        if final_delta.is_some() {
-            self.on_response_chunk(invocation_id, req_id, 0, final_delta);
+        let mut persisted = true;
+        if final_delta.is_some()
+            && self
+                .on_response_chunk(invocation_id, req_id, 0, final_delta)
+                .is_err()
+        {
+            persisted = false;
         }
         let quota_msg = if !is_2xx {
             error_bytes.and_then(|bytes| detect_non_2xx_usage_limit(provider, status_code, bytes))
@@ -389,10 +481,17 @@ impl JudgeSlotState {
                 fallback_record = Some((est, peak));
             }
         }
-        if let Some((unpaid, peak)) = fallback_record {
-            self.shared.record_tokens(unpaid, peak);
+        if let Some((unpaid, peak)) = fallback_record
+            && self.shared.record_tokens(unpaid, peak).is_err()
+        {
+            self.record_metering_error_if_absent(
+                invocation_id,
+                JUDGE_PERSIST_METERING_ERROR.to_owned(),
+            );
+            persisted = false;
         }
         let _ = self.shared.is_budget_exceeded();
+        if persisted { Ok(()) } else { Err(()) }
     }
 
     fn settle_in_flight_for_invocation(&self, invocation_id: u64) {
@@ -426,7 +525,12 @@ impl JudgeSlotState {
             }
         }
         for (unpaid, peak) in to_record {
-            self.shared.record_tokens(unpaid, peak);
+            if self.shared.record_tokens(unpaid, peak).is_err() {
+                self.record_metering_error_if_absent(
+                    invocation_id,
+                    JUDGE_PERSIST_METERING_ERROR.to_owned(),
+                );
+            }
         }
     }
 
@@ -483,9 +587,9 @@ pub(super) fn validate_and_normalize_judge_request_body(
     let mut needs_rewrite = false;
     match obj.get("model") {
         Some(Value::String(model)) if model == expected_model => {}
-        Some(Value::String(other)) => {
+        Some(Value::String(_)) => {
             return Err(format!(
-                "judge proxy requires model {expected_model:?}, got {other:?}"
+                "judge proxy requires model {expected_model:?}; omit \"model\" or set it to {expected_model:?}"
             ));
         }
         Some(Value::Null) | None => {
@@ -675,6 +779,33 @@ fn close_gracefully(stream: &mut UnixStream) {
     let _ = stream.shutdown(Shutdown::Read);
 }
 
+fn write_slices_with_timeout(stream: &mut UnixStream, slices: &[&[u8]], timeout: Duration) -> bool {
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return false;
+    };
+    for &slice in slices {
+        let mut written = 0usize;
+        while written < slice.len() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            if stream.set_write_timeout(Some(remaining)).is_err() {
+                return false;
+            }
+            match stream.write(&slice[written..]) {
+                Ok(0) => return false,
+                Ok(count) => written += count,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+    stream.flush().is_ok()
+}
+
 pub(super) fn send_status_body(stream: &mut UnixStream, status: &str, body: &str) {
     assert!(
         !body.is_empty(),
@@ -685,10 +816,7 @@ pub(super) fn send_status_body(stream: &mut UnixStream, status: &str, body: &str
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
-    if stream.write_all(head.as_bytes()).is_ok()
-        && stream.write_all(bytes).is_ok()
-        && stream.flush().is_ok()
-    {
+    if write_slices_with_timeout(stream, &[head.as_bytes(), bytes], ERROR_WRITE_TIMEOUT) {
         close_gracefully(stream);
     } else {
         let _ = stream.shutdown(Shutdown::Both);
@@ -708,10 +836,7 @@ pub(super) fn send_json_status_body(stream: &mut UnixStream, status: &str, messa
         "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
-    if stream.write_all(head.as_bytes()).is_ok()
-        && stream.write_all(bytes).is_ok()
-        && stream.flush().is_ok()
-    {
+    if write_slices_with_timeout(stream, &[head.as_bytes(), bytes], ERROR_WRITE_TIMEOUT) {
         close_gracefully(stream);
     } else {
         let _ = stream.shutdown(Shutdown::Both);
@@ -725,9 +850,7 @@ pub(super) fn send_proxy_error(stream: &mut UnixStream, status: &str, kind: &str
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\n{PROXY_ERROR_HEADER}: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
-    let _ = stream.write_all(response.as_bytes());
-    let _ = stream.write_all(bytes);
-    let _ = stream.flush();
+    let _ = write_slices_with_timeout(stream, &[response.as_bytes(), bytes], ERROR_WRITE_TIMEOUT);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -735,12 +858,17 @@ struct DeadlineReader<'a> {
     stream: &'a mut UnixStream,
     deadline: Option<Instant>,
     shutdown: &'a AtomicBool,
+    judge_cancel: Option<(&'a JudgeSlotState, u64)>,
 }
 
 impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            if self.shutdown.load(Ordering::Relaxed) {
+            if self.shutdown.load(Ordering::Relaxed)
+                || self
+                    .judge_cancel
+                    .is_some_and(|(js, id)| !js.is_invocation_active(id))
+            {
                 return Err(std::io::Error::new(
                     ErrorKind::ConnectionAborted,
                     "proxy shutting down",
@@ -771,7 +899,11 @@ impl Read for DeadlineReader<'_> {
                     if error.kind() == ErrorKind::WouldBlock
                         || error.kind() == ErrorKind::TimedOut =>
                 {
-                    if self.shutdown.load(Ordering::Relaxed) {
+                    if self.shutdown.load(Ordering::Relaxed)
+                        || self
+                            .judge_cancel
+                            .is_some_and(|(js, id)| !js.is_invocation_active(id))
+                    {
                         return Err(std::io::Error::new(
                             ErrorKind::ConnectionAborted,
                             "proxy shutting down",
@@ -794,6 +926,7 @@ impl Read for DeadlineReader<'_> {
 pub(super) enum BodyReadError {
     BadRequest,
     TooLarge,
+    TrailerTooLarge,
     Timeout,
 }
 
@@ -860,12 +993,14 @@ pub(super) fn read_request_body(
     framing: BodyFraming,
     timeout: Duration,
     shutdown: &AtomicBool,
+    judge_cancel: Option<(&JudgeSlotState, u64)>,
 ) -> Result<Vec<u8>, BodyReadError> {
     let deadline = Instant::now().checked_add(timeout);
     let reader = DeadlineReader {
         stream: client,
         deadline,
         shutdown,
+        judge_cancel,
     };
     let mut chained = leftover.chain(reader);
     match framing {
@@ -892,10 +1027,17 @@ pub(super) fn read_request_body(
                 }
                 let size = u64::from_str_radix(hex, 16).map_err(|_| BodyReadError::BadRequest)?;
                 if size == 0 {
+                    let mut trailer_bytes: usize = 0;
                     loop {
                         let trailer = read_crlf_line_capped(&mut buffered, MAX_CHUNK_LINE_BYTES)?;
                         if trailer == b"\r\n" {
                             return Ok(body);
+                        }
+                        trailer_bytes = trailer_bytes
+                            .checked_add(trailer.len())
+                            .ok_or(BodyReadError::TrailerTooLarge)?;
+                        if trailer_bytes > MAX_HEADER_BYTES {
+                            return Err(BodyReadError::TrailerTooLarge);
                         }
                     }
                 }
@@ -1008,12 +1150,12 @@ mod tests {
 
         let inv1 = slot.begin_invocation();
         let req1 = slot.begin_upstream_request(inv1, 300);
-        slot.on_response_chunk(inv1, req1, 600, None);
+        let _ = slot.on_response_chunk(inv1, req1, 600, None);
 
         let inv2 = slot.begin_invocation();
         assert_eq!(slot.invocation_tokens(inv2), TokenCounts::default());
 
-        slot.finalize_upstream_request(FinalizeJudgeRequest {
+        let _ = slot.finalize_upstream_request(FinalizeJudgeRequest {
             invocation_id: inv1,
             req_id: req1,
             is_2xx: true,
@@ -1036,14 +1178,18 @@ mod tests {
         assert_eq!(slot.invocation_tokens(inv2), TokenCounts::default());
         assert!(slot.take_invocation_metering_error(inv2).is_none());
 
-        shared.record_tokens(
-            TokenCounts {
-                input_tokens: 600_000,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 0,
-            },
-            600_000,
+        assert!(
+            shared
+                .record_tokens(
+                    TokenCounts {
+                        input_tokens: 600_000,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                        output_tokens: 0,
+                    },
+                    600_000,
+                )
+                .is_ok()
         );
         assert!(shared.is_budget_exceeded());
         shared.set_budget_dollars(5.0);
@@ -1057,5 +1203,219 @@ mod tests {
             Err(poisoned) => poisoned.into_inner().len(),
         };
         assert!(map_len <= MAX_RETAINED_JUDGE_INVOCATIONS);
+    }
+
+    #[test]
+    fn validate_judge_body_does_not_reflect_untrusted_model_value() {
+        let spoofed = "\u{80}".repeat(200_000);
+        let body = json!({"model": spoofed, "input": "x"}).to_string();
+        let Err(err) = validate_and_normalize_judge_request_body(
+            Provider::OpenAiResponses,
+            "gpt-5-judge",
+            body.into_bytes(),
+        ) else {
+            panic!("expected spoofed model rejection");
+        };
+        assert!(
+            err.len() < 256,
+            "error reflected untrusted model value ({} bytes)",
+            err.len()
+        );
+        assert!(err.contains("gpt-5-judge"), "{err}");
+        assert!(!err.contains("\\u{80}"), "{err}");
+    }
+
+    #[test]
+    fn error_writers_time_out_on_stalled_peer_without_blocking() {
+        let payload = "x".repeat(512 * 1024);
+        for kind in 0..3u8 {
+            let Ok((mut writer, _stalled_peer)) = UnixStream::pair() else {
+                panic!("unix stream pair");
+            };
+            let body = payload.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                match kind {
+                    0 => send_status_body(&mut writer, "400 Bad Request", &body),
+                    1 => send_json_status_body(&mut writer, "400 Bad Request", &body),
+                    _ => send_proxy_error(&mut writer, "503 Service Unavailable", "retry", &body),
+                }
+                let _ = tx.send(());
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+                "error writer {kind} hung indefinitely on stalled non-reading peer"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_trailers_are_bounded_by_max_header_bytes() {
+        let Ok((mut ok_client, mut ok_server)) = UnixStream::pair() else {
+            panic!("unix stream pair");
+        };
+        let ok_raw = b"2\r\n{}\r\n0\r\nX-Checksum: ok\r\n\r\n";
+        let ok_writer = std::thread::spawn(move || {
+            let _ = ok_client.write_all(ok_raw);
+        });
+        let shutdown = AtomicBool::new(false);
+        let ok_res = read_request_body(
+            &mut ok_server,
+            &[],
+            BodyFraming::Chunked,
+            Duration::from_secs(5),
+            &shutdown,
+            None,
+        );
+        drop(ok_server);
+        let _ = ok_writer.join();
+        assert!(matches!(ok_res, Ok(ref bytes) if bytes == b"{}"));
+
+        let Ok((mut client, mut server)) = UnixStream::pair() else {
+            panic!("unix stream pair");
+        };
+        let mut raw = Vec::from(&b"2\r\n{}\r\n0\r\n"[..]);
+        for _ in 0..32 {
+            raw.extend_from_slice(b"X-Trailer: ");
+            raw.extend_from_slice(&[b'a'; 900]);
+            raw.extend_from_slice(b"\r\n");
+        }
+        let writer = std::thread::spawn(move || {
+            let _ = client.write_all(&raw);
+        });
+        let result = read_request_body(
+            &mut server,
+            &[],
+            BodyFraming::Chunked,
+            Duration::from_secs(5),
+            &shutdown,
+            None,
+        );
+        drop(server);
+        let _ = writer.join();
+        assert!(
+            matches!(result, Err(BodyReadError::TrailerTooLarge)),
+            "oversized chunked trailers must fail with TrailerTooLarge"
+        );
+    }
+
+    #[test]
+    fn judge_slot_surfaces_ledger_persistence_failure_in_metering_and_spent_dollars() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = crate::fs_safe::remove_dir_all_safe(&self.0);
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("smenos-judge-persist-test-{}", std::process::id()));
+        let _ = crate::fs_safe::remove_dir_all_safe(&root);
+        let _cleanup = TempDir(root.clone());
+        let usage_dir = root.join("proxy-usage");
+        let Ok(ledger) = SlotUsageLedger::load(
+            Some(&usage_dir),
+            "judge",
+            true,
+            false,
+            TokenCounts::default(),
+        ) else {
+            panic!("load judge ledger");
+        };
+        let prices = Prices {
+            input: 2.0,
+            cached_input: 0.2,
+            cache_write: None,
+            output: 6.0,
+        };
+        let shared = Arc::new(SharedJudgeState::new(
+            ledger,
+            prices,
+            "gpt-5-judge".to_owned(),
+            1.0,
+        ));
+        let slot = JudgeSlotState::new(Arc::clone(&shared));
+        let inv = slot.begin_invocation();
+        let req = slot.begin_upstream_request(inv, 100);
+        if let Err(err) = crate::fs_safe::remove_dir_all_safe(&usage_dir) {
+            panic!("remove usage dir: {err}");
+        }
+        let delta = TokenCounts {
+            input_tokens: 600_000,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens: 500,
+        };
+        assert!(
+            slot.on_response_chunk(inv, req, 128, Some((delta, 600_500)))
+                .is_err()
+        );
+        assert!(shared.ensure_persisted().is_err());
+        assert!(
+            !shared.is_budget_exceeded(),
+            "is_budget_exceeded must stay false while persist_error is latched so supervisor reaches spent_dollars()"
+        );
+        let Err(spent_err) = shared.spent_dollars() else {
+            panic!("spent_dollars must return persistence error");
+        };
+        let root_str = root.display().to_string();
+        let usage_str = usage_dir.display().to_string();
+        assert!(spent_err.contains(&usage_str), "{spent_err}");
+        let Some(err) = slot.take_invocation_metering_error(inv) else {
+            panic!("expected metering error after persistence failure");
+        };
+        assert_eq!(err, "failed to persist authoritative judge usage ledger");
+        assert!(
+            !err.contains(&root_str) && !err.contains(&usage_str),
+            "{err}"
+        );
+
+        if let Err(err) = crate::fs_safe::ensure_dir_exists(&usage_dir) {
+            panic!("recreate usage dir: {err}");
+        }
+        assert!(shared.ensure_persisted().is_ok());
+        assert!(shared.is_budget_exceeded());
+        let Ok(recovered_spent) = shared.spent_dollars() else {
+            panic!("spent_dollars should recover after persistence succeeds");
+        };
+        assert!(recovered_spent >= 1.2, "{recovered_spent}");
+    }
+
+    #[test]
+    fn acquire_in_flight_unblocks_immediately_when_invocation_ends_or_rolls_over() {
+        let shared = test_shared_state(1.0);
+        let slot = Arc::new(JudgeSlotState::new(shared));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let inv1 = slot.begin_invocation();
+        let Ok(_held) = slot.acquire_in_flight(inv1, Duration::from_secs(5), &shutdown) else {
+            panic!("acquire initial in-flight lock");
+        };
+        let slot_bg = Arc::clone(&slot);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = slot_bg.acquire_in_flight(inv1, Duration::from_secs(30), &shutdown_bg);
+            let _ = tx.send(matches!(res, Err(InFlightAcquireError::InvocationEnded)));
+        });
+        assert!(slot.end_invocation(inv1));
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .is_ok_and(|ended| ended),
+            "queued waiter must wake immediately with InvocationEnded when invocation ends"
+        );
+
+        let inv2 = slot.begin_invocation();
+        let slot_bg2 = Arc::clone(&slot);
+        let shutdown_bg2 = Arc::clone(&shutdown);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = slot_bg2.acquire_in_flight(inv2, Duration::from_secs(30), &shutdown_bg2);
+            let _ = tx2.send(matches!(res, Err(InFlightAcquireError::InvocationEnded)));
+        });
+        let _inv3 = slot.begin_invocation();
+        assert!(
+            rx2.recv_timeout(Duration::from_secs(2))
+                .is_ok_and(|ended| ended),
+            "queued waiter must wake immediately with InvocationEnded on slot rollover"
+        );
     }
 }

@@ -1277,3 +1277,220 @@ PY"#,
         assert_eq!(auth.as_deref(), Some("Bearer real-agent-host-token"));
     }
 }
+
+#[test]
+fn judge_proxy_drops_queued_requests_after_timeout_and_bounds_model_error_and_trailers() {
+    let (req0_tx, req0_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let (port, seen) = spawn_mock_model_server(move |_body, index| {
+        if index == 0 {
+            let _ = req0_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("lock release")
+                .recv_timeout(Duration::from_secs(30));
+        }
+        (
+            200,
+            "application/json",
+            json!({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            })
+            .to_string(),
+        )
+    });
+
+    let judge_cmd = r#"python3 - <<'PY'
+import json, os, socket, sys
+
+sock = os.environ["SMENOS_PROXY_SOCKET"]
+mode = open("answer").read().strip()
+
+def send_raw(payload):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10.0)
+    s.connect(sock)
+    try:
+        s.sendall(payload)
+    except OSError:
+        pass
+    chunks = []
+    while True:
+        try:
+            d = s.recv(4096)
+        except OSError:
+            break
+        if not d:
+            break
+        chunks.append(d)
+    s.close()
+    return b"".join(chunks)
+
+if mode == "queue":
+    conns = []
+    for i in range(5):
+        body = json.dumps({"model": "gpt-test", "input": f"q{i}"}).encode()
+        req = f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock)
+        s.sendall(req)
+        conns.append(s)
+    conns[0].recv(4096)
+    sys.exit(0)
+
+big_model = json.dumps({"model": "\u0080" * 300000, "input": "x"}, ensure_ascii=False).encode()
+r_model = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(big_model)}\r\nConnection: close\r\n\r\n".encode() + big_model)
+if not r_model.startswith(b"HTTP/1.1 400 ") or len(r_model) >= 4096 or b"\\u0080" in r_model or b"\xc2\x80" in r_model:
+    sys.stderr.write(f"bad model response len={len(r_model)} head={r_model[:200]!r}\n")
+    sys.exit(2)
+
+trailers = (b"X-Pad: " + b"a" * 900 + b"\r\n") * 32 + b"\r\n"
+r_trail = send_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n" + trailers)
+if not r_trail.startswith(b"HTTP/1.1 431 "):
+    sys.stderr.write(f"expected 431 for huge chunked trailers, got {r_trail[:200]!r}\n")
+    sys.exit(3)
+
+ok_body = json.dumps({"model": "gpt-test", "input": "sub2"}).encode()
+r_ok = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode() + ok_body)
+if not r_ok.startswith(b"HTTP/1.1 200 "):
+    sys.stderr.write(f"expected 200 on rolled-over slot, got {r_ok[:200]!r}\n")
+    sys.exit(4)
+print(json.dumps({"status": "valid", "score": 2, "feedback": "ok"}))
+PY"#;
+
+    let swarm = Swarm::new(&[
+        "echo queue > answer\nsubmit answer > /dev/null\nawait judged 1\necho check > answer\nsubmit answer > /dev/null\nawait judged 2\nexit 1",
+    ]);
+    write_valid_openai_auth(&swarm);
+    let swarm = swarm
+        .with(
+            "judge_model",
+            json!({
+                "provider": "openai-responses",
+                "model": "gpt-test",
+                "account": "openai",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
+                "timeout_seconds": 10,
+            }),
+        )
+        .with("judge_budget_dollars", json!(5.0))
+        .judge_json(json!({
+            "command": judge_cmd,
+            "sandbox": "bwrap",
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "time_limit_seconds": 1,
+            "memory_bytes": 134217728,
+        }));
+
+    let child = swarm.spawn();
+    req0_rx
+        .recv_timeout(STATE_WAIT)
+        .expect("first judge request reached upstream");
+    wait_for("submission 1 timed out", || {
+        swarm.run.join("results/1/1.json").exists()
+    });
+    let _ = release_tx.send(());
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let r1 = swarm.result("1", 1);
+    assert!(
+        fault_notes(&r1, "judge_timeout").contains("time limit of 1 s"),
+        "{r1}"
+    );
+    let r2 = swarm.result("1", 2);
+    assert_eq!(r2["verdict"], "valid", "{r2}");
+    let seen_reqs = seen.lock().expect("lock seen");
+    assert_eq!(
+        seen_reqs.len(),
+        2,
+        "queued connections from timed-out invocation must not hit upstream: {seen_reqs:?}"
+    );
+}
+
+#[test]
+fn builtin_proxy_fails_closed_when_usage_persistence_breaks_mid_run() {
+    let swarm = Swarm::new(&["exit 1"]);
+    let ready_fifo = swarm.root.join("ready.fifo");
+    let go_fifo = swarm.root.join("go.fifo");
+    for fifo in [&ready_fifo, &go_fifo] {
+        assert!(
+            Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+    }
+    let hold_cmd = format!(
+        "echo ready > \"{}\" && read _ < \"{}\"",
+        ready_fifo.display(),
+        go_fifo.display()
+    );
+    let (port, seen) = spawn_mock_model_server(move |_body, index| match index {
+        0 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash_with_usage("c1", &hold_cmd, 100, 0, 10),
+        ),
+        1 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash_with_usage("c2", "echo turn2", 500_000, 0, 50_000),
+        ),
+        _ => (
+            200,
+            "text/event-stream",
+            openai_sse_message("bypassed-fail-closed"),
+        ),
+    });
+    write_valid_openai_auth(&swarm);
+    let swarm = configure_real_agent(swarm, port).with("budget_dollars", json!(10.0));
+    let child = swarm.spawn();
+
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let ready_bg = ready_fifo.clone();
+    let reader = std::thread::spawn(move || {
+        let _ = std::fs::read_to_string(&ready_bg);
+        let _ = ready_tx.send(());
+    });
+    ready_rx
+        .recv_timeout(STATE_WAIT)
+        .expect("turn 1 bash reached ready fifo");
+    assert!(reader.join().is_ok());
+    assert!(swarm.run.join("proxy-usage/1.json").is_file());
+    std::fs::remove_dir_all(swarm.run.join("proxy-usage")).expect("remove proxy-usage dir");
+    std::fs::write(&go_fifo, "go\n").expect("release turn 1");
+
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(swarm.end()["reason"], "agents_ended");
+    assert!(!swarm.run.join("agents/1/result.md").exists());
+    let seen_reqs = seen.lock().expect("lock seen");
+    assert_eq!(
+        seen_reqs.len(),
+        2,
+        "proxy must fail closed after persistence failure instead of forwarding turn 3"
+    );
+    let exits = swarm.events_named("agent_exit");
+    assert_eq!(exits.len(), 1, "{exits:?}");
+    let last_line = exits[0]["output_last_line"]
+        .as_str()
+        .expect("output_last_line");
+    assert!(last_line.contains("persist"), "{last_line}");
+    let root_str = swarm.root.display().to_string();
+    assert!(
+        !last_line.contains(&root_str),
+        "host path leaked: {last_line}"
+    );
+}
