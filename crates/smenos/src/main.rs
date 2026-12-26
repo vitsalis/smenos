@@ -83,7 +83,10 @@ fn run_test_judge(package: &str, flags: &[String]) -> ExitCode {
         Ok(status) => match status.code() {
             Some(0) => ExitCode::SUCCESS,
             Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
-            None => ExitCode::from(EXIT_FAILED),
+            None => {
+                eprintln!("smenos: test-judge worker ended with {status}");
+                ExitCode::from(EXIT_FAILED)
+            }
         },
         Err(error) => {
             eprintln!("smenos: cannot wait for test-judge worker: {error}");
@@ -93,14 +96,21 @@ fn run_test_judge(package: &str, flags: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let mut arguments = std::env::args();
-    let invoked = arguments.next().unwrap_or_default();
-    let invoked = Path::new(&invoked)
+    let mut arguments = std::env::args_os();
+    let invoked_raw = arguments.next().unwrap_or_default();
+    let invoked = Path::new(&invoked_raw)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default()
         .to_owned();
-    let rest: Vec<String> = arguments.collect();
+    let mut rest = Vec::new();
+    for raw in arguments {
+        let Ok(arg) = raw.into_string() else {
+            eprintln!("smenos: command-line argument is not valid UTF-8; pass UTF-8 arguments");
+            return ExitCode::from(EXIT_FAILED);
+        };
+        rest.push(arg);
+    }
     let outcome = match (invoked.as_str(), rest.as_slice()) {
         (SUBMIT_COMMAND, arguments) => spool::submit(arguments),
         (RESULTS_COMMAND, arguments) => spool::results(arguments),

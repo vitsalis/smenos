@@ -6,8 +6,8 @@ use crate::fs_safe::{
     canonicalize_dir_or_file, collect_tree_inodes, ensure_dir_exists, file_write_atomic,
     is_executable_regular_file, is_non_dir_entry_nofollow, is_real_dir_nofollow, is_regular_file,
     proc_self_uid, read_link_nofollow, read_urandom_hex, remove_dir_all_safe,
-    remove_file_if_exists, scan_tree_no_escaping_symlinks_or_forbidden_inodes,
-    sorted_dir_children_safe, symlink_metadata_nofollow,
+    scan_tree_no_escaping_symlinks_or_forbidden_inodes, sorted_dir_children_safe,
+    symlink_metadata_nofollow,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
@@ -17,7 +17,6 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PACKAGE_INSIDE: &str = "/package";
@@ -268,9 +267,9 @@ pub fn package_binds_for_agent(package: &Package) -> Result<Vec<Bind>, String> {
             );
             let mut forbidden_inodes =
                 collect_tree_inodes(&package.directory.join(JUDGE_DIRECTORY_NAME))?;
-            forbidden_inodes.extend(collect_tree_inodes(
-                &package.directory.join(REFEREE_DIRECTORY_NAME),
-            )?);
+            for entry in [REFEREE_DIRECTORY_NAME, MANIFEST_FILE_NAME, GIT_ENTRY_NAME] {
+                forbidden_inodes.extend(collect_tree_inodes(&package.directory.join(entry))?);
+            }
             scan_tree_no_escaping_symlinks_or_forbidden_inodes(public_dir, &forbidden_inodes)?;
             Ok(vec![Bind::package_read_only(public_dir.clone())])
         }
@@ -478,6 +477,13 @@ impl OomPolicy {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemdArgMode {
+    NoExpandFlag,
+    EscapeDollar,
+    Literal,
+}
+
 #[derive(Clone)]
 pub struct ResourceLimit {
     program: PathBuf,
@@ -486,6 +492,7 @@ pub struct ResourceLimit {
     cpus: Option<f64>,
     oom_policy: OomPolicy,
     runtime_dir: Option<PathBuf>,
+    arg_mode: SystemdArgMode,
 }
 
 fn runtime_dir_fallback() -> Option<PathBuf> {
@@ -520,11 +527,12 @@ impl ResourceLimit {
         cpus: Option<f64>,
         oom_policy: OomPolicy,
     ) -> Result<Option<Self>, String> {
-        let key = match (bytes.is_some(), cpus.is_some()) {
-            (false, false) => return Ok(None),
-            (true, false) => "memory_bytes",
-            (false, true) => "agent_cpus",
-            (true, true) => "agent_memory_bytes and agent_cpus",
+        let key = match (bytes.is_some(), cpus.is_some(), oom_policy) {
+            (false, false, _) => return Ok(None),
+            (true, false, OomPolicy::Continue) => "agent_memory_bytes",
+            (true, false, OomPolicy::Kill) => "memory_bytes",
+            (false, true, _) => "agent_cpus",
+            (true, true, _) => "agent_memory_bytes and agent_cpus",
         };
         Self::probe_resources(bytes, cpus, key, oom_policy)
     }
@@ -566,24 +574,42 @@ impl ResourceLimit {
                 "{key} is set but {SYSTEMCTL_PROGRAM} is not on PATH; install systemd{remedy}"
             ));
         };
-        let limit = Self {
+        let mut limit = Self {
             program,
             systemctl,
             bytes,
             cpus,
             oom_policy,
             runtime_dir: runtime_dir_fallback(),
+            arg_mode: SystemdArgMode::NoExpandFlag,
         };
-        let mut probe_cmd = limit.command(Path::new("true"));
-        apply_systemd_user_env(&mut probe_cmd, limit.runtime_dir.as_deref());
-        let output = probe_cmd
-            .output()
-            .map_err(|error| format!("cannot run {SYSTEMD_RUN_PROGRAM}: {error}"))?;
+        let run_probe = |cfg: &Self, prog: &Path, args: &[&str]| {
+            let mut cmd = cfg.command(prog);
+            cmd.args(args);
+            apply_systemd_user_env(&mut cmd, cfg.runtime_dir.as_deref());
+            cmd.output()
+                .map_err(|error| format!("cannot run {SYSTEMD_RUN_PROGRAM}: {error}"))
+        };
+        let mut output = run_probe(&limit, Path::new("true"), &[])?;
+        if !output.status.success() {
+            limit.arg_mode = SystemdArgMode::Literal;
+            output = run_probe(&limit, Path::new("true"), &[])?;
+            if output.status.success()
+                && run_probe(
+                    &limit,
+                    Path::new("sh"),
+                    &["-c", "printf %s \"$1\"", "_", "$$"],
+                )
+                .is_ok_and(|out| out.status.success() && out.stdout == b"$")
+            {
+                limit.arg_mode = SystemdArgMode::EscapeDollar;
+            }
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr.trim();
             let fix = if key.starts_with("agent_") {
-                format!("fix user systemd, adjust {key}, or omit {key}")
+                format!("fix user systemd or adjust the resource limit, or omit {key}")
             } else {
                 "fix user systemd or adjust the resource limit".to_owned()
             };
@@ -609,6 +635,9 @@ impl ResourceLimit {
             command.env("XDG_RUNTIME_DIR", directory);
         }
         command.args(["--user", "--scope", "--quiet", "--collect"]);
+        if self.arg_mode == SystemdArgMode::NoExpandFlag {
+            command.arg("--expand-environment=no");
+        }
         if let Some(unit) = unit {
             let qualified = qualify_scope_unit_name(unit);
             command.arg(format!("--unit={qualified}"));
@@ -683,8 +712,6 @@ pub fn host_command(program: &Path, memory: Option<&ResourceLimit>, unit: Option
     }
 }
 
-static HOST_CMD_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 pub fn spawn_host_shell_command(
     command_line: &str,
     cwd: &Path,
@@ -692,45 +719,26 @@ pub fn spawn_host_shell_command(
     resource: Option<&ResourceLimit>,
     unit: Option<&str>,
 ) -> Result<Child, String> {
-    let temp_base = std::env::temp_dir();
-    let temp_dir = match temp_base.to_str() {
-        Some(raw) if !raw.contains('$') => temp_base,
-        _ => PathBuf::from(SANDBOX_TMP),
-    };
-    let seq = HOST_CMD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let script_path = temp_dir.join(format!("smenos-host-cmd-{}-{seq}.sh", std::process::id()));
-    let Some(script_str) = script_path.to_str() else {
-        return Err(format!(
-            "temporary script path {} is not valid UTF-8",
-            script_path.display()
-        ));
-    };
-    let escaped = script_str.replace('\'', "'\\''");
-    let mut script = format!("rm -f '{escaped}'\n{command_line}");
-    if !script.ends_with('\n') {
-        script.push('\n');
-    }
-    file_write_atomic(&script_path, script.as_bytes())?;
-
     let mut command = host_command(Path::new("sh"), resource, unit);
     scrub_proxy_env(&mut command);
-    command.arg(&script_path).current_dir(cwd);
+    let escaped;
+    let script_arg = if resource.is_some_and(|r| r.arg_mode == SystemdArgMode::EscapeDollar) {
+        escaped = command_line.replace('$', "$$");
+        escaped.as_str()
+    } else {
+        command_line
+    };
+    command.args(["-c", "--", script_arg]).current_dir(cwd);
     for (key, value) in env {
         command.env(key, value);
     }
-    match command
+    command
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(child) => Ok(child),
-        Err(error) => {
-            let _ = remove_file_if_exists(&script_path);
-            Err(format!("cannot start command {command_line:?}: {error}"))
-        }
-    }
+        .map_err(|error| format!("cannot start command {command_line:?}: {error}"))
 }
 
 pub struct Bwrap {
@@ -855,6 +863,15 @@ fn validate_confinement_sources(tmp: &Path, binds: &[Bind]) -> Result<(), String
                     (workdir.as_path(), resolve_via_existing_ancestor(workdir)),
                 ));
             }
+        }
+    }
+    for (ro_raw, ro_resolved) in &readonly_sources {
+        if paths_overlap_either(tmp, &resolved_tmp, ro_raw, ro_resolved) {
+            return Err(format!(
+                "sandbox /tmp source {} overlaps read-only bind source {}",
+                tmp.display(),
+                ro_raw.display()
+            ));
         }
     }
     for (rw_raw, rw_resolved) in &writable_sources {
@@ -1302,6 +1319,7 @@ impl Bwrap {
 mod tests {
     use super::*;
     use crate::fs_safe::create_dir_all_regular;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1447,6 +1465,29 @@ mod tests {
             &[],
         );
         assert!(ok_overlay.is_ok());
+
+        let ro_inside_tmp = sibling_tmp.join("nested-ro");
+        let _ = create_dir_all_regular(&ro_inside_tmp);
+        for ro in [ro_inside_tmp, base.clone()] {
+            let err = bwrap.command(
+                Confinement {
+                    binds: vec![Bind::read_only_mapped(ro, PathBuf::from(BATON_INSIDE))],
+                    tmp: &sibling_tmp,
+                    workdir: &sibling_tmp,
+                    path_first: None,
+                },
+                &[],
+                None,
+                None,
+                Path::new("/bin/true"),
+                &[],
+            );
+            assert!(
+                matches!(&err, Err(msg) if msg.contains("overlaps read-only bind source")),
+                "expected tmp/readonly overlap error, got: {:?}",
+                err.err()
+            );
+        }
 
         let _ = remove_dir_all_safe(&base);
     }

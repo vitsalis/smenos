@@ -491,3 +491,366 @@ fn auth_login_and_remove_wait_for_auth_file_lock() {
     assert!(!account_dir.exists());
     assert!(rem_waiter.join().is_ok());
 }
+
+#[test]
+fn non_utf8_config_env_vars_fail_instead_of_falling_back() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = make_temp_dir("non-utf8-env");
+    let home = dir.0.join("home");
+    let default_acct = home.join(".config/smenos/accounts/openai");
+    must(std::fs::create_dir_all(&default_acct), "mkdir default acct");
+    must(
+        std::fs::write(
+            default_acct.join("auth.json"),
+            json!({ "provider": "openai-responses", "api_key": "sk-default-home" }).to_string(),
+        ),
+        "write default auth",
+    );
+    let bad_path = OsStr::from_bytes(b"/tmp/smenos-non-utf8-\xff-cfg");
+
+    let smenos_cfg_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &home)
+            .env("SMENOS_CONFIG_DIR", bad_path)
+            .args(["auth", "list"])
+            .output(),
+        "auth list with non-utf8 SMENOS_CONFIG_DIR",
+    );
+    assert_eq!(smenos_cfg_out.status.code(), Some(1));
+    let smenos_cfg_err = String::from_utf8_lossy(&smenos_cfg_out.stderr);
+    assert!(
+        smenos_cfg_err.contains("SMENOS_CONFIG_DIR") && smenos_cfg_err.contains("UTF-8"),
+        "{smenos_cfg_err}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&smenos_cfg_out.stdout).contains("openai"),
+        "must not fall back to HOME accounts"
+    );
+
+    let xdg_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", bad_path)
+            .args(["auth", "remove", "openai"])
+            .output(),
+        "auth remove with non-utf8 XDG_CONFIG_HOME",
+    );
+    assert_eq!(xdg_out.status.code(), Some(1));
+    let xdg_err = String::from_utf8_lossy(&xdg_out.stderr);
+    assert!(
+        xdg_err.contains("XDG_CONFIG_HOME") && xdg_err.contains("UTF-8"),
+        "{xdg_err}"
+    );
+    assert!(
+        default_acct.join("auth.json").is_file(),
+        "must not delete HOME account when XDG_CONFIG_HOME is non-UTF-8"
+    );
+
+    let home_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", bad_path)
+            .args(["auth", "list"])
+            .output(),
+        "auth list with non-utf8 HOME",
+    );
+    assert_eq!(home_out.status.code(), Some(1));
+    let home_err = String::from_utf8_lossy(&home_out.stderr);
+    assert!(
+        home_err.contains("HOME") && home_err.contains("UTF-8"),
+        "{home_err}"
+    );
+}
+
+#[test]
+fn auth_login_validates_config_root_before_reading_stdin_or_oauth() {
+    let dir = make_temp_dir("early-config-root");
+    let api_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", "relative/cfg")
+            .args(["auth", "login", "openai"])
+            .stdin(Stdio::null())
+            .output(),
+        "auth login api key with relative config dir",
+    );
+    assert_eq!(api_out.status.code(), Some(1));
+    let api_err = String::from_utf8_lossy(&api_out.stderr);
+    assert!(
+        api_err.contains("SMENOS_CONFIG_DIR") && api_err.contains("not absolute"),
+        "expected config_root failure before reading stdin, got: {api_err}"
+    );
+
+    let oauth_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", "relative/cfg")
+            .args([
+                "auth",
+                "login",
+                "openai",
+                "--chatgpt",
+                "--client-id",
+                "test-client",
+            ])
+            .stdin(Stdio::null())
+            .output(),
+        "auth login chatgpt with relative config dir",
+    );
+    assert_eq!(oauth_out.status.code(), Some(1));
+    let oauth_err = String::from_utf8_lossy(&oauth_out.stderr);
+    assert!(
+        oauth_err.contains("SMENOS_CONFIG_DIR") && oauth_err.contains("not absolute"),
+        "expected config_root failure before OAuth listener, got: {oauth_err}"
+    );
+}
+
+#[test]
+fn auth_login_tightens_dir_mode_and_auth_remove_rejects_symlink_lock() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = make_temp_dir("private-dir-and-remove-lock");
+    let config_dir = dir.0.join("cfg");
+    let acct_dir = config_dir.join("accounts/openai");
+    must(std::fs::create_dir_all(&acct_dir), "mkdir acct_dir");
+    must(
+        std::fs::set_permissions(&acct_dir, std::fs::Permissions::from_mode(0o755)),
+        "chmod 755 acct_dir",
+    );
+    let mut login_child = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .args(["auth", "login", "openai"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "spawn login",
+    );
+    must(
+        some(login_child.stdin.take(), "stdin").write_all(b"sk-tighten-mode\n"),
+        "write key",
+    );
+    let login_out = must(login_child.wait_with_output(), "wait login");
+    assert!(
+        login_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    assert_eq!(
+        must(std::fs::symlink_metadata(&acct_dir), "meta acct_dir")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let outside_dir = dir.0.join("outside-target");
+    must(std::fs::create_dir_all(&outside_dir), "mkdir outside");
+    must(
+        std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o755)),
+        "chmod outside 755",
+    );
+    let sym_acct = config_dir.join("accounts/sym-acct");
+    must(symlink(&outside_dir, &sym_acct), "symlink sym-acct");
+    let mut sym_login = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .args(["auth", "login", "openai", "--account", "sym-acct"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn(),
+        "spawn sym login",
+    );
+    must(
+        some(sym_login.stdin.take(), "stdin").write_all(b"sk-sym-acct\n"),
+        "write sym key",
+    );
+    let sym_out = must(sym_login.wait_with_output(), "wait sym login");
+    assert_eq!(sym_out.status.code(), Some(1));
+    assert_eq!(
+        must(std::fs::symlink_metadata(&outside_dir), "meta outside")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    let lock_acct = config_dir.join("accounts/sym-lock");
+    must(std::fs::create_dir_all(&lock_acct), "mkdir lock_acct");
+    must(
+        std::fs::write(
+            lock_acct.join("auth.json"),
+            json!({ "provider": "openai-responses", "api_key": "sk-lock-test" }).to_string(),
+        ),
+        "write lock auth",
+    );
+    let victim = outside_dir.join("victim-lock");
+    must(
+        symlink(&victim, lock_acct.join("auth.json.lock")),
+        "symlink lock",
+    );
+    let rem_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .args(["auth", "remove", "sym-lock"])
+            .output(),
+        "remove sym-lock",
+    );
+    assert_eq!(
+        rem_out.status.code(),
+        Some(1),
+        "expected symlink lock rejection, stdout={} stderr={}",
+        String::from_utf8_lossy(&rem_out.stdout),
+        String::from_utf8_lossy(&rem_out.stderr)
+    );
+    assert!(
+        !victim.exists(),
+        "remove must not follow symlinked auth.json.lock outside account dir"
+    );
+}
+
+#[test]
+fn symlinked_account_dir_rejected_by_check_run_and_list() {
+    use std::os::unix::fs::symlink;
+
+    let dir = make_temp_dir("symlink-acct-dir");
+    let config_dir = dir.0.join("cfg");
+    let accounts_dir = config_dir.join("accounts");
+    must(std::fs::create_dir_all(&accounts_dir), "mkdir accounts");
+    let outside_acct = dir.0.join("outside-acct");
+    must(std::fs::create_dir_all(&outside_acct), "mkdir outside_acct");
+    must(
+        std::fs::write(
+            outside_acct.join("auth.json"),
+            json!({ "provider": "openai-responses", "api_key": "sk-outside-dir" }).to_string(),
+        ),
+        "write outside auth.json",
+    );
+    must(
+        symlink(&outside_acct, accounts_dir.join("openai")),
+        "symlink accounts/openai",
+    );
+
+    let pkg = dir.0.join("pkg");
+    let run = dir.0.join("run");
+    must(std::fs::create_dir_all(pkg.join("judge")), "mkdir pkg");
+    must(std::fs::create_dir_all(&run), "mkdir run");
+    must(
+        std::fs::write(pkg.join("brief.md"), "Solve.\n"),
+        "write brief",
+    );
+    must(
+        std::fs::write(
+            pkg.join("manifest.json"),
+            json!({
+                "objective": { "kind": "single-direction", "direction": "higher" },
+                "judge": {
+                    "command": "echo '{\"status\":\"valid\",\"score\":1}'",
+                    "sandbox": "none",
+                    "time_limit_seconds": 30,
+                    "memory_bytes": 67_108_864
+                }
+            })
+            .to_string(),
+        ),
+        "write manifest",
+    );
+    must(
+        std::fs::write(
+            run.join("config.json"),
+            json!({
+                "package": pkg,
+                "agents": 1,
+                "model": "gpt-5",
+                "minutes": 5.0,
+                "budget_dollars": 5.0,
+                "sandbox": "none",
+                "api_base": "http://127.0.0.1:9",
+                "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+            })
+            .to_string(),
+        ),
+        "write config",
+    );
+
+    let list_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .args(["auth", "list"])
+            .output(),
+        "auth list symlinked account dir",
+    );
+    assert!(list_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&list_out.stdout),
+        "openai\tunknown\tapi_key\tinvalid\n"
+    );
+
+    let check_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .args(["check", "--json"])
+            .arg(&run)
+            .output(),
+        "check run with symlinked account dir",
+    );
+    assert!(check_out.status.success());
+    let report: serde_json::Value = must(
+        serde_json::from_slice(&check_out.stdout),
+        "parse check json",
+    );
+    let warnings = some(report["warnings"].as_array(), "warnings array");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(|w| w.as_str())
+            .any(|w| w.contains("not a directory")),
+        "expected symlinked account dir warning in check, got: {warnings:?}"
+    );
+
+    let run_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env_clear()
+            .env("PATH", some(std::env::var_os("PATH"), "PATH"))
+            .env("HOME", &dir.0)
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .arg("run")
+            .arg(&run)
+            .output(),
+        "run with symlinked account dir",
+    );
+    assert_eq!(run_out.status.code(), Some(1));
+    let run_err = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_err.contains("not a directory"),
+        "expected symlinked account dir rejection in run, got: {run_err}"
+    );
+}

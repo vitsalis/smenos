@@ -13,14 +13,15 @@ use crate::fs_safe::{
     scan_tree_no_escaping_symlinks_or_forbidden_inodes, scan_tree_regular_only_no_forbidden_inodes,
     sorted_dir_children_safe, symlink_metadata_nofollow, text_read_regular_nofollow,
 };
-use serde::de::{MapAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const GIT_ENTRY_NAME: &str = ".git";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,17 +70,30 @@ impl Serialize for MetricSpec {
 
 impl<'de> Deserialize<'de> for MetricSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        match value {
-            Value::String(_) => {
-                let direction = Direction::deserialize(value).map_err(serde::de::Error::custom)?;
-                Ok(Self {
+        struct MetricSpecVisitor;
+
+        impl<'de> Visitor<'de> for MetricSpecVisitor {
+            type Value = MetricSpec;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "metric spec must be \"higher\", \"lower\", or {\"direction\", \"min_delta\"?}",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                let direction =
+                    Direction::deserialize(serde::de::value::StrDeserializer::<E>::new(value))?;
+                Ok(MetricSpec {
                     direction,
                     min_delta: None,
                 })
             }
-            Value::Object(_) => {
-                let raw = RawMetricSpecObj::deserialize(value).map_err(serde::de::Error::custom)?;
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                let raw = RawMetricSpecObj::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
                 if let Some(delta) = raw.min_delta
                     && (!delta.is_finite() || delta < 0.0)
                 {
@@ -87,15 +101,14 @@ impl<'de> Deserialize<'de> for MetricSpec {
                         "min_delta is {delta}; give a finite number zero or more"
                     )));
                 }
-                Ok(Self {
+                Ok(MetricSpec {
                     direction: raw.direction,
                     min_delta: raw.min_delta,
                 })
             }
-            _ => Err(serde::de::Error::custom(
-                "metric spec must be \"higher\", \"lower\", or {\"direction\", \"min_delta\"?}",
-            )),
         }
+
+        deserializer.deserialize_any(MetricSpecVisitor)
     }
 }
 
@@ -383,128 +396,6 @@ fn default_referee_spec() -> RefereeSpec {
     RefereeSpec::Relay
 }
 
-fn parse_referee_spec_value(value: Value) -> Result<RefereeSpec, String> {
-    match value {
-        Value::String(raw) => match raw.as_str() {
-            "relay" => Ok(RefereeSpec::Relay),
-            "plateau" => Ok(RefereeSpec::Plateau {
-                check_every_turns: DEFAULT_CHECK_EVERY_TURNS,
-            }),
-            _ => Err(format!(
-                "unknown referee {raw:?}; use \"relay\", \"plateau\", {{\"kind\": \"plateau\", ...}} or {{\"command\": ...}}"
-            )),
-        },
-        Value::Object(mut map) => {
-            let has_kind = map.contains_key("kind");
-            let has_command = map.contains_key("command");
-            if has_kind && has_command {
-                return Err(
-                    "referee object cannot specify both \"kind\" and \"command\"".to_owned(),
-                );
-            }
-            if !has_kind && !has_command {
-                return Err(
-                    "referee object must specify either \"kind\" (\"relay\" or \"plateau\") or \"command\""
-                        .to_owned(),
-                );
-            }
-            if has_kind {
-                if map.contains_key("sandbox") {
-                    return Err(
-                        "referee.sandbox is only valid when \"command\" is set, not with \"kind\""
-                            .to_owned(),
-                    );
-                }
-                let Some(kind_val) = map.remove("kind") else {
-                    unreachable!("checked kind key exists");
-                };
-                let kind = kind_val
-                    .as_str()
-                    .ok_or_else(|| "referee.kind must be a string".to_owned())?;
-                match kind {
-                    "relay" => {
-                        if let Some((extra, _)) = map.into_iter().next() {
-                            return Err(format!(
-                                "unknown field {extra:?} for referee kind \"relay\""
-                            ));
-                        }
-                        Ok(RefereeSpec::Relay)
-                    }
-                    "plateau" => {
-                        let check_every_turns = match map.remove("check_every_turns") {
-                            Some(val) => serde_json::from_value::<u64>(val)
-                                .map_err(|error| format!("referee.check_every_turns: {error}"))?,
-                            None => DEFAULT_CHECK_EVERY_TURNS,
-                        };
-                        if let Some((extra, _)) = map.into_iter().next() {
-                            return Err(format!(
-                                "unknown field {extra:?} for referee kind \"plateau\""
-                            ));
-                        }
-                        if check_every_turns == 0 {
-                            return Err(
-                                "referee.check_every_turns is 0; give at least 1".to_owned(),
-                            );
-                        }
-                        Ok(RefereeSpec::Plateau { check_every_turns })
-                    }
-                    _ => Err(format!(
-                        "unknown referee.kind {kind:?}; use \"relay\" or \"plateau\""
-                    )),
-                }
-            } else {
-                let Some(cmd_val) = map.remove("command") else {
-                    unreachable!("checked command key exists");
-                };
-                let command = serde_json::from_value::<String>(cmd_val)
-                    .map_err(|error| format!("referee.command: {error}"))?;
-                if command.trim().is_empty() {
-                    return Err("referee.command is empty; give a shell command".to_owned());
-                }
-                let sandbox = match map.remove("sandbox") {
-                    Some(val) => serde_json::from_value::<SandboxMode>(val)
-                        .map_err(|error| format!("referee.sandbox: {error}"))?,
-                    None => SandboxMode::Bwrap,
-                };
-                let time_limit_seconds = match map.remove("time_limit_seconds") {
-                    Some(val) => serde_json::from_value::<u64>(val)
-                        .map_err(|error| format!("referee.time_limit_seconds: {error}"))?,
-                    None => DEFAULT_REFEREE_TIME_LIMIT_SECONDS,
-                };
-                let memory_bytes = match map.remove("memory_bytes") {
-                    Some(val) => serde_json::from_value::<u64>(val)
-                        .map_err(|error| format!("referee.memory_bytes: {error}"))?,
-                    None => DEFAULT_REFEREE_MEMORY_BYTES,
-                };
-                if let Some((extra, _)) = map.into_iter().next() {
-                    return Err(format!("unknown field {extra:?} for command referee"));
-                }
-                if time_limit_seconds == 0 || memory_bytes == 0 {
-                    return Err(
-                        "referee has a zero time_limit_seconds or memory_bytes; give both above zero"
-                            .to_owned(),
-                    );
-                }
-                if !duration_fits_instant(Duration::from_secs(time_limit_seconds)) {
-                    return Err(format!(
-                        "referee.time_limit_seconds is {time_limit_seconds}, which is too large to time; give fewer"
-                    ));
-                }
-                Ok(RefereeSpec::Command {
-                    command,
-                    sandbox,
-                    time_limit_seconds,
-                    memory_bytes,
-                })
-            }
-        }
-        _ => Err(
-            "referee must be \"relay\", \"plateau\", or an object {\"kind\": ...} / {\"command\": ...}"
-                .to_owned(),
-        ),
-    }
-}
-
 impl Serialize for RefereeSpec {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -550,8 +441,206 @@ impl Serialize for RefereeSpec {
 
 impl<'de> Deserialize<'de> for RefereeSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        parse_referee_spec_value(value).map_err(serde::de::Error::custom)
+        struct RefereeSpecVisitor;
+
+        impl<'de> Visitor<'de> for RefereeSpecVisitor {
+            type Value = RefereeSpec;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "\"relay\", \"plateau\", or an object {\"kind\": ...} / {\"command\": ...}",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+                match raw {
+                    "relay" => Ok(RefereeSpec::Relay),
+                    "plateau" => Ok(RefereeSpec::Plateau {
+                        check_every_turns: DEFAULT_CHECK_EVERY_TURNS,
+                    }),
+                    _ => Err(serde::de::Error::custom(format!(
+                        "unknown referee {raw:?}; use \"relay\", \"plateau\", {{\"kind\": \"plateau\", ...}} or {{\"command\": ...}}"
+                    ))),
+                }
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+                let mut kind: Option<String> = None;
+                let mut check_every_turns: Option<u64> = None;
+                let mut command: Option<String> = None;
+                let mut sandbox: Option<SandboxMode> = None;
+                let mut time_limit_seconds: Option<u64> = None;
+                let mut memory_bytes: Option<u64> = None;
+                let mut first_unknown: Option<String> = None;
+                let mut seen_unknown: HashSet<String> = HashSet::new();
+
+                while let Some(key) = access.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(access.next_value::<String>().map_err(|_| {
+                                serde::de::Error::custom("referee.kind must be a string")
+                            })?);
+                        }
+                        "check_every_turns" => {
+                            if check_every_turns.is_some() {
+                                return Err(serde::de::Error::duplicate_field("check_every_turns"));
+                            }
+                            check_every_turns =
+                                Some(access.next_value::<u64>().map_err(|error| {
+                                    serde::de::Error::custom(format!(
+                                        "referee.check_every_turns: {error}"
+                                    ))
+                                })?);
+                        }
+                        "command" => {
+                            if command.is_some() {
+                                return Err(serde::de::Error::duplicate_field("command"));
+                            }
+                            command = Some(access.next_value::<String>().map_err(|error| {
+                                serde::de::Error::custom(format!("referee.command: {error}"))
+                            })?);
+                        }
+                        "sandbox" => {
+                            if sandbox.is_some() {
+                                return Err(serde::de::Error::duplicate_field("sandbox"));
+                            }
+                            sandbox =
+                                Some(access.next_value::<SandboxMode>().map_err(|error| {
+                                    serde::de::Error::custom(format!("referee.sandbox: {error}"))
+                                })?);
+                        }
+                        "time_limit_seconds" => {
+                            if time_limit_seconds.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "time_limit_seconds",
+                                ));
+                            }
+                            time_limit_seconds =
+                                Some(access.next_value::<u64>().map_err(|error| {
+                                    serde::de::Error::custom(format!(
+                                        "referee.time_limit_seconds: {error}"
+                                    ))
+                                })?);
+                        }
+                        "memory_bytes" => {
+                            if memory_bytes.is_some() {
+                                return Err(serde::de::Error::duplicate_field("memory_bytes"));
+                            }
+                            memory_bytes = Some(access.next_value::<u64>().map_err(|error| {
+                                serde::de::Error::custom(format!("referee.memory_bytes: {error}"))
+                            })?);
+                        }
+                        _ => {
+                            let _ = access.next_value::<IgnoredAny>()?;
+                            if !seen_unknown.insert(key.clone()) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate field {key:?}"
+                                )));
+                            }
+                            if first_unknown.is_none() {
+                                first_unknown = Some(key);
+                            }
+                        }
+                    }
+                }
+
+                match (kind, command) {
+                    (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                        "referee object cannot specify both \"kind\" and \"command\"",
+                    )),
+                    (None, None) => Err(serde::de::Error::custom(
+                        "referee object must specify either \"kind\" (\"relay\" or \"plateau\") or \"command\"",
+                    )),
+                    (Some(kind), None) => {
+                        if sandbox.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "referee.sandbox is only valid when \"command\" is set, not with \"kind\"",
+                            ));
+                        }
+                        match kind.as_str() {
+                            "relay" => {
+                                let extra = check_every_turns
+                                    .map(|_| "check_every_turns".to_owned())
+                                    .or_else(|| {
+                                        time_limit_seconds.map(|_| "time_limit_seconds".to_owned())
+                                    })
+                                    .or_else(|| memory_bytes.map(|_| "memory_bytes".to_owned()))
+                                    .or(first_unknown);
+                                if let Some(extra) = extra {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "unknown field {extra:?} for referee kind \"relay\""
+                                    )));
+                                }
+                                Ok(RefereeSpec::Relay)
+                            }
+                            "plateau" => {
+                                let extra = time_limit_seconds
+                                    .map(|_| "time_limit_seconds".to_owned())
+                                    .or_else(|| memory_bytes.map(|_| "memory_bytes".to_owned()))
+                                    .or(first_unknown);
+                                if let Some(extra) = extra {
+                                    return Err(serde::de::Error::custom(format!(
+                                        "unknown field {extra:?} for referee kind \"plateau\""
+                                    )));
+                                }
+                                let turns = check_every_turns.unwrap_or(DEFAULT_CHECK_EVERY_TURNS);
+                                if turns == 0 {
+                                    return Err(serde::de::Error::custom(
+                                        "referee.check_every_turns is 0; give at least 1",
+                                    ));
+                                }
+                                Ok(RefereeSpec::Plateau {
+                                    check_every_turns: turns,
+                                })
+                            }
+                            _ => Err(serde::de::Error::custom(format!(
+                                "unknown referee.kind {kind:?}; use \"relay\" or \"plateau\""
+                            ))),
+                        }
+                    }
+                    (None, Some(command)) => {
+                        if command.trim().is_empty() {
+                            return Err(serde::de::Error::custom(
+                                "referee.command is empty; give a shell command",
+                            ));
+                        }
+                        let extra = check_every_turns
+                            .map(|_| "check_every_turns".to_owned())
+                            .or(first_unknown);
+                        if let Some(extra) = extra {
+                            return Err(serde::de::Error::custom(format!(
+                                "unknown field {extra:?} for command referee"
+                            )));
+                        }
+                        let sandbox = sandbox.unwrap_or(SandboxMode::Bwrap);
+                        let time_limit_seconds =
+                            time_limit_seconds.unwrap_or(DEFAULT_REFEREE_TIME_LIMIT_SECONDS);
+                        let memory_bytes = memory_bytes.unwrap_or(DEFAULT_REFEREE_MEMORY_BYTES);
+                        if time_limit_seconds == 0 || memory_bytes == 0 {
+                            return Err(serde::de::Error::custom(
+                                "referee has a zero time_limit_seconds or memory_bytes; give both above zero",
+                            ));
+                        }
+                        if !duration_fits_instant(Duration::from_secs(time_limit_seconds)) {
+                            return Err(serde::de::Error::custom(format!(
+                                "referee.time_limit_seconds is {time_limit_seconds}, which is too large to time; give fewer"
+                            )));
+                        }
+                        Ok(RefereeSpec::Command {
+                            command,
+                            sandbox,
+                            time_limit_seconds,
+                            memory_bytes,
+                        })
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_any(RefereeSpecVisitor)
     }
 }
 
@@ -800,6 +889,8 @@ impl Package {
         }
         let mut forbidden_inodes = collect_tree_inodes(&candidate_judge)?;
         forbidden_inodes.extend(collect_tree_inodes(&candidate_referee)?);
+        forbidden_inodes.extend(collect_tree_inodes(&manifest_path)?);
+        forbidden_inodes.extend(collect_tree_inodes(&directory.join(GIT_ENTRY_NAME))?);
         let candidate_public = directory.join(PUBLIC_DIRECTORY_NAME);
         let public_dir = if is_real_dir_nofollow(&candidate_public)? {
             validate_confined_package_subdir(&candidate_public, &forbidden_inodes)?;

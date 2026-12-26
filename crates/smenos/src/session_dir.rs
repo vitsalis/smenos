@@ -6,10 +6,11 @@ use crate::config::{
 use crate::events::{Journal, since_epoch};
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_not_directory_at, ensure_owner_rwx_io,
-    is_atomic_write_temp_name, next_untrusted_cleanup_path, open_append_regular_in_dir_nofollow,
-    open_dir_nofollow, open_regular_nofollow, proc_fd_child_path, read_dir_at,
-    read_regular_at_capped, read_regular_nofollow, read_regular_nofollow_optional,
-    remove_agent_tmp_directory, remove_dir_all_safe, remove_proxy_usage_file, remove_untrusted_dir,
+    is_atomic_write_temp_name, is_real_dir_nofollow, next_untrusted_cleanup_path,
+    open_append_regular_in_dir_nofollow, open_dir_in_dir_nofollow_opt, open_dir_nofollow,
+    open_regular_in_dir_nofollow, proc_fd_child_path, read_dir_at, read_regular_at_capped,
+    read_regular_nofollow, read_regular_nofollow_optional, remove_agent_tmp_directory,
+    remove_dir_all_safe, remove_proxy_usage_file, remove_untrusted_dir,
     sweep_agent_tmp_quarantines, sweep_quarantined_children, visit_regular_lines_streaming,
     write_atomic_in_dir_nofollow,
 };
@@ -36,7 +37,8 @@ pub const AGENT_OVERLAY_DIRECTORY_NAME: &str = "agent-overlay";
 
 const SESSION_LEG_FILE_PREFIX: &str = ".leg-";
 const SESSION_LEG_UNSEEDED: &str = "unseeded";
-const NATIVE_STATE_RELATIVE_PATH: &str = "state/state.json";
+const STATE_DIRECTORY_NAME: &str = "state";
+const NATIVE_STATE_FILE_NAME: &str = "state.json";
 const OWNER_DIR_MODE: u32 = 0o700;
 const CONTROL_SOCKET_MODE: u32 = 0o600;
 const UNIX_SUN_PATH_LIMIT: usize = 107;
@@ -183,18 +185,8 @@ pub(crate) fn open_output_tail_handle(
     session_dir: &File,
     session: &Path,
 ) -> Result<(File, u64), String> {
-    let output_fd_path = proc_fd_child_path(session_dir, OUTPUT_FILE_NAME);
-    let output = open_regular_nofollow(&output_fd_path)?;
-    let output_start = output
-        .metadata()
-        .map_err(|error| {
-            format!(
-                "cannot read {}: {error}",
-                session.join(OUTPUT_FILE_NAME).display()
-            )
-        })?
-        .len();
-    Ok((output, output_start))
+    let (output, meta) = open_regular_in_dir_nofollow(session_dir, session, OUTPUT_FILE_NAME)?;
+    Ok((output, meta.len()))
 }
 
 pub(crate) fn read_output_last_line(
@@ -217,23 +209,33 @@ pub(crate) fn read_output_last_line(
 
 pub(crate) fn reset_agent_spool_directory(run: &Path, agent: u32) -> Result<(), String> {
     let submit_root = run.join(SUBMIT_DIRECTORY_NAME);
-    if std::fs::symlink_metadata(&submit_root).is_ok() {
-        ensure_owner_rwx_io(&submit_root)
-            .map_err(|error| format!("cannot prepare {}: {error}", submit_root.display()))?;
-        let agent_spool = spool::directory(run, agent);
-        remove_untrusted_dir(&submit_root, &agent_spool, CleanupMode::Stopped)?;
-        directory_create(&agent_spool)?;
+    match std::fs::symlink_metadata(&submit_root) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", submit_root.display()));
+        }
     }
-    Ok(())
+    ensure_owner_rwx_io(&submit_root)
+        .map_err(|error| format!("cannot prepare {}: {error}", submit_root.display()))?;
+    let agent_spool = spool::directory(run, agent);
+    remove_untrusted_dir(&submit_root, &agent_spool, CleanupMode::Stopped)?;
+    directory_create(&agent_spool)
 }
 
 pub(crate) fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
     remove_proxy_usage_file(run, agent)?;
     remove_agent_tmp_directory(run, agent)?;
-    remove_dir_all_safe(
-        &run.join(AGENT_OVERLAY_DIRECTORY_NAME)
-            .join(agent.to_string()),
-    )?;
+    let overlay_root = run.join(AGENT_OVERLAY_DIRECTORY_NAME);
+    if is_real_dir_nofollow(&overlay_root)? {
+        ensure_owner_rwx_io(&overlay_root)
+            .map_err(|error| format!("cannot prepare {}: {error}", overlay_root.display()))?;
+        remove_untrusted_dir(
+            &overlay_root,
+            &overlay_root.join(agent.to_string()),
+            CleanupMode::Stopped,
+        )?;
+    }
     let agents_dir = run.join(AGENTS_DIRECTORY_NAME);
     match std::fs::symlink_metadata(&agents_dir) {
         Ok(_) => {}
@@ -341,6 +343,50 @@ pub(crate) fn create_session_subdirs(run: &Path, agent: u32) -> Result<(), Strin
     Ok(())
 }
 
+fn restore_or_remove_in_dir(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+    previous: Option<&[u8]>,
+    existed_before: bool,
+) {
+    if let Some(bytes) = previous {
+        let _ = write_atomic_in_dir_nofollow(dir, display_dir, name, bytes);
+    } else if !existed_before {
+        let _ = std::fs::remove_file(proc_fd_child_path(dir, name));
+    }
+}
+
+struct SessionFileWrite<'a> {
+    name: &'a str,
+    next: &'a [u8],
+    previous: Option<&'a [u8]>,
+    existed: bool,
+}
+
+fn commit_session_files_with(
+    session_dir: &File,
+    session: &Path,
+    files: &[SessionFileWrite<'_>],
+    mut write_one: impl FnMut(&File, &Path, &str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    for (idx, file) in files.iter().enumerate() {
+        if let Err(error) = write_one(session_dir, session, file.name, file.next) {
+            for prev in files[..idx].iter().rev() {
+                restore_or_remove_in_dir(
+                    session_dir,
+                    session,
+                    prev.name,
+                    prev.previous,
+                    prev.existed,
+                );
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn write_session_files(
     run: &Path,
     agent: u32,
@@ -353,20 +399,60 @@ pub(crate) fn write_session_files(
     for name in [CONFIG_FILE_NAME, PROMPT_FILE_NAME, TASK_FILE_NAME] {
         ensure_not_directory_at(&session_dir, &session, name)?;
     }
+    let config_existed =
+        std::fs::symlink_metadata(proc_fd_child_path(&session_dir, CONFIG_FILE_NAME)).is_ok();
+    let prompt_existed =
+        std::fs::symlink_metadata(proc_fd_child_path(&session_dir, PROMPT_FILE_NAME)).is_ok();
+    let task_existed =
+        std::fs::symlink_metadata(proc_fd_child_path(&session_dir, TASK_FILE_NAME)).is_ok();
+    let previous_config = read_regular_at_capped(
+        &session_dir,
+        &session,
+        CONFIG_FILE_NAME,
+        SESSION_META_READ_BYTES_MAX,
+    )?;
+    let previous_prompt = read_regular_at_capped(
+        &session_dir,
+        &session,
+        PROMPT_FILE_NAME,
+        LIVE_TASK_READ_BYTES_MAX,
+    )?;
     let read_limit = (next_task.len() as u64)
         .saturating_add(1)
         .max(LIVE_TASK_READ_BYTES_MAX);
-    let changed = match read_regular_at_capped(&session_dir, &session, TASK_FILE_NAME, read_limit)?
-    {
-        Some(previous) => previous != next_task.as_bytes(),
+    let previous_task = read_regular_at_capped(&session_dir, &session, TASK_FILE_NAME, read_limit)?;
+    let changed = match &previous_task {
+        Some(previous) => previous.as_slice() != next_task.as_bytes(),
         None => true,
     };
     let Ok(config_bytes) = serde_json::to_vec(session_config) else {
         unreachable!("validated agent session config serializes to JSON");
     };
-    write_atomic_in_dir_nofollow(&session_dir, &session, TASK_FILE_NAME, next_task.as_bytes())?;
-    write_atomic_in_dir_nofollow(&session_dir, &session, PROMPT_FILE_NAME, prompt.as_bytes())?;
-    write_atomic_in_dir_nofollow(&session_dir, &session, CONFIG_FILE_NAME, &config_bytes)?;
+    commit_session_files_with(
+        &session_dir,
+        &session,
+        &[
+            SessionFileWrite {
+                name: CONFIG_FILE_NAME,
+                next: &config_bytes,
+                previous: previous_config.as_deref(),
+                existed: config_existed,
+            },
+            SessionFileWrite {
+                name: PROMPT_FILE_NAME,
+                next: prompt.as_bytes(),
+                previous: previous_prompt.as_deref(),
+                existed: prompt_existed,
+            },
+            SessionFileWrite {
+                name: TASK_FILE_NAME,
+                next: next_task.as_bytes(),
+                previous: previous_task.as_deref(),
+                existed: task_existed,
+            },
+        ],
+        write_atomic_in_dir_nofollow,
+    )?;
     Ok(changed)
 }
 
@@ -393,17 +479,18 @@ fn ensure_session_subdir_at(
     session: &Path,
     name: &str,
 ) -> Result<File, String> {
-    let sub_fd_path = proc_fd_child_path(session_dir, name);
-    match open_dir_nofollow(&sub_fd_path) {
-        Ok(dir) => Ok(dir),
-        Err(first_error) => match DirBuilder::new().mode(OWNER_DIR_MODE).create(&sub_fd_path) {
-            Ok(()) => open_dir_nofollow(&sub_fd_path),
-            Err(_) => Err(format!(
-                "cannot access {}/{name}: {first_error}",
-                session.display()
-            )),
-        },
+    let display = session.join(name);
+    if let Some(dir) = open_dir_in_dir_nofollow_opt(session_dir, session, name)? {
+        return Ok(dir);
     }
+    let sub_fd_path = proc_fd_child_path(session_dir, name);
+    if let Err(create_err) = DirBuilder::new().mode(OWNER_DIR_MODE).create(&sub_fd_path)
+        && create_err.kind() != ErrorKind::AlreadyExists
+    {
+        return Err(format!("cannot create {}: {create_err}", display.display()));
+    }
+    open_dir_in_dir_nofollow_opt(session_dir, session, name)?
+        .ok_or_else(|| format!("cannot access {}: directory disappeared", display.display()))
 }
 
 pub(crate) fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), String> {
@@ -435,8 +522,7 @@ pub(crate) fn prepare_session_for_start(run: &Path, agent: u32) -> Result<(File,
         .filter_map(Result::ok)
         .any(|entry| entry.file_name() == AGENT_JOURNAL_FILE_NAME);
     if has_journal_entry {
-        let journal_fd_path = proc_fd_child_path(&session_dir, AGENT_JOURNAL_FILE_NAME);
-        let _ = open_regular_nofollow(&journal_fd_path)?;
+        let _ = open_regular_in_dir_nofollow(&session_dir, &session, AGENT_JOURNAL_FILE_NAME)?;
     }
     let _ = open_append_regular_in_dir_nofollow(&session_dir, &session, OUTPUT_FILE_NAME)?;
     Ok((session_dir, has_journal_entry))
@@ -509,54 +595,102 @@ pub(crate) fn read_existing_task_hints(
     Ok(hints)
 }
 
-fn session_state_dir_present(session: &Path) -> Result<bool, String> {
-    let state_dir = session.join("state");
-    match std::fs::symlink_metadata(&state_dir) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a symlink; session state directory must be a directory",
-            state_dir.display()
-        )),
-        Ok(_) => Err(format!(
-            "{} is not a directory; session state directory must be a directory",
-            state_dir.display()
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("cannot inspect {}: {error}", state_dir.display())),
+fn session_state_dir_open_at(session_dir: &File, session: &Path) -> Result<Option<File>, String> {
+    let state_display = session.join(STATE_DIRECTORY_NAME);
+    let state_fd_path = proc_fd_child_path(session_dir, STATE_DIRECTORY_NAME);
+    match std::fs::symlink_metadata(&state_fd_path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink; session state directory must be a directory",
+                state_display.display()
+            ));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a directory; session state directory must be a directory",
+                state_display.display()
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect {}: {error}",
+                state_display.display()
+            ));
+        }
     }
+    open_dir_in_dir_nofollow_opt(session_dir, session, STATE_DIRECTORY_NAME)
 }
 
-fn session_file_probe(path: &Path) -> Result<Option<PathBuf>, String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(path.to_path_buf())),
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a symlink; session state files must be regular files",
-            path.display()
-        )),
-        Ok(metadata) if metadata.file_type().is_dir() => Err(format!(
-            "{} is a directory; session state files must be regular files",
-            path.display()
-        )),
-        Ok(_) => Err(format!(
-            "{} is not a regular file; session state files must be regular files",
-            path.display()
-        )),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+fn session_file_open_at(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<Option<(PathBuf, File, u64)>, String> {
+    let display = display_dir.join(name);
+    let fd_path = proc_fd_child_path(dir, name);
+    match std::fs::symlink_metadata(&fd_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!(
+                "{} is a symlink; session state files must be regular files",
+                display.display()
+            ));
+        }
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            return Err(format!(
+                "{} is a directory; session state files must be regular files",
+                display.display()
+            ));
+        }
+        Ok(_) => {
+            return Err(format!(
+                "{} is not a regular file; session state files must be regular files",
+                display.display()
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", display.display())),
     }
+    let (file, meta) = open_regular_in_dir_nofollow(dir, display_dir, name)?;
+    Ok(Some((display, file, meta.len())))
 }
 
 pub(crate) fn session_provider(session: &Path) -> Result<Option<Provider>, String> {
-    let native_state = if session_state_dir_present(session)? {
-        session_file_probe(&session.join(NATIVE_STATE_RELATIVE_PATH))?
+    if !is_real_dir_nofollow(session)? {
+        return Ok(None);
+    }
+    let session_dir = open_dir_nofollow(session)?;
+    let native_state = if let Some(state_dir) = session_state_dir_open_at(&session_dir, session)? {
+        session_file_open_at(
+            &state_dir,
+            &session.join(STATE_DIRECTORY_NAME),
+            NATIVE_STATE_FILE_NAME,
+        )?
     } else {
         None
     };
-    let native_config = session_file_probe(&session.join(CONFIG_FILE_NAME))?;
-    let Some(path) = native_state.or(native_config) else {
+    let native_config = session_file_open_at(&session_dir, session, CONFIG_FILE_NAME)?;
+    let Some((path, file, len)) = native_state.or(native_config) else {
         return Ok(None);
     };
-    let bytes = read_regular_nofollow(&path, SESSION_META_READ_BYTES_MAX)?;
+    if len > SESSION_META_READ_BYTES_MAX {
+        return Err(format!(
+            "{} exceeds the {SESSION_META_READ_BYTES_MAX}-byte limit ({len} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(SESSION_META_READ_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > SESSION_META_READ_BYTES_MAX {
+        return Err(format!(
+            "{} exceeds the {SESSION_META_READ_BYTES_MAX}-byte limit",
+            path.display()
+        ));
+    }
     let parsed: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
     let Some(object) = parsed.as_object() else {
@@ -883,4 +1017,256 @@ pub(crate) fn sync_entry_dir_baton_fs(
         }
     }
     remove_dir_all_safe(&staging)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_safe::read_urandom_hex;
+    use std::os::unix::fs::symlink;
+
+    fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let path = Path::new("/tmp").join(format!(
+                "smenos-session-dir-{label}-{}-{}",
+                std::process::id(),
+                read_urandom_hex(6)
+            ));
+            must(std::fs::create_dir_all(&path), "create temp root");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, Permissions::from_mode(0o700));
+            let _ = remove_dir_all_safe(&self.0);
+        }
+    }
+
+    #[test]
+    fn reset_agent_spool_directory_errors_on_non_not_found_metadata() {
+        let root = TempRoot::new("spool-meta");
+        let not_a_dir = root.0.join("run-file");
+        must(std::fs::write(&not_a_dir, b"file"), "write run file");
+        let err = match reset_agent_spool_directory(&not_a_dir, 1) {
+            Ok(()) => panic!("expected error when run path is a regular file"),
+            Err(error) => error,
+        };
+        assert!(err.contains("cannot inspect"), "{err}");
+    }
+
+    #[test]
+    fn retire_session_directory_rejects_symlinked_agent_overlay_root() {
+        let root = TempRoot::new("overlay-sym");
+        let run = root.0.join("run");
+        let outside = root.0.join("outside-overlay");
+        must(std::fs::create_dir_all(&run), "mkdir run");
+        must(
+            std::fs::create_dir_all(outside.join("1/work")),
+            "mkdir outside 1",
+        );
+        must(
+            symlink(&outside, run.join(AGENT_OVERLAY_DIRECTORY_NAME)),
+            "symlink agent-overlay",
+        );
+        let err = match retire_session_directory(&run, 1) {
+            Ok(()) => panic!("expected symlinked agent-overlay rejection"),
+            Err(error) => error,
+        };
+        assert!(err.contains("is a symlink"), "{err}");
+        assert!(
+            outside.join("1/work").is_dir(),
+            "retire_session_directory must not follow symlinked agent-overlay"
+        );
+    }
+
+    #[test]
+    fn session_provider_rejects_symlinked_session_directory() {
+        let root = TempRoot::new("provider-sym");
+        let outside = root.0.join("outside-session");
+        must(std::fs::create_dir_all(&outside), "mkdir outside");
+        must(
+            std::fs::write(
+                outside.join(CONFIG_FILE_NAME),
+                r#"{"provider":"anthropic"}"#,
+            ),
+            "write outside config",
+        );
+        let agents_dir = root.0.join("run/agents");
+        must(std::fs::create_dir_all(&agents_dir), "mkdir agents");
+        let sym_session = agents_dir.join("1");
+        must(symlink(&outside, &sym_session), "symlink session 1");
+        let err = match session_provider(&sym_session) {
+            Ok(val) => panic!("expected symlinked session rejection, got: {val:?}"),
+            Err(error) => error,
+        };
+        assert!(err.contains("is a symlink"), "{err}");
+    }
+
+    #[test]
+    fn session_subdir_and_handles_surface_real_errors_without_proc_fd_leak() {
+        let root = TempRoot::new("proc-fd-leak");
+        let run = root.0.join("run");
+        let session = session_directory(&run, 1);
+        must(
+            std::fs::create_dir_all(session.join(WORK_DIRECTORY_NAME)),
+            "mkdir work",
+        );
+        must(
+            std::fs::create_dir_all(session.join(HOME_DIRECTORY_NAME)),
+            "mkdir home",
+        );
+        must(
+            std::fs::set_permissions(&session, Permissions::from_mode(0o500)),
+            "chmod session 500",
+        );
+        let modify_err = match prepare_session_for_modify(&run, 1) {
+            Ok(()) => panic!("expected PermissionDenied creating inbox in 0500 session"),
+            Err(error) => error,
+        };
+        must(
+            std::fs::set_permissions(&session, Permissions::from_mode(0o700)),
+            "restore session 700",
+        );
+        assert!(
+            !modify_err.contains("/proc/self/fd/"),
+            "must not leak /proc/self/fd path: {modify_err}"
+        );
+        assert!(
+            modify_err.contains("Permission denied") || modify_err.contains("cannot create"),
+            "expected real create error instead of stale ENOENT: {modify_err}"
+        );
+
+        must(
+            std::fs::create_dir_all(session.join(INBOX_DIRECTORY_NAME)),
+            "mkdir inbox",
+        );
+        let target = root.0.join("outside.txt");
+        must(std::fs::write(&target, b"x"), "write outside");
+        must(
+            symlink(&target, session.join(OUTPUT_FILE_NAME)),
+            "symlink output",
+        );
+        let session_dir = must(open_dir_nofollow(&session), "open session dir");
+        let tail_err = match open_output_tail_handle(&session_dir, &session) {
+            Ok(_) => panic!("expected symlink output rejection"),
+            Err(error) => error,
+        };
+        assert!(
+            !tail_err.contains("/proc/self/fd/"),
+            "open_output_tail_handle must not leak /proc/self/fd: {tail_err}"
+        );
+        assert!(tail_err.contains("not a regular file"), "{tail_err}");
+
+        must(
+            std::fs::remove_file(session.join(OUTPUT_FILE_NAME)),
+            "rm output link",
+        );
+        must(
+            symlink(&target, session.join(AGENT_JOURNAL_FILE_NAME)),
+            "symlink journal",
+        );
+        let start_err = match prepare_session_for_start(&run, 1) {
+            Ok(_) => panic!("expected symlink journal rejection"),
+            Err(error) => error,
+        };
+        assert!(
+            !start_err.contains("/proc/self/fd/"),
+            "prepare_session_for_start must not leak /proc/self/fd: {start_err}"
+        );
+        assert!(start_err.contains("not a regular file"), "{start_err}");
+    }
+
+    #[test]
+    fn commit_session_files_rolls_back_prior_writes_and_preserves_task_md() {
+        let root = TempRoot::new("rollback");
+        let run = root.0.join("run");
+        let session = session_directory(&run, 1);
+        must(std::fs::create_dir_all(&session), "mkdir session");
+        must(
+            std::fs::write(session.join(CONFIG_FILE_NAME), b"old-cfg"),
+            "write old cfg",
+        );
+        must(
+            std::fs::write(session.join(PROMPT_FILE_NAME), b"old-prompt"),
+            "write old prompt",
+        );
+        must(
+            std::fs::write(session.join(TASK_FILE_NAME), b"old-task"),
+            "write old task",
+        );
+
+        let dir = must(open_dir_nofollow(&session), "open session");
+        let entries = [
+            SessionFileWrite {
+                name: CONFIG_FILE_NAME,
+                next: b"new-cfg",
+                previous: Some(b"old-cfg"),
+                existed: true,
+            },
+            SessionFileWrite {
+                name: PROMPT_FILE_NAME,
+                next: b"new-prompt",
+                previous: Some(b"old-prompt"),
+                existed: true,
+            },
+            SessionFileWrite {
+                name: TASK_FILE_NAME,
+                next: b"new-task",
+                previous: Some(b"old-task"),
+                existed: true,
+            },
+        ];
+        let fail_prompt =
+            commit_session_files_with(&dir, &session, &entries, |d, disp, name, bytes| {
+                if name == PROMPT_FILE_NAME {
+                    return Err("injected prompt failure".to_owned());
+                }
+                write_atomic_in_dir_nofollow(d, disp, name, bytes)
+            });
+        assert!(fail_prompt.is_err());
+        assert_eq!(
+            must(std::fs::read(session.join(CONFIG_FILE_NAME)), "read cfg"),
+            b"old-cfg"
+        );
+        assert_eq!(
+            must(std::fs::read(session.join(PROMPT_FILE_NAME)), "read prompt"),
+            b"old-prompt"
+        );
+        assert_eq!(
+            must(std::fs::read(session.join(TASK_FILE_NAME)), "read task"),
+            b"old-task"
+        );
+
+        let fail_task =
+            commit_session_files_with(&dir, &session, &entries, |d, disp, name, bytes| {
+                if name == TASK_FILE_NAME {
+                    return Err("injected task failure".to_owned());
+                }
+                write_atomic_in_dir_nofollow(d, disp, name, bytes)
+            });
+        assert!(fail_task.is_err());
+        assert_eq!(
+            must(std::fs::read(session.join(CONFIG_FILE_NAME)), "read cfg"),
+            b"old-cfg"
+        );
+        assert_eq!(
+            must(std::fs::read(session.join(PROMPT_FILE_NAME)), "read prompt"),
+            b"old-prompt"
+        );
+        assert_eq!(
+            must(std::fs::read(session.join(TASK_FILE_NAME)), "read task"),
+            b"old-task"
+        );
+    }
 }

@@ -151,21 +151,38 @@ pub(crate) fn ensure_owner_rwx_io(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn chmod_dir_nofollow(path: &Path) -> Result<(), String> {
-    let (file, mode) = open_dir_path_nofollow_io(path)
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
-    if mode & OWNER_RWX_MODE != OWNER_RWX_MODE {
-        std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(OWNER_RWX_MODE))
-            .map_err(|error| format!("cannot chmod {}: {error}", path.display()))?;
+fn chmod_dir_mode(path: &Path, target_mode: u32, exact: bool) -> Result<(), String> {
+    let (file, mode) = open_dir_path_nofollow_io(path).map_err(|error| {
+        if exact && error.kind() == ErrorKind::InvalidInput {
+            error.to_string()
+        } else {
+            format!("cannot open {}: {error}", path.display())
+        }
+    })?;
+    if (exact && mode != target_mode) || (!exact && mode & target_mode != target_mode) {
+        std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(target_mode))
+            .map_err(|error| format!("cannot set permissions on {}: {error}", path.display()))?;
     }
     Ok(())
 }
 
-fn open_dir_nofollow_inner(path: &Path, eloop_not_dir: bool) -> Result<Option<File>, String> {
+pub(crate) fn chmod_dir_nofollow(path: &Path) -> Result<(), String> {
+    chmod_dir_mode(path, OWNER_RWX_MODE, false)
+}
+
+pub(crate) fn chmod_dir_exact_nofollow(path: &Path, target_mode: u32) -> Result<(), String> {
+    chmod_dir_mode(path, target_mode, true)
+}
+
+fn open_dir_nofollow_at(
+    open_path: &Path,
+    display_path: &Path,
+    eloop_not_dir: bool,
+) -> Result<Option<File>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(path)
+        .open(open_path)
     {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -174,19 +191,32 @@ fn open_dir_nofollow_inner(path: &Path, eloop_not_dir: bool) -> Result<Option<Fi
                 && (error.raw_os_error() == Some(ELOOP)
                     || error.kind() == ErrorKind::NotADirectory) =>
         {
-            return Err(format!("{} is not a directory", path.display()));
+            return Err(format!("{} is not a directory", display_path.display()));
         }
-        Err(error) => return Err(format!("cannot open {}: {error}", path.display())),
+        Err(error) => return Err(format!("cannot open {}: {error}", display_path.display())),
     };
     if !file
         .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
+        .map_err(|error| format!("cannot inspect {}: {error}", display_path.display()))?
         .file_type()
         .is_dir()
     {
-        return Err(format!("{} is not a directory", path.display()));
+        return Err(format!("{} is not a directory", display_path.display()));
     }
     Ok(Some(file))
+}
+
+pub(crate) fn open_dir_in_dir_nofollow_opt(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<Option<File>, String> {
+    validate_filename(name)?;
+    open_dir_nofollow_at(
+        &proc_fd_child_path(dir, name),
+        &display_dir.join(name),
+        true,
+    )
 }
 
 fn not_found_err(prefix: &str, label: &str) -> String {
@@ -197,7 +227,7 @@ fn not_found_err(prefix: &str, label: &str) -> String {
 }
 
 pub(crate) fn open_dir_nofollow(path: &Path) -> Result<File, String> {
-    open_dir_nofollow_inner(path, false)?
+    open_dir_nofollow_at(path, path, false)?
         .ok_or_else(|| not_found_err("cannot open", &path.display().to_string()))
 }
 
@@ -290,18 +320,19 @@ fn open_regular_nofollow_opt(
     .map(|(f, m)| (f, m.len())))
 }
 
-pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, String> {
-    open_regular_nofollow_opt(path, "is not a regular file")?
-        .map(|(file, _)| file)
-        .ok_or_else(|| not_found_err("cannot open", &path.display().to_string()))
-}
-
-fn open_regular_followed(path: &Path) -> Result<(File, u64), String> {
+fn open_regular_path(path: &Path, nofollow: bool) -> Result<(File, u64), String> {
+    let flags = O_NONBLOCK | O_CLOEXEC | if nofollow { O_NOFOLLOW } else { 0 };
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(O_NONBLOCK | O_CLOEXEC)
+        .custom_flags(flags)
         .open(path)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        .map_err(|error| {
+            if nofollow && error.raw_os_error() == Some(ELOOP) {
+                format!("{} is a symlink, not a regular file", path.display())
+            } else {
+                format!("cannot read {}: {error}", path.display())
+            }
+        })?;
     let meta = file
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
@@ -309,6 +340,10 @@ fn open_regular_followed(path: &Path) -> Result<(File, u64), String> {
         return Err(format!("{} is not a regular file", path.display()));
     }
     Ok((file, meta.len()))
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, String> {
+    open_regular_path(path, true).map(|(file, _)| file)
 }
 
 fn read_file_bounded(file: File, len: u64, limit: u64, label: &str) -> Result<Vec<u8>, String> {
@@ -327,7 +362,10 @@ fn read_file_bounded(file: File, len: u64, limit: u64, label: &str) -> Result<Ve
     Ok(bytes)
 }
 
-pub(crate) fn open_agent_journal_nofollow(path: &Path) -> Result<Option<(File, u64)>, String> {
+fn open_regular_in_parent_nofollow(
+    path: &Path,
+    suffix: &str,
+) -> Result<Option<(File, u64)>, String> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -339,17 +377,21 @@ pub(crate) fn open_agent_journal_nofollow(path: &Path) -> Result<Option<(File, u
         ));
     };
     validate_filename(name)?;
-    let Some(dir) = open_dir_nofollow_inner(parent, true)? else {
+    let Some(dir) = open_dir_nofollow_at(parent, parent, true)? else {
         return Ok(None);
     };
     Ok(open_regular_nofollow_opts(
         OpenOptions::new().read(true),
         &proc_fd_child_path(&dir, name),
         &path.display().to_string(),
-        "is a symlink, not a regular file; replace the agent session with `smenos replace`",
-        "is not a regular file; replace the agent session with `smenos replace`",
+        &format!("is a symlink, not a regular file; {suffix}"),
+        &format!("is not a regular file; {suffix}"),
     )?
     .map(|(f, m)| (f, m.len())))
+}
+
+pub(crate) fn open_agent_journal_nofollow(path: &Path) -> Result<Option<(File, u64)>, String> {
+    open_regular_in_parent_nofollow(path, "replace the agent session with `smenos replace`")
 }
 
 pub(crate) fn agent_journal_len_nofollow(path: &Path) -> Result<u64, String> {
@@ -360,18 +402,14 @@ pub(crate) fn read_optional_regular_nofollow(
     path: &Path,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Some((file, len)) = open_agent_journal_nofollow(path)? else {
+    let Some((file, len)) = open_regular_in_parent_nofollow(path, "remove or replace it")? else {
         return Ok(None);
     };
     read_file_bounded(file, len, limit, &path.display().to_string()).map(Some)
 }
 
 pub(crate) fn read_regular_nofollow(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = open_regular_nofollow(path)?;
-    let len = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
-        .len();
+    let (file, len) = open_regular_path(path, true)?;
     read_file_bounded(file, len, limit, &path.display().to_string())
 }
 
@@ -386,7 +424,7 @@ pub(crate) fn read_regular_nofollow_optional(
 }
 
 pub(crate) fn read_regular_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let (file, len) = open_regular_followed(path)?;
+    let (file, len) = open_regular_path(path, false)?;
     read_file_bounded(file, len, limit, &path.display().to_string())
 }
 
@@ -394,7 +432,7 @@ pub(crate) fn visit_regular_lines_streaming(
     path: &Path,
     mut on_line: impl FnMut(usize, &str) -> Result<(), String>,
 ) -> Result<(u64, bool), String> {
-    let (file, _) = open_regular_followed(path)?;
+    let (file, _) = open_regular_path(path, false)?;
     let mut reader = std::io::BufReader::with_capacity(65_536, file);
     let mut line_buf: Vec<u8> = Vec::new();
     let mut line_no: usize = 1;
@@ -586,7 +624,7 @@ pub(crate) fn write_atomic_in_dir_nofollow(
     Ok(())
 }
 
-fn open_regular_in_dir_nofollow(
+pub(crate) fn open_regular_in_dir_nofollow(
     dir: &File,
     display_dir: &Path,
     name: &str,
@@ -984,68 +1022,93 @@ pub(crate) fn sweep_agent_tmp_quarantines(run: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn open_confined_account_auth_file(
+    auth_file: &Path,
+    account: &str,
+) -> Result<(File, u64, PathBuf), String> {
+    let disp = auth_file.display();
+    let dir_err = || {
+        format!("account {account:?} login path {disp} is a directory; remove it and sign in again")
+    };
+    if auth_file.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err(dir_err());
+    }
+    let (Some(parent), Some(name)) = (
+        auth_file.parent(),
+        auth_file.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Err(format!("account {account:?} has no login file at {disp}"));
+    };
+    validate_filename(name)?;
+    let dir_fd = open_dir_nofollow_at(parent, parent, true)?.ok_or_else(|| {
+        not_found_err(
+            &format!("cannot resolve login directory for account {account:?}"),
+            &disp.to_string(),
+        )
+    })?;
+    let auth_dir = std::fs::canonicalize(proc_fd_path(&dir_fd)).map_err(|e| {
+        format!("cannot resolve login directory for account {account:?} ({disp}): {e}")
+    })?;
+    let child_fd = proc_fd_child_path(&dir_fd, name);
+    let child_meta = std::fs::symlink_metadata(&child_fd)
+        .map_err(|e| format!("cannot inspect login file for account {account:?} ({disp}): {e}"))?;
+    let (target_dir, display_dir, target_name, canonical) = if child_meta.file_type().is_symlink() {
+        let target = std::fs::canonicalize(&child_fd).map_err(|e| {
+            format!(
+                "account {account:?} login file {disp} is a broken symlink ({e}); sign in again"
+            )
+        })?;
+        let Ok(rel) = target.strip_prefix(&auth_dir) else {
+            return Err(format!(
+                "account {account:?} login file {disp} is a symlink outside its directory {}; replace it with a regular login file",
+                auth_dir.display()
+            ));
+        };
+        let normal_str = |c| match c {
+            Component::Normal(p) => p.to_str(),
+            _ => None,
+        };
+        let mut comps = rel.components();
+        let last = comps
+            .next_back()
+            .and_then(normal_str)
+            .ok_or_else(&dir_err)?;
+        let (mut fd, mut cur) = (dir_fd, auth_dir);
+        for comp in comps {
+            let part = normal_str(comp).ok_or_else(&dir_err)?;
+            fd = open_dir_in_dir_nofollow_opt(&fd, &cur, part)?.ok_or_else(|| {
+                not_found_err("cannot open", &cur.join(part).display().to_string())
+            })?;
+            cur.push(part);
+        }
+        (fd, cur, last.to_owned(), target)
+    } else {
+        let canonical = auth_dir.join(name);
+        (dir_fd, auth_dir, name.to_owned(), canonical)
+    };
+    if std::fs::symlink_metadata(proc_fd_child_path(&target_dir, &target_name))
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Err(dir_err());
+    }
+    let (file, meta) = open_regular_in_dir_nofollow(&target_dir, &display_dir, &target_name)?;
+    Ok((file, meta.len(), canonical))
+}
+
 pub(crate) fn canonicalize_account_auth_file(
     auth_file: &Path,
     account: &str,
 ) -> Result<PathBuf, String> {
-    if auth_file.as_os_str().as_encoded_bytes().ends_with(b"/") || auth_file.is_dir() {
-        return Err(format!(
-            "account {account:?} login path {} is a directory; remove it and sign in again",
-            auth_file.display()
-        ));
-    }
-    let (Some(parent), Some(file_name)) = (auth_file.parent(), auth_file.file_name()) else {
-        return Err(format!(
-            "account {account:?} has no login file at {}",
-            auth_file.display()
-        ));
-    };
-    let auth_dir = parent.canonicalize().map_err(|error| {
-        format!(
-            "cannot resolve login directory for account {account:?} ({}): {error}",
-            auth_file.display()
-        )
-    })?;
-    if let Ok(metadata) = std::fs::symlink_metadata(auth_file)
-        && metadata.file_type().is_symlink()
-    {
-        let target = auth_file.canonicalize().map_err(|error| {
-            format!(
-                "account {account:?} login file {} is a broken symlink ({error}); sign in again",
-                auth_file.display()
-            )
-        })?;
-        if !target.starts_with(&auth_dir) {
-            return Err(format!(
-                "account {account:?} login file {} is a symlink outside its directory {}; replace it with a regular login file",
-                auth_file.display(),
-                auth_dir.display()
-            ));
-        }
-    }
-    Ok(auth_dir.join(file_name))
+    open_confined_account_auth_file(auth_file, account).map(|(_, _, path)| path)
 }
 
 pub(crate) fn path_exists_nofollow(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-pub(crate) fn account_auth_entry_exists(auth_file: &Path) -> bool {
-    path_exists_nofollow(auth_file)
-}
-
 pub(crate) fn read_confined_account_auth_bytes(auth_path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let _dir_fd = open_dir_nofollow(auth_path.parent()?).ok()?;
-    let canonical = canonicalize_account_auth_file(auth_path, "account").ok()?;
-    let link_meta = std::fs::symlink_metadata(&canonical).ok()?;
-    let resolved = if link_meta.file_type().is_symlink() {
-        canonical.canonicalize().ok()?
-    } else if link_meta.file_type().is_file() {
-        canonical
-    } else {
-        return None;
-    };
-    read_regular_nofollow(&resolved, limit).ok()
+    let (file, len, _) = open_confined_account_auth_file(auth_path, "account").ok()?;
+    read_file_bounded(file, len, limit, &auth_path.display().to_string()).ok()
 }
 
 pub(crate) fn symlink_metadata_nofollow(path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -1338,7 +1401,7 @@ fn scan_tree_impl(
                 ));
             } else if forbidden_inodes.contains(&(meta.dev(), meta.ino())) {
                 return Err(format!(
-                    "{} is hardlinked to a protected judge or referee file, which would expose it inside the \"bwrap\" agent sandbox; remove {} if the target holds private judge or referee data, or replace the hardlink with an independent public file containing no secrets",
+                    "{} is hardlinked to a protected judge, referee, manifest, or .git file, which would expose it inside the \"bwrap\" agent sandbox; remove {} if the target holds private package data, or replace the hardlink with an independent public file containing no secrets",
                     child_display.display(),
                     child_display.display()
                 ));

@@ -444,3 +444,235 @@ fn status_reports_agent_idle_and_stall_visibility() {
         "continued agent before agent_start must floor idle at part start rather than leaking prior part journal: {continued_status}"
     );
 }
+
+#[test]
+fn hardlink_to_manifest_or_git_rejected_even_when_judge_sandbox_none() {
+    for (exposed_tree, target_rel) in [
+        ("public", "manifest.json"),
+        ("public", ".git/objects/obj1"),
+        ("workspace", "manifest.json"),
+        ("workspace", ".git/objects/obj1"),
+    ] {
+        let swarm = Swarm::new(&["exit 1"]);
+        let target_path = swarm.package.join(target_rel);
+        if let Some(parent) = target_path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir target parent");
+        }
+        if !target_path.exists() {
+            std::fs::write(&target_path, "secret-git-object\n").expect("write target");
+        }
+        let exposed_dir = swarm.package.join(exposed_tree);
+        std::fs::create_dir_all(&exposed_dir).expect("mkdir exposed tree");
+        std::fs::hard_link(&target_path, exposed_dir.join("leaked"))
+            .expect("hardlink exposed -> hidden");
+        let err = swarm.refused();
+        assert!(
+            err.contains("hardlinked"),
+            "expected hardlink rejection for {exposed_tree} -> {target_rel} under judge.sandbox=none, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn huge_bash_timeout_seconds_rejected_at_config_check() {
+    for bad_timeout in [u64::MAX, i64::MAX as u64] {
+        let swarm = Swarm::new(&["exit 1"]).with("bash_timeout_seconds", json!(bad_timeout));
+        swarm.config_write();
+        let check_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+            .args(["check"])
+            .arg(&swarm.run)
+            .output()
+            .expect("run smenos check");
+        assert_eq!(
+            check_out.status.code(),
+            Some(1),
+            "expected bash_timeout_seconds={bad_timeout} to fail check"
+        );
+        let err = String::from_utf8_lossy(&check_out.stderr);
+        assert!(
+            err.contains("bash_timeout_seconds") && err.contains("too large to time"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn briefs_read_rejects_symlink_and_directory_briefs_via_check() {
+    let swarm = Swarm::new(&["exit 1"]);
+    let real = swarm.brief("real.md", b"Focus.\n");
+    let sym = swarm.root.join("sym.md");
+    std::os::unix::fs::symlink(&real, &sym).expect("symlink brief");
+    let sym_swarm = Swarm::new(&["exit 1"]).with(
+        "agents",
+        json!([{ "name": "worker", "count": 1, "brief": &sym }]),
+    );
+    sym_swarm.config_write();
+    let sym_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", sym_swarm.root.join("smenos-config"))
+        .args(["check"])
+        .arg(&sym_swarm.run)
+        .output()
+        .expect("check symlink brief");
+    assert_eq!(sym_out.status.code(), Some(1));
+    let sym_err = String::from_utf8_lossy(&sym_out.stderr);
+    assert!(sym_err.contains("is a symlink"), "{sym_err}");
+
+    let dir_brief = swarm.root.join("dir-brief");
+    std::fs::create_dir_all(&dir_brief).expect("mkdir dir_brief");
+    let dir_swarm = Swarm::new(&["exit 1"]).with(
+        "agents",
+        json!([{ "name": "worker", "count": 1, "brief": &dir_brief }]),
+    );
+    dir_swarm.config_write();
+    let dir_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", dir_swarm.root.join("smenos-config"))
+        .args(["check"])
+        .arg(&dir_swarm.run)
+        .output()
+        .expect("check dir brief");
+    assert_eq!(dir_out.status.code(), Some(1));
+    let dir_err = String::from_utf8_lossy(&dir_out.stderr);
+    assert!(dir_err.contains("not a regular file"), "{dir_err}");
+}
+
+#[test]
+fn proxy_usage_non_regular_error_does_not_suggest_smenos_replace() {
+    let swarm = Swarm::new(&["exit 1"]);
+    swarm.ended_failed("agents_ended");
+    let proxy_usage = swarm.run.join("proxy-usage");
+    std::fs::create_dir_all(&proxy_usage).expect("mkdir proxy-usage");
+    let bogus_dir = proxy_usage.join("1.json");
+    let _ = std::fs::remove_file(&bogus_dir);
+    std::fs::create_dir_all(&bogus_dir).expect("mkdir bogus 1.json");
+
+    let out = swarm
+        .command("status")
+        .output()
+        .expect("status with dir proxy-usage");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a regular file"), "{err}");
+    assert!(
+        !err.contains("smenos replace"),
+        "proxy-usage error must not recommend `smenos replace`: {err}"
+    );
+}
+
+#[test]
+fn agent_memory_bytes_only_cites_agent_memory_bytes_and_omit_remedy() {
+    let swarm = Swarm::new(&["exit 1"]).with("agent_memory_bytes", json!(64 * 1024 * 1024));
+    let synth_bin = swarm.root.join("synth-bin");
+    std::fs::create_dir_all(&synth_bin).expect("mkdir synth-bin");
+    let inherited_path = std::env::var("PATH").unwrap_or_default();
+    for tool in ["systemd-run", "bwrap", "sh", "true"] {
+        if let Some(found) = inherited_path
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.is_file())
+        {
+            std::os::unix::fs::symlink(found, synth_bin.join(tool)).expect("symlink tool");
+        }
+    }
+    swarm.config_write();
+    let out = swarm
+        .command("run")
+        .env("PATH", &synth_bin)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run with agent_memory_bytes only and missing systemctl");
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("agent_memory_bytes is set") && err.contains("omit agent_memory_bytes"),
+        "expected agent_memory_bytes key and omit remedy, got: {err}"
+    );
+}
+
+#[test]
+fn host_shell_command_does_not_leak_tmp_scripts_or_depend_on_rm_on_path() {
+    let swarm = Swarm::new(&["exit 1"]).judge_json(json!({
+        "sandbox": "none",
+        "command": r#"rc=$?
+v="prefix_ok"
+printf 'rc=%s pid=%s val=%s\n' "$rc" "$$" "${v#prefix_}" > "$PACKAGE/prev_rc"
+cat > "$PACKAGE/stdin_payload"
+printf '{"status":"valid","score":1,"feedback":"ok"}\n'"#,
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "time_limit_seconds": 30,
+        "memory_bytes": 67_108_864,
+    }));
+    let sub_dir = swarm.root.join("sub");
+    std::fs::create_dir_all(&sub_dir).expect("mkdir sub");
+    std::fs::write(sub_dir.join("answer"), "1\n").expect("write answer");
+    let dedicated_tmp = swarm.root.join("host-cmd-tmp");
+    std::fs::create_dir_all(&dedicated_tmp).expect("mkdir dedicated tmp");
+    let synth_bin = swarm.root.join("no-rm-bin");
+    std::fs::create_dir_all(&synth_bin).expect("mkdir no-rm-bin");
+    let inherited_path = std::env::var("PATH").unwrap_or_default();
+    for tool in [
+        "sh",
+        "cat",
+        "systemd-run",
+        "systemctl",
+        "true",
+        "bwrap",
+        "env",
+    ] {
+        if let Some(found) = inherited_path
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.is_file())
+        {
+            std::os::unix::fs::symlink(found, synth_bin.join(tool)).expect("symlink tool");
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .env("TMPDIR", &dedicated_tmp)
+        .env("PATH", &synth_bin)
+        .args([
+            "test-judge",
+            swarm.package.to_str().expect("utf8"),
+            sub_dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run host test-judge without rm on PATH");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prev_rc = read(&swarm.package.join("prev_rc"));
+    assert!(
+        prev_rc.starts_with("rc=0 pid=") && prev_rc.ends_with(" val=ok\n"),
+        "command must enter with $?=0 and preserve $$ / ${{...}} without systemd expansion: {prev_rc:?}"
+    );
+    let pid_part = prev_rc
+        .trim_start_matches("rc=0 pid=")
+        .trim_end_matches(" val=ok\n");
+    assert!(
+        pid_part.parse::<u32>().is_ok(),
+        "$$ must expand to numeric pid: {prev_rc:?}"
+    );
+    let stdin_payload: Value = serde_json::from_str(&read(&swarm.package.join("stdin_payload")))
+        .expect("parse judge stdin");
+    assert!(stdin_payload.is_object(), "{stdin_payload}");
+    let leaked: Vec<_> = std::fs::read_dir(&dedicated_tmp)
+        .expect("read dedicated tmp")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("smenos-host-cmd-")
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "spawn_host_shell_command must not create or leak /tmp scripts: {leaked:?}"
+    );
+}

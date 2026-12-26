@@ -159,7 +159,7 @@ smenos test-judge <package> [<submission-dir>] \
 # Run lifecycle and inspection
 smenos run <run>
 smenos status <run> [--json]
-smenos results <run> [--valid | --invalid | --id <n> | --json]
+smenos results <run> [--valid | --invalid | --id <n>] [--json]
 smenos stop <run>
 smenos continue <run>
 smenos drain <run> [--max-submissions <n>]
@@ -202,7 +202,7 @@ smenos --version | -V
   run state, timing, worker spend, `referee_spend`, host-metered `judge_spend`,
   active baton entries and last movement, per-slot leg/restart counts, and
   judgment counts (`valid`, `invalid`, `judge_fault`, `withdrawn`, `retracted`).
-- **`smenos results <run> [--valid | --invalid | --id <n> | --json]`**: Lists
+- **`smenos results <run> [--valid | --invalid | --id <n>] [--json]`**: Lists
   settled and pending submissions across `"package"` and worker slots, with
   full verdict details, `code` / `fault`, `feedback`, `summary`, and files
   under `--id <n>`.

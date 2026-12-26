@@ -92,7 +92,7 @@ macro_rules! status_usage {
 }
 macro_rules! results_usage {
     () => {
-        "smenos results <run> [--valid | --invalid | --id <n> | --json]"
+        "smenos results <run> [--valid | --invalid | --id <n>] [--json]"
     };
 }
 macro_rules! test_judge_usage {
@@ -204,7 +204,7 @@ pub fn leading_dash_error(arg: &str, expected: &str, usage: &str) -> ExitCode {
 }
 
 pub fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
-    if !arg.starts_with("--") || arg == "--" {
+    if !arg.starts_with("--") || arg == "--" || arg.starts_with("--=") {
         return None;
     }
     match arg.split_once('=') {

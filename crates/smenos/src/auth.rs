@@ -1,7 +1,8 @@
 use crate::cli::{AUTH_LOGIN_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{Provider, clean_absolute_path};
 use crate::fs_safe::{
-    account_auth_entry_exists, canonicalize_account_auth_file, chmod_dir_nofollow,
+    canonicalize_account_auth_file, chmod_dir_exact_nofollow, chmod_dir_nofollow,
+    open_append_regular_in_dir_nofollow, open_dir_nofollow, path_exists_nofollow,
     read_confined_account_auth_bytes, remove_dir_all_safe,
 };
 use crate::proxy::validate_base_url;
@@ -12,10 +13,10 @@ use agent::auth::{
 use agent::{file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::fs::{DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -82,7 +83,7 @@ pub fn validate_and_canonicalize_account_auth(
     account: &str,
     provider: Provider,
 ) -> Result<PathBuf, String> {
-    if !account_auth_entry_exists(auth_file) {
+    if !path_exists_nofollow(auth_file) {
         return Err(format!(
             "account {account:?} has no login file at {}; run `{}`",
             auth_file.display(),
@@ -108,25 +109,30 @@ fn normalize_clean_abs(path: &Path) -> PathBuf {
     normalized
 }
 
+fn env_utf8_nonempty(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(raw) if raw.is_empty() => Ok(None),
+        Ok(raw) => Ok(Some(raw)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{name} is not valid UTF-8; set {name} to a valid UTF-8 absolute path"
+        )),
+    }
+}
+
 pub fn home_dir() -> Result<PathBuf, String> {
-    let raw = std::env::var("HOME")
-        .ok()
-        .filter(|value| !value.is_empty())
+    let raw = env_utf8_nonempty("HOME")?
         .ok_or_else(|| "HOME is not set; set HOME or SMENOS_CONFIG_DIR".to_owned())?;
     clean_absolute_path(Path::new(&raw), "HOME")?;
     Ok(normalize_clean_abs(Path::new(&raw)))
 }
 
 pub fn config_root() -> Result<PathBuf, String> {
-    if let Ok(raw) = std::env::var("SMENOS_CONFIG_DIR")
-        && !raw.is_empty()
-    {
+    if let Some(raw) = env_utf8_nonempty("SMENOS_CONFIG_DIR")? {
         clean_absolute_path(Path::new(&raw), "SMENOS_CONFIG_DIR")?;
         return Ok(normalize_clean_abs(Path::new(&raw)));
     }
-    if let Ok(raw) = std::env::var("XDG_CONFIG_HOME")
-        && !raw.is_empty()
-    {
+    if let Some(raw) = env_utf8_nonempty("XDG_CONFIG_HOME")? {
         clean_absolute_path(Path::new(&raw), "XDG_CONFIG_HOME")?;
         return Ok(normalize_clean_abs(Path::new(&raw)).join("smenos"));
     }
@@ -148,13 +154,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .mode(PRIVATE_DIR_MODE)
         .create(path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !meta.file_type().is_dir() {
-        return Err(format!("{} is not a directory", path.display()));
-    }
-    std::fs::set_permissions(path, Permissions::from_mode(PRIVATE_DIR_MODE))
-        .map_err(|error| format!("cannot set permissions on {}: {error}", path.display()))
+    chmod_dir_exact_nofollow(path, PRIVATE_DIR_MODE)
 }
 
 fn parse_login_provider(raw: &str) -> Result<(Provider, &'static str), String> {
@@ -343,18 +343,28 @@ fn send_http_plain(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 fn read_callback_request_target(stream: &mut TcpStream, remaining: Duration) -> Option<String> {
-    let read_limit = remaining
-        .min(OAUTH_CALLBACK_READ_TIMEOUT)
-        .max(Duration::from_millis(50));
-    let _ = stream.set_read_timeout(Some(read_limit));
+    let read_deadline = Instant::now() + remaining.min(OAUTH_CALLBACK_READ_TIMEOUT);
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 2048];
     loop {
+        let left = read_deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(left));
         match stream.read(&mut chunk) {
             Ok(0) => return None,
             Ok(count) => {
                 buf.extend_from_slice(&chunk[..count]);
                 if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if end > CALLBACK_HEAD_BYTES_MAX {
+                        send_http_plain(
+                            stream,
+                            "431 Request Header Fields Too Large",
+                            "Header too large.",
+                        );
+                        return None;
+                    }
                     buf.truncate(end);
                     break;
                 }
@@ -662,8 +672,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
     }
     let account = account.unwrap_or_else(|| default_account.to_owned());
     validate_account_name(&account)?;
-
-    let (payload, mut callback_stream) = if chatgpt {
+    let resolved_oauth = if chatgpt {
         if provider != Provider::OpenAiResponses {
             return Err(format!(
                 "--chatgpt is only supported for openai / openai-responses, not {}",
@@ -676,6 +685,15 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
         let resolved_auth_base = auth_base.as_deref().unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
         validate_base_url(resolved_auth_base)
             .map_err(|error| format!("--auth-base is not a valid URL: {error}"))?;
+        Some((client_id, resolved_auth_base))
+    } else {
+        None
+    };
+    let root = config_root()?;
+
+    let (payload, mut callback_stream) = if let Some((client_id, resolved_auth_base)) =
+        resolved_oauth
+    {
         let (payload, stream) = login_chatgpt_oauth(client_id, resolved_auth_base)?;
         (payload, Some(stream))
     } else {
@@ -698,8 +716,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
         )
     };
 
-    let save_result =
-        config_root().and_then(|root| save_account_payload(&root, &account, &payload));
+    let save_result = save_account_payload(&root, &account, &payload);
     match save_result {
         Ok(()) => {
             if let Some(stream) = callback_stream.as_mut() {
@@ -804,12 +821,18 @@ pub fn remove(account: &str) -> Result<(), String> {
         Err(error) => return Err(format!("cannot inspect {}: {error}", target.display())),
     };
     let lock = if meta.file_type().is_dir() {
-        let _ = chmod_dir_nofollow(&target);
+        chmod_dir_nofollow(&target)?;
+        let dir_fd = open_dir_nofollow(&target)?;
         let auth_path = target.join(AUTH_FILE_NAME);
-        Some(
-            lock_auth_file(&auth_path)
-                .map_err(|error| format!("cannot lock {}.lock: {error}", auth_path.display()))?,
-        )
+        let lock_file = open_append_regular_in_dir_nofollow(
+            &dir_fd,
+            &target,
+            &format!("{AUTH_FILE_NAME}.lock"),
+        )?;
+        lock_file
+            .lock()
+            .map_err(|error| format!("cannot lock {}.lock: {error}", auth_path.display()))?;
+        Some(lock_file)
     } else {
         None
     };
@@ -818,4 +841,92 @@ pub fn remove(account: &str) -> Result<(), String> {
     result?;
     println!("smenos: removed account {account}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn must<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+
+    fn spin_until(target: Instant, stop: &AtomicBool) -> bool {
+        while Instant::now() < target {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        !stop.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn read_callback_request_target_enforces_cumulative_deadline_and_exact_head_cap() {
+        let listener = must(TcpListener::bind("127.0.0.1:0"), "bind loopback");
+        let addr = must(listener.local_addr(), "local_addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+        let peer = std::thread::spawn(move || {
+            let mut client = must(TcpStream::connect(addr), "connect loopback");
+            let payload = b"GET /auth/callback?code=c&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            for &byte in payload {
+                if !spin_until(Instant::now() + Duration::from_millis(12), &stop_peer) {
+                    return;
+                }
+                if client.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let (mut server, _) = must(listener.accept(), "accept slowloris");
+        let started = Instant::now();
+        let target = read_callback_request_target(&mut server, Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        drop(server);
+        assert!(peer.join().is_ok());
+        assert!(
+            target.is_none(),
+            "slowloris trickle must time out at cumulative deadline, got: {target:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "slowloris read took too long: {elapsed:?}"
+        );
+
+        let listener2 = must(TcpListener::bind("127.0.0.1:0"), "bind loopback2");
+        let addr2 = must(listener2.local_addr(), "local_addr2");
+        let oversize = format!(
+            "GET /auth/callback?code=c&state=s HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(CALLBACK_HEAD_BYTES_MAX + 500)
+        );
+        let peer2 = std::thread::spawn(move || {
+            let mut client = must(TcpStream::connect(addr2), "connect oversize");
+            let _ = client.write_all(oversize.as_bytes());
+            let mut resp = String::new();
+            let _ = client.take(4096).read_to_string(&mut resp);
+            resp
+        });
+        let (mut server2, _) = must(listener2.accept(), "accept oversize");
+        let res2 = read_callback_request_target(&mut server2, Duration::from_secs(2));
+        drop(server2);
+        let resp2 = match peer2.join() {
+            Ok(resp) => resp,
+            Err(_) => panic!("peer2 panicked"),
+        };
+        assert!(
+            res2.is_none(),
+            "oversized header ending in CRLFCRLF must be rejected with 431"
+        );
+        assert!(
+            resp2.starts_with("HTTP/1.1 431 "),
+            "expected 431 response, got: {resp2}"
+        );
+    }
 }
