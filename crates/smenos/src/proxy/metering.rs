@@ -4,6 +4,7 @@ use crate::fs_safe::{ensure_dir_exists, file_write_atomic, remove_file_if_exists
 use crate::spend::{
     ProxyUsageSnapshot, TokenCounts, add_finite_dollars, read_proxy_usage_snapshot,
 };
+use agent::model::AnthropicUsage;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -113,7 +114,6 @@ impl SlotUsageLedger {
         slot_name: &str,
         persist_immediately: bool,
         authoritative_builtin: bool,
-        seed_tokens: TokenCounts,
     ) -> Result<Self, String> {
         let usage_path = usage_dir.map(|dir| dir.join(format!("{slot_name}.json")));
         if persist_immediately && let Some(dir) = usage_dir {
@@ -126,16 +126,11 @@ impl SlotUsageLedger {
         let snapshot = match existing {
             Some(snapshot) => snapshot,
             None => {
-                let seeded = ProxyUsageSnapshot {
-                    tokens: seed_tokens,
-                    peak_context_tokens: 0,
-                    settled_dollars: 0.0,
-                    priced_tokens: TokenCounts::default(),
-                };
+                let initial = ProxyUsageSnapshot::default();
                 if persist_immediately && let Some(path) = usage_path.as_deref() {
-                    persist_snapshot(path, &seeded)?;
+                    persist_snapshot(path, &initial)?;
                 }
-                seeded
+                initial
             }
         };
         Ok(Self {
@@ -464,68 +459,6 @@ fn extract_openai_usage(usage: &Value) -> Option<TokenCounts> {
     ))
 }
 
-#[derive(Default)]
-struct AnthropicMeterState {
-    uncached_input: u64,
-    cache_creation_input: u64,
-    cache_read_input: u64,
-    output: u64,
-    saw_usage: bool,
-}
-
-impl AnthropicMeterState {
-    fn update(&mut self, usage: &Value) {
-        if !usage.is_object() {
-            return;
-        }
-        if let Some(value) = usage["input_tokens"].as_u64() {
-            self.uncached_input = value;
-            self.saw_usage = true;
-        }
-        if let Some(value) = usage["cache_creation_input_tokens"].as_u64() {
-            self.cache_creation_input = value;
-            self.saw_usage = true;
-        } else if let Some(cc) = usage.get("cache_creation").and_then(Value::as_object) {
-            let mut sum: u64 = 0;
-            let mut any = false;
-            for val in cc.values() {
-                if let Some(tokens) = val.as_u64() {
-                    sum = sum.saturating_add(tokens);
-                    any = true;
-                }
-            }
-            if any {
-                self.cache_creation_input = sum;
-                self.saw_usage = true;
-            }
-        }
-        if let Some(value) = usage["cache_read_input_tokens"].as_u64() {
-            self.cache_read_input = value;
-            self.saw_usage = true;
-        }
-        if let Some(value) = usage["output_tokens"].as_u64() {
-            self.output = value;
-            self.saw_usage = true;
-        }
-    }
-
-    fn finish(&self) -> Option<TokenCounts> {
-        if !self.saw_usage {
-            return None;
-        }
-        let total_input = self
-            .uncached_input
-            .saturating_add(self.cache_creation_input)
-            .saturating_add(self.cache_read_input);
-        Some(sanitize_counts(
-            total_input,
-            self.cache_read_input,
-            self.cache_creation_input,
-            self.output,
-        ))
-    }
-}
-
 fn extract_openrouter_usage(usage: &Value) -> Option<TokenCounts> {
     let input = usage.get("prompt_tokens").and_then(Value::as_u64);
     let output = usage.get("completion_tokens").and_then(Value::as_u64);
@@ -549,9 +482,9 @@ fn extract_json_body_usage(provider: Provider, body: &[u8]) -> Option<TokenCount
         Provider::OpenAiResponses => extract_openai_usage(&parsed["usage"])
             .or_else(|| extract_openai_usage(&parsed["response"]["usage"])),
         Provider::Anthropic => {
-            let mut state = AnthropicMeterState::default();
+            let mut state = AnthropicUsage::default();
             state.update(&parsed["usage"]);
-            state.finish()
+            state.current_usage().map(TokenCounts::from)
         }
         Provider::OpenRouter => extract_openrouter_usage(&parsed["usage"]),
     }
@@ -585,7 +518,7 @@ fn extract_overflow_window_usage(
 
 enum SseProviderState {
     OpenAiResponses(Option<TokenCounts>),
-    Anthropic(AnthropicMeterState),
+    Anthropic(AnthropicUsage),
     OpenRouter(Option<TokenCounts>),
 }
 
@@ -593,7 +526,7 @@ impl SseProviderState {
     fn new(provider: Provider) -> Self {
         match provider {
             Provider::OpenAiResponses => Self::OpenAiResponses(None),
-            Provider::Anthropic => Self::Anthropic(AnthropicMeterState::default()),
+            Provider::Anthropic => Self::Anthropic(AnthropicUsage::default()),
             Provider::OpenRouter => Self::OpenRouter(None),
         }
     }
@@ -653,7 +586,7 @@ impl SseProviderState {
     fn current(&self) -> Option<TokenCounts> {
         match self {
             Self::OpenAiResponses(latest) | Self::OpenRouter(latest) => *latest,
-            Self::Anthropic(state) => state.finish(),
+            Self::Anthropic(state) => state.current_usage().map(TokenCounts::from),
         }
     }
 }
@@ -1019,18 +952,10 @@ mod tests {
             output_tokens: 500,
         };
 
-        let Ok(agent_ledger) =
-            SlotUsageLedger::load(Some(&usage_dir), "1", true, true, TokenCounts::default())
-        else {
+        let Ok(agent_ledger) = SlotUsageLedger::load(Some(&usage_dir), "1", true, true) else {
             panic!("load agent ledger");
         };
-        let Ok(judge_ledger) = SlotUsageLedger::load(
-            Some(&usage_dir),
-            "judge",
-            true,
-            false,
-            TokenCounts::default(),
-        ) else {
+        let Ok(judge_ledger) = SlotUsageLedger::load(Some(&usage_dir), "judge", true, false) else {
             panic!("load judge ledger");
         };
         if let Err(err) = crate::fs_safe::remove_dir_all_safe(&usage_dir) {
@@ -1060,13 +985,7 @@ mod tests {
         assert_eq!(reloaded.tokens, delta);
 
         let blocked_dir = root.join("blocked-usage");
-        let Ok(lazy_ledger) = SlotUsageLedger::load(
-            Some(&blocked_dir),
-            "2",
-            false,
-            false,
-            TokenCounts::default(),
-        ) else {
+        let Ok(lazy_ledger) = SlotUsageLedger::load(Some(&blocked_dir), "2", false, false) else {
             panic!("load non-immediate ledger");
         };
         if let Err(err) = file_write_atomic(&blocked_dir, b"not a directory") {

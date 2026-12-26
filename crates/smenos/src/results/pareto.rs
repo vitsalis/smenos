@@ -110,7 +110,7 @@ fn truncate_rejected_feedback(feedback: &str) -> String {
     format!("{}{suffix}", &feedback[..end])
 }
 
-pub fn rejected_entries(results: &[Judged]) -> Vec<RejectedEntry> {
+pub fn rejected_entries<'a>(results: impl IntoIterator<Item = &'a Judged>) -> Vec<RejectedEntry> {
     let mut ordered: Vec<(u64, RejectedEntry)> = Vec::new();
     for result in results {
         if let Verdict::Invalid { code, feedback, .. } = &result.verdict {

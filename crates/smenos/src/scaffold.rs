@@ -7,12 +7,12 @@ use crate::config::{
     BRIEF_FILE_NAME, CONFIG_FILE_NAME, Config, Direction, JUDGE_DIRECTORY_NAME, Judge,
     MANIFEST_FILE_NAME, ModelSpec, Objective, PUBLIC_DIRECTORY_NAME, Package, Prices, Provider,
     REFEREE_DIRECTORY_NAME, RefereeSpec, Requires, SECONDS_PER_MINUTE, SandboxMode,
-    WORKSPACE_DIRECTORY_NAME, directory_create, duration_fits_instant, file_write_atomic,
-    relative_package_hint, relative_path_between, resolve_cli_path,
+    WORKSPACE_DIRECTORY_NAME, directory_create, duration_fits_instant, relative_package_hint,
+    relative_path_between, resolve_cli_path,
 };
 use crate::fs_safe::{
-    canonicalize_dir_or_file, chmod_executable_nofollow, is_real_dir_nofollow, is_regular_file,
-    path_exists_nofollow, read_regular_nofollow_optional, sorted_dir_children_safe,
+    file_write_atomic, is_real_dir_nofollow, is_regular_file, path_exists_nofollow,
+    read_regular_nofollow_optional, sorted_dir_children_safe,
 };
 use crate::sandbox::{
     Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, is_bwrap_reserved_path,
@@ -180,7 +180,6 @@ pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
     manifest_bytes.push(b'\n');
     file_write_atomic(&manifest_path, &manifest_bytes)?;
     file_write_atomic(&judge_py_path, judge_py_template(objective).as_bytes())?;
-    chmod_executable_nofollow(&judge_py_path)?;
     let _ = Package::read(&dir)?;
     println!("smenos: initialized package in {}", dir.display());
     Ok(())
@@ -739,7 +738,8 @@ fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
     let config = Config::read(dir)?;
     let _briefs = config.briefs_read()?;
     let package = Package::read_for_run(&config.package, config.package_raw(), dir)?;
-    let canonical_run = canonicalize_dir_or_file(dir)
+    let canonical_run = dir
+        .canonicalize()
         .map_err(|error| format!("cannot resolve run directory {}: {error}", dir.display()))?;
     if paths_overlap(&canonical_run, &package.directory) {
         let hint = relative_package_hint(config.package_raw(), dir);

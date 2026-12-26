@@ -10,6 +10,7 @@ if [ -e "$PACKAGE/part2-continue" ]; then
     exit 1
 elif [ -e "$PACKAGE/after-replace" ]; then
     ls "$SMENOS_RUN" | sort > "$session/home/leg2_seen_run"
+    cat "$SMENOS_BATON/answer" > "$session/home/leg2_baton_answer"
     ls -A | sort > "$session/home/leg2_work_files"
     if [ -f answer ]; then
         cp answer "$session/home/leg2_seeded_answer"
@@ -20,6 +21,7 @@ elif [ -e "$PACKAGE/after-replace" ]; then
     idle
 else
     ls "$SMENOS_RUN" | sort > "$session/home/leg1_seen_run"
+    cat "$SMENOS_BATON/answer" > "$session/home/leg1_baton_answer"
     ls -A | sort > "$session/home/leg1_work_files"
     if [ -f answer ]; then
         cp answer "$session/home/leg1_seeded_answer"
@@ -44,6 +46,7 @@ fi
     });
 
     let leg1_seen_run = read(&swarm.run.join("agents/1/home/leg1_seen_run"));
+    let leg1_baton_answer = read(&swarm.run.join("agents/1/home/leg1_baton_answer"));
     let leg1_work_files = read(&swarm.run.join("agents/1/home/leg1_work_files"));
     let leg1_seeded_answer = swarm
         .run
@@ -72,6 +75,7 @@ fi
     });
 
     let leg2_seen_run = read(&swarm.run.join("agents/1/home/leg2_seen_run"));
+    let leg2_baton_answer = read(&swarm.run.join("agents/1/home/leg2_baton_answer"));
     let leg2_work_files = read(&swarm.run.join("agents/1/home/leg2_work_files"));
     let leg2_seeded_answer = swarm
         .run
@@ -85,7 +89,8 @@ fi
     exited(&mut child);
     swarm.wait_end("interrupted");
 
-    assert_eq!(leg1_seen_run, "agents\nbin\nrecord\nsubmit\n");
+    assert_eq!(leg1_seen_run, "agents\nbin\nsubmit\n");
+    assert_eq!(leg1_baton_answer, "50\n");
     assert_eq!(leg1_work_files, "answer\n");
     assert_eq!(leg1_seeded_answer.as_deref(), Some("50\n"));
     assert!(
@@ -98,7 +103,8 @@ fi
     assert_eq!(host_record_after_leg1, json!({ "id": 1, "measure": 20.0 }));
     assert_eq!(read(&swarm.run.join("record/answer")), "20\n");
 
-    assert_eq!(leg2_seen_run, "agents\nbin\nrecord\nsubmit\n");
+    assert_eq!(leg2_seen_run, "agents\nbin\nsubmit\n");
+    assert_eq!(leg2_baton_answer, "20\n");
     assert_eq!(leg2_work_files, "answer\n");
     assert_eq!(leg2_seeded_answer.as_deref(), Some("20\n"));
     assert_eq!(leg2_inbox, "Fresh replaced leg\n");

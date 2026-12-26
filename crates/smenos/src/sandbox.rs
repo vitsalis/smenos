@@ -109,7 +109,7 @@ pub fn is_bwrap_reserved_path(path: &Path) -> bool {
     path_in_bwrap_reserved_prefix(&resolved)
 }
 
-fn path_has_overlay_metachar(path: &Path) -> bool {
+pub(crate) fn path_has_overlay_metachar(path: &Path) -> bool {
     path.as_os_str()
         .as_encoded_bytes()
         .iter()
@@ -975,10 +975,6 @@ impl Bwrap {
                 SystemMount::Directory(directory) => paths_overlap(path, directory),
                 SystemMount::Link { link, .. } => paths_overlap(path, link),
             })
-    }
-
-    pub fn is_system_or_tmp(&self, path: &Path) -> bool {
-        is_bwrap_reserved_path(path)
     }
 
     fn base_probe_command(&self) -> Command {

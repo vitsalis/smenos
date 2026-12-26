@@ -29,6 +29,20 @@ const TRANSCRIPT_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
 #[cfg(all(
     target_os = "linux",
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))
+))]
+compile_error!(
+    "linux O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK/O_PATH constants are only verified for these target_arch values"
+);
+
+#[cfg(all(
+    target_os = "linux",
     any(
         target_arch = "aarch64",
         target_arch = "arm",
@@ -36,21 +50,21 @@ const TRANSCRIPT_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
         target_arch = "powerpc64",
     )
 ))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-    ))
-))]
-const O_NOFOLLOW: i32 = 0o400_000;
+const ARCH_O_DIR_NOFOLLOW: (i32, i32) = (0o40_000, 0o100_000);
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ARCH_O_DIR_NOFOLLOW: (i32, i32) = (0o200_000, 0o400_000);
 #[cfg(target_os = "linux")]
-pub(crate) const O_NONBLOCK: i32 = 0o4_000;
+pub const O_DIRECTORY: i32 = ARCH_O_DIR_NOFOLLOW.0;
 #[cfg(target_os = "linux")]
-const ELOOP: i32 = 40;
+pub const O_NOFOLLOW: i32 = ARCH_O_DIR_NOFOLLOW.1;
+#[cfg(target_os = "linux")]
+pub const O_NONBLOCK: i32 = 0o4_000;
+#[cfg(target_os = "linux")]
+pub const O_CLOEXEC: i32 = 0o2_000_000;
+#[cfg(target_os = "linux")]
+pub const O_PATH: i32 = 0o10_000_000;
+#[cfg(target_os = "linux")]
+pub const ELOOP: i32 = 40;
 const ROLLBACK_OUTPUT_STUB: &str = "[agent] the model API rejected the request after this command; its output was omitted from the transcript. Files are untouched; inspect selectively or take a different step.";
 const NEUTRAL_RESET_NOTE: &str =
     "[agent] The transcript was started again from the task. Files are untouched.";
@@ -412,7 +426,11 @@ pub(crate) fn tool_output_message(provider: Provider, call_id: &str, output: &st
     }
 }
 
-pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn file_write_atomic_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -422,7 +440,12 @@ pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".smenos-tmp-{pid}-{seq}"));
         let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true).mode(PRIVATE_MODE);
+        opts.create_new(true).write(true);
+        if let Some(bits) = mode {
+            opts.mode(bits);
+        }
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -440,6 +463,10 @@ pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    file_write_atomic_with_mode(path, bytes, Some(PRIVATE_MODE))
 }
 
 fn validate_inbox_entry_name(name: &str) -> Result<(), String> {
@@ -488,50 +515,64 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-fn open_regular_nofollow_for_read(path: &Path) -> Result<Option<(File, u64)>, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
+pub fn open_regular_nofollow_opts(
+    opts: &mut OpenOptions,
+    open_path: &Path,
+    label: &str,
+    open_verb: &str,
+    eloop_detail: &str,
+    non_file_detail: &str,
+) -> Result<Option<(File, std::fs::Metadata)>, String> {
     #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-    let file = match opts.open(path) {
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    let file = match opts.open(open_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(target_os = "linux")]
         Err(error) if error.raw_os_error() == Some(ELOOP) => {
-            return Err(format!(
-                "{} is a symlink, not a regular file",
-                path.display()
-            ));
+            return Err(format!("{label} {eloop_detail}"));
         }
-        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        Err(error) => return Err(format!("cannot {open_verb} {label}: {error}")),
     };
-    let metadata = file
+    let meta = file
         .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        .map_err(|error| format!("cannot inspect {label}: {error}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} {non_file_detail}"));
     }
-    Ok(Some((file, metadata.len())))
+    Ok(Some((file, meta)))
 }
 
-fn file_read_optional_capped(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
-    let Some((file, len)) = open_regular_nofollow_for_read(path)? else {
-        return Ok(None);
-    };
+pub fn read_file_bounded(file: File, len: u64, limit: u64, label: &str) -> Result<Vec<u8>, String> {
     if len > limit {
         return Err(format!(
-            "{} exceeds the {limit}-byte limit ({len} bytes)",
-            path.display()
+            "{label} exceeds the {limit}-byte limit ({len} bytes)"
         ));
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        .map_err(|error| format!("cannot read {label}: {error}"))?;
     if bytes.len() as u64 > limit {
-        return Err(format!("{} exceeds the {limit}-byte limit", path.display()));
+        return Err(format!("{label} exceeds the {limit}-byte limit"));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+fn file_read_optional_capped(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let label = path.display().to_string();
+    let Some((file, meta)) = open_regular_nofollow_opts(
+        OpenOptions::new().read(true),
+        path,
+        &label,
+        "read",
+        "is a symlink, not a regular file",
+        "is not a regular file",
+    )?
+    else {
+        return Ok(None);
+    };
+    read_file_bounded(file, meta.len(), limit, &label).map(Some)
 }
 
 fn file_read_capped(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -558,11 +599,11 @@ fn transcript_parse(bytes: &[u8]) -> Result<Vec<Value>, String> {
         .map_err(|error| format!("it is not {{\"items\":[...]}}: {error}"))
 }
 
-fn journal_open(path: &Path) -> std::io::Result<File> {
+pub fn open_append_jsonl_nofollow(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).append(true);
     #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     let mut journal = opts.open(path)?;
     let meta = journal.metadata()?;
     if !meta.file_type().is_file() {
@@ -811,7 +852,7 @@ impl Session {
         }
         let prompt = text_read(&directory.join(PROMPT_FILE_NAME))?;
         let journal_path = directory.join(JOURNAL_FILE_NAME);
-        let journal = journal_open(&journal_path)
+        let journal = open_append_jsonl_nofollow(&journal_path)
             .map_err(|error| format!("cannot open {}: {error}", journal_path.display()))?;
         let state_path = directory.join(STATE_FILE_NAME);
         let transcript_path = directory.join(TRANSCRIPT_FILE_NAME);

@@ -79,21 +79,21 @@ struct AnthropicBlock {
 }
 
 #[derive(Default)]
-struct AnthropicUsage {
+pub struct AnthropicUsage {
     input_tokens: Option<u64>,
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: Option<u64>,
     cache_creation_overflowed: bool,
-    cache_read_input_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
 }
 
 impl AnthropicUsage {
-    fn update(&mut self, raw: &Value) {
+    pub fn update(&mut self, raw: &Value) {
         if let Some(value) = raw["input_tokens"].as_u64() {
             self.input_tokens = Some(value);
         }
         if let Some(value) = raw["cache_creation_input_tokens"].as_u64() {
-            self.cache_creation_input_tokens = value;
+            self.cache_creation_input_tokens = Some(value);
             self.cache_creation_overflowed = false;
         } else if let Some(cc) = raw.get("cache_creation").and_then(Value::as_object) {
             let mut sum: u64 = 0;
@@ -104,21 +104,48 @@ impl AnthropicUsage {
                     any = true;
                     match sum.checked_add(tokens) {
                         Some(next) => sum = next,
-                        None => overflowed = true,
+                        None => {
+                            sum = u64::MAX;
+                            overflowed = true;
+                        }
                     }
                 }
             }
             if any {
-                self.cache_creation_input_tokens = sum;
+                self.cache_creation_input_tokens = Some(sum);
                 self.cache_creation_overflowed = overflowed;
             }
         }
         if let Some(value) = raw["cache_read_input_tokens"].as_u64() {
-            self.cache_read_input_tokens = value;
+            self.cache_read_input_tokens = Some(value);
         }
         if let Some(value) = raw["output_tokens"].as_u64() {
             self.output_tokens = Some(value);
         }
+    }
+
+    pub fn current_usage(&self) -> Option<Usage> {
+        if self.input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let uncached = self.input_tokens.unwrap_or(0);
+        let cache_creation = self.cache_creation_input_tokens.unwrap_or(0);
+        let cache_read = self.cache_read_input_tokens.unwrap_or(0);
+        let total_input = uncached
+            .saturating_add(cache_creation)
+            .saturating_add(cache_read);
+        let cached = cache_read.min(total_input);
+        let cache_write = cache_creation.min(total_input - cached);
+        Some(Usage {
+            input_tokens: total_input,
+            cached_input_tokens: cached,
+            cache_write_input_tokens: cache_write,
+            output_tokens: self.output_tokens.unwrap_or(0),
+        })
     }
 
     fn finish(self) -> Result<Usage, Failure> {
@@ -132,9 +159,11 @@ impl AnthropicUsage {
                 "the reply carried incomplete usage counts".to_owned(),
             ));
         };
+        let cache_creation = self.cache_creation_input_tokens.unwrap_or(0);
+        let cache_read = self.cache_read_input_tokens.unwrap_or(0);
         let Some(input_tokens) = uncached
-            .checked_add(self.cache_creation_input_tokens)
-            .and_then(|sum| sum.checked_add(self.cache_read_input_tokens))
+            .checked_add(cache_creation)
+            .and_then(|sum| sum.checked_add(cache_read))
         else {
             return Err(Failure::Fatal(
                 "the reply overflowed input token counts".to_owned(),
@@ -142,8 +171,8 @@ impl AnthropicUsage {
         };
         Ok(Usage {
             input_tokens,
-            cached_input_tokens: self.cache_read_input_tokens,
-            cache_write_input_tokens: self.cache_creation_input_tokens,
+            cached_input_tokens: cache_read,
+            cache_write_input_tokens: cache_creation,
             output_tokens,
         })
     }

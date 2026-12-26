@@ -1,9 +1,9 @@
-use crate::config::{AGENTS_DIRECTORY_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Prices};
-use crate::events::RunEvent;
+use crate::config::{JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Prices, prices_check};
+use crate::events::{JournalRecord, RunEvent};
 use crate::fs_safe::{
     agent_journal_len_nofollow, open_agent_journal_nofollow, read_optional_regular_nofollow,
 };
-use crate::supervise::AGENT_JOURNAL_FILE_NAME;
+use crate::session_dir::{AGENT_JOURNAL_FILE_NAME, session_directory};
 use agent::{EndReason, JournalEvent, JournalRecord as AgentJournalRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -52,7 +52,7 @@ pub struct ProxyUsageSnapshot {
 
 impl ProxyUsageSnapshot {
     pub fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
-        validate_epoch_prices(current_prices, "judge_model prices")?;
+        prices_check(current_prices, Some("judge_model prices"))?;
         let unpriced = self
             .tokens
             .checked_delta_from(self.priced_tokens, "proxy usage snapshot")?;
@@ -135,17 +135,12 @@ impl TokenCounts {
                 "{context} has unpriced token delta with cached_input_tokens ({cached}) + cache_write_input_tokens ({cache_write}) above input_tokens ({input})"
             ));
         }
-        let delta = TokenCounts {
+        Ok(TokenCounts {
             input_tokens: input,
             cached_input_tokens: cached,
             cache_write_input_tokens: cache_write,
             output_tokens: output,
-        };
-        assert!(
-            delta.cached_input_tokens + delta.cache_write_input_tokens <= delta.input_tokens,
-            "validated token delta has cached_input_tokens + cache_write_input_tokens <= input_tokens"
-        );
-        Ok(delta)
+        })
     }
 
     pub fn delta_from(self, baseline: TokenCounts, agent: u32) -> Result<TokenCounts, String> {
@@ -179,17 +174,12 @@ impl TokenCounts {
                 "agent {agent} token delta has cached_input_tokens ({cached}) + cache_write_input_tokens ({cache_write}) above input_tokens ({input}); restore agents/{agent}/{AGENT_JOURNAL_FILE_NAME} or fix {JOURNAL_FILE_NAME}"
             ));
         }
-        let delta = TokenCounts {
+        Ok(TokenCounts {
             input_tokens: input,
             cached_input_tokens: cached,
             cache_write_input_tokens: cache_write,
             output_tokens: output,
-        };
-        assert!(
-            delta.cached_input_tokens + delta.cache_write_input_tokens <= delta.input_tokens,
-            "validated token delta has cached_input_tokens + cache_write_input_tokens <= input_tokens"
-        );
-        Ok(delta)
+        })
     }
 
     pub fn dollars(self, prices: &Prices) -> Result<f64, String> {
@@ -224,6 +214,18 @@ impl TokenCounts {
         }
         Ok(dollars)
     }
+}
+
+pub fn budget_cap_reached(spent: f64, budget_dollars: f64) -> bool {
+    assert!(
+        budget_dollars.is_finite() && budget_dollars > 0.0,
+        "budget cap must be finite and positive"
+    );
+    if !spent.is_finite() || spent < 0.0 {
+        return true;
+    }
+    let tolerance = budget_dollars.max(spent) * (16.0 * f64::EPSILON);
+    spent + tolerance >= budget_dollars
 }
 
 pub fn add_finite_dollars(total: f64, add: f64, context: &str) -> Result<f64, String> {
@@ -264,28 +266,6 @@ pub struct AgentSpendState {
     active_epoch: Option<ActiveEpoch>,
 }
 
-fn validate_epoch_prices(prices: &Prices, context: &str) -> Result<(), String> {
-    for (price, field) in [
-        (prices.input, "input"),
-        (prices.cached_input, "cached_input"),
-        (prices.output, "output"),
-    ] {
-        if !price.is_finite() || price < 0.0 {
-            return Err(format!(
-                "{context} has invalid prices.{field} ({price}); prices must be finite and non-negative"
-            ));
-        }
-    }
-    if let Some(cache_write) = prices.cache_write
-        && (!cache_write.is_finite() || cache_write < 0.0)
-    {
-        return Err(format!(
-            "{context} has invalid prices.cache_write ({cache_write}); prices must be finite and non-negative"
-        ));
-    }
-    Ok(())
-}
-
 impl AgentSpendState {
     pub fn active_epoch(&self) -> Option<&ActiveEpoch> {
         self.active_epoch.as_ref()
@@ -293,7 +273,7 @@ impl AgentSpendState {
 
     pub fn apply_start_epoch(&mut self, epoch: &AgentEpoch) -> Result<(), String> {
         let context = format!("{JOURNAL_FILE_NAME} start epoch for agent {}", epoch.agent);
-        validate_epoch_prices(&epoch.prices, &context)?;
+        prices_check(&epoch.prices, Some(&context))?;
         epoch.tokens.validate(&context)?;
         match &self.active_epoch {
             Some(previous) => {
@@ -330,11 +310,6 @@ impl AgentSpendState {
         new_epoch: Option<&AgentEpoch>,
         agent: u32,
     ) -> Result<(), String> {
-        if !session_dollars.is_finite() || session_dollars < 0.0 {
-            return Err(format!(
-                "invalid replaced dollars {session_dollars} for agent {agent}"
-            ));
-        }
         self.replaced_dollars = add_finite_dollars(
             self.replaced_dollars,
             session_dollars,
@@ -360,13 +335,7 @@ impl AgentSpendState {
                 let delta = live_tokens.delta_from(epoch.start_tokens, agent)?;
                 delta.dollars(&epoch.prices)?
             }
-            None => {
-                if live_tokens == TokenCounts::default() {
-                    0.0
-                } else {
-                    live_tokens.dollars(fallback_prices)?
-                }
-            }
+            None => live_tokens.dollars(fallback_prices)?,
         };
         add_finite_dollars(
             self.prior_session_dollars,
@@ -390,15 +359,15 @@ impl AgentSpendState {
     }
 }
 
-pub fn agent_spend_state<E: AsRef<RunEvent>>(
+pub fn agent_spend_state(
     run: &Path,
-    events: &[E],
+    records: &[JournalRecord],
     agent: u32,
 ) -> Result<AgentSpendState, String> {
     assert!(agent >= 1, "agent numbers start at 1");
     let mut state = AgentSpendState::default();
-    for item in events {
-        let event = item.as_ref();
+    for item in records {
+        let event = &item.event;
         match event {
             RunEvent::Start { agent_epochs, .. } => {
                 let mut seen_agents = HashSet::with_capacity(agent_epochs.len());
@@ -428,38 +397,11 @@ pub fn agent_spend_state<E: AsRef<RunEvent>>(
             RunEvent::AgentReplaced {
                 agent: ev_agent,
                 dollars,
-                new_epoch,
                 ..
-            } if *ev_agent == agent => {
-                let event_name = event.event_name();
-                if !dollars.is_finite() || *dollars < 0.0 {
-                    return Err(format!(
-                        "{} has a {event_name} event for agent {agent} with invalid dollars {dollars}",
-                        run.join(JOURNAL_FILE_NAME).display()
-                    ));
-                }
-                state.replaced_dollars = add_finite_dollars(
-                    state.replaced_dollars,
-                    *dollars,
-                    &format!("agent {agent} replaced spend"),
-                )?;
-                state.prior_session_dollars = 0.0;
-                state.active_epoch = None;
-                if let Some(epoch) = new_epoch {
-                    if epoch.agent != agent {
-                        return Err(format!(
-                            "{} has a {event_name} event for agent {agent} with mismatched new_epoch agent {}",
-                            run.join(JOURNAL_FILE_NAME).display(),
-                            epoch.agent
-                        ));
-                    }
-                    state.apply_start_epoch(epoch)?;
-                }
             }
-            RunEvent::LegReset {
+            | RunEvent::LegReset {
                 agent: ev_agent,
                 dollars,
-                new_epoch,
                 ..
             } if *ev_agent == agent => {
                 let event_name = event.event_name();
@@ -469,21 +411,21 @@ pub fn agent_spend_state<E: AsRef<RunEvent>>(
                         run.join(JOURNAL_FILE_NAME).display()
                     ));
                 }
-                state.replaced_dollars = add_finite_dollars(
-                    state.replaced_dollars,
-                    *dollars,
-                    &format!("agent {agent} replaced spend"),
-                )?;
-                state.prior_session_dollars = 0.0;
-                state.active_epoch = None;
-                if new_epoch.agent != agent {
+                let next_epoch = match event {
+                    RunEvent::AgentReplaced { new_epoch, .. } => new_epoch.as_ref(),
+                    RunEvent::LegReset { new_epoch, .. } => Some(new_epoch),
+                    _ => unreachable!("matched AgentReplaced or LegReset"),
+                };
+                if let Some(epoch) = next_epoch
+                    && epoch.agent != agent
+                {
                     return Err(format!(
                         "{} has a {event_name} event for agent {agent} with mismatched new_epoch agent {}",
                         run.join(JOURNAL_FILE_NAME).display(),
-                        new_epoch.agent
+                        epoch.agent
                     ));
                 }
-                state.apply_start_epoch(new_epoch)?;
+                state.apply_replaced(*dollars, next_epoch, agent)?;
             }
             RunEvent::AgentModified {
                 agent: ev_agent,
@@ -505,10 +447,10 @@ pub fn agent_spend_state<E: AsRef<RunEvent>>(
     Ok(state)
 }
 
-pub fn referee_spend_total<E: AsRef<RunEvent>>(run: &Path, events: &[E]) -> Result<f64, String> {
+pub fn referee_spend_total(run: &Path, records: &[JournalRecord]) -> Result<f64, String> {
     let mut total = 0.0_f64;
-    for item in events {
-        let event = item.as_ref();
+    for item in records {
+        let event = &item.event;
         if let RunEvent::RefereeCheck {
             referee_spend_dollars: dollars,
             ..
@@ -527,17 +469,17 @@ pub fn referee_spend_total<E: AsRef<RunEvent>>(run: &Path, events: &[E]) -> Resu
     Ok(total)
 }
 
-pub fn judge_spend_dollars<E: AsRef<RunEvent>>(
+pub fn judge_spend_dollars(
     run: &Path,
     judge_prices: Option<&Prices>,
-    events: &[E],
+    records: &[JournalRecord],
 ) -> Result<f64, String> {
     let mut settled_total = 0.0_f64;
-    for item in events {
+    for item in records {
         if let RunEvent::Result {
             judge_spend_dollars: Some(dollars),
             ..
-        } = *item.as_ref()
+        } = item.event
         {
             if !dollars.is_finite() || dollars < 0.0 {
                 return Err(format!(
@@ -559,28 +501,6 @@ pub fn judge_spend_dollars<E: AsRef<RunEvent>>(
         return Ok(settled_total.max(live_dollars));
     }
     Ok(settled_total)
-}
-
-fn derive_proxy_usage_path(journal_path: &Path) -> Option<PathBuf> {
-    if journal_path.file_name()?.to_str()? != AGENT_JOURNAL_FILE_NAME {
-        return None;
-    }
-    let agent_dir = journal_path.parent()?;
-    let agent_str = agent_dir.file_name()?.to_str()?;
-    let agent_num: u32 = agent_str.parse().ok()?;
-    if agent_num == 0 {
-        return None;
-    }
-    let agents_dir = agent_dir.parent()?;
-    if agents_dir.file_name()?.to_str()? != AGENTS_DIRECTORY_NAME {
-        return None;
-    }
-    let run_dir = agents_dir.parent()?;
-    Some(
-        run_dir
-            .join(PROXY_USAGE_DIRECTORY_NAME)
-            .join(format!("{agent_num}.json")),
-    )
 }
 
 pub(crate) fn read_proxy_usage_snapshot(path: &Path) -> Result<Option<ProxyUsageSnapshot>, String> {
@@ -609,10 +529,10 @@ pub(crate) fn read_proxy_usage_snapshot(path: &Path) -> Result<Option<ProxyUsage
 
 pub struct AgentJournal {
     path: PathBuf,
-    proxy_usage_path: Option<PathBuf>,
+    proxy_usage_path: PathBuf,
     offset: u64,
     min_end_offset: u64,
-    oversized_line_start: Option<u64>,
+    in_oversized_line: bool,
     journal_tokens: TokenCounts,
     journal_peak_context_tokens: u64,
     proxy_snapshot: Option<ProxyUsageSnapshot>,
@@ -624,14 +544,16 @@ pub struct AgentJournal {
 }
 
 impl AgentJournal {
-    pub fn new(path: PathBuf) -> Self {
-        let proxy_usage_path = derive_proxy_usage_path(&path);
+    pub fn new(run: &Path, agent: u32) -> Self {
+        assert!(agent >= 1, "agent numbers start at 1");
         Self {
-            path,
-            proxy_usage_path,
+            path: session_directory(run, agent).join(AGENT_JOURNAL_FILE_NAME),
+            proxy_usage_path: run
+                .join(PROXY_USAGE_DIRECTORY_NAME)
+                .join(format!("{agent}.json")),
             offset: 0,
             min_end_offset: 0,
-            oversized_line_start: None,
+            in_oversized_line: false,
             journal_tokens: TokenCounts::default(),
             journal_peak_context_tokens: 0,
             proxy_snapshot: None,
@@ -644,10 +566,7 @@ impl AgentJournal {
     }
 
     fn sync_proxy_usage(&mut self) -> Result<bool, String> {
-        let Some(path) = self.proxy_usage_path.as_deref() else {
-            return Ok(false);
-        };
-        match read_proxy_usage_snapshot(path)? {
+        match read_proxy_usage_snapshot(&self.proxy_usage_path)? {
             Some(snapshot) => {
                 self.proxy_snapshot = Some(snapshot);
                 Ok(true)
@@ -755,10 +674,8 @@ impl AgentJournal {
                 }
                 break;
             }
-            let max_chunk = usize::try_from(
-                (AGENT_JOURNAL_READ_BYTES_MAX - bytes_scanned).min(chunk.len() as u64),
-            )
-            .unwrap_or(chunk.len());
+            let max_chunk =
+                (AGENT_JOURNAL_READ_BYTES_MAX - bytes_scanned).min(chunk.len() as u64) as usize;
             let count = match file.read(&mut chunk[..max_chunk]) {
                 Ok(0) => break,
                 Ok(count) => count,
@@ -770,11 +687,11 @@ impl AgentJournal {
             bytes_scanned += count as u64;
             let mut slice = &chunk[..count];
             while !slice.is_empty() {
-                if self.oversized_line_start.is_some() {
+                if self.in_oversized_line {
                     if let Some(nl_pos) = slice.iter().position(|byte| *byte == b'\n') {
                         let line_end = self.offset + nl_pos as u64;
                         self.offset = line_end + 1;
-                        self.oversized_line_start = None;
+                        self.in_oversized_line = false;
                         self.clear_last_end();
                         line_start = self.offset;
                         slice = &slice[nl_pos + 1..];
@@ -817,13 +734,11 @@ impl AgentJournal {
                         line_buf.clear();
                     }
                     line_start += consumed_len + 1;
-                    if self.offset < line_start {
-                        self.offset = line_start;
-                    }
+                    self.offset = line_start;
                     slice = &slice[nl_pos + 1..];
                 } else {
                     if line_buf.len().saturating_add(slice.len()) > AGENT_JOURNAL_LINE_BYTES_MAX {
-                        self.oversized_line_start = Some(line_start);
+                        self.in_oversized_line = true;
                         let partial_len = line_buf.len() as u64 + slice.len() as u64;
                         self.offset = line_start + partial_len;
                         line_buf.clear();
@@ -840,7 +755,7 @@ impl AgentJournal {
                 }
             }
         }
-        if !line_buf.is_empty() || self.oversized_line_start.is_some() || limit_reached {
+        if !line_buf.is_empty() || self.in_oversized_line || limit_reached {
             self.clear_last_end();
         }
         if limit_reached {
@@ -1056,7 +971,7 @@ mod tests {
     fn agent_journal_read_keeps_proxy_tokens_authoritative_and_isolated() {
         let dir = temp_test_dir("proxy-isolated");
         let proxy_dir = dir.join(PROXY_USAGE_DIRECTORY_NAME);
-        let agent_dir = dir.join(AGENTS_DIRECTORY_NAME).join("1");
+        let agent_dir = session_directory(&dir, 1);
         let Ok(()) = crate::config::directory_create(&proxy_dir) else {
             panic!("create proxy dir");
         };
@@ -1087,7 +1002,7 @@ mod tests {
             panic!("write journal");
         };
 
-        let mut journal = AgentJournal::new(journal_path);
+        let mut journal = AgentJournal::new(&dir, 1);
         let Ok(rejected) = journal.read() else {
             panic!("journal read should succeed");
         };
@@ -1098,7 +1013,7 @@ mod tests {
         assert_eq!(journal.tokens(), proxy_snap.tokens);
         assert_eq!(journal.peak_context_tokens(), 999);
 
-        let mut for_replace = AgentJournal::new(agent_dir.join(AGENT_JOURNAL_FILE_NAME));
+        let mut for_replace = AgentJournal::new(&dir, 1);
         let Ok(replace_warn) = for_replace.read_for_replace() else {
             panic!("read_for_replace should succeed with proxy snapshot");
         };
@@ -1114,7 +1029,7 @@ mod tests {
     #[test]
     fn agent_journal_read_surfaces_read_limit_and_resumes_incrementally() {
         let dir = temp_test_dir("read-limit");
-        let agent_dir = dir.join(AGENTS_DIRECTORY_NAME).join("1");
+        let agent_dir = session_directory(&dir, 1);
         let Ok(()) = crate::config::directory_create(&agent_dir) else {
             panic!("create agent dir");
         };
@@ -1132,7 +1047,7 @@ mod tests {
             panic!("write oversized journal");
         };
 
-        let mut incremental = AgentJournal::new(journal_path.clone());
+        let mut incremental = AgentJournal::new(&dir, 1);
         let first = incremental.read();
         let Err(limit_err) = first else {
             panic!("expected read() to surface 16 MiB limit error");
@@ -1150,7 +1065,7 @@ mod tests {
         assert_eq!(incremental.tool_calls, repeat as u64);
         assert!(incremental.ended_rejected());
 
-        let mut for_status = AgentJournal::new(journal_path.clone());
+        let mut for_status = AgentJournal::new(&dir, 1);
         let Ok(status_err) = for_status.read_for_status() else {
             panic!("read_for_status should return Ok(Some(err))");
         };
@@ -1161,7 +1076,7 @@ mod tests {
             "expected status error on read limit, got {status_err:?}"
         );
 
-        let mut for_replace = AgentJournal::new(journal_path);
+        let mut for_replace = AgentJournal::new(&dir, 1);
         let Ok(replace_warn) = for_replace.read_for_replace() else {
             panic!("read_for_replace should return Ok(Some(warn))");
         };
@@ -1172,7 +1087,11 @@ mod tests {
             "expected replace warning on read limit without proxy usage, got {replace_warn:?}"
         );
 
-        let exact_path = agent_dir.join("exact.jsonl");
+        let exact_dir = session_directory(&dir, 2);
+        let Ok(()) = crate::config::directory_create(&exact_dir) else {
+            panic!("create exact agent dir");
+        };
+        let exact_path = exact_dir.join(AGENT_JOURNAL_FILE_NAME);
         let unit = b"{\"event\":\"tool\",\"at\":1,\"command\":\"123456789012345678901234567\"}\n";
         assert_eq!(unit.len(), 64);
         let exact_repeat = AGENT_JOURNAL_READ_BYTES_MAX as usize / unit.len();
@@ -1184,7 +1103,7 @@ mod tests {
         let Ok(()) = crate::fs_safe::file_write_atomic(&exact_path, &exact_payload) else {
             panic!("write exact-limit journal");
         };
-        let mut exact_journal = AgentJournal::new(exact_path);
+        let mut exact_journal = AgentJournal::new(&dir, 2);
         let Ok(exact_rejected) = exact_journal.read() else {
             panic!("exact 16 MiB file must not trigger false read limit error");
         };

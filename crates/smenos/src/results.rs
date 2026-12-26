@@ -3,9 +3,10 @@ mod pareto;
 use crate::cli::{RESULTS_USAGE, split_flag, take_flag_value};
 use crate::config::{
     BatonMode, Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME, MANIFEST_FILE_NAME, Objective,
-    Package, RESULTS_DIRECTORY_NAME, file_read, file_write_atomic,
+    Package, RESULTS_DIRECTORY_NAME, file_read,
 };
 use crate::events::{RunEvent, part_last, validate_submission_event};
+use crate::fs_safe::file_write_atomic;
 use crate::status::{
     self, collapse_single_line, format_measure, format_metrics_display, format_sub_cent_dollars,
 };

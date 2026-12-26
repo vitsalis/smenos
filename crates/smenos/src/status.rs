@@ -1,8 +1,7 @@
 use crate::cli::STATUS_USAGE;
 use crate::config::{
-    AGENTS_DIRECTORY_NAME, Config, DEFAULT_MODEL_CALL_SECONDS_MAX, DEFAULT_RESTARTS_MAX, Direction,
-    JOURNAL_FILE_NAME, MIN_BASH_TIMEOUT_SECONDS_MAX, Objective, Package, RESTART_WINDOW,
-    RefereeSpec,
+    Config, DEFAULT_MODEL_CALL_SECONDS_MAX, DEFAULT_RESTARTS_MAX, Direction, JOURNAL_FILE_NAME,
+    MIN_BASH_TIMEOUT_SECONDS_MAX, Objective, Package, RESTART_WINDOW, RefereeSpec,
 };
 use crate::events::{
     EVENT_AGENT_QUIESCED, EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_JUDGE_USAGE_LIMIT,
@@ -10,9 +9,7 @@ use crate::events::{
     part_last, read_events_streaming, since_epoch, validate_submission_event,
 };
 use crate::results::{self, Judged, Verdict, author};
-use crate::session_dir::{
-    AGENT_JOURNAL_FILE_NAME, SessionLegMarker, read_session_leg, try_shared_lock,
-};
+use crate::session_dir::{SessionLegMarker, read_session_leg, try_shared_lock};
 use crate::spend::{
     AgentJournal, add_finite_dollars, agent_spend_state, judge_spend_dollars, referee_spend_total,
 };
@@ -127,16 +124,7 @@ fn live_restart_suffix(window: u64, total: u64) -> String {
     }
 }
 
-pub(crate) fn collapse_single_line(text: &str) -> String {
-    if !text.contains(['\n', '\r']) {
-        return text.to_owned();
-    }
-    text.split(['\n', '\r'])
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+pub(crate) use agent::collapse_single_line;
 
 pub(crate) fn format_measure(value: f64) -> String {
     let abs = value.abs();
@@ -339,11 +327,7 @@ fn read_consistent_snapshot(
             for (index, &expected_leg) in expected_legs.iter().enumerate() {
                 let number = index as u32 + 1;
                 let leg_before = read_session_leg(run, number)?;
-                let mut journal = AgentJournal::new(
-                    run.join(AGENTS_DIRECTORY_NAME)
-                        .join(number.to_string())
-                        .join(AGENT_JOURNAL_FILE_NAME),
-                );
+                let mut journal = AgentJournal::new(run, number);
                 let slot_err = if leg_before
                     .is_none_or(|marker| marker == SessionLegMarker::Leg(expected_leg))
                 {

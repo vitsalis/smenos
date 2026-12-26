@@ -2,14 +2,14 @@ mod test_cli;
 mod verdict;
 
 use crate::config::{
-    BATON_VARIABLE, JUDGE_DIRECTORY_NAME, JUDGE_MODEL_VARIABLE, JUDGE_PROVIDER_VARIABLE, ModelSpec,
-    Objective, PACKAGE_VARIABLE, PROXY_SOCKET_VARIABLE, Package, Prices, RUN_VARIABLE,
-    SUBMISSION_VARIABLE, SandboxMode, directory_create, file_write_atomic, files_copy,
-    files_regular,
+    BATON_VARIABLE, BatonMode, CATALOG_FILE_NAME, FRONTIER_FILE_NAME, JUDGE_DIRECTORY_NAME,
+    JUDGE_MODEL_VARIABLE, JUDGE_PROVIDER_VARIABLE, ModelSpec, Objective, PACKAGE_VARIABLE,
+    PROXY_SOCKET_VARIABLE, Package, Prices, RECORD_FILE_NAME, REJECTED_FILE_NAME, RUN_VARIABLE,
+    SUBMISSION_VARIABLE, SandboxMode, directory_create, files_copy, files_regular,
 };
-use crate::fs_safe::remove_dir_all_safe;
+use crate::fs_safe::{file_write_atomic, remove_dir_all_safe};
 use crate::proxy::{PROXY_SOCKET_INSIDE, Proxy};
-use crate::results::{FaultKind, Score, Verdict};
+use crate::results::{self, FaultKind, Judged, Score, Verdict};
 use crate::sandbox::{
     BATON_INSIDE, Bind, Bwrap, Confinement, PACKAGE_INSIDE, ResourceLimit, SUBMISSION_INSIDE,
     next_scope_unit_name, package_binds_for_judge, spawn_host_shell_command,
@@ -38,6 +38,7 @@ pub(super) const BATON_STAGE_NAME: &str = "baton";
 pub(crate) const TMP_DIRECTORY_NAME: &str = "tmp";
 const SANDBOX_SHELL: &str = "/bin/sh";
 const JUDGE_SCRIPT_NAME: &str = "judge.sh";
+pub const MAX_JUDGE_ATTEMPTS: u8 = 3;
 const SANDBOX_STAGE_SCRIPT: &str = "/run/smenos-stage.sh";
 const TAIL_NOTE_BYTES_MAX: usize = 4096;
 pub(super) const JUDGE_BWRAP_RESERVED_PATHS: [&str; 6] = [
@@ -67,7 +68,10 @@ pub struct JudgeInput<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
     Settled(Judgment),
-    Retry { feedback: String },
+    Retry {
+        feedback: String,
+        spend_dollars: Option<f64>,
+    },
     UsageLimit(String),
 }
 
@@ -307,21 +311,20 @@ impl<T> PipedChild<T> {
         Ok(status)
     }
 
-    pub(crate) fn kill_unit(&self, override_memory: Option<&ResourceLimit>) {
-        if let Some(memory) = override_memory.or(self.memory.as_ref()) {
+    pub(crate) fn kill_unit(&self) {
+        if let Some(memory) = self.memory.as_ref() {
             memory.kill_unit(&self.unit);
         }
     }
 
     pub(crate) fn kill_and_wait(
         &mut self,
-        override_memory: Option<&ResourceLimit>,
         label: &str,
     ) -> (Result<(), String>, Result<(), String>) {
         if self.reaped {
             return (Ok(()), Ok(()));
         }
-        self.kill_unit(override_memory);
+        self.kill_unit();
         let kill_res = group_kill(self.child.id());
         let wait_res = self
             .child
@@ -376,7 +379,7 @@ impl<T> PipedChild<T> {
 
 impl<T> Drop for PipedChild<T> {
     fn drop(&mut self) {
-        let _ = self.kill_and_wait(None, "child");
+        let _ = self.kill_and_wait("child");
         self.join_all_threads();
         let _ = self.clean_scratch();
     }
@@ -667,24 +670,18 @@ impl Judging {
         self.slot
     }
 
-    pub fn invocation_id(&self) -> u64 {
-        self.invocation_id
-    }
-
-    fn end_proxy(&mut self, runtime: &JudgeRuntime<'_>) {
+    fn end_proxy(&mut self, proxy: Option<&Proxy>) {
         if !self.proxy_ended
-            && let Some(proxy) = runtime.proxy
+            && let Some(proxy) = proxy
         {
             proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
             self.proxy_ended = true;
         }
     }
 
-    pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
-        let (kill_res, wait_res) = self
-            .process
-            .kill_and_wait(runtime.judge_memory, "the judge");
-        self.end_proxy(runtime);
+    pub fn kill(&mut self, proxy: Option<&Proxy>) -> Result<(), String> {
+        let (kill_res, wait_res) = self.process.kill_and_wait("the judge");
+        self.end_proxy(proxy);
         self.process.join_all_threads();
         let clean_res = self.process.clean_scratch();
         kill_res?;
@@ -696,8 +693,8 @@ impl Judging {
         let waited = self.process.try_wait("the judge")?;
         let mut raw_outcome = match waited {
             Some(status) => {
-                self.process.kill_unit(runtime.judge_memory);
-                self.end_proxy(runtime);
+                self.process.kill_unit();
+                self.end_proxy(runtime.proxy);
                 let (stdout_res, stderr) = self.process.join_pipes("judge");
                 let last_line = stdout_res?;
                 if status.success() {
@@ -736,10 +733,8 @@ impl Judging {
             }
             None if Instant::now() < self.deadline => return Ok(None),
             None => {
-                let (_, wait_res) = self
-                    .process
-                    .kill_and_wait(runtime.judge_memory, "the judge");
-                self.end_proxy(runtime);
+                let (_, wait_res) = self.process.kill_and_wait("the judge");
+                self.end_proxy(runtime.proxy);
                 wait_res?;
                 self.process.join_all_threads();
                 Outcome::Settled(judge_fault(
@@ -770,9 +765,14 @@ impl Judging {
             raw_outcome = Outcome::Settled(judge_fault(FaultKind::JudgeError, meter_msg));
         }
         let spend = compute_invocation_spend_dollars(self.slot, self.invocation_id, runtime)?;
-        if let Outcome::Settled(judgment) = raw_outcome {
-            raw_outcome = Outcome::Settled(judgment.with_spend_dollars(spend));
-        }
+        raw_outcome = match raw_outcome {
+            Outcome::Settled(judgment) => Outcome::Settled(judgment.with_spend_dollars(spend)),
+            Outcome::Retry { feedback, .. } => Outcome::Retry {
+                feedback,
+                spend_dollars: spend,
+            },
+            other => other,
+        };
         self.process.clean_scratch()?;
         Ok(Some(raw_outcome))
     }
@@ -784,18 +784,173 @@ impl Judging {
     ) -> Result<Outcome, String> {
         loop {
             if interrupted.load(Ordering::Relaxed) {
-                let _ = self.kill(runtime);
+                let _ = self.kill(runtime.proxy);
                 return Err("judge interrupted".to_owned());
             }
             match self.poll(runtime) {
                 Ok(Some(outcome)) => return Ok(outcome),
                 Ok(None) => std::thread::sleep(POLL_PAUSE),
                 Err(error) => {
-                    let _ = self.kill(runtime);
+                    let _ = self.kill(runtime.proxy);
                     return Err(error);
                 }
             }
         }
+    }
+}
+
+pub(crate) fn check_reserved_single_direction_filename(
+    name: &str,
+    dir: Option<&Path>,
+) -> Result<(), String> {
+    let label = match name {
+        RECORD_FILE_NAME => "record",
+        REJECTED_FILE_NAME => "rejected",
+        _ => return Ok(()),
+    };
+    Err(match dir {
+        Some(dir) => format!(
+            "{} cannot contain {name} on a single-direction package because {name} is reserved for {label} metadata; rename that file",
+            dir.display()
+        ),
+        None => format!(
+            "file name {name:?} is reserved for {label} metadata on single-direction packages; rename that file"
+        ),
+    })
+}
+
+pub(crate) fn prepare_empty_baton_dir(
+    baton_dir: &Path,
+    objective: &Objective,
+) -> Result<(), String> {
+    directory_create(baton_dir)?;
+    file_write_atomic(&baton_dir.join(REJECTED_FILE_NAME), b"[]\n")?;
+    match objective {
+        Objective::SingleDirection { .. } => {}
+        Objective::ParetoFrontier { .. } => {
+            file_write_atomic(&baton_dir.join(FRONTIER_FILE_NAME), b"[]\n")?;
+        }
+        Objective::Catalog { .. } => {
+            file_write_atomic(&baton_dir.join(CATALOG_FILE_NAME), b"[]\n")?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn settle_judgment(
+    results: &[Judged],
+    number: u64,
+    author_agent: Option<u32>,
+    baton_mode: BatonMode,
+    objective: &Objective,
+    judgment: Judgment,
+) -> Judgment {
+    let spend_dollars = judgment.spend_dollars();
+    if let Judgment::Valid {
+        score, withdraws, ..
+    } = &judgment
+    {
+        if let Err(why) = results::withdrawable(results, number, withdraws) {
+            return withdraws_wrong(&why, spend_dollars);
+        }
+        if matches!(objective, Objective::Catalog { rank: None })
+            && let Score::Finding { key, .. } = score
+        {
+            let existing = if baton_mode == BatonMode::Blind {
+                author_agent.and_then(|agent| {
+                    let visible = results::blind_visible_results(results, agent);
+                    results::duplicate_key(visible.iter(), key, withdraws)
+                })
+            } else {
+                results::duplicate_key(results.iter(), key, withdraws)
+            };
+            if let Some(existing) = existing {
+                return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
+            }
+        }
+    }
+    judgment
+}
+
+pub(crate) fn evaluate_baseline_synchronously(
+    run_or_scratch: &Path,
+    package: &Package,
+    staged_baseline: &Path,
+    baton_dir: &Path,
+    runtime: &JudgeRuntime<'_>,
+    interrupted: &AtomicBool,
+) -> Result<Judgment, String> {
+    let mut raw_judgment = None;
+    for attempt in 1..=MAX_JUDGE_ATTEMPTS {
+        let input = JudgeInput {
+            submission_id: 0,
+            agent: None,
+            role: None,
+            leg: None,
+        };
+        let outcome = Judging::start(
+            run_or_scratch,
+            package,
+            input,
+            staged_baseline,
+            baton_dir,
+            0,
+            runtime,
+        )?
+        .wait_interruptible(runtime, interrupted)?;
+        match outcome {
+            Outcome::Settled(judgment) => {
+                raw_judgment = Some(judgment);
+                break;
+            }
+            Outcome::Retry { feedback, .. } => {
+                if attempt == MAX_JUDGE_ATTEMPTS {
+                    raw_judgment = Some(Judgment::JudgeFault {
+                        fault: FaultKind::JudgeError,
+                        feedback: format!(
+                            "judge requested retry {MAX_JUDGE_ATTEMPTS} times: {feedback}"
+                        ),
+                        spend_dollars: None,
+                    });
+                    break;
+                }
+            }
+            Outcome::UsageLimit(detail) => {
+                return Err(format!(
+                    "the judge reached its usage limit on the package's baseline ({detail}); try again later"
+                ));
+            }
+        }
+    }
+    let Some(raw_judgment) = raw_judgment else {
+        unreachable!("baseline loop produces a judgment");
+    };
+    let settled = settle_judgment(
+        &[],
+        0,
+        None,
+        BatonMode::Observe,
+        &package.manifest.objective,
+        raw_judgment,
+    );
+    match &settled {
+        Judgment::Valid { .. } => Ok(settled),
+        Judgment::Invalid { code, feedback, .. } => {
+            let suffix = code
+                .as_deref()
+                .map_or_else(String::new, |c| format!(" (code: {c})"));
+            Err(format!(
+                "the judge does not accept the package's baseline ({feedback}); fix {} or remove it{suffix}",
+                package.baseline_directory().display(),
+            ))
+        }
+        Judgment::JudgeFault {
+            fault, feedback, ..
+        } => Err(format!(
+            "the judge faulted on the package's baseline ({feedback}); fix {} or the judge ({})",
+            package.baseline_directory().display(),
+            fault.as_str(),
+        )),
     }
 }
 

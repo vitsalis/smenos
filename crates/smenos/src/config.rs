@@ -4,12 +4,10 @@ mod validation;
 use crate::auth::{
     accounts_root, default_account_for_provider, resolve_account_auth_file, validate_account_name,
 };
-pub use crate::fs_safe::file_write_atomic;
 use crate::fs_safe::{
-    copy_regular_file, create_dir_all_regular, open_dir_nofollow, read_dir_at, read_regular_capped,
-    read_regular_nofollow,
+    copy_regular_file, file_write_atomic, open_dir_nofollow, read_dir_at, read_regular_capped,
 };
-use crate::session_dir::paths_overlap;
+use crate::session_dir::{WORK_DIRECTORY_NAME, validate_brief_file};
 pub use manifest::{BatonMode, Judge, MetricSpec, Objective, Package, RefereeSpec, Requires};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -73,6 +71,7 @@ pub const DEFAULT_RESTARTS_MAX: u32 = 3;
 pub const DEFAULT_RESTART_WINDOW_SECONDS: u64 = 3_600;
 pub const RESTART_WINDOW: Duration = Duration::from_secs(DEFAULT_RESTART_WINDOW_SECONDS);
 pub const DEFAULT_CONTINUE_MINUTES_MIN: f64 = 2.0;
+pub const CONTINUE_MIN: Duration = Duration::from_secs((DEFAULT_CONTINUE_MINUTES_MIN as u64) * 60);
 pub const DEFAULT_CONTINUE_WAIT_SECONDS: u64 = 10;
 pub const DEFAULT_JUDGE_CONCURRENCY: u32 = 1;
 pub const DEFAULT_MAX_SUBMISSION_BYTES: u64 = 64 * 1024 * 1024;
@@ -141,34 +140,16 @@ impl Prices {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NativeRunner<'a> {
-    pub provider: Provider,
-    pub configured_provider: Option<Provider>,
-    pub model: &'a str,
-    pub reasoning_effort: &'a str,
-    pub api_base: &'a str,
-    pub account: &'a str,
-    pub auth_file: &'a Path,
-    pub max_output_tokens: Option<u64>,
-    pub context_window_tokens: u64,
-    pub allow_host_network: bool,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelSpec {
     pub provider: Provider,
-    pub configured_provider: Option<Provider>,
     pub model: String,
     pub reasoning_effort: String,
     pub api_base: String,
-    pub api_base_configured: bool,
     pub account: String,
-    pub account_configured: bool,
     pub auth_file: PathBuf,
     pub max_output_tokens: Option<u64>,
     pub prices: Prices,
-    pub prices_raw: Prices,
     pub timeout_seconds: Option<u64>,
 }
 
@@ -430,7 +411,8 @@ pub fn file_read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 pub fn directory_create(path: &Path) -> Result<(), String> {
-    create_dir_all_regular(path)
+    std::fs::create_dir_all(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))
 }
 
 pub fn files_regular(directory: &Path) -> Result<Vec<String>, String> {
@@ -487,7 +469,6 @@ struct ResolvedProviderFields {
 
 struct TopModelDefaults<'a> {
     top_provider: Provider,
-    raw_provider: Option<Provider>,
     top_account: &'a str,
     top_api_base: &'a str,
     top_max_output_tokens: Option<u64>,
@@ -559,7 +540,6 @@ fn resolve_model_spec(
         RawModelSpec::Object(obj) => obj,
     };
     let provider = obj.provider.unwrap_or(defaults.top_provider);
-    let configured_provider = obj.provider.or(defaults.raw_provider);
     let prices_raw = match obj.prices.or_else(|| defaults.top_prices.cloned()) {
         Some(prices) => prices,
         None => {
@@ -569,8 +549,6 @@ fn resolve_model_spec(
         }
     };
     let prices = prices_raw.resolved_for_provider(provider);
-    let account_configured = obj.account.is_some();
-    let api_base_configured = obj.api_base.is_some();
     let resolved = defaults.resolve_fields(
         field_name,
         provider,
@@ -581,17 +559,13 @@ fn resolve_model_spec(
     )?;
     Ok(ModelSpec {
         provider,
-        configured_provider,
         model: obj.model,
         reasoning_effort: resolved.reasoning_effort,
         api_base: resolved.api_base,
-        api_base_configured,
         account: resolved.account,
-        account_configured,
         auth_file: resolved.auth_file,
         max_output_tokens: resolved.max_output_tokens,
         prices,
-        prices_raw,
         timeout_seconds: obj.timeout_seconds,
     })
 }
@@ -715,7 +689,6 @@ impl Config {
         let top_auth_file = resolve_account_auth_file(&top_account)?;
         let defaults = TopModelDefaults {
             top_provider,
-            raw_provider: raw.provider,
             top_account: &top_account,
             top_api_base: &api_base,
             top_max_output_tokens: max_output_tokens,
@@ -1107,10 +1080,7 @@ impl Config {
     }
 
     pub fn briefs_read(&self) -> Result<BTreeMap<PathBuf, String>, String> {
-        let accounts = accounts_root().ok().map(|dir| {
-            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            (dir, canonical)
-        });
+        let accounts_dir = accounts_root().ok();
         let mut texts = BTreeMap::new();
         let mut first_agent: u32 = 1;
         for group in &self.groups {
@@ -1122,45 +1092,12 @@ impl Config {
             if let Some(brief) = &slot.brief
                 && !texts.contains_key(brief)
             {
-                let overlap_err = |accounts_dir: &Path| {
-                    format!(
-                        "brief {} of {label} overlaps the protected accounts directory {}; place briefs outside credential directories",
-                        brief.display(),
-                        accounts_dir.display()
-                    )
-                };
-                if let Some((accounts_dir, _)) = &accounts
-                    && paths_overlap(brief, accounts_dir)
-                {
-                    return Err(overlap_err(accounts_dir));
-                }
-                let bytes = read_regular_nofollow(brief, CONFIG_READ_BYTES_MAX)
-                    .map_err(|error| format!("{error}; give {label} a readable UTF-8 brief"))?;
-                if let Some((accounts_dir, accounts_canonical)) = &accounts {
-                    let canonical = brief.canonicalize().map_err(|error| {
-                        format!(
-                            "cannot resolve brief {} of {label}: {error}",
-                            brief.display()
-                        )
-                    })?;
-                    if paths_overlap(&canonical, accounts_dir)
-                        || paths_overlap(&canonical, accounts_canonical)
-                    {
-                        return Err(overlap_err(accounts_dir));
-                    }
-                }
-                let text = String::from_utf8(bytes).map_err(|_| {
-                    format!(
-                        "{} is not UTF-8 text; give {label} a readable UTF-8 brief",
-                        brief.display()
-                    )
-                })?;
-                if text.trim().is_empty() {
-                    return Err(format!(
-                        "{} is blank; write the brief of {label} in it",
-                        brief.display()
-                    ));
-                }
+                let text = validate_brief_file(
+                    brief,
+                    accounts_dir.as_deref(),
+                    Some(&label),
+                    CONFIG_READ_BYTES_MAX,
+                )?;
                 texts.insert(brief.clone(), text);
             }
             first_agent = first_agent.saturating_add(group.count);
@@ -1168,28 +1105,46 @@ impl Config {
         Ok(texts)
     }
 
-    pub fn continue_min(&self) -> Duration {
-        Duration::from_secs_f64(DEFAULT_CONTINUE_MINUTES_MIN * SECONDS_PER_MINUTE)
+    pub(crate) fn top_provider(&self) -> Provider {
+        self.provider.unwrap_or_default()
+    }
+
+    pub(crate) fn top_account(&self) -> &str {
+        self.account
+            .as_deref()
+            .unwrap_or_else(|| default_account_for_provider(self.top_provider()))
+    }
+
+    pub(crate) fn default_provider_fields(
+        &self,
+        provider: Provider,
+    ) -> (&str, &str, Option<u64>, u64) {
+        let matches_top = provider == self.top_provider();
+        let account = if matches_top {
+            self.top_account()
+        } else {
+            default_account_for_provider(provider)
+        };
+        let api_base = if matches_top {
+            self.api_base.as_str()
+        } else {
+            provider.default_api_base()
+        };
+        let max_output_tokens = if matches_top {
+            self.max_output_tokens
+        } else if provider == Provider::Anthropic {
+            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+        } else {
+            None
+        };
+        let context_window_tokens = self
+            .context_window_tokens_override
+            .unwrap_or_else(|| default_context_window_tokens(provider));
+        (account, api_base, max_output_tokens, context_window_tokens)
     }
 
     pub fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.minutes * SECONDS_PER_MINUTE)
-    }
-
-    pub fn runner_for_agent(&self, agent: u32) -> NativeRunner<'_> {
-        let slot = self.slot(agent);
-        NativeRunner {
-            provider: slot.provider,
-            configured_provider: slot.configured_provider,
-            model: &slot.model,
-            reasoning_effort: &slot.reasoning_effort,
-            api_base: &slot.api_base,
-            account: &slot.account,
-            auth_file: &slot.auth_file,
-            max_output_tokens: slot.max_output_tokens,
-            context_window_tokens: slot.context_window_tokens,
-            allow_host_network: slot.allow_host_network,
-        }
     }
 
     pub fn prices_for_agent(&self, agent: u32) -> &Prices {
@@ -1206,26 +1161,26 @@ impl Config {
 
     pub fn agent_config(
         &self,
-        native: &NativeRunner<'_>,
+        slot: &AgentSlot,
         proxy_socket: Option<&Path>,
     ) -> agent::SessionConfig {
         let credentials = match proxy_socket {
             Some(socket) => agent::Credentials::ProxySocket(socket.to_path_buf()),
-            None => agent::Credentials::AuthFile(native.auth_file.to_path_buf()),
+            None => agent::Credentials::AuthFile(slot.auth_file.clone()),
         };
         agent::SessionConfig {
-            configured_provider: native.configured_provider,
-            provider: native.provider,
-            model: native.model.to_owned(),
-            reasoning_effort: native.reasoning_effort.to_owned(),
-            max_output_tokens: native.max_output_tokens,
-            workdir: PathBuf::from(crate::supervise::WORK_DIRECTORY_NAME),
-            api_base: native.api_base.to_owned(),
+            configured_provider: slot.configured_provider,
+            provider: slot.provider,
+            model: slot.model.clone(),
+            reasoning_effort: slot.reasoning_effort.clone(),
+            max_output_tokens: slot.max_output_tokens,
+            workdir: PathBuf::from(WORK_DIRECTORY_NAME),
+            api_base: slot.api_base.clone(),
             credentials,
             bash_timeout_seconds: self.bash_timeout_seconds,
             bash_timeout_seconds_max: self.bash_timeout_seconds.max(MIN_BASH_TIMEOUT_SECONDS_MAX),
             bash_output_bytes_max: DEFAULT_BASH_OUTPUT_BYTES_MAX,
-            context_window_tokens: native.context_window_tokens,
+            context_window_tokens: slot.context_window_tokens,
             model_call_seconds_max: DEFAULT_MODEL_CALL_SECONDS_MAX,
             retries: DEFAULT_RETRIES,
             retry_wait_seconds: DEFAULT_RETRY_WAIT_SECONDS,

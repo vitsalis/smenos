@@ -10,17 +10,18 @@ use crate::fs_safe::{
     is_atomic_write_temp_name, is_real_dir_nofollow, next_untrusted_cleanup_path,
     open_append_regular_in_dir_nofollow, open_dir_in_dir_nofollow_opt, open_dir_nofollow,
     open_regular_in_dir_nofollow, open_regular_in_dir_nofollow_opt, proc_fd_child_path,
-    read_dir_at, read_file_bounded, read_regular_at_capped, read_regular_nofollow,
-    read_regular_nofollow_optional, remove_agent_tmp_directory, remove_dir_all_safe,
-    remove_file_if_exists, remove_untrusted_dir, sweep_agent_tmp_quarantines,
-    sweep_quarantined_children, visit_regular_lines_streaming, write_atomic_in_dir_nofollow,
+    read_dir_at, read_regular_at_capped, read_regular_nofollow, read_regular_nofollow_optional,
+    remove_agent_tmp_directory, remove_dir_all_safe, remove_file_if_exists, remove_untrusted_dir,
+    sweep_agent_tmp_quarantines, sweep_quarantined_children, visit_regular_lines_streaming,
+    write_atomic_in_dir_nofollow,
 };
 use crate::proxy::Proxy;
 use crate::spool;
+use agent::{open_append_jsonl_nofollow, read_file_bounded};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -46,18 +47,13 @@ const UNIX_SUN_PATH_LIMIT: usize = 107;
 const OUTPUT_TAIL_READ_BYTES_MAX: u64 = 65_536;
 const MARKER_READ_BYTES_MAX: u64 = 256;
 const SESSION_META_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
-const LIVE_BRIEF_BYTES_MAX: u64 = 1024 * 1024;
+pub(crate) const LIVE_BRIEF_BYTES_MAX: u64 = 1024 * 1024;
 const LIVE_TASK_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionLegMarker {
     Unseeded,
     Leg(u64),
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct LegTaskHints {
-    pub(crate) seeded_line: Option<String>,
 }
 
 pub(crate) fn paths_overlap(left: &Path, right: &Path) -> bool {
@@ -150,23 +146,6 @@ pub(crate) fn trace_file_len(run: &Path, agent: u32) -> u64 {
     std::fs::metadata(&trace_path).map_or(0, |meta| meta.len())
 }
 
-fn trace_open(path: &Path) -> std::io::Result<File> {
-    let mut trace = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)?;
-    if trace.metadata()?.len() > 0 {
-        let mut last = [0];
-        trace.seek(SeekFrom::End(-1))?;
-        trace.read_exact(&mut last)?;
-        if last != *b"\n" {
-            trace.write_all(b"\n")?;
-        }
-    }
-    Ok(trace)
-}
-
 pub(crate) fn open_agent_command_io(run: &Path, agent: u32) -> Result<(File, File), String> {
     let session = session_directory(run, agent);
     let session_dir = open_dir_nofollow(&session)?;
@@ -174,7 +153,7 @@ pub(crate) fn open_agent_command_io(run: &Path, agent: u32) -> Result<(File, Fil
     let trace_path = run
         .join(TRACES_DIRECTORY_NAME)
         .join(format!("{agent}.jsonl"));
-    let trace = trace_open(&trace_path)
+    let trace = open_append_jsonl_nofollow(&trace_path)
         .map_err(|error| format!("cannot open {}: {error}", trace_path.display()))?;
     Ok((trace, output))
 }
@@ -548,12 +527,12 @@ pub(crate) fn sweep_inbox_atomic_temp_files(session: &Path) {
     }
 }
 
-pub(crate) fn read_existing_task_hints(
+pub(crate) fn read_existing_seeded_line(
     session: &Path,
     baton_mode: BatonMode,
-) -> Result<LegTaskHints, String> {
+) -> Result<Option<String>, String> {
     if !matches!(baton_mode, BatonMode::Seed | BatonMode::Blind) {
-        return Ok(LegTaskHints::default());
+        return Ok(None);
     }
     let session_dir = open_dir_nofollow(session)?;
     let Some(bytes) = read_regular_at_capped(
@@ -563,12 +542,12 @@ pub(crate) fn read_existing_task_hints(
         LIVE_TASK_READ_BYTES_MAX,
     )?
     else {
-        return Ok(LegTaskHints::default());
+        return Ok(None);
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(LegTaskHints::default());
+        return Ok(None);
     };
-    let mut hints = LegTaskHints::default();
+    let mut seeded_line = None;
     for line in text.lines() {
         if (baton_mode == BatonMode::Seed
             && line.starts_with("- Your working directory was seeded with "))
@@ -577,10 +556,10 @@ pub(crate) fn read_existing_task_hints(
                     "- Earlier legs of your slot already settled valid findings for key(s): ",
                 ))
         {
-            hints.seeded_line = Some(line.to_owned());
+            seeded_line = Some(line.to_owned());
         }
     }
-    Ok(hints)
+    Ok(seeded_line)
 }
 
 fn session_state_dir_open_at(session_dir: &File, session: &Path) -> Result<Option<File>, String> {
@@ -682,56 +661,71 @@ pub(crate) fn session_provider(session: &Path) -> Result<Option<Provider>, Strin
     Ok(Some(provider))
 }
 
-pub(crate) fn validate_live_brief_file(
+pub(crate) fn validate_brief_file(
     path: &Path,
     accounts_dir: Option<&Path>,
+    label: Option<&str>,
+    max_bytes: u64,
 ) -> Result<String, String> {
-    clean_absolute_path(path, "--brief")?;
-    let lmeta = std::fs::symlink_metadata(path).map_err(|error| {
-        format!(
-            "cannot inspect brief {}: {error}; give a readable UTF-8 file",
-            path.display()
-        )
-    })?;
-    if lmeta.file_type().is_symlink() {
-        return Err(format!(
-            "brief {} is a symlink; give a regular UTF-8 brief file",
-            path.display()
-        ));
+    if label.is_none() {
+        clean_absolute_path(path, "--brief")?;
     }
-    let canonical = path.canonicalize().map_err(|error| {
+    let desc = match label {
+        Some(label) => format!("{} of {label}", path.display()),
+        None => path.display().to_string(),
+    };
+    let overlap_err = |accounts: &Path| {
         format!(
-            "cannot resolve brief {}: {error}; give a readable UTF-8 file",
-            path.display()
+            "brief {desc} overlaps the protected accounts directory {}; place briefs outside credential directories",
+            accounts.display()
         )
-    })?;
-    if let Some(accounts_dir) = accounts_dir {
-        let accounts_canonical = accounts_dir
-            .canonicalize()
-            .unwrap_or_else(|_| accounts_dir.to_path_buf());
-        if paths_overlap(path, accounts_dir)
-            || paths_overlap(&canonical, accounts_dir)
-            || paths_overlap(&canonical, &accounts_canonical)
+    };
+    let accounts_canonical = accounts_dir.map(|dir| {
+        (
+            dir,
+            dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
+        )
+    });
+    if let Some((accounts, accounts_canon)) = &accounts_canonical {
+        if paths_overlap(path, accounts) {
+            return Err(overlap_err(accounts));
+        }
+        if let Ok(canonical) = path.canonicalize()
+            && (paths_overlap(&canonical, accounts) || paths_overlap(&canonical, accounts_canon))
         {
-            return Err(format!(
-                "brief {} overlaps the protected accounts directory {}; place briefs outside credential directories",
-                path.display(),
-                accounts_dir.display()
-            ));
+            return Err(overlap_err(accounts));
         }
     }
-    let bytes = read_regular_nofollow(path, LIVE_BRIEF_BYTES_MAX)?;
-    let text = String::from_utf8(bytes).map_err(|_| {
-        format!(
+    let bytes = read_regular_nofollow(path, max_bytes).map_err(|error| match label {
+        Some(label) => format!("{error}; give {label} a readable UTF-8 brief"),
+        None => format!("{error}; give a readable UTF-8 brief file"),
+    })?;
+    if let Some((accounts, accounts_canon)) = &accounts_canonical {
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve brief {desc}: {error}"))?;
+        if paths_overlap(&canonical, accounts) || paths_overlap(&canonical, accounts_canon) {
+            return Err(overlap_err(accounts));
+        }
+    }
+    let text = String::from_utf8(bytes).map_err(|_| match label {
+        Some(label) => format!(
+            "{} is not UTF-8 text; give {label} a readable UTF-8 brief",
+            path.display()
+        ),
+        None => format!(
             "{} is not UTF-8 text; give a readable UTF-8 brief file",
             path.display()
-        )
+        ),
     })?;
     if text.trim().is_empty() {
-        return Err(format!(
-            "brief {} is blank; write the brief in it",
-            path.display()
-        ));
+        return Err(match label {
+            Some(label) => format!(
+                "{} is blank; write the brief of {label} in it",
+                path.display()
+            ),
+            None => format!("brief {} is blank; write the brief in it", path.display()),
+        });
     }
     Ok(text)
 }
@@ -781,7 +775,7 @@ pub(crate) fn open_journal_append(run: &Path) -> Result<Journal, String> {
             run.display()
         ));
     }
-    let (_, has_trailing_partial) = visit_regular_lines_streaming(&path, |_, _| Ok(()))?;
+    let (_, has_trailing_partial) = visit_regular_lines_streaming(&path, |_| Ok(()))?;
     if has_trailing_partial {
         return Err(format!(
             "{} ends inside a line; remove its unfinished last line",
@@ -866,10 +860,6 @@ pub(crate) fn bind_control_listener(
         ));
     }
     Ok((listener, path))
-}
-
-pub(crate) fn remove_control_socket_file(path: &Path) {
-    let _ = std::fs::remove_file(path);
 }
 
 pub(crate) fn connect_control_stream(run: &Path) -> Result<Option<UnixStream>, String> {

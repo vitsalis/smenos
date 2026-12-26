@@ -310,7 +310,7 @@ fn check_model_spec(spec: &ModelSpec, field_name: &str) -> Result<(), String> {
         &format!("{field_name}.api_base"),
         "give a non-empty API base URL",
     )?;
-    crate::proxy::validate_base_url(&spec.api_base)
+    agent::auth::validate_base_url(&spec.api_base)
         .map_err(|error| format!("{field_name}.api_base is not a valid URL: {error}"))?;
     if spec.max_output_tokens == Some(0) {
         return Err(format!(
@@ -390,7 +390,7 @@ impl Config {
             "give a non-empty reasoning effort",
         )?;
         non_empty(&self.api_base, "api_base", "give a non-empty API base URL")?;
-        crate::proxy::validate_base_url(&self.api_base)
+        agent::auth::validate_base_url(&self.api_base)
             .map_err(|error| format!("api_base is not a valid URL: {error}"))?;
         if self.max_output_tokens == Some(0) {
             return Err("max_output_tokens is 0; give tokens above zero".to_owned());
@@ -451,7 +451,7 @@ impl Config {
                 &format!("the api_base of {label}"),
                 "give a non-empty API base URL",
             )?;
-            crate::proxy::validate_base_url(&slot.api_base)
+            agent::auth::validate_base_url(&slot.api_base)
                 .map_err(|error| format!("the api_base of {label} is not a valid URL: {error}"))?;
             if slot.max_output_tokens == Some(0) {
                 return Err(format!(

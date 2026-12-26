@@ -49,7 +49,7 @@ elif [ ! -e "$PACKAGE/leg2-active" ]; then
 else
     await test -e "$PACKAGE/leg1-settled"
     ls "$session/inbox" > leg2_inbox_before
-    cp "$SMENOS_RUN/record/record.json" leg2_seen_record.json
+    cp "$SMENOS_BATON/record.json" leg2_seen_record.json
     echo 5 > answer
     n=$(submit answer)
     echo "$n" > leg2_num
@@ -491,7 +491,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "cat_l2_c1",
-                        "ls -A > ../home/leg2_work_ls && cp \"$SMENOS_RUN/catalog/catalog.json\" ../home/leg2_catalog.json && cp \"$SMENOS_RUN/catalog/1/poc.txt\" ../home/leg2_poc.txt && echo CATALOG_LEG2_CHECKED && touch ../home/leg2_done",
+                        "ls -A > ../home/leg2_work_ls && cp \"$SMENOS_BATON/catalog.json\" ../home/leg2_catalog.json && cp \"$SMENOS_BATON/1/poc.txt\" ../home/leg2_poc.txt && echo CATALOG_LEG2_CHECKED && touch ../home/leg2_done",
                         500,
                         100,
                     ),

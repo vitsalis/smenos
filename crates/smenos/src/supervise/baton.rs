@@ -1,13 +1,15 @@
-use super::{STARTING_RECORD_NUMBER, Standing, Supervisor, WORK_DIRECTORY_NAME};
+use super::{STARTING_RECORD_NUMBER, Standing, Supervisor};
 use crate::config::{
     BatonMode, CATALOG_DIRECTORY_NAME, CATALOG_FILE_NAME, Direction, FRONTIER_DIRECTORY_NAME,
     FRONTIER_FILE_NAME, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, directory_create,
-    file_write_atomic, files_copy,
+    files_copy,
 };
 use crate::events::{RunEvent, since_epoch};
-use crate::fs_safe::copy_workspace_tree_nofollow;
+use crate::fs_safe::{copy_workspace_tree_nofollow, file_write_atomic};
 use crate::results::{self, Judged, files_directory};
-use crate::session_dir::{session_directory, sync_entry_dir_baton_fs, sync_record_baton_fs};
+use crate::session_dir::{
+    WORK_DIRECTORY_NAME, session_directory, sync_entry_dir_baton_fs, sync_record_baton_fs,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -58,11 +60,18 @@ fn sync_record_baton(run: &Path, best: Option<&Judged>) -> Result<(), String> {
     sync_record_baton_fs(run, Some((&kept, &best.files, &meta_bytes)))
 }
 
-fn collect_baton_entries<'a>(
+fn sync_entry_dir_baton<T: Serialize>(
     run: &Path,
-    entries: &[&'a Judged],
-) -> Vec<(u64, PathBuf, &'a [String])> {
-    entries
+    dir_name: &str,
+    file_name: &str,
+    meta: &[T],
+    entries: &[&Judged],
+) -> Result<(), String> {
+    let Ok(mut meta_bytes) = serde_json::to_vec_pretty(meta) else {
+        unreachable!("{file_name} baton metadata serializes");
+    };
+    meta_bytes.push(b'\n');
+    let disk_entries: Vec<(u64, PathBuf, &[String])> = entries
         .iter()
         .map(|entry| {
             (
@@ -71,7 +80,8 @@ fn collect_baton_entries<'a>(
                 entry.files.as_slice(),
             )
         })
-        .collect()
+        .collect();
+    sync_entry_dir_baton_fs(run, dir_name, file_name, &meta_bytes, &disk_entries)
 }
 
 fn sync_frontier_baton(run: &Path, entries: &[&Judged]) -> Result<(), String> {
@@ -87,17 +97,12 @@ fn sync_frontier_baton(run: &Path, entries: &[&Judged]) -> Result<(), String> {
             }
         })
         .collect();
-    let Ok(mut meta_bytes) = serde_json::to_vec_pretty(&meta) else {
-        unreachable!("frontier baton metadata serializes");
-    };
-    meta_bytes.push(b'\n');
-    let disk_entries = collect_baton_entries(run, entries);
-    sync_entry_dir_baton_fs(
+    sync_entry_dir_baton(
         run,
         FRONTIER_DIRECTORY_NAME,
         FRONTIER_FILE_NAME,
-        &meta_bytes,
-        &disk_entries,
+        &meta,
+        entries,
     )
 }
 
@@ -115,17 +120,12 @@ fn sync_catalog_baton(run: &Path, entries: &[&Judged]) -> Result<(), String> {
             }
         })
         .collect();
-    let Ok(mut meta_bytes) = serde_json::to_vec_pretty(&meta) else {
-        unreachable!("catalog baton metadata serializes");
-    };
-    meta_bytes.push(b'\n');
-    let disk_entries = collect_baton_entries(run, entries);
-    sync_entry_dir_baton_fs(
+    sync_entry_dir_baton(
         run,
         CATALOG_DIRECTORY_NAME,
         CATALOG_FILE_NAME,
-        &meta_bytes,
-        &disk_entries,
+        &meta,
+        entries,
     )
 }
 
@@ -133,19 +133,14 @@ impl Supervisor {
     pub(super) fn sync_rejected_json(&self) -> Result<(), String> {
         let baton_dir = self.setup.baton_directory();
         directory_create(&baton_dir)?;
-        let non_blind: Vec<Judged> = self
-            .results
-            .iter()
-            .filter(|result| match result.baton {
+        let entries =
+            results::rejected_entries(self.results.iter().filter(|result| match result.baton {
                 Some(mode) => mode != BatonMode::Blind,
                 None => match result.agent() {
                     None => true,
                     Some(agent) => self.slot_baton_mode(agent) != BatonMode::Blind,
                 },
-            })
-            .cloned()
-            .collect();
-        let entries = results::rejected_entries(&non_blind);
+            }));
         let Ok(mut bytes) = serde_json::to_vec_pretty(&entries) else {
             unreachable!("rejected entries serialize to JSON");
         };
@@ -196,63 +191,46 @@ impl Supervisor {
                 direction,
                 min_delta,
             } => self.record_refresh(*direction, *min_delta),
-            Objective::ParetoFrontier { .. } => self.frontier_refresh(),
-            Objective::Catalog { .. } => self.catalog_refresh(),
+            Objective::ParetoFrontier { .. } => self.entry_list_refresh(false),
+            Objective::Catalog { .. } => self.entry_list_refresh(true),
         }
     }
 
-    fn catalog_refresh(&mut self) -> Result<(), String> {
+    fn entry_list_refresh(&mut self, is_catalog: bool) -> Result<(), String> {
         let entries = results::frontier(&self.results, &self.setup.package.manifest.objective);
-        let next_catalog: Vec<u64> = entries.iter().map(|result| result.number).collect();
-        let Standing::Catalog(previous) = &mut self.standing else {
-            unreachable!("objective matches standing");
+        let next_numbers: Vec<u64> = entries.iter().map(|result| result.number).collect();
+        let previous = match (is_catalog, &mut self.standing) {
+            (true, Standing::Catalog(previous)) | (false, Standing::ParetoFrontier(previous)) => {
+                previous
+            }
+            _ => unreachable!("objective matches standing"),
         };
-        if *previous == next_catalog {
+        if *previous == next_numbers {
             return Ok(());
         }
         let is_initial_baseline =
-            previous.is_empty() && next_catalog.as_slice() == [STARTING_RECORD_NUMBER];
-        *previous = next_catalog.clone();
-        sync_catalog_baton(&self.setup.run, &entries)?;
+            previous.is_empty() && next_numbers.as_slice() == [STARTING_RECORD_NUMBER];
+        *previous = next_numbers.clone();
+        if is_catalog {
+            sync_catalog_baton(&self.setup.run, &entries)?;
+        } else {
+            sync_frontier_baton(&self.setup.run, &entries)?;
+        }
         self.sync_rejected_json()?;
         let spend = self.spend()?;
         let at = since_epoch().as_secs();
-        self.journal.event_at(
-            &RunEvent::Catalog {
-                numbers: next_catalog,
+        let event = if is_catalog {
+            RunEvent::Catalog {
+                numbers: next_numbers,
                 spend_dollars: Some(spend),
-            },
-            at,
-        )?;
-        if !is_initial_baseline {
-            self.on_baton_moved(at, spend);
-        }
-        Ok(())
-    }
-
-    fn frontier_refresh(&mut self) -> Result<(), String> {
-        let entries = results::frontier(&self.results, &self.setup.package.manifest.objective);
-        let next_frontier: Vec<u64> = entries.iter().map(|result| result.number).collect();
-        let Standing::ParetoFrontier(previous) = &mut self.standing else {
-            unreachable!("objective matches standing");
+            }
+        } else {
+            RunEvent::Frontier {
+                numbers: next_numbers,
+                spend_dollars: Some(spend),
+            }
         };
-        if *previous == next_frontier {
-            return Ok(());
-        }
-        let is_initial_baseline =
-            previous.is_empty() && next_frontier.as_slice() == [STARTING_RECORD_NUMBER];
-        *previous = next_frontier.clone();
-        sync_frontier_baton(&self.setup.run, &entries)?;
-        self.sync_rejected_json()?;
-        let spend = self.spend()?;
-        let at = since_epoch().as_secs();
-        self.journal.event_at(
-            &RunEvent::Frontier {
-                numbers: next_frontier,
-                spend_dollars: Some(spend),
-            },
-            at,
-        )?;
+        self.journal.event_at(&event, at)?;
         if !is_initial_baseline {
             self.on_baton_moved(at, spend);
         }
@@ -264,18 +242,24 @@ impl Supervisor {
         direction: Direction,
         min_delta: Option<f64>,
     ) -> Result<(), String> {
-        let best = results::record(&self.results, direction, min_delta).cloned();
+        let best = results::record(&self.results, direction, min_delta);
         let Standing::SingleDirection(current) = self.standing else {
             unreachable!("objective matches standing");
         };
-        if current == best.as_ref().map(|best| best.number) {
+        let best_info = best.map(|best| {
+            let Some(measure) = best.measure() else {
+                unreachable!("the record is valid");
+            };
+            (best.number, best.agent(), measure)
+        });
+        if current == best_info.map(|(number, _, _)| number) {
             return Ok(());
         }
-        sync_record_baton(&self.setup.run, best.as_ref())?;
+        sync_record_baton(&self.setup.run, best)?;
         self.sync_rejected_json()?;
         let spend = self.spend()?;
         let at = since_epoch().as_secs();
-        let Some(best) = best else {
+        let Some((best_number, best_agent, measure)) = best_info else {
             self.standing = Standing::SingleDirection(None);
             self.journal.event_at(
                 &RunEvent::RecordNone {
@@ -286,16 +270,13 @@ impl Supervisor {
             self.on_baton_moved(at, spend);
             return Ok(());
         };
-        let Some(measure) = best.measure() else {
-            unreachable!("the record is valid");
-        };
         let is_initial_baseline =
-            current.is_none() && best.number == STARTING_RECORD_NUMBER && best.agent().is_none();
-        self.standing = Standing::SingleDirection(Some(best.number));
+            current.is_none() && best_number == STARTING_RECORD_NUMBER && best_agent.is_none();
+        self.standing = Standing::SingleDirection(Some(best_number));
         self.journal.event_at(
             &RunEvent::Record {
-                number: best.number,
-                agent: best.agent(),
+                number: best_number,
+                agent: best_agent,
                 measure,
                 spend_dollars: Some(spend),
             },
@@ -317,7 +298,7 @@ impl Supervisor {
         {
             copy_workspace_tree_nofollow(ws, &work_dir)?;
         }
-        self.agents[index].leg.task_hints.seeded_line = None;
+        self.agents[index].leg.seeded_line = None;
         if baton_mode == BatonMode::Blind {
             if matches!(
                 self.setup.package.manifest.objective,
@@ -335,7 +316,7 @@ impl Supervisor {
                     }
                 }
                 if !prior_keys.is_empty() {
-                    self.agents[index].leg.task_hints.seeded_line = Some(format!(
+                    self.agents[index].leg.seeded_line = Some(format!(
                         "- Earlier legs of your slot already settled valid findings for key(s): {}; focus on distinct findings.",
                         prior_keys.join(", ")
                     ));
@@ -358,21 +339,13 @@ impl Supervisor {
                             best.number
                         );
                     };
-                    let names: Vec<String> = best
-                        .files
-                        .iter()
-                        .filter(|name| {
-                            name.as_str() != RECORD_FILE_NAME && name.as_str() != REJECTED_FILE_NAME
-                        })
-                        .cloned()
-                        .collect();
-                    if !names.is_empty() {
+                    if !best.files.is_empty() {
                         files_copy(
                             &files_directory(&self.setup.run, best.agent(), best.number),
-                            &names,
+                            &best.files,
                             &work_dir,
                         )?;
-                        self.agents[index].leg.task_hints.seeded_line = Some(format!(
+                        self.agents[index].leg.seeded_line = Some(format!(
                             "- Your working directory was seeded with the current record files (measure: {measure})."
                         ));
                     }
@@ -396,14 +369,16 @@ impl Supervisor {
                             &chosen.files,
                             &work_dir,
                         )?;
-                        self.agents[index].leg.task_hints.seeded_line = Some(format!(
+                        self.agents[index].leg.seeded_line = Some(format!(
                             "- Your working directory was seeded with the files of frontier entry {} ({formatted}).",
                             chosen.number
                         ));
                     }
                 }
             }
-            Objective::Catalog { .. } => {}
+            Objective::Catalog { .. } => {
+                unreachable!("catalog objective rejects baton mode \"seed\"")
+            }
         }
         Ok(())
     }
