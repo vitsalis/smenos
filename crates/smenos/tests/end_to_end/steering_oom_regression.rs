@@ -1,29 +1,14 @@
-use super::steering_reliability_support;
-
-use serde_json::{Value, json};
+use super::*;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Stdio};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
-use std::time::{Duration, Instant};
-use steering_reliability_support::{
-    DEFAULT_MEMORY_BYTES, Harness, JUDGE_TIME_LIMIT_SECONDS, exited, finished, mkfifo, must,
-    next_temp_dir, pause_poll, read_http_json_body, read_text, release_fifo_async, wait_for,
-    write_openai_sse_response,
-};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 #[test]
 fn dev_zero_symlinks_and_multi_mib_output_are_isolated_across_run_status_agent_and_continue() {
-    let mut probe = must(Command::new("true").spawn(), "spawn probe");
-    assert!(exited(&mut probe).success());
-    pause_poll();
-
-    let harness = Harness::new(&[
-        r#"
+    let harness = Swarm::new_inotify(
+        &[
+            r#"
 if [ -f "$ROOT/part2_clean" ]; then
     echo 2 > answer
     submit answer > /dev/null || exit 2
@@ -48,7 +33,7 @@ ln -s /dev/zero "$session/task.md"
 ln -s /dev/zero "$session/inbox"
 exit 1
 "#,
-        r#"
+            r#"
 if [ -f "$ROOT/part2_clean" ]; then
     printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
     exit 1
@@ -60,7 +45,9 @@ until [ -f "$SMENOS_RUN/results/2/1.json" ]; do :; done
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
 exit 1
 "#,
-    ]);
+        ],
+        false,
+    );
     let slot2_go = harness.root.join("slot2_go.fifo");
     mkfifo(&slot2_go);
 
@@ -79,7 +66,7 @@ exit 1
     assert_eq!(first_exit["output_last_line"], "tail-marker-after-4mib");
     assert!(!harness.events_named("agent_journal_rejected").is_empty());
 
-    let live_status = harness.status_json_on(&harness.run);
+    let live_status = harness.status_json();
     assert!(
         live_status["agents"][0]["output"]
             .as_str()
@@ -97,25 +84,27 @@ exit 1
         "run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(harness.result_json("2", 1)["verdict"], "valid");
-    assert_eq!(harness.result_json("2", 1)["measure"], 3.0);
+    assert_eq!(harness.result("2", 1)["verdict"], "valid");
+    assert_eq!(harness.result("2", 1)["measure"], 3.0);
 
-    let cont_tampered = must(
-        harness.command("continue").stdin(Stdio::null()).output(),
-        "continue on /dev/zero tampered slot 1",
-    );
+    let cont_tampered = harness
+        .command("continue")
+        .stdin(Stdio::null())
+        .output()
+        .expect("continue on /dev/zero tampered slot 1");
     assert_eq!(cont_tampered.status.code(), Some(1));
 
-    let rep_clean = must(
-        harness.command("replace").arg("1").output(),
-        "offline replace tampered slot 1",
-    );
+    let rep_clean = harness
+        .command("replace")
+        .arg("1")
+        .output()
+        .expect("offline replace tampered slot 1");
     assert!(
         rep_clean.status.success(),
         "replace failed: {}",
         String::from_utf8_lossy(&rep_clean.stderr)
     );
-    let post_rep_status = harness.status_json_on(&harness.run);
+    let post_rep_status = harness.status_json();
     assert_eq!(post_rep_status["agents"][1]["valid"], 1);
     assert!(
         post_rep_status["agents"][0]["state"]
@@ -123,84 +112,64 @@ exit 1
             .unwrap_or("")
             .contains("session fault")
     );
-    must(
-        std::fs::write(harness.root.join("part2_clean"), "1\n"),
-        "mark part2_clean",
-    );
-    let cont_clean = finished(harness.spawn_subcommand("continue"));
+    std::fs::write(harness.root.join("part2_clean"), "1\n").expect("mark part2_clean");
+    let cont_clean = finished(harness.start("continue"));
     assert!(
         cont_clean.status.success(),
         "continue after replace failed: {}",
         String::from_utf8_lossy(&cont_clean.stderr)
     );
-    assert_eq!(harness.result_json("1", 2)["verdict"], "valid");
-    assert_eq!(harness.result_json("1", 2)["measure"], 2.0);
+    assert_eq!(harness.result("1", 2)["verdict"], "valid");
+    assert_eq!(harness.result("1", 2)["measure"], 2.0);
 
     for target_file in ["journal.jsonl", "task.md", "transcript.json", "inbox"] {
-        let sess = next_temp_dir("agent-devzero");
+        let sess = TempDir::new("agent-devzero");
         for sub in ["inbox", "state", "work"] {
-            must(std::fs::create_dir_all(sess.join(sub)), "mkdir sub");
+            std::fs::create_dir_all(sess.join(sub)).expect("mkdir sub");
         }
-        let fake_auth = sess.join("auth.json");
-        must(
-            std::fs::write(
-                &fake_auth,
-                r#"{"provider":"openai-responses","api_key":"sk-test"}"#,
-            ),
-            "write auth",
+        write_bytes(
+            &sess.join("auth.json"),
+            br#"{"provider":"openai-responses","api_key":"sk-test"}"#,
         );
-        must(
-            std::fs::write(
-                sess.join("config.json"),
-                json!({
-                    "provider": "openai-responses",
-                    "model": "gpt-5",
-                    "reasoning_effort": "low",
-                    "workdir": "work",
-                    "auth_file": "auth.json",
-                    "api_base": "http://127.0.0.1:9/v1",
-                    "context_window_tokens": 128000,
-                    "bash_timeout_seconds": 10,
-                    "bash_timeout_seconds_max": 30,
-                    "bash_output_bytes_max": 4096
-                })
-                .to_string(),
-            ),
-            "write session config",
+        write_json(
+            &sess.join("config.json"),
+            &json!({
+                "provider": "openai-responses",
+                "model": "gpt-5",
+                "reasoning_effort": "low",
+                "workdir": "work",
+                "auth_file": "auth.json",
+                "api_base": "http://127.0.0.1:9/v1",
+                "context_window_tokens": 128000,
+                "bash_timeout_seconds": 10,
+                "bash_timeout_seconds_max": 30,
+                "bash_output_bytes_max": 4096
+            }),
         );
-        must(
-            std::fs::write(sess.join("prompt.md"), "Prompt.\n"),
-            "write prompt",
-        );
-        must(
-            std::fs::write(sess.join("task.md"), "Task.\n"),
-            "write task",
-        );
+        write_bytes(&sess.join("prompt.md"), b"Prompt.\n");
+        write_bytes(&sess.join("task.md"), b"Task.\n");
         let victim = sess.join(target_file);
         let _ = std::fs::remove_dir_all(&victim);
         let _ = std::fs::remove_file(&victim);
-        must(symlink("/dev/zero", &victim), "symlink /dev/zero");
-        let agent_out = must(
-            Command::new(env!("CARGO_BIN_EXE_smenos"))
-                .args(["agent", "run", sess.to_str().unwrap_or("")])
-                .stdin(Stdio::null())
-                .output(),
-            "smenos agent run on /dev/zero symlink",
-        );
+        symlink("/dev/zero", &victim).expect("symlink /dev/zero");
+        let agent_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .args(["agent", "run", sess.path().to_str().unwrap_or("")])
+            .stdin(Stdio::null())
+            .output()
+            .expect("smenos agent run on /dev/zero symlink");
         assert_eq!(
             agent_out.status.code(),
             Some(1),
             "expected agent run to reject /dev/zero at {target_file}"
         );
-        let _ = std::fs::remove_dir_all(&sess);
     }
 }
 
 #[test]
 fn host_metered_judge_spend_counts_once_across_status_results_extend_and_continue_and_test_judge_null_stdin()
  {
-    let listener = must(TcpListener::bind("127.0.0.1:0"), "bind judge server");
-    let addr = must(listener.local_addr(), "judge addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge server");
+    let addr = listener.local_addr().expect("judge addr");
     let stop_srv = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_srv);
     std::thread::spawn(move || {
@@ -216,7 +185,8 @@ fn host_metered_judge_spend_counts_once_across_status_results_extend_and_continu
         }
     });
 
-    let harness = Harness::new(&[r#"
+    let harness = Swarm::new_inotify(
+        &[r#"
 if [ -f "$ROOT/part2_noop" ]; then
     printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
     exit 1
@@ -228,7 +198,9 @@ printf '1\n' > "$ROOT/sub1_settled"
 read _ < "$ROOT/finish_part1.fifo"
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
 exit 1
-"#])
+"#],
+        false,
+    )
     .with(
         "judge_model",
         json!({
@@ -251,38 +223,9 @@ exit 1
         "referee": "relay",
     }));
 
-    must(
-        std::fs::create_dir_all(harness.package.join("judge")),
-        "mkdir judge",
-    );
-    must(
-        std::fs::write(
-            harness.package.join("judge/eval.py"),
-            br#"import json, os, pathlib, socket, sys
-_inp = json.loads(sys.stdin.read())
-val = float((pathlib.Path(os.environ["SMENOS_SUBMISSION"]) / "answer").read_text().strip())
-sock_path = os.environ["SMENOS_PROXY_SOCKET"]
-body = json.dumps({"model": "gpt-5-judge", "stream": True, "input": "grade"}).encode("utf-8")
-req = (
-    b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
-    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
-    + body
-)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(sock_path)
-s.sendall(req)
-raw = b""
-while True:
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    raw += chunk
-s.close()
-assert b"200 OK" in raw.split(b"\r\n", 1)[0]
-print(json.dumps({"status": "valid", "score": val, "feedback": "metered"}))
-"#,
-        ),
-        "write judge/eval.py",
+    write_bytes(
+        &harness.package.join("judge/eval.py"),
+        metered_judge_py(true, None, false).as_bytes(),
     );
 
     let finish_part1 = harness.root.join("finish_part1.fifo");
@@ -292,13 +235,11 @@ print(json.dumps({"status": "valid", "score": val, "feedback": "metered"}))
     wait_for("sub 1 settled via judge_model proxy", || {
         harness.root.join("sub1_settled").exists()
     });
-    let ext_out = must(
-        harness
-            .command("extend")
-            .args(["--judge-budget-dollars", "5.0"])
-            .output(),
-        "extend --judge-budget-dollars",
-    );
+    let ext_out = harness
+        .command("extend")
+        .args(["--judge-budget-dollars", "5.0"])
+        .output()
+        .expect("extend --judge-budget-dollars");
     assert!(
         ext_out.status.success(),
         "extend failed: {}",
@@ -313,7 +254,7 @@ print(json.dumps({"status": "valid", "score": val, "feedback": "metered"}))
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let st1 = harness.status_json_on(&harness.run);
+    let st1 = harness.status_json();
     let spend1 = st1["judge_spend_dollars"].as_f64().unwrap_or(0.0);
     assert!(
         (spend1 - 0.70).abs() < 1e-9,
@@ -321,37 +262,23 @@ print(json.dumps({"status": "valid", "score": val, "feedback": "metered"}))
     );
     assert_eq!(st1["judge_budget_dollars"], json!(5.0));
 
-    let r1_out = must(
-        harness
-            .command("results")
-            .args(["--id", "1", "--json"])
-            .output(),
-        "results --id 1 --json",
-    );
+    let r1_out = harness
+        .command("results")
+        .args(["--id", "1", "--json"])
+        .output()
+        .expect("results --id 1 --json");
     assert!(r1_out.status.success());
-    let r1_json: Value = must(serde_json::from_slice(&r1_out.stdout), "parse r1");
+    let r1_json: Value = serde_json::from_slice(&r1_out.stdout).expect("parse r1");
     assert!((r1_json["spend_dollars"].as_f64().unwrap_or(0.0) - 0.70).abs() < 1e-9);
 
-    must(
-        std::fs::write(harness.root.join("part2_noop"), "1\n"),
-        "mark part2_noop",
-    );
-    let cont_child = must(
-        harness
-            .command("continue")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        "spawn continue",
-    );
-    let out2 = finished(cont_child);
+    std::fs::write(harness.root.join("part2_noop"), "1\n").expect("mark part2_noop");
+    let out2 = finished(harness.start("continue"));
     assert!(
         out2.status.success(),
         "part 2 continue failed: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
-    let st2 = harness.status_json_on(&harness.run);
+    let st2 = harness.status_json();
     let spend2 = st2["judge_spend_dollars"].as_f64().unwrap_or(0.0);
     assert!(
         (spend2 - 0.70).abs() < 1e-9,
@@ -359,62 +286,51 @@ print(json.dumps({"status": "valid", "score": val, "feedback": "metered"}))
     );
     stop_srv.store(true, Ordering::SeqCst);
 
-    let tj_dir = next_temp_dir("tj-null-stdin");
+    let tj_dir = TempDir::new("tj-null-stdin");
     let tj_pkg = tj_dir.join("pkg");
     let tj_sub = tj_dir.join("sub");
-    must(std::fs::create_dir_all(&tj_pkg), "mkdir tj_pkg");
-    must(std::fs::create_dir_all(&tj_sub), "mkdir tj_sub");
-    must(
-        std::fs::write(tj_pkg.join("brief.md"), "Brief.\n"),
-        "write brief",
+    write_bytes(&tj_pkg.join("brief.md"), b"Brief.\n");
+    write_json(
+        &tj_pkg.join("manifest.json"),
+        &json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"python3 -c 'import json, sys; inp = json.loads(sys.stdin.read()); v = float(open("answer").read().strip()); print(json.dumps({"status": "valid", "score": v, "feedback": "id=" + str(inp["submission_id"])}))'"#,
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            }
+        }),
     );
-    must(
-        std::fs::write(
-            tj_pkg.join("manifest.json"),
-            json!({
-                "objective": { "kind": "single-direction", "direction": "lower" },
-                "judge": {
-                    "sandbox": "none",
-                    "command": r#"python3 -c 'import json, sys; inp = json.loads(sys.stdin.read()); v = float(open("answer").read().strip()); print(json.dumps({"status": "valid", "score": v, "feedback": "id=" + str(inp["submission_id"])}))'"#,
-                    "time_limit_seconds": 30,
-                    "memory_bytes": DEFAULT_MEMORY_BYTES,
-                }
-            })
-            .to_string(),
-        ),
-        "write tj manifest.json",
-    );
-    must(std::fs::write(tj_sub.join("answer"), "7\n"), "write answer");
-    let tj_out = must(
-        Command::new(env!("CARGO_BIN_EXE_smenos"))
-            .env("SMENOS_CONFIG_DIR", &harness.config_dir)
-            .args([
-                "test-judge",
-                tj_pkg.to_str().unwrap_or(""),
-                tj_sub.to_str().unwrap_or(""),
-                "--json",
-            ])
-            .stdin(Stdio::null())
-            .output(),
-        "run test-judge with Stdio::null()",
-    );
+    write_bytes(&tj_sub.join("answer"), b"7\n");
+    let tj_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", harness.config_dir())
+        .args([
+            "test-judge",
+            tj_pkg.to_str().unwrap_or(""),
+            tj_sub.to_str().unwrap_or(""),
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run test-judge with Stdio::null()");
     assert!(
         tj_out.status.success(),
         "test-judge with /dev/null stdin failed: {}",
         String::from_utf8_lossy(&tj_out.stderr)
     );
-    let tj_val: Value = must(serde_json::from_slice(&tj_out.stdout), "parse tj_out");
+    let tj_val: Value = serde_json::from_slice(&tj_out.stdout).expect("parse tj_out");
     assert_eq!(tj_val["valid"], true);
     assert_eq!(tj_val["status"], "valid");
     assert_eq!(tj_val["measure"], 7.0);
     assert_eq!(tj_val["feedback"], "id=1");
-    let _ = std::fs::remove_dir_all(&tj_dir);
 }
 
 #[test]
 fn streaming_large_journal_rate_limit_modify_rollback_stalled_referee_stop_nondir_replace_and_unlogged_result()
  {
-    let spam_h = Harness::new(&[r#"
+    let spam_h = Swarm::new_inotify(
+        &[r#"
 if [ -f "$ROOT/after_nondir_replace" ]; then
     echo 4 > answer
     submit answer > /dev/null || exit 2
@@ -432,7 +348,9 @@ submit answer > /dev/null || exit 2
 until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
 exit 1
-"#]);
+"#],
+        false,
+    );
 
     let spam_out = finished(spam_h.spawn());
     assert!(spam_out.status.success());
@@ -450,32 +368,21 @@ exit 1
             .contains("suppressed")
     );
 
-    must(
-        std::fs::create_dir_all(spam_h.run.join("results/1/2")),
-        "mkdir results/1/2",
-    );
-    must(
-        std::fs::write(spam_h.run.join("results/1/2/answer"), "6\n"),
-        "write results/1/2/answer",
-    );
-    must(
-        std::fs::write(
-            spam_h.run.join("results/1/2.json"),
-            json!({
-                "number": 2,
-                "agent": 1,
-                "leg": 1,
-                "leg_number": 2,
-                "at": 2005,
-                "files": ["answer"],
-                "verdict": "valid",
-                "measure": 6.0,
-                "feedback": "crashed before EVENT_RESULT",
-                "withdraws": [1]
-            })
-            .to_string(),
-        ),
-        "write unlogged 2.json with withdraws",
+    write_bytes(&spam_h.run.join("results/1/2/answer"), b"6\n");
+    write_json(
+        &spam_h.run.join("results/1/2.json"),
+        &json!({
+            "number": 2,
+            "agent": 1,
+            "leg": 1,
+            "leg_number": 2,
+            "at": 2005,
+            "files": ["answer"],
+            "verdict": "valid",
+            "measure": 6.0,
+            "feedback": "crashed before EVENT_RESULT",
+            "withdraws": [1]
+        }),
     );
     let journal_path = spam_h.run.join("journal.jsonl");
     let sub_ev = format!(
@@ -483,53 +390,48 @@ exit 1
         json!({"event": "submission", "at": 2003, "number": 2, "agent": 1, "leg": 1, "leg_number": 2}),
     );
     {
-        let mut jf = must(
-            std::fs::OpenOptions::new().append(true).open(&journal_path),
-            "open journal for sub 2",
-        );
-        must(jf.write_all(sub_ev.as_bytes()), "write sub 2");
-        must(jf.flush(), "flush sub 2");
+        let mut jf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_path)
+            .expect("open journal for sub 2");
+        jf.write_all(sub_ev.as_bytes()).expect("write sub 2");
     }
-    let small_journal = read_text(&journal_path);
+    let small_journal = read(&journal_path);
     {
-        let mut jf = must(
-            std::fs::OpenOptions::new().append(true).open(&journal_path),
-            "open journal for >64MiB streaming test",
-        );
+        let mut jf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_path)
+            .expect("open journal for >64MiB streaming test");
         let big_pad = "p".repeat(1_048_576);
         let filler_line = format!(
             "{}\n",
             json!({"event": "agent_journal_rejected", "at": 2004, "agent": 1, "error": big_pad})
         );
         for _ in 0..66 {
-            must(jf.write_all(filler_line.as_bytes()), "append 1 MiB event");
+            jf.write_all(filler_line.as_bytes())
+                .expect("append 1 MiB event");
         }
-        must(jf.flush(), "flush >64MiB journal");
     }
-    let journal_len = must(std::fs::metadata(&journal_path), "stat >64MiB journal").len();
+    let journal_len = std::fs::metadata(&journal_path)
+        .expect("stat >64MiB journal")
+        .len();
     assert!(journal_len > 65 * 1024 * 1024, "journal_len={journal_len}");
 
-    let big_status = spam_h.status_json_on(&spam_h.run);
+    let big_status = spam_h.status_json();
     assert_eq!(big_status["submissions"]["valid"], 1);
     assert_eq!(big_status["submissions"]["withdrawn"], 1);
 
-    must(
-        std::fs::write(&journal_path, &small_journal),
-        "restore compact journal before replace and continue",
-    );
+    std::fs::write(&journal_path, &small_journal)
+        .expect("restore compact journal before replace and continue");
 
-    must(
-        std::fs::remove_dir_all(spam_h.run.join("agents/1")),
-        "rm -rf agents/1",
-    );
-    must(
-        std::fs::write(spam_h.run.join("agents/1"), "not-a-directory\n"),
-        "replace agents/1 with regular file",
-    );
-    let rep_file = must(
-        spam_h.command("replace").arg("1").output(),
-        "offline replace when agents/1 is a regular file",
-    );
+    std::fs::remove_dir_all(spam_h.run.join("agents/1")).expect("rm -rf agents/1");
+    std::fs::write(spam_h.run.join("agents/1"), "not-a-directory\n")
+        .expect("replace agents/1 with regular file");
+    let rep_file = spam_h
+        .command("replace")
+        .arg("1")
+        .output()
+        .expect("offline replace when agents/1 is a regular file");
     assert!(
         rep_file.status.success(),
         "offline replace on non-dir agents/1 failed: {}",
@@ -537,26 +439,20 @@ exit 1
     );
     assert!(!spam_h.run.join("agents/1").exists());
 
-    must(
-        symlink("/dev/zero", spam_h.run.join("agents/1")),
-        "replace agents/1 with symlink",
-    );
-    must(
-        std::fs::write(spam_h.root.join("after_nondir_replace"), "1\n"),
-        "enable part 2",
-    );
-    let cont_big = finished(spam_h.spawn_subcommand("continue"));
+    symlink("/dev/zero", spam_h.run.join("agents/1")).expect("replace agents/1 with symlink");
+    std::fs::write(spam_h.root.join("after_nondir_replace"), "1\n").expect("enable part 2");
+    let cont_big = finished(spam_h.start("continue"));
     assert!(
         cont_big.status.success(),
         "continue on >64MiB journal failed: {}",
         String::from_utf8_lossy(&cont_big.stderr)
     );
-    assert_eq!(spam_h.result_json("1", 1)["withdrawn_by"], 2);
-    assert_eq!(spam_h.result_json("1", 3)["verdict"], "valid");
-    assert_eq!(spam_h.result_json("1", 3)["measure"], 4.0);
+    assert_eq!(spam_h.result("1", 1)["withdrawn_by"], 2);
+    assert_eq!(spam_h.result("1", 3)["verdict"], "valid");
+    assert_eq!(spam_h.result("1", 3)["measure"], 4.0);
 
-    let listener = must(TcpListener::bind("127.0.0.1:0"), "bind stalled referee");
-    let port = must(listener.local_addr(), "addr").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled referee");
+    let port = listener.local_addr().expect("addr").port();
     let held_streams = Arc::new(Mutex::new(Vec::new()));
     let held_clone = Arc::clone(&held_streams);
     let ref_connected = Arc::new(Mutex::new(false));
@@ -564,19 +460,22 @@ exit 1
     std::thread::spawn(move || {
         if let Some(Ok(stream)) = listener.incoming().next() {
             let _ = read_http_json_body(&stream);
-            *must(ref_conn_clone.lock(), "lock connected") = true;
-            must(held_clone.lock(), "lock held").push(stream);
+            *ref_conn_clone.lock().expect("lock connected") = true;
+            held_clone.lock().expect("lock held").push(stream);
         }
     });
 
-    let stall_h = Harness::new(&[r#"
+    let stall_h = Swarm::new_inotify(
+        &[r#"
 i=1
 while [ "$i" -le 8 ]; do
     printf '{"event":"tool","command":"true","at":1000}\n' >> "$session/journal.jsonl"
     i=$((i + 1))
 done
 idle
-"#])
+"#],
+        false,
+    )
     .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
     .with("leg_dollars", json!(10.0))
     .with(
@@ -585,10 +484,13 @@ idle
     );
     let stall_child = stall_h.spawn();
     wait_for("stalled referee request connected", || {
-        *must(ref_connected.lock(), "lock connected")
+        *ref_connected.lock().expect("lock connected")
     });
     let stop_started = Instant::now();
-    let s1_out = must(stall_h.command("stop").output(), "1st stop on stalled ref");
+    let s1_out = stall_h
+        .command("stop")
+        .output()
+        .expect("1st stop on stalled ref");
     assert!(s1_out.status.success());
     let _ = stall_h.command("stop").output();
     let stall_out = finished(stall_child);

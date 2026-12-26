@@ -19,12 +19,14 @@ echo 1 > answer
 submit answer > /dev/null
 await judged 1
 exit 1"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     swarm.ended("agents_ended");
 
@@ -126,12 +128,14 @@ echo timeout > answer
 submit answer > /dev/null
 await judged 2
 exit 1"#])
-    .judge_json(json!({
-        "command": judge_cmd,
-        "sandbox": "bwrap",
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 1,
-        "memory_bytes": 134217728,
+        "judge": {
+            "command": judge_cmd,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 1,
+            "memory_bytes": 134_217_728,
+        },
     }));
     swarm.config_write();
     let output = finished(
@@ -203,12 +207,14 @@ echo setsid-timeout > answer
 submit answer > /dev/null
 await judged 2
 exit 1"#])
-    .judge_json(json!({
-        "command": stage_cmd,
-        "sandbox": "none",
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 1,
-        "memory_bytes": 134217728,
+        "judge": {
+            "command": stage_cmd,
+            "sandbox": "none",
+            "time_limit_seconds": 1,
+            "memory_bytes": 134_217_728,
+        },
     }));
     none_judge.config_write();
     let output = finished(
@@ -237,22 +243,11 @@ exit 1"#])
 
 #[test]
 fn judge_bwrap_with_host_proxy_and_readonly_results_isolates_command() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    let inline_judge_py = r#"import glob, http.client, json, os, socket, sys
-
-class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=15)
-        self._path = path
-    def connect(self):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(15)
-        s.connect(self._path)
-        self.sock = s
-
+    let inline_judge_py = format!(
+        r#"import glob, http.client, json, os, socket, sys
+{py_unix_http}
 parts = []
 for p in sorted(glob.glob("*")):
     if os.path.isfile(p):
@@ -266,12 +261,12 @@ prompt = "\n".join(parts)
 provider = os.environ["SMENOS_JUDGE_PROVIDER"]
 if provider == "openrouter":
     path = "/chat/completions"
-    payload = {"model": os.environ["SMENOS_JUDGE_MODEL"], "messages": [{"role": "system", "content": "judge"}, {"role": "user", "content": prompt}]}
+    payload = {{"model": os.environ["SMENOS_JUDGE_MODEL"], "messages": [{{"role": "system", "content": "judge"}}, {{"role": "user", "content": prompt}}]}}
 else:
     path = "/responses"
-    payload = {"model": os.environ["SMENOS_JUDGE_MODEL"], "input": prompt}
-conn = UnixHTTP(os.environ["SMENOS_PROXY_SOCKET"])
-conn.request("POST", path, body=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+    payload = {{"model": os.environ["SMENOS_JUDGE_MODEL"], "input": prompt}}
+conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"], 15)
+conn.request("POST", path, body=json.dumps(payload).encode(), headers={{"Content-Type": "application/json"}})
 resp = conn.getresponse()
 raw = resp.read().decode()
 conn.close()
@@ -287,7 +282,9 @@ verdict = json.loads(text)
 if isinstance(verdict.get("withdraws"), list):
     verdict["withdraws"] = [x for x in verdict["withdraws"] if type(x) is int]
 print(json.dumps(verdict))
-"#;
+"#,
+        py_unix_http = PY_UNIX_HTTP_CONN,
+    );
 
     let answers: Arc<Mutex<Vec<(u16, Value)>>> = Arc::new(Mutex::new(vec![(
         200,
@@ -300,81 +297,15 @@ print(json.dumps(verdict))
             "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
         }),
     )]));
-    let seen_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge mock");
-    let api_port = listener.local_addr().expect("addr").port();
     let answers_bg = Arc::clone(&answers);
-    let auths_bg = Arc::clone(&seen_auths);
-    let seen_bg = Arc::clone(&seen_prompts);
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                break;
-            };
-            let answers_bg = Arc::clone(&answers_bg);
-            let auths_bg = Arc::clone(&auths_bg);
-            let seen_bg = Arc::clone(&seen_bg);
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let mut content_length = 0usize;
-                let mut auth_header = None;
-                loop {
-                    let mut h = String::new();
-                    if reader.read_line(&mut h).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let trimmed = h.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse().unwrap_or(0);
-                        } else if k.eq_ignore_ascii_case("authorization") {
-                            auth_header = Some(v.trim().to_owned());
-                        }
-                    }
-                }
-                let mut body = vec![0u8; content_length];
-                if content_length > 0 && reader.read_exact(&mut body).is_err() {
-                    return;
-                }
-                auths_bg.lock().expect("auths").push(auth_header);
-                let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                let user_msg = parsed["messages"][1]["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
-                seen_bg.lock().expect("seen").push(user_msg);
-                let (status, payload) = {
-                    let mut q = answers_bg.lock().expect("answers");
-                    if q.is_empty() {
-                        (500, json!({"error": "unexpected extra call"}))
-                    } else {
-                        q.remove(0)
-                    }
-                };
-                let text = payload.to_string();
-                let reason = if status == 200 {
-                    "OK"
-                } else if status == 402 {
-                    "Payment Required"
-                } else {
-                    "Internal Server Error"
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-                    text.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            });
-        }
+    let (api_port, seen_or_reqs) = spawn_concurrent_http_server(move |_req, _idx| {
+        let mut q = answers_bg.lock().expect("answers");
+        let (status, payload) = if q.is_empty() {
+            (500, json!({"error": "unexpected extra call"}))
+        } else {
+            q.remove(0)
+        };
+        (status, "application/json", payload.to_string())
     });
 
     let swarm = Swarm::new(&[r##"
@@ -384,8 +315,10 @@ submit report.md PoC.t.sol > /dev/null
 await judged 1
 exit 1"##]);
 
-    std::fs::create_dir_all(swarm.package.join("judge")).expect("create package/judge");
-    std::fs::write(swarm.package.join("judge/judge.py"), inline_judge_py).expect("write judge.py");
+    write_bytes(
+        &swarm.package.join("judge/judge.py"),
+        inline_judge_py.as_bytes(),
+    );
 
     let judge_auth = swarm.add_account(
         "openrouter-judge",
@@ -414,18 +347,10 @@ fi
 python3 - <<'PY'
 import http.client, socket, sys
 
-class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=5)
-        self._path = path
-    def connect(self):
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5)
-        s.connect(self._path)
-        self.sock = s
+{py_unix_http}
 
 for method, path in [("GET", "/chat/completions"), ("POST", "/models"), ("POST", "/chat/completions?x=1")]:
-    c = UnixHTTP("/run/smenos-proxy.sock")
+    c = UnixHTTPConnection("/run/smenos-proxy.sock", 5)
     c.request(method, path, body=b"{{}}", headers={{"Content-Type": "application/json", "Authorization": "Bearer spoof"}})
     r = c.getresponse()
     r.read()
@@ -460,6 +385,7 @@ SMENOS_JUDGE_PROVIDER=openrouter SMENOS_JUDGE_MODEL=test-judge python3 "$PACKAGE
         auth = judge_auth.display(),
         run_cfg = swarm.run.join("config.json").display(),
         journal = swarm.run.join("journal.jsonl").display(),
+        py_unix_http = PY_UNIX_HTTP_CONN,
     );
 
     let swarm = swarm
@@ -476,12 +402,14 @@ SMENOS_JUDGE_PROVIDER=openrouter SMENOS_JUDGE_MODEL=test-judge python3 "$PACKAGE
             }),
         )
         .with("judge_budget_dollars", json!(5.0))
-        .judge_json(json!({
-            "command": judge_cmd,
-            "sandbox": "bwrap",
+        .manifest_json(json!({
             "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
+            "judge": {
+                "command": judge_cmd,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728,
+            },
         }));
     swarm.ended("agents_ended");
 
@@ -489,128 +417,48 @@ SMENOS_JUDGE_PROVIDER=openrouter SMENOS_JUDGE_MODEL=test-judge python3 "$PACKAGE
     assert_eq!(r1["verdict"], "valid", "{r1}");
     assert_eq!(r1["key"], "vault/share-rounding");
 
-    let auths = seen_auths.lock().expect("auths");
-    assert_eq!(auths.len(), 1, "{auths:?}");
-    assert_eq!(auths[0].as_deref(), Some("Bearer sk-or-host-judge-secret"));
-
-    let prompts = seen_prompts.lock().expect("prompts");
-    assert_eq!(prompts.len(), 1);
+    let or_reqs = seen_or_reqs.lock().expect("or reqs");
+    assert_eq!(or_reqs.len(), 1);
+    assert_eq!(
+        or_reqs[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-or-host-judge-secret")
+    );
+    let parsed_or: Value = serde_json::from_str(&or_reqs[0].body).unwrap_or(Value::Null);
+    let prompt = parsed_or["messages"][1]["content"].as_str().unwrap_or("");
     assert!(
-        prompts[0].contains("# Finding 1") && prompts[0].contains("contract PoC {}"),
-        "{}",
-        prompts[0]
+        prompt.contains("# Finding 1") && prompt.contains("contract PoC {}"),
+        "{prompt}"
     );
 
-    let refresh_auth_listener = TcpListener::bind("127.0.0.1:0").expect("bind refresh");
-    let refresh_port = refresh_auth_listener
-        .local_addr()
-        .expect("refresh addr")
-        .port();
-    let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let refresh_calls_bg = Arc::clone(&refresh_calls);
-    std::thread::spawn(move || {
-        for incoming in refresh_auth_listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                break;
-            };
-            refresh_calls_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut content_length = 0usize;
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            loop {
-                let mut h = String::new();
-                if reader.read_line(&mut h).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = h.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    content_length = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            if content_length > 0 {
-                let _ = reader.read_exact(&mut body);
-            }
-            let payload = json!({
+    let (refresh_port, refresh_reqs) = spawn_http_server(|_req, _idx| {
+        (
+            200,
+            "application/json",
+            json!({
                 "access_token": "fresh-judge-token",
                 "refresh_token": "fresh-judge-refresh",
                 "expires_in": 3600,
             })
-            .to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-        }
+            .to_string(),
+        )
     });
 
-    let openai_listener = TcpListener::bind("127.0.0.1:0").expect("bind openai");
-    let openai_port = openai_listener.local_addr().expect("openai addr").port();
-    let openai_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-    let openai_seen_bg = Arc::clone(&openai_seen);
-    std::thread::spawn(move || {
-        for incoming in openai_listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                break;
-            };
-            let openai_seen_bg = Arc::clone(&openai_seen_bg);
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-                let mut content_length = 0usize;
-                let mut auth_hdr = None;
-                loop {
-                    let mut h = String::new();
-                    if reader.read_line(&mut h).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let trimmed = h.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    if let Some((k, v)) = trimmed.split_once(':') {
-                        if k.eq_ignore_ascii_case("content-length") {
-                            content_length = v.trim().parse().unwrap_or(0);
-                        } else if k.eq_ignore_ascii_case("authorization") {
-                            auth_hdr = Some(v.trim().to_owned());
-                        }
-                    }
-                }
-                let mut body = vec![0u8; content_length];
-                if content_length > 0 {
-                    let _ = reader.read_exact(&mut body);
-                }
-                openai_seen_bg.lock().expect("seen").push(auth_hdr);
-                let payload = json!({
-                    "output": [{
-                        "type": "message",
-                        "content": [{
-                            "type": "output_text",
-                            "text": "{\"status\":\"valid\",\"key\":\"vault/oauth-bug\",\"feedback\":\"ok via refreshed oauth\"}"
-                        }]
-                    }],
-                    "usage": { "input_tokens": 50, "output_tokens": 10 }
-                })
-                .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            });
-        }
+    let (openai_port, openai_reqs) = spawn_concurrent_http_server(|_req, _idx| {
+        (
+            200,
+            "application/json",
+            json!({
+                "output": [{
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "{\"status\":\"valid\",\"key\":\"vault/oauth-bug\",\"feedback\":\"ok via refreshed oauth\"}"
+                    }]
+                }],
+                "usage": { "input_tokens": 50, "output_tokens": 10 }
+            })
+            .to_string(),
+        )
     });
 
     let oauth_swarm = Swarm::new(&[r##"
@@ -618,9 +466,10 @@ echo "# OAuth finding" > report.md
 submit report.md > /dev/null
 await judged 1
 exit 1"##]);
-    std::fs::create_dir_all(oauth_swarm.package.join("judge")).expect("create package/judge");
-    std::fs::write(oauth_swarm.package.join("judge/judge.py"), inline_judge_py)
-        .expect("write judge script");
+    write_bytes(
+        &oauth_swarm.package.join("judge/judge.py"),
+        inline_judge_py.as_bytes(),
+    );
     let oauth_auth = oauth_swarm.add_account(
         "openai-judge",
         &json!({
@@ -647,20 +496,25 @@ exit 1"##]);
             }),
         )
         .with("judge_budget_dollars", json!(5.0))
-        .judge_json(json!({
-            "command": r#"test "$SMENOS_PROXY_SOCKET" = "/run/smenos-proxy.sock" && test "$SMENOS_JUDGE_PROVIDER" = "openai-responses" && test "$SMENOS_JUDGE_MODEL" = "gpt-test" && python3 "$PACKAGE/judge/judge.py""#,
-            "sandbox": "bwrap",
+        .manifest_json(json!({
             "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
+            "judge": {
+                "command": r#"test "$SMENOS_PROXY_SOCKET" = "/run/smenos-proxy.sock" && test "$SMENOS_JUDGE_PROVIDER" = "openai-responses" && test "$SMENOS_JUDGE_MODEL" = "gpt-test" && python3 "$PACKAGE/judge/judge.py""#,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728,
+            },
         }));
     oauth_swarm.ended("agents_ended");
 
-    assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let seen = openai_seen.lock().expect("openai seen");
+    assert_eq!(refresh_reqs.lock().expect("refresh reqs").len(), 1);
+    let seen = openai_reqs.lock().expect("openai reqs");
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].as_deref(), Some("Bearer fresh-judge-token"));
-    let updated_auth: Value = serde_json::from_str(&read(&oauth_auth)).expect("updated oauth auth");
+    assert_eq!(
+        seen[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer fresh-judge-token")
+    );
+    let updated_auth = read_json(&oauth_auth);
     assert_eq!(updated_auth["access_token"], "fresh-judge-token");
     assert_eq!(updated_auth["refresh_token"], "fresh-judge-refresh");
     assert_eq!(oauth_swarm.result("1", 1)["verdict"], "valid");
@@ -669,12 +523,14 @@ exit 1"##]);
 
 #[test]
 fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_panics() {
-    let bwrap_judge = json!({
-        "command": "echo '{\"valid\":true,\"measure\":1}'",
-        "sandbox": "bwrap",
+    let bwrap_manifest = json!({
         "objective": {"kind": "single-direction", "direction": "lower"},
-        "time_limit_seconds": 10,
-        "memory_bytes": 67108864,
+        "judge": {
+            "command": "echo '{\"valid\":true,\"measure\":1}'",
+            "sandbox": "bwrap",
+            "time_limit_seconds": 10,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     });
 
     let near_instant_max = {
@@ -695,7 +551,7 @@ fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_pa
     };
 
     let timeout_err = Swarm::new(&["exit 1"])
-        .judge_json(bwrap_judge)
+        .manifest_json(bwrap_manifest)
         .with(
             "judge_model",
             json!({
@@ -726,12 +582,14 @@ fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_pa
     );
 
     let judge_limit_err = Swarm::new(&["exit 1"])
-        .judge_json(json!({
-            "command": "echo '{\"status\":\"valid\",\"score\":1}'",
-            "sandbox": "bwrap",
+        .manifest_json(json!({
             "objective": {"kind": "single-direction", "direction": "lower"},
-            "time_limit_seconds": near_instant_max,
-            "memory_bytes": 67108864,
+            "judge": {
+                "command": "echo '{\"status\":\"valid\",\"score\":1}'",
+                "sandbox": "bwrap",
+                "time_limit_seconds": near_instant_max,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }))
         .refused();
     assert!(

@@ -3,14 +3,14 @@ use super::*;
 #[test]
 fn under_bwrap_network_is_isolated_and_proxy_enforces_allowlist_and_cleans_up() {
     let allowed = MockHttpServer::start("allowed", true);
-    let auth = MockHttpServer::start_json(
+    let auth = MockHttpServer::start_with(MockResponse::Json(
         json!({
             "access_token": "refreshed-openai-secret",
             "refresh_token": "next-refresh-token",
             "expires_in": 3600,
         })
         .to_string(),
-    );
+    ));
     let forbidden = MockHttpServer::start("forbidden", false);
 
     let agent_script = format!(
@@ -48,25 +48,7 @@ def test_local_loopback():
     srv.close()
     return got.decode()
 
-def unix_raw(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    try:
-        s.sendall(payload)
-    except OSError:
-        pass
-    chunks = []
-    while True:
-        try:
-            data = s.recv(4096)
-        except ConnectionResetError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+{py_unix_raw}
 
 mount_dir = ""
 with open("/proc/self/mountinfo") as f:
@@ -142,6 +124,7 @@ exit 1
         allowed_port = allowed.port,
         auth_port = auth.port,
         forbidden_port = forbidden.port,
+        py_unix_raw = PY_UNIX_RAW,
     );
 
     let swarm = Swarm::new(&[&agent_script]);
@@ -234,24 +217,28 @@ exit 1
     );
 
     assert_eq!(forbidden.connection_count(), 0);
-    let raw = allowed.raw_requests();
+    let raw = allowed.requests();
     assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].0, "POST /v1/responses HTTP/1.1");
+    assert_eq!(raw[0].line, "POST /v1/responses HTTP/1.1");
     assert_eq!(
-        raw[0].1.get("authorization").map(String::as_str),
+        raw[0].headers.get("authorization").map(String::as_str),
         Some("Bearer refreshed-openai-secret")
     );
     assert_eq!(
-        raw[0].1.get("session_id").map(String::as_str),
+        raw[0].headers.get("session_id").map(String::as_str),
         Some("sess-42")
     );
-    assert_eq!(raw[0].1.get("cookie"), None);
-    assert_eq!(raw[0].2, r#"{"mode":"rev"}"#);
+    assert_eq!(raw[0].headers.get("cookie"), None);
+    assert_eq!(raw[0].body, r#"{"mode":"rev"}"#);
 
     let auth_reqs = auth.requests();
     assert_eq!(auth_reqs.len(), 1);
-    assert_eq!(auth_reqs[0].0, "POST /api/accounts/oauth/token HTTP/1.1");
-    assert!(auth_reqs[0].1.contains("refresh_token=old-refresh-token"));
+    assert_eq!(auth_reqs[0].line, "POST /api/accounts/oauth/token HTTP/1.1");
+    assert!(
+        auth_reqs[0]
+            .body
+            .contains("refresh_token=old-refresh-token")
+    );
 
     let rotated: Value = serde_json::from_str(&read(&openai_auth_path)).expect("rotated auth");
     assert_eq!(rotated["access_token"], "refreshed-openai-secret");
@@ -274,39 +261,27 @@ fn under_bwrap_mixed_provider_roles_enforce_per_agent_proxy_allowlists() {
     let anthropic_api = MockHttpServer::start("anthropic-api", false);
     let openrouter_api = MockHttpServer::start("openrouter-api", false);
 
-    let probe = r#"
-python3 - <<'PY'
+    let probe = format!(
+        r#"python3 - <<'PY'
 import json, socket
-
+{py_unix_raw}
 def post_path(path):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    s.sendall(
-        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer spoofed-token\r\nx-api-key: spoofed-key\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}".encode()
-    )
-    chunks = []
-    while True:
-        data = s.recv(4096)
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    raw = b"".join(chunks).decode("utf-8", "replace")
+    raw = unix_raw(f"POST {{path}} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer spoofed-token\r\nx-api-key: spoofed-key\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n".encode() + b"{{}}")
     return raw.split("\r\n", 1)[0]
-
-results = {
+results = {{
     "responses": post_path("/responses"),
     "messages": post_path("/messages"),
     "chat": post_path("/chat/completions"),
-}
+}}
 with open("probe.json", "w") as f:
     json.dump(results, f)
 PY
 exit 1
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
-    let swarm = Swarm::new(&[probe, probe, probe]);
+    let swarm = Swarm::new(&[&probe, &probe, &probe]);
     let future_exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -387,19 +362,25 @@ exit 1
 
     assert_eq!(openai_api.requests().len(), 1);
     assert_eq!(
-        openai_api.requests()[0].2.as_deref(),
+        openai_api.requests()[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
         Some("Bearer openai-secret-1")
     );
-    let anth_reqs = anthropic_api.raw_requests();
+    let anth_reqs = anthropic_api.requests();
     assert_eq!(anth_reqs.len(), 1);
     assert_eq!(
-        anth_reqs[0].1.get("x-api-key").map(String::as_str),
+        anth_reqs[0].headers.get("x-api-key").map(String::as_str),
         Some("anthropic-secret-2")
     );
-    assert!(!anth_reqs[0].1.contains_key("authorization"));
+    assert!(!anth_reqs[0].headers.contains_key("authorization"));
     assert_eq!(openrouter_api.requests().len(), 1);
     assert_eq!(
-        openrouter_api.requests()[0].2.as_deref(),
+        openrouter_api.requests()[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
         Some("Bearer openrouter-secret-3")
     );
 }
@@ -408,32 +389,17 @@ exit 1
 fn under_bwrap_proxy_hardening_headers_chunking_concurrency_redirects_and_auth_errors() {
     let http_server = MockHttpServer::start("http", false);
     let redirect_target = MockHttpServer::start("redirect-target", false);
-    let redirect_server =
-        MockHttpServer::start_redirect(format!("http://127.0.0.1:{}/steal", redirect_target.port));
+    let redirect_server = MockHttpServer::start_with(MockResponse::Redirect(format!(
+        "http://127.0.0.1:{}/steal",
+        redirect_target.port
+    )));
 
-    let agent1_script = r#"
+    let agent1_script = format!(
+        r#"
 python3 - <<'PY'
 import json, socket
 
-def unix_raw(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    try:
-        s.sendall(payload)
-    except OSError:
-        pass
-    chunks = []
-    while True:
-        try:
-            data = s.recv(4096)
-        except ConnectionResetError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+{py_unix_raw}
 
 def status_line(resp):
     return resp.split("\r\n", 1)[0]
@@ -495,7 +461,7 @@ for _ in range(50):
         break
 
 with open("report1.json", "w") as f:
-    json.dump({
+    json.dump({{
         "bad_header_name": bad_header_name,
         "bad_header_nul": bad_header_nul,
         "bad_header_cr": bad_header_cr,
@@ -508,65 +474,43 @@ with open("report1.json", "w") as f:
         "bad_chunk_term": bad_chunk_term,
         "overflow_status": overflow_status,
         "recovered_status": recovered_status,
-    }, f)
+    }}, f)
 PY
 exit 1
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
-    let agent2_script = r#"
-python3 - <<'PY'
+    let agent2_script = format!(
+        r#"python3 - <<'PY'
 import json, socket
-
-def unix_raw(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    s.sendall(payload)
-    chunks = []
-    while True:
-        data = s.recv(4096)
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
-
-redirect_resp = unix_raw(
-    b"POST /messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"
-)
+{py_unix_raw}
+redirect_resp = unix_raw(b"POST /messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{{}}")
 with open("report2.json", "w") as f:
-    json.dump({"redirect_status": redirect_resp.split("\r\n", 1)[0]}, f)
+    json.dump({{"redirect_status": redirect_resp.split("\r\n", 1)[0]}}, f)
 PY
 exit 1
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
-    let agent3_script = r#"
-python3 - <<'PY'
+    let agent3_script = format!(
+        r#"python3 - <<'PY'
 import json, os, socket, time
-
+{py_unix_raw}
 open("ready3", "w").close()
 while not os.path.exists("go3"):
     time.sleep(0.02)
-
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect("/run/smenos-proxy.sock")
-s.sendall(b"POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
-chunks = []
-while True:
-    data = s.recv(4096)
-    if not data:
-        break
-    chunks.append(data)
-s.close()
-raw = b"".join(chunks).decode("utf-8", "replace")
+raw = unix_raw(b"POST /chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{{}}")
 with open("report3.json", "w") as f:
-    json.dump({"auth_err": raw}, f)
+    json.dump({{"auth_err": raw}}, f)
 PY
 exit 1
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
-    let swarm = Swarm::new(&[agent1_script, agent2_script, agent3_script]);
+    let swarm = Swarm::new(&[&agent1_script, &agent2_script, &agent3_script]);
     let future_exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -664,9 +608,12 @@ exit 1
 
     let reqs = http_server.requests();
     assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].1, "hello");
-    assert_eq!(reqs[0].2.as_deref(), Some("Bearer valid-host-token"));
-    assert_eq!(reqs[1].1, "ok");
+    assert_eq!(reqs[0].body, "hello");
+    assert_eq!(
+        reqs[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer valid-host-token")
+    );
+    assert_eq!(reqs[1].body, "ok");
 
     let r2: Value = serde_json::from_str(&read(&swarm.work(2, "report2.json"))).expect("report2");
     assert_eq!(r2["redirect_status"], "HTTP/1.1 302 Found", "{r2}");
@@ -783,22 +730,7 @@ def try_loopback():
         s.close()
         return f"err:{{e.errno}}"
 
-def unix_raw(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    s.sendall(payload)
-    chunks = []
-    while True:
-        try:
-            data = s.recv(4096)
-        except ConnectionResetError:
-            break
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
+{py_unix_raw}
 
 def check_write_ro(path):
     try:
@@ -847,6 +779,7 @@ exit 0
             loopback_port = loopback_port,
             test_pid = test_pid,
             submit_block = submit_block,
+            py_unix_raw = PY_UNIX_RAW,
         )
     };
 
@@ -888,12 +821,14 @@ PY"#
     let brief_net = swarm_a.brief("net.md", b"Role with host network.\n");
     let brief_iso = swarm_a.brief("iso.md", b"Role without host network.\n");
     let swarm_a = swarm_a
-        .judge_json(json!({
-            "command": judge_cmd,
-            "sandbox": "bwrap",
+        .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "higher" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
+            "judge": {
+                "command": judge_cmd,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }))
         .with("sandbox", json!("bwrap"))
         .with("allow_host_network", json!(true))
@@ -980,11 +915,11 @@ PY"#
     assert_eq!(judged["verdict"], "valid", "{judged}");
     assert_eq!(judged["feedback"], "judge-isolated", "{judged}");
 
-    let raw_a = api_server.raw_requests();
+    let raw_a = api_server.requests();
     assert_eq!(raw_a.len(), 2);
     for req in &raw_a {
         assert_eq!(
-            req.1.get("authorization").map(String::as_str),
+            req.headers.get("authorization").map(String::as_str),
             Some("Bearer host-only-secret-token")
         );
     }
@@ -1062,9 +997,8 @@ PY"#
 
 #[test]
 fn real_agent_under_bwrap_allow_host_network_opens_no_tcp_listener_and_uses_unix_proxy() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
 
     let loopback = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let loopback_port = loopback.local_addr().expect("loopback addr").port();
@@ -1142,111 +1076,25 @@ PY"#,
         auth_path = auth_path.display().to_string(),
     );
 
-    let sse_turn_1 = format!(
-        "data: {}\n\ndata: {}\n\n",
-        json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "function_call",
-                "id": "fc_1",
-                "call_id": "call_1",
-                "name": "bash",
-                "arguments": json!({ "command": probe_cmd }).to_string(),
-            }
-        }),
-        json!({
-            "type": "response.completed",
-            "response": {
-                "usage": {
-                    "input_tokens": 100,
-                    "input_tokens_details": { "cached_tokens": 20 },
-                    "output_tokens": 15,
-                }
-            }
-        })
-    );
-    let sse_turn_2 = format!(
-        "data: {}\n\ndata: {}\n\n",
-        json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "id": "msg_1",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": "Done with direct unix proxy." }],
-            }
-        }),
-        json!({
-            "type": "response.completed",
-            "response": {
-                "usage": {
-                    "input_tokens": 120,
-                    "input_tokens_details": { "cached_tokens": 40 },
-                    "output_tokens": 10,
-                }
-            }
-        })
-    );
-
-    let model_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock model server");
-    let model_port = model_listener.local_addr().expect("model addr").port();
-    let seen_requests = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
-    let seen_bg = Arc::clone(&seen_requests);
-    let replies = vec![sse_turn_1, sse_turn_2];
-    std::thread::spawn(move || {
-        for (stream, sse_body) in model_listener.incoming().flatten().zip(replies) {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut content_length = 0_usize;
-            let mut auth_header = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = trimmed.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        auth_header = Some(value.trim().to_owned());
-                    }
-                }
-            }
-            if content_length > 0 {
-                let mut discard = vec![0_u8; content_length];
-                let _ = reader.read_exact(&mut discard);
-            }
-            seen_bg
-                .lock()
-                .expect("lock seen")
-                .push((req_line.trim().to_owned(), auth_header));
-            let mut writer = stream;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sse_body.len(),
-                sse_body
-            );
-            let _ = writer.write_all(response.as_bytes());
-            let _ = writer.flush();
-        }
-    });
+    let sse_turn_1 = openai_sse_bash_with_usage("call_1", &probe_cmd, 100, 15);
+    let sse_turn_2 = openai_sse_message_with_usage("Done with direct unix proxy.", 120, 10);
+    let mock_model = MockServer::start(vec![
+        MockReply {
+            content_type: "text/event-stream",
+            body: sse_turn_1,
+        },
+        MockReply {
+            content_type: "text/event-stream",
+            body: sse_turn_2,
+        },
+    ]);
 
     let swarm = swarm
         .built_in_agent()
         .with("sandbox", json!("bwrap"))
         .with("allow_host_network", json!(true))
         .with("minutes", json!(1.0))
-        .with(
-            "api_base",
-            json!(format!("http://127.0.0.1:{model_port}/v1")),
-        )
+        .with("api_base", json!(format!("{}/v1", mock_model.base_url)))
         .with("bash_timeout_seconds", json!(30))
         .with("context_window_tokens", json!(100000));
     swarm.ended("agents_finished");
@@ -1270,11 +1118,14 @@ PY"#,
         "real agent must not hold any TCP socket when using unix proxy_socket: {report}"
     );
 
-    let requests = seen_requests.lock().expect("lock seen");
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    for (line, auth) in requests.iter() {
-        assert_eq!(line, "POST /v1/responses HTTP/1.1");
-        assert_eq!(auth.as_deref(), Some("Bearer real-agent-host-token"));
+    let requests = mock_model.requests();
+    assert_eq!(requests.len(), 2, "expected 2 requests");
+    for req in &requests {
+        assert_eq!(req.line, "POST /v1/responses HTTP/1.1");
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer real-agent-host-token")
+        );
     }
 }
 
@@ -1302,37 +1153,23 @@ fn judge_proxy_drops_queued_requests_after_timeout_and_bounds_model_error_and_tr
         )
     });
 
-    let judge_cmd = r#"python3 - <<'PY'
+    let judge_cmd = format!(
+        r#"python3 - <<'PY'
 import json, os, socket, sys
+
+{py_unix_raw}
 
 sock = os.environ["SMENOS_PROXY_SOCKET"]
 mode = open("answer").read().strip()
 
 def send_raw(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(10.0)
-    s.connect(sock)
-    try:
-        s.sendall(payload)
-    except OSError:
-        pass
-    chunks = []
-    while True:
-        try:
-            d = s.recv(4096)
-        except OSError:
-            break
-        if not d:
-            break
-        chunks.append(d)
-    s.close()
-    return b"".join(chunks)
+    return unix_raw_bytes(payload, sock, 10.0)
 
 if mode == "queue":
     conns = []
     for i in range(5):
-        body = json.dumps({"model": "gpt-test", "input": f"q{i}"}).encode()
-        req = f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+        body = json.dumps({{"model": "gpt-test", "input": f"q{{i}}"}}).encode()
+        req = f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(body)}}\r\nConnection: close\r\n\r\n".encode() + body
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(sock)
         s.sendall(req)
@@ -1340,25 +1177,27 @@ if mode == "queue":
     conns[0].recv(4096)
     sys.exit(0)
 
-big_model = json.dumps({"model": "\u0080" * 300000, "input": "x"}, ensure_ascii=False).encode()
-r_model = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(big_model)}\r\nConnection: close\r\n\r\n".encode() + big_model)
+big_model = json.dumps({{"model": "\u0080" * 300000, "input": "x"}}, ensure_ascii=False).encode()
+r_model = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(big_model)}}\r\nConnection: close\r\n\r\n".encode() + big_model)
 if not r_model.startswith(b"HTTP/1.1 400 ") or len(r_model) >= 4096 or b"\\u0080" in r_model or b"\xc2\x80" in r_model:
-    sys.stderr.write(f"bad model response len={len(r_model)} head={r_model[:200]!r}\n")
+    sys.stderr.write(f"bad model response len={{len(r_model)}} head={{r_model[:200]!r}}\n")
     sys.exit(2)
 
 trailers = (b"X-Pad: " + b"a" * 900 + b"\r\n") * 32 + b"\r\n"
-r_trail = send_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n" + trailers)
+r_trail = send_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n" + trailers)
 if not r_trail.startswith(b"HTTP/1.1 431 "):
-    sys.stderr.write(f"expected 431 for huge chunked trailers, got {r_trail[:200]!r}\n")
+    sys.stderr.write(f"expected 431 for huge chunked trailers, got {{r_trail[:200]!r}}\n")
     sys.exit(3)
 
-ok_body = json.dumps({"model": "gpt-test", "input": "sub2"}).encode()
-r_ok = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode() + ok_body)
+ok_body = json.dumps({{"model": "gpt-test", "input": "sub2"}}).encode()
+r_ok = send_raw(f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(ok_body)}}\r\nConnection: close\r\n\r\n".encode() + ok_body)
 if not r_ok.startswith(b"HTTP/1.1 200 "):
-    sys.stderr.write(f"expected 200 on rolled-over slot, got {r_ok[:200]!r}\n")
+    sys.stderr.write(f"expected 200 on rolled-over slot, got {{r_ok[:200]!r}}\n")
     sys.exit(4)
-print(json.dumps({"status": "valid", "score": 2, "feedback": "ok"}))
-PY"#;
+print(json.dumps({{"status": "valid", "score": 2, "feedback": "ok"}}))
+PY"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
     let swarm = Swarm::new(&[
         "echo queue > answer\nsubmit answer > /dev/null\nawait judged 1\necho check > answer\nsubmit answer > /dev/null\nawait judged 2\nexit 1",
@@ -1377,12 +1216,14 @@ PY"#;
             }),
         )
         .with("judge_budget_dollars", json!(5.0))
-        .judge_json(json!({
-            "command": judge_cmd,
-            "sandbox": "bwrap",
+        .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 1,
-            "memory_bytes": 134217728,
+            "judge": {
+                "command": judge_cmd,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 1,
+                "memory_bytes": 134_217_728,
+            },
         }));
 
     let child = swarm.spawn();
@@ -1437,12 +1278,12 @@ fn builtin_proxy_fails_closed_when_usage_persistence_breaks_mid_run() {
         0 => (
             200,
             "text/event-stream",
-            openai_sse_bash_with_usage("c1", &hold_cmd, 100, 0, 10),
+            openai_sse_bash_with_usage("c1", &hold_cmd, 100, 10),
         ),
         1 => (
             200,
             "text/event-stream",
-            openai_sse_bash_with_usage("c2", "echo turn2", 500_000, 0, 50_000),
+            openai_sse_bash_with_usage("c2", "echo turn2", 500_000, 50_000),
         ),
         _ => (
             200,

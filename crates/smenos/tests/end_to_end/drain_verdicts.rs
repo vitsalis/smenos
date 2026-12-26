@@ -2,8 +2,6 @@ use super::*;
 
 #[test]
 fn swarm_drain_settles_pending_submissions_without_spawning_workers() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     let judge_cmd = r#"set -f; set -- $(cat answer)
@@ -31,12 +29,14 @@ idle"#,
     ])
     .with("sandbox", json!("bwrap"))
     .judge_concurrency(1)
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }))
     .enable_judge_limit();
 
@@ -195,80 +195,45 @@ idle"#,
     let seen_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let arm_402 = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let arm_bg = Arc::clone(&arm_402);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge proxy upstream");
-    let port = listener.local_addr().expect("addr").port();
     let seen_bg = Arc::clone(&seen_auths);
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else {
-                break;
-            };
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut auth = None;
-            let mut content_length = 0usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    if k.eq_ignore_ascii_case("authorization") {
-                        auth = Some(v.trim().to_owned());
-                    } else if k.eq_ignore_ascii_case("content-length") {
-                        content_length = v.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            let mut body = vec![0u8; content_length];
-            let _ = reader.read_exact(&mut body);
-            if arm_bg.load(std::sync::atomic::Ordering::SeqCst) {
-                let resp_body = r#"{"error":{"code":402,"message":"judge proxy limit"}}"#;
-                let resp = format!(
-                    "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            } else {
-                seen_bg.lock().expect("seen").push(auth);
-                let resp_body = r#"{"ok":true,"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-            let _ = stream.flush();
+    let (port, _) = spawn_http_server(move |req, _idx| {
+        if arm_bg.load(Ordering::SeqCst) {
+            (
+                402,
+                "application/json",
+                r#"{"error":{"code":402,"message":"judge proxy limit"}}"#.to_owned(),
+            )
+        } else {
+            seen_bg
+                .lock()
+                .expect("seen")
+                .push(req.headers.get("authorization").cloned());
+            (
+                200,
+                "application/json",
+                r#"{"ok":true,"usage":{"prompt_tokens":10,"completion_tokens":5}}"#.to_owned(),
+            )
         }
     });
 
-    let proxy_judge_cmd = r#"python3 - <<'PY'
+    let proxy_judge_cmd = format!(
+        r#"python3 - <<'PY'
 import os, socket, sys
+{py_unix_raw}
 sock = os.environ["SMENOS_PROXY_SOCKET"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5)
-s.connect(sock)
-body = b'{"ping":1}'
-req = f"POST /chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
-s.sendall(req)
-reply = b""
-while True:
-    chunk = s.recv(4096)
-    if not chunk:
-        break
-    reply += chunk
-s.close()
+body = b'{{"ping":1}}'
+req = f"POST /chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(body)}}\r\n\r\n".encode() + body
+reply = unix_raw_bytes(req, sock)
 if b"402 Payment Required" in reply:
     sys.stderr.write("judge proxy limit\n")
     sys.exit(3)
 if b"200 OK" not in reply or b'"ok":true' not in reply:
-    sys.stderr.write(f"unexpected reply: {reply!r}\n")
+    sys.stderr.write(f"unexpected reply: {{reply!r}}\n")
     sys.exit(2)
-print('{"status":"valid","score":4,"feedback":"via proxy"}')
-PY"#;
+print('{{"status":"valid","score":4,"feedback":"via proxy"}}')
+PY"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
     let proxy_swarm = Swarm::new(&[r#"
 echo start >> starts
@@ -276,12 +241,14 @@ echo 4 > answer
 submit answer > /dev/null || exit 2
 idle"#])
     .with("sandbox", json!("bwrap"))
-    .judge_json(json!({
-        "command": proxy_judge_cmd,
-        "sandbox": "bwrap",
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 134217728,
+        "judge": {
+            "command": proxy_judge_cmd,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 30,
+            "memory_bytes": 134_217_728,
+        },
     }));
     proxy_swarm.add_account("openrouter", r#"{"api_key":"sk-or-drain-judge-token"}"#);
     let proxy_swarm = proxy_swarm
@@ -386,12 +353,14 @@ await judged 1
 exit 1"#,
     ])
     .judge_concurrency(1)
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }))
     .enable_judge_limit();
 
@@ -647,12 +616,14 @@ submit_and_record 6 '{"status":"invalid","code":"bad code","feedback":"whitespac
 results > list_results
 exit 1
 "#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": { "kind": "catalog" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
 
     swarm.ended("agents_ended");
@@ -741,7 +712,6 @@ fn smenos_drain_succeeds_when_agent_journal_exceeds_read_limit_with_proxy_usage(
                     "call_submit",
                     "echo 'limit 10' > answer && submit answer",
                     1000,
-                    0,
                     50,
                 ),
             )
@@ -749,7 +719,7 @@ fn smenos_drain_succeeds_when_agent_journal_exceeds_read_limit_with_proxy_usage(
             (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage("submitted", 1000, 0, 10),
+                openai_sse_message_with_usage("submitted", 1000, 10),
             )
         }
     });

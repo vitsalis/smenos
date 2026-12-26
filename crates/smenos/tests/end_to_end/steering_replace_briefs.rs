@@ -453,23 +453,12 @@ idle
 fn live_steering_persists_across_stop_and_continue_and_switches_provider_live() {
     let openai_api = MockHttpServer::start("openai-live", false);
 
-    let agent1_script = r#"
-python3 - <<'PY'
+    let agent1_script = format!(
+        r#"python3 - <<'PY'
 import json, os, socket
-
+{py_unix_raw}
 cfg = json.load(open("../config.json"))
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect(cfg["proxy_socket"])
-s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-chunks = []
-while True:
-    d = s.recv(4096)
-    if not d:
-        break
-    chunks.append(d)
-s.close()
-resp = b"".join(chunks).decode("utf-8", "replace")
+resp = unix_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", cfg["proxy_socket"])
 status_line = resp.splitlines()[0] if resp else ""
 with open("probe_provider", "w") as f:
     f.write(cfg.get("provider", "openai-responses"))
@@ -480,7 +469,9 @@ with open("probe_responses_status", "w") as f:
 PY
 touch ready
 idle
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
     let agent2_script = r#"
 cp "$session/task.md" seen_task
@@ -489,7 +480,7 @@ touch ready
 idle
 "#;
 
-    let swarm = Swarm::new(&[agent1_script, agent2_script])
+    let swarm = Swarm::new(&[&agent1_script, agent2_script])
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(10.0))
@@ -736,31 +727,22 @@ fn live_replace_switching_back_to_top_provider_inherits_top_defaults_and_survive
     let openai_api = MockHttpServer::start("openai-top", false);
     let top_api_base = format!("http://127.0.0.1:{}/v1", openai_api.port);
 
-    let agent1_script = r#"
-python3 - <<'PY'
+    let agent1_script = format!(
+        r#"python3 - <<'PY'
 import json, socket
-
+{py_unix_raw}
 cfg = json.load(open("../config.json"))
 with open("seen_cfg", "w") as f:
     json.dump(cfg, f)
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5.0)
-s.connect(cfg["proxy_socket"])
-s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-chunks = []
-while True:
-    d = s.recv(4096)
-    if not d:
-        break
-    chunks.append(d)
-s.close()
-resp = b"".join(chunks).decode("utf-8", "replace")
+resp = unix_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", cfg["proxy_socket"])
 with open("probe_status", "w") as f:
     f.write(resp.splitlines()[0] if resp else "")
 PY
 touch ready
 idle
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
     let agent2_script = r#"
 cp "$session/task.md" seen_task
@@ -768,7 +750,7 @@ touch ready
 idle
 "#;
 
-    let swarm = Swarm::new(&[agent1_script, agent2_script])
+    let swarm = Swarm::new(&[&agent1_script, agent2_script])
         .with("sandbox", json!("bwrap"))
         .with("provider", json!("openai-responses"))
         .with("account", json!("openai-main"))
@@ -812,14 +794,12 @@ idle
     assert_eq!(initial_cfg["api_base"], json!(top_api_base));
     assert_eq!(initial_cfg["max_output_tokens"], json!(4096));
     assert!(read(&swarm.work(1, "probe_status")).starts_with("HTTP/1.1 200 OK"));
-    {
-        let requests = openai_api.requests.lock().expect("lock requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-openai-main-top")
-        );
-    }
+    let requests = openai_api.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-main-top")
+    );
 
     let mod_tilde = swarm
         .command("modify")
@@ -882,14 +862,12 @@ idle
         "{}",
         read(&swarm.work(1, "probe_status"))
     );
-    {
-        let requests = openai_api.requests.lock().expect("lock requests");
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[1].headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-openai-main-top")
-        );
-    }
+    let requests = openai_api.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-main-top")
+    );
 
     let persisted: Value =
         serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config.json");
@@ -921,14 +899,12 @@ idle
     assert_eq!(continued_cfg["api_base"], json!(top_api_base));
     assert_eq!(continued_cfg["max_output_tokens"], json!(4096));
     assert!(read(&swarm.work(2, "seen_task")).contains("Tilde brief lens instructions."));
-    {
-        let requests = openai_api.requests.lock().expect("lock requests");
-        assert_eq!(requests.len(), 3);
-        assert_eq!(
-            requests[2].headers.get("authorization").map(String::as_str),
-            Some("Bearer sk-openai-main-top")
-        );
-    }
+    let requests = openai_api.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[2].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-openai-main-top")
+    );
 
     let stop2 = swarm.command("stop").output().expect("stop continued run");
     assert!(stop2.status.success());

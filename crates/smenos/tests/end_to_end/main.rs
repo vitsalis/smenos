@@ -1,7 +1,6 @@
 #![allow(clippy::expect_used)]
 
 mod auth_hardening;
-mod baton_sim_support;
 mod baton_simulation;
 mod batons_frontier_catalog;
 mod batons_objectives;
@@ -18,7 +17,6 @@ mod manifest_architecture;
 mod mock_http;
 mod pr27_hardening;
 mod proxy_spool_metering;
-mod proxy_spool_metering_support;
 mod relay_recovery;
 mod relay_reset;
 mod roles_providers;
@@ -31,7 +29,6 @@ mod steering_extend;
 mod steering_live;
 mod steering_oom_regression;
 mod steering_reliability;
-mod steering_reliability_support;
 mod steering_replace_briefs;
 mod transcript_rejection;
 

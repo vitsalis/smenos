@@ -153,24 +153,23 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
                     "l1_sub",
                     "printf 'hold sub1 12\\n' > answer && submit answer > ../home/l1_num && echo keep_me > scratch.txt && until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done",
                     200,
-                    0,
                     50,
                 ),
             ),
             2 => (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage("Submitted sub1, ending turn 1.", 250, 0, 30),
+                openai_sse_message_with_usage("Submitted sub1, ending turn 1.", 250, 30),
             ),
             3 => (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage("Still waiting while sub1 unsettled.", 280, 0, 30),
+                openai_sse_message_with_usage("Still waiting while sub1 unsettled.", 280, 30),
             ),
             _ => (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage("Sub1 settled, nothing left to try.", 320, 0, 30),
+                openai_sse_message_with_usage("Sub1 settled, nothing left to try.", 320, 30),
             ),
         }
     });
@@ -707,7 +706,7 @@ fn continue_after_offline_replace_and_grown_slot_preserves_proxy_usage_file() {
         (
             200,
             "text/event-stream",
-            openai_sse_message_with_usage("done", 100, 0, 10),
+            openai_sse_message_with_usage("done", 100, 10),
         )
     });
 
@@ -737,7 +736,7 @@ fn continue_after_offline_replace_and_grown_slot_preserves_proxy_usage_file() {
         (
             200,
             "text/event-stream",
-            openai_sse_message_with_usage("part2 done", 0, 0, 0),
+            openai_sse_message_with_usage("part2 done", 0, 0),
         )
     });
     swarm2 = swarm2.with(
@@ -783,7 +782,6 @@ fn fallback_referee_slot_reenables_referee_disabled_when_agent_1_inactive() {
                 openai_sse_message_with_usage(
                     r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"progressing"}"#,
                     100,
-                    0,
                     20,
                 ),
             )
@@ -893,7 +891,6 @@ fn draining_referee_finishing_over_budget_stops_run_with_budget() {
                 openai_sse_message_with_usage(
                     r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"draining spent"}"#,
                     100_000,
-                    0,
                     10_000,
                 ),
             )
@@ -904,7 +901,6 @@ fn draining_referee_finishing_over_budget_stops_run_with_budget() {
                 openai_sse_message_with_usage(
                     r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"unexpected extra"}"#,
                     100_000,
-                    0,
                     10_000,
                 ),
             )
@@ -965,7 +961,7 @@ fn continue_with_missing_or_tampered_session_dir_preserves_proxy_usage_and_enfor
         (
             200,
             "text/event-stream",
-            openai_sse_message_with_usage("done", 50_000, 0, 0),
+            openai_sse_message_with_usage("done", 50_000, 0),
         )
     });
 
@@ -1048,7 +1044,6 @@ fn flagless_replace_clears_referee_disabled_even_with_dedicated_referee_model() 
                 openai_sse_message_with_usage(
                     r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"healthy on leg 2"}"#,
                     100,
-                    0,
                     20,
                 ),
             )
@@ -1113,7 +1108,6 @@ fn quiescing_fallback_slot_1_switches_referee_to_slot_2_and_clears_disabled() {
                 openai_sse_message_with_usage(
                     r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"slot2 fallback ok"}"#,
                     100,
-                    0,
                     20,
                 ),
             )

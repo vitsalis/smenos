@@ -818,12 +818,14 @@ raw_num=$(cat raw_num)
 await judged "$raw_num"
 exit 1
 "#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": count_judge,
+    .manifest_json(json!({
         "objective": {"kind": "single-direction", "direction": "higher"},
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": count_judge,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }))
     .with("sandbox", json!("bwrap"))
     .with("max_submission_files", json!(1500))

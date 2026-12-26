@@ -1,12 +1,67 @@
-use super::baton_sim_support;
+use super::*;
+use std::collections::{BTreeMap, HashSet};
 
-use baton_sim_support::{
-    FRONTIER_JUDGE, Harness, MEASURE_JUDGE, SplitMix64, must, must_some, read_json, read_string,
-    sim_covers_within_eps, sim_strictly_dominates, write_bytes, write_snapshot_and_query_standing,
-};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::process::Stdio;
+const CAT_JUDGE: &str = "cat answer";
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn range_usize(&mut self, upper: usize) -> usize {
+        assert!(upper > 0);
+        (self.next_u64() as usize) % upper
+    }
+
+    fn next_f64_unit(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    }
+}
+
+fn sim_strictly_dominates(a: &[f64], b: &[f64], higher: &[bool]) -> bool {
+    let mut any_better = false;
+    for ((&av, &bv), &is_higher) in a.iter().zip(b.iter()).zip(higher.iter()) {
+        let (ge, gt) = if is_higher {
+            (av >= bv, av > bv)
+        } else {
+            (av <= bv, av < bv)
+        };
+        if !ge {
+            return false;
+        }
+        if gt {
+            any_better = true;
+        }
+    }
+    any_better
+}
+
+fn sim_covers_within_eps(a: &[f64], b: &[f64], higher: &[bool], eps: &[f64]) -> bool {
+    for (((&av, &bv), &is_higher), &e) in a.iter().zip(b.iter()).zip(higher.iter()).zip(eps.iter())
+    {
+        let improves = if is_higher {
+            bv > av && (bv - av) > e
+        } else {
+            bv < av && (av - bv) > e
+        };
+        if improves {
+            return false;
+        }
+    }
+    true
+}
 
 fn manifest_with_command(objective: Value, command: &str, memory_bytes: u64) -> Value {
     json!({
@@ -21,7 +76,92 @@ fn manifest_with_command(objective: Value, command: &str, memory_bytes: u64) -> 
 }
 
 fn manifest(objective: Value, command: &str) -> Value {
-    manifest_with_command(objective, command, 67_108_864)
+    manifest_with_command(objective, command, DEFAULT_MEMORY_BYTES)
+}
+
+fn sim_swarm(agent_bodies: &[&str], manifest_spec: Value) -> Swarm {
+    let swarm = Swarm::new_inotify(agent_bodies, true).manifest_json(manifest_spec);
+    swarm.config_write();
+    swarm
+}
+
+fn run_to_end(swarm: &Swarm, subcommand: &str) -> Output {
+    swarm.config_write();
+    let out = swarm
+        .command(subcommand)
+        .stdin(Stdio::null())
+        .output()
+        .expect(subcommand);
+    assert!(
+        out.status.success(),
+        "{subcommand} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn sim_result(id: u64, agent: u32, key: &str, score: Value, withdrawn_by: Option<u64>) -> Value {
+    let mut val = json!({
+        "number": id,
+        "agent": agent,
+        "leg": 1,
+        "leg_number": id,
+        "at": 1000 + id,
+        "files": ["answer"],
+        "verdict": "valid",
+        key: score,
+        "feedback": "ok"
+    });
+    if let Some(by) = withdrawn_by {
+        val["withdrawn_by"] = json!(by);
+    }
+    val
+}
+
+fn write_snapshot_and_query_standing(
+    swarm: &Swarm,
+    objective: Value,
+    entries: &[(u64, u32, Value)],
+) -> HashSet<u64> {
+    let _ = std::fs::remove_dir_all(swarm.run.join("results"));
+    std::fs::create_dir_all(swarm.run.join("results")).expect("mkdir results");
+    write_json(
+        &swarm.package.join("manifest.json"),
+        &manifest(objective, CAT_JUDGE),
+    );
+    let mut journal = String::from(
+        "{\"event\":\"start\",\"at\":1000,\"agents\":3,\"sandbox\":\"none\",\"agent_epochs\":[],\"names\":[null,null,null]}\n",
+    );
+    for (id, agent, result_val) in entries {
+        journal.push_str(&format!(
+            "{{\"event\":\"submission\",\"number\":{id},\"agent\":{agent},\"leg\":1,\"leg_number\":{id},\"at\":{}}}\n",
+            1000 + id
+        ));
+        let mut ev = result_val.clone();
+        ev["event"] = json!("result");
+        journal.push_str(&ev.to_string());
+        journal.push('\n');
+        write_json(
+            &swarm.run.join(format!("results/{agent}/{id}.json")),
+            result_val,
+        );
+    }
+    journal.push_str("{\"event\":\"end\",\"reason\":\"agents_ended\",\"at\":9999}\n");
+    write_bytes(&swarm.run.join("journal.jsonl"), journal.as_bytes());
+
+    let parsed = swarm.results_json();
+    let mut standing = HashSet::new();
+    for item in &parsed {
+        if !item["standing"].is_null() {
+            assert_eq!(
+                item["verdict"], "valid",
+                "non-valid result marked on active baton: {item}"
+            );
+            standing.insert(item["id"].as_u64().expect("standing id"));
+        }
+    }
+    standing
 }
 
 #[test]
@@ -46,31 +186,28 @@ exit 1
             "kind": "pareto-frontier",
             "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" }
         }),
-        FRONTIER_JUDGE,
+        CAT_JUDGE,
     );
-    let mut uncapped = Harness::new(
+    let uncapped = sim_swarm(
         &[uncapped_agent1, "exit 1", "exit 1", "exit 1"],
         uncapped_manifest,
-    );
-    uncapped.config["agents"] = json!(4);
-    uncapped.config["leg_dollars"] = json!(5.0);
-    uncapped.run_to_end("run");
-    let replace_out = must(
-        uncapped
-            .cmd("replace")
-            .arg(&uncapped.run)
-            .arg("3")
-            .stdin(Stdio::null())
-            .output(),
-        "smenos replace 3",
-    );
+    )
+    .with("agents", json!(4))
+    .with("leg_dollars", json!(5.0));
+    run_to_end(&uncapped, "run");
+    let replace_out = uncapped
+        .command("replace")
+        .arg("3")
+        .stdin(Stdio::null())
+        .output()
+        .expect("smenos replace 3");
     assert!(
         replace_out.status.success(),
         "replace failed: {}",
         String::from_utf8_lossy(&replace_out.stderr)
     );
-    uncapped.run_to_end("continue");
-    let task_md = read_string(&uncapped.run.join("agents/3/task.md"));
+    run_to_end(&uncapped, "continue");
+    let task_md = read(&uncapped.run.join("agents/3/task.md"));
     assert!(
         task_md.contains("seeded with the files of frontier entry 5"),
         "expected rank index 3 in frontier_by_crowding to be balanced entry 5, got:\n{task_md}"
@@ -100,11 +237,11 @@ exit 1
             },
             "max_entries": 2
         }),
-        FRONTIER_JUDGE,
+        CAT_JUDGE,
     );
-    let harness = Harness::new(&[body], pkg_manifest);
-    harness.run_to_end("run");
-    let frontier = read_json(&harness.run.join("frontier/frontier.json"));
+    let swarm = sim_swarm(&[body], pkg_manifest);
+    run_to_end(&swarm, "run");
+    let frontier = read_json(&swarm.run.join("frontier/frontier.json"));
     assert_eq!(
         frontier,
         json!([
@@ -134,59 +271,50 @@ exit 1
             "direction": "higher",
             "min_delta": 1.0
         }),
-        MEASURE_JUDGE,
+        CAT_JUDGE,
     );
-    let harness = Harness::new(&[body], pkg_manifest);
-    harness.run_to_end("run");
+    let swarm = sim_swarm(&[body], pkg_manifest);
+    run_to_end(&swarm, "run");
 
-    let r1_raw = read_string(&harness.run.join("results/1/1.json"));
+    let r1_raw = read(&swarm.run.join("results/1/1.json"));
     assert!(
         !r1_raw.contains("-0.0") && !r1_raw.contains(":-0"),
         "expected -0.0 canonicalized to 0.0 in result json: {r1_raw}"
     );
 
-    let record_meta = read_json(&harness.run.join("record/record.json"));
+    let record_meta = read_json(&swarm.run.join("record/record.json"));
     assert_eq!(
         record_meta,
         json!({ "id": 3, "measure": 9007199254740996.0 }),
         "ULP rounding in held + min_delta falsely rejected +2.0 improvement over min_delta 1.0: {record_meta}"
     );
 
-    write_bytes(&harness.run.join("results/stray-note.txt"), b"ignore me\n");
-    let status = harness.status_json();
+    write_bytes(&swarm.run.join("results/stray-note.txt"), b"ignore me\n");
+    let status = swarm.status_json();
     assert_eq!(status["submissions"]["total"], 3);
 
-    must(
-        std::fs::remove_dir_all(harness.run.join("results/1/1")),
-        "remove submission 1 files dir",
-    );
-    let id1_out = must(
-        harness
-            .cmd("results")
-            .arg(&harness.run)
-            .args(["--id", "1", "--json"])
-            .stdin(Stdio::null())
-            .output(),
-        "results --id 1 --json",
-    );
+    std::fs::remove_dir_all(swarm.run.join("results/1/1")).expect("remove submission 1 files dir");
+    let id1_out = swarm
+        .command("results")
+        .args(["--id", "1", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("results --id 1 --json");
     assert!(id1_out.status.success());
-    let id1_json: Value = must(serde_json::from_slice(&id1_out.stdout), "parse id1");
+    let id1_json: Value = serde_json::from_slice(&id1_out.stdout).expect("parse id1");
     assert_eq!(id1_json["files"], json!(["answer"]));
 
-    let dup_dir = harness.run.join("results/2");
-    must(std::fs::create_dir_all(&dup_dir), "mkdir results/2");
-    let mut dup_val = read_json(&harness.run.join("results/1/1.json"));
+    let dup_dir = swarm.run.join("results/2");
+    std::fs::create_dir_all(&dup_dir).expect("mkdir results/2");
+    let mut dup_val = read_json(&swarm.run.join("results/1/1.json"));
     dup_val["agent"] = json!(2);
-    write_bytes(&dup_dir.join("1.json"), dup_val.to_string().as_bytes());
-    let dup_out = must(
-        harness
-            .cmd("results")
-            .arg(&harness.run)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .output(),
-        "results with duplicate id",
-    );
+    write_json(&dup_dir.join("1.json"), &dup_val);
+    let dup_out = swarm
+        .command("results")
+        .arg("--json")
+        .stdin(Stdio::null())
+        .output()
+        .expect("results with duplicate id");
     assert!(
         !dup_out.status.success(),
         "expected duplicate result number across author dirs to be rejected"
@@ -208,31 +336,34 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         "python3 -c 'import sys; chunk = \"x\" * 65535 + \"\\n\"; [sys.stdout.write(chunk) for _ in range(1024)]; sys.stdout.write(\"{\\\"status\\\":\\\"valid\\\",\\\"score\\\":{\\\"a\\\":-0.0,\\\"b\\\":42.5},\\\"feedback\\\":\\\"streamed\\\"}\\n\")'",
         134_217_728,
     );
-    let harness = Harness::new(&[], stream_manifest);
-    let sub_dir = harness.root.join("sub");
+    let swarm = sim_swarm(&[], stream_manifest);
+    let sub_dir = swarm.root.join("sub");
     write_bytes(&sub_dir.join("answer"), b"ok\n");
 
-    let stream_out = must(
-        harness
-            .cmd("test-judge")
-            .arg(&harness.package)
+    let run_tj = |label: &str| {
+        swarm
+            .base_command()
+            .arg("test-judge")
+            .arg(&swarm.package)
             .arg(&sub_dir)
             .arg("--json")
             .stdin(Stdio::null())
-            .output(),
-        "test-judge 64 MiB stdout",
-    );
+            .output()
+            .expect(label)
+    };
+
+    let stream_out = run_tj("test-judge 64 MiB stdout");
     assert!(
         stream_out.status.success(),
         "64 MiB test-judge failed: {}",
         String::from_utf8_lossy(&stream_out.stderr)
     );
-    let stream_raw = must(String::from_utf8(stream_out.stdout), "utf8 stream_out");
+    let stream_raw = String::from_utf8(stream_out.stdout).expect("utf8 stream_out");
     assert!(
         !stream_raw.contains("-0.0") && !stream_raw.contains(":-0"),
         "expected -0.0 canonicalized in test-judge output: {stream_raw}"
     );
-    let stream_json: Value = must(serde_json::from_str(&stream_raw), "parse stream_json");
+    let stream_json: Value = serde_json::from_str(&stream_raw).expect("parse stream_json");
     assert_eq!(stream_json["valid"], true);
     assert_eq!(stream_json["status"], "valid");
     assert_eq!(stream_json["metrics"]["a"], 0.0);
@@ -246,29 +377,17 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         "python3 -c 'import sys, json; sys.stdout.write(json.dumps({\"status\": \"valid\", \"score\": 1.0, \"feedback\": \"n\" * 1050000}) + \"\\n\")'",
         134_217_728,
     );
-    write_bytes(
-        &harness.package.join("manifest.json"),
-        over_1mib_manifest.to_string().as_bytes(),
-    );
-    let over_out = must(
-        harness
-            .cmd("test-judge")
-            .arg(&harness.package)
-            .arg(&sub_dir)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .output(),
-        "test-judge >1 MiB line",
-    );
+    write_json(&swarm.package.join("manifest.json"), &over_1mib_manifest);
+    let over_out = run_tj("test-judge >1 MiB line");
     assert!(
         !over_out.status.success(),
         "expected >1 MiB last line to fail"
     );
-    let over_json: Value = must(serde_json::from_slice(&over_out.stdout), "parse over_json");
+    let over_json: Value = serde_json::from_slice(&over_out.stdout).expect("parse over_json");
     assert_eq!(over_json["valid"], false);
     assert_eq!(over_json["status"], "judge_fault");
     assert_eq!(over_json["fault"], "invalid_output");
-    let over_feedback = must_some(over_json["feedback"].as_str(), "over_json feedback");
+    let over_feedback = over_json["feedback"].as_str().expect("over_json feedback");
     assert!(
         over_feedback.len() < 4096,
         "expected bounded feedback on >1 MiB rejection, got {} bytes",
@@ -283,25 +402,16 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         "python3 -c 'import sys; sys.stdout.write(\"NOT_JSON_\" + \"z\" * 60000 + \"\\n\")'",
         134_217_728,
     );
-    write_bytes(
-        &harness.package.join("manifest.json"),
-        malformed_big_manifest.to_string().as_bytes(),
+    write_json(
+        &swarm.package.join("manifest.json"),
+        &malformed_big_manifest,
     );
-    let mal_out = must(
-        harness
-            .cmd("test-judge")
-            .arg(&harness.package)
-            .arg(&sub_dir)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .output(),
-        "test-judge 60 KiB malformed line",
-    );
+    let mal_out = run_tj("test-judge 60 KiB malformed line");
     assert!(!mal_out.status.success());
-    let mal_json: Value = must(serde_json::from_slice(&mal_out.stdout), "parse mal_json");
+    let mal_json: Value = serde_json::from_slice(&mal_out.stdout).expect("parse mal_json");
     assert_eq!(mal_json["status"], "judge_fault");
     assert_eq!(mal_json["fault"], "invalid_output");
-    let mal_feedback = must_some(mal_json["feedback"].as_str(), "mal_feedback");
+    let mal_feedback = mal_json["feedback"].as_str().expect("mal_feedback");
     assert!(
         mal_feedback.chars().count() <= 1300,
         "expected diagnostic echo preview truncated near 1024 chars, got {} chars",
@@ -316,25 +426,13 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         "python3 -c 'import sys, json; sys.stdout.write(\"prelude\\n\" + json.dumps({\"status\": \"invalid\", \"code\": \"bad_shape\", \"feedback\": \"FB_START_\" + \"p\" * 16000 + \"_FB_END\"}) + \"\\n\")'",
         134_217_728,
     );
-    write_bytes(
-        &harness.package.join("manifest.json"),
-        invalid_16k_manifest.to_string().as_bytes(),
-    );
-    let inv_out = must(
-        harness
-            .cmd("test-judge")
-            .arg(&harness.package)
-            .arg(&sub_dir)
-            .arg("--json")
-            .stdin(Stdio::null())
-            .output(),
-        "test-judge 16 KiB invalid JSON feedback",
-    );
+    write_json(&swarm.package.join("manifest.json"), &invalid_16k_manifest);
+    let inv_out = run_tj("test-judge 16 KiB invalid JSON feedback");
     assert!(!inv_out.status.success());
-    let inv_json: Value = must(serde_json::from_slice(&inv_out.stdout), "parse inv_json");
+    let inv_json: Value = serde_json::from_slice(&inv_out.stdout).expect("parse inv_json");
     assert_eq!(inv_json["status"], "invalid");
     assert_eq!(inv_json["code"], "bad_shape");
-    let inv_feedback = must_some(inv_json["feedback"].as_str(), "inv_feedback");
+    let inv_feedback = inv_json["feedback"].as_str().expect("inv_feedback");
     assert!(
         inv_feedback.starts_with("FB_START_")
             && inv_feedback.ends_with("_FB_END")
@@ -346,12 +444,9 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
 
 #[test]
 fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invariants() {
-    let mut harness = Harness::new(&[], manifest(json!({ "kind": "catalog" }), FRONTIER_JUDGE));
-    harness.config["agents"] = json!(3);
-    write_bytes(
-        &harness.run.join("config.json"),
-        harness.config.to_string().as_bytes(),
-    );
+    let swarm =
+        sim_swarm(&[], manifest(json!({ "kind": "catalog" }), CAT_JUDGE)).with("agents", json!(3));
+    swarm.config_write();
 
     for seed in 1_u64..=4 {
         let mut rng = SplitMix64::new(seed.wrapping_mul(0xA5A5_5A5A_F0F0_0F0F));
@@ -386,62 +481,20 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             let id = (idx + 1) as u64;
             let agent = ((idx % 3) + 1) as u32;
             let s = scores[idx];
-            let single_val = match withdrawn_by[idx] {
-                None => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "measure": s,
-                    "feedback": "ok"
-                }),
-                Some(by) => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "measure": s,
-                    "withdrawn_by": by,
-                    "feedback": "ok"
-                }),
-            };
-            let pareto_val = match withdrawn_by[idx] {
-                None => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "metrics": { "m": s },
-                    "feedback": "ok"
-                }),
-                Some(by) => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "metrics": { "m": s },
-                    "withdrawn_by": by,
-                    "feedback": "ok"
-                }),
-            };
-            single_entries.push((id, agent, single_val));
-            pareto_1d_entries.push((id, agent, pareto_val));
+            single_entries.push((
+                id,
+                agent,
+                sim_result(id, agent, "measure", json!(s), withdrawn_by[idx]),
+            ));
+            pareto_1d_entries.push((
+                id,
+                agent,
+                sim_result(id, agent, "metrics", json!({ "m": s }), withdrawn_by[idx]),
+            ));
         }
 
         let single_standing = write_snapshot_and_query_standing(
-            &harness,
+            &swarm,
             json!({
                 "kind": "single-direction",
                 "direction": dir_str,
@@ -450,7 +503,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             &single_entries,
         );
         let pareto_1d_standing = write_snapshot_and_query_standing(
-            &harness,
+            &swarm,
             json!({
                 "kind": "pareto-frontier",
                 "metrics": { "m": { "direction": dir_str, "min_delta": delta } }
@@ -489,40 +542,20 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             if victims.is_empty() {
                 continue;
             }
-            let mut prefix_entries = Vec::with_capacity(withdraw_step);
-            for idx in 0..withdraw_step {
-                let id = (idx + 1) as u64;
-                let agent = ((idx % 3) + 1) as u32;
-                let s = scores[idx];
-                let val = match withdrawn_by[idx].filter(|&by| by < step_id) {
-                    None => json!({
-                        "number": id,
-                        "agent": agent,
-                        "leg": 1,
-                        "leg_number": id,
-                        "at": 1000 + id,
-                        "files": ["answer"],
-                        "verdict": "valid",
-                        "measure": s,
-                        "feedback": "ok"
-                    }),
-                    Some(by) => json!({
-                        "number": id,
-                        "agent": agent,
-                        "leg": 1,
-                        "leg_number": id,
-                        "at": 1000 + id,
-                        "files": ["answer"],
-                        "verdict": "valid",
-                        "measure": s,
-                        "withdrawn_by": by,
-                        "feedback": "ok"
-                    }),
-                };
-                prefix_entries.push((id, agent, val));
-            }
+            let prefix_entries: Vec<_> = (0..withdraw_step)
+                .map(|idx| {
+                    let id = (idx + 1) as u64;
+                    let agent = ((idx % 3) + 1) as u32;
+                    let wb = withdrawn_by[idx].filter(|&by| by < step_id);
+                    (
+                        id,
+                        agent,
+                        sim_result(id, agent, "measure", json!(scores[idx]), wb),
+                    )
+                })
+                .collect();
             let before_standing = write_snapshot_and_query_standing(
-                &harness,
+                &swarm,
                 json!({
                     "kind": "single-direction",
                     "direction": dir_str,
@@ -533,40 +566,20 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             if let Some(&incumbent_before) = before_standing.iter().next()
                 && !victims.contains(&incumbent_before)
             {
-                let mut post_entries = Vec::with_capacity(withdraw_step + 1);
-                for idx in 0..=withdraw_step {
-                    let id = (idx + 1) as u64;
-                    let agent = ((idx % 3) + 1) as u32;
-                    let s = scores[idx];
-                    let val = match withdrawn_by[idx].filter(|&by| by <= step_id) {
-                        None => json!({
-                            "number": id,
-                            "agent": agent,
-                            "leg": 1,
-                            "leg_number": id,
-                            "at": 1000 + id,
-                            "files": ["answer"],
-                            "verdict": "valid",
-                            "measure": s,
-                            "feedback": "ok"
-                        }),
-                        Some(by) => json!({
-                            "number": id,
-                            "agent": agent,
-                            "leg": 1,
-                            "leg_number": id,
-                            "at": 1000 + id,
-                            "files": ["answer"],
-                            "verdict": "valid",
-                            "measure": s,
-                            "withdrawn_by": by,
-                            "feedback": "ok"
-                        }),
-                    };
-                    post_entries.push((id, agent, val));
-                }
+                let post_entries: Vec<_> = (0..=withdraw_step)
+                    .map(|idx| {
+                        let id = (idx + 1) as u64;
+                        let agent = ((idx % 3) + 1) as u32;
+                        let wb = withdrawn_by[idx].filter(|&by| by <= step_id);
+                        (
+                            id,
+                            agent,
+                            sim_result(id, agent, "measure", json!(scores[idx]), wb),
+                        )
+                    })
+                    .collect();
                 let after_standing = write_snapshot_and_query_standing(
-                    &harness,
+                    &swarm,
                     json!({
                         "kind": "single-direction",
                         "direction": dir_str,
@@ -574,7 +587,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                     }),
                     &post_entries,
                 );
-                let after_id = must_some(after_standing.iter().next().copied(), "after_id");
+                let after_id = after_standing.iter().next().copied().expect("after_id");
                 assert!(
                     after_id == incumbent_before || after_id == step_id,
                     "seed {seed} step {step_id}: withdrawing non-incumbent {victims:?} regressed incumbent {incumbent_before} to {after_id}"
@@ -635,36 +648,21 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             for (d, &coord) in points[idx].iter().enumerate() {
                 m_obj.insert(format!("m{}", d + 1), json!(coord));
             }
-            let val = match withdrawn_by[idx] {
-                None => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "metrics": Value::Object(m_obj),
-                    "feedback": "ok"
-                }),
-                Some(by) => json!({
-                    "number": id,
-                    "agent": agent,
-                    "leg": 1,
-                    "leg_number": id,
-                    "at": 1000 + id,
-                    "files": ["answer"],
-                    "verdict": "valid",
-                    "metrics": Value::Object(m_obj),
-                    "withdrawn_by": by,
-                    "feedback": "ok"
-                }),
-            };
-            entries.push((id, agent, val));
+            entries.push((
+                id,
+                agent,
+                sim_result(
+                    id,
+                    agent,
+                    "metrics",
+                    Value::Object(m_obj),
+                    withdrawn_by[idx],
+                ),
+            ));
         }
 
         let uncapped_standing = write_snapshot_and_query_standing(
-            &harness,
+            &swarm,
             json!({
                 "kind": "pareto-frontier",
                 "metrics": metrics_spec
@@ -706,7 +704,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
 
         let cap = dims + 1;
         let capped_standing = write_snapshot_and_query_standing(
-            &harness,
+            &swarm,
             json!({
                 "kind": "pareto-frontier",
                 "metrics": metrics_spec,
@@ -768,11 +766,11 @@ exit 1
             "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
             "max_entries": 3
         }),
-        FRONTIER_JUDGE,
+        CAT_JUDGE,
     );
-    let harness = Harness::new(&[body], pkg_manifest);
-    harness.run_to_end("run");
-    let frontier = read_json(&harness.run.join("frontier/frontier.json"));
+    let swarm = sim_swarm(&[body], pkg_manifest);
+    run_to_end(&swarm, "run");
+    let frontier = read_json(&swarm.run.join("frontier/frontier.json"));
     let ids: Vec<u64> = frontier
         .as_array()
         .expect("frontier array")

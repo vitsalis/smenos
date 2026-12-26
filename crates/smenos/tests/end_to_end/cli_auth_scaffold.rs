@@ -4,16 +4,9 @@ use super::*;
 fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_accounts() {
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("the tests' directory")
-        .join(format!(
-            "auth-cli-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("auth-cli");
     let config_dir = root.join("smenos-cfg");
 
     let run_auth = |args: &[&str], stdin_data: Option<&str>| -> Output {
@@ -155,55 +148,25 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
     assert_eq!(bad_key.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad_key.stderr).contains("printable ASCII"));
 
-    let oauth_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock oauth");
-    let oauth_port = oauth_listener.local_addr().expect("oauth addr").port();
     let (token_tx, token_rx) = mpsc::channel::<BTreeMap<String, String>>();
-    std::thread::spawn(move || {
-        let (stream, _) = oauth_listener.accept().expect("accept token post");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone oauth stream"));
-        let mut request_line = String::new();
-        reader.read_line(&mut request_line).expect("read req line");
-        assert_eq!(
-            request_line.trim(),
-            "POST /api/accounts/oauth/token HTTP/1.1"
-        );
-        let mut content_length = 0_usize;
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("read header");
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((name, val)) = trimmed.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                content_length = val.trim().parse().expect("content-length");
-            }
-        }
-        let mut body = vec![0_u8; content_length];
-        reader.read_exact(&mut body).expect("read token form");
-        let body_str = String::from_utf8(body).expect("utf8 form");
+    let (oauth_port, _) = spawn_http_server(move |req, _idx| {
+        assert_eq!(req.line, "POST /api/accounts/oauth/token HTTP/1.1");
         let mut form = BTreeMap::new();
-        for pair in body_str.split('&') {
+        for pair in req.body.split('&') {
             let (k, v) = pair.split_once('=').expect("form pair");
             form.insert(test_url_decode(k), test_url_decode(v));
         }
         token_tx.send(form).expect("send form");
-        let reply_body = json!({
-            "access_token": "at-pkce-sec-444",
-            "refresh_token": "rt-pkce-sec-555",
-            "expires_in": 3600,
-        })
-        .to_string();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            reply_body.len(),
-            reply_body
-        );
-        let mut writer = stream;
-        writer.write_all(response.as_bytes()).expect("write token");
-        writer.flush().expect("flush token");
+        (
+            200,
+            "application/json",
+            json!({
+                "access_token": "at-pkce-sec-444",
+                "refresh_token": "rt-pkce-sec-555",
+                "expires_in": 3600,
+            })
+            .to_string(),
+        )
     });
 
     let mut oauth_child = Command::new(env!("CARGO_BIN_EXE_smenos"))
@@ -237,12 +200,7 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
             break trimmed.to_owned();
         }
     };
-    let (_, query_str) = authorize_url.split_once('?').expect("authorize query");
-    let mut auth_params = BTreeMap::new();
-    for pair in query_str.split('&') {
-        let (k, v) = pair.split_once('=').expect("query kv");
-        auth_params.insert(test_url_decode(k), test_url_decode(v));
-    }
+    let auth_params = parse_query_params(&authorize_url);
     assert_eq!(
         auth_params.get("response_type").map(String::as_str),
         Some("code")
@@ -462,45 +420,35 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
     let remove_missing = run_auth(&["auth", "remove", "claude-work"], None);
     assert_eq!(remove_missing.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&remove_missing.stderr).contains("does not exist"));
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_openai_api_key() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::io::Write;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("the tests' directory")
-        .join(format!(
-            "scaffold-defaults-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("scaffold-defaults");
     let config_dir = root.join("smenos-cfg");
-    std::fs::create_dir_all(&root).expect("create root");
 
-    let usage_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["agent"])
-        .output()
-        .expect("run smenos agent");
+    let run_smenos_in_root = |args: &[&str], label: &str| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env("SMENOS_CONFIG_DIR", &config_dir)
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .expect(label)
+    };
+
+    let usage_out = run_smenos_in_root(&["agent"], "run smenos agent");
     assert_eq!(usage_out.status.code(), Some(2));
     assert_eq!(
         String::from_utf8_lossy(&usage_out.stderr),
         "usage: smenos agent run <session>\n"
     );
 
-    let missing_session_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["agent", "run", "./no-such-session"])
-        .output()
-        .expect("run smenos agent run");
+    let missing_session_out = run_smenos_in_root(
+        &["agent", "run", "./no-such-session"],
+        "run smenos agent run",
+    );
     assert_eq!(missing_session_out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&missing_session_out.stderr).starts_with("agent: "),
@@ -512,22 +460,19 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         ("pkg-single", None, "single-direction"),
         ("pkg-pareto", Some("pareto-frontier"), "pareto-frontier"),
     ] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_smenos"));
-        cmd.env("SMENOS_CONFIG_DIR", &config_dir)
-            .current_dir(&root)
-            .args(["init-package", &format!("./{sub}")]);
+        let mut args = vec!["init-package".to_owned(), format!("./{sub}")];
         if let Some(obj) = objective_flag {
-            cmd.args(["--objective", obj]);
+            args.push("--objective".to_owned());
+            args.push(obj.to_owned());
         }
-        let out = cmd.output().expect("init-package");
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_smenos_in_root(&arg_refs, "init-package");
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let manifest_val: Value =
-            serde_json::from_str(&read(&root.join(sub).join("manifest.json")))
-                .expect("manifest.json");
+        let manifest_val = read_json(&root.join(sub).join("manifest.json"));
         assert_eq!(manifest_val["judge"]["sandbox"], "bwrap");
         assert_eq!(manifest_val["judge"]["time_limit_seconds"], 30);
         assert_eq!(manifest_val["judge"]["memory_bytes"], 536_870_912_u64);
@@ -538,28 +483,20 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         assert!(root.join(sub).join("judge/judge.py").is_file());
     }
 
-    let dup_pkg = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["init-package", "./pkg-single"])
-        .output()
-        .expect("dup init-package");
+    let dup_pkg = run_smenos_in_root(&["init-package", "./pkg-single"], "dup init-package");
     assert_eq!(dup_pkg.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&dup_pkg.stderr).contains("already exists"));
 
-    let init_default = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["init", "./run-default", "--package", "./pkg-single"])
-        .output()
-        .expect("init openai-responses default");
+    let init_default = run_smenos_in_root(
+        &["init", "./run-default", "--package", "./pkg-single"],
+        "init openai-responses default",
+    );
     assert!(
         init_default.status.success(),
         "{}",
         String::from_utf8_lossy(&init_default.stderr)
     );
-    let default_cfg: Value =
-        serde_json::from_str(&read(&root.join("run-default/config.json"))).expect("default config");
+    let default_cfg = read_json(&root.join("run-default/config.json"));
     assert_eq!(default_cfg.as_object().expect("obj").len(), 7);
     assert_eq!(default_cfg["package"], "../pkg-single");
     assert_eq!(default_cfg["provider"], "openai-responses");
@@ -572,26 +509,23 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         json!({"input": 1.25, "cached_input": 0.125, "output": 10.0})
     );
 
-    let init_ant = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args([
+    let init_ant = run_smenos_in_root(
+        &[
             "init",
             "./run-ant",
             "--package",
             "./pkg-single",
             "--provider",
             "anthropic",
-        ])
-        .output()
-        .expect("init anthropic");
+        ],
+        "init anthropic",
+    );
     assert!(
         init_ant.status.success(),
         "{}",
         String::from_utf8_lossy(&init_ant.stderr)
     );
-    let ant_cfg: Value =
-        serde_json::from_str(&read(&root.join("run-ant/config.json"))).expect("ant config");
+    let ant_cfg = read_json(&root.join("run-ant/config.json"));
     assert_eq!(ant_cfg["provider"], "anthropic");
     assert_eq!(ant_cfg["model"], "claude-opus-4-6");
     assert_eq!(
@@ -599,19 +533,15 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         json!({"input": 5.0, "cached_input": 0.5, "output": 25.0})
     );
 
-    let dup_init = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["init", "./run-ant", "--package", "./pkg-single"])
-        .output()
-        .expect("dup init");
+    let dup_init = run_smenos_in_root(
+        &["init", "./run-ant", "--package", "./pkg-single"],
+        "dup init",
+    );
     assert_eq!(dup_init.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&dup_init.stderr).contains("already exists"));
 
-    let init_or = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args([
+    let init_or = run_smenos_in_root(
+        &[
             "init",
             "./run-or",
             "--package",
@@ -620,12 +550,11 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
             "openrouter",
             "--account",
             "or-team",
-        ])
-        .output()
-        .expect("init openrouter");
+        ],
+        "init openrouter",
+    );
     assert!(init_or.status.success());
-    let or_cfg: Value =
-        serde_json::from_str(&read(&root.join("run-or/config.json"))).expect("or config");
+    let or_cfg = read_json(&root.join("run-or/config.json"));
     assert_eq!(or_cfg.as_object().expect("obj").len(), 8);
     assert_eq!(or_cfg["provider"], "openrouter");
     assert_eq!(or_cfg["model"], "openai/gpt-5");
@@ -653,10 +582,8 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
             .success()
     );
 
-    let init_oai = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args([
+    let init_oai = run_smenos_in_root(
+        &[
             "init",
             "./runs/live-oai",
             "--package",
@@ -669,132 +596,45 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
             "1",
             "--budget-dollars",
             "5",
-        ])
-        .output()
-        .expect("init openai");
+        ],
+        "init openai",
+    );
     assert!(
         init_oai.status.success(),
         "{}",
         String::from_utf8_lossy(&init_oai.stderr)
     );
 
-    let sse_turn_1 = format!(
-        "data: {}\n\ndata: {}\n\n",
-        json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "function_call",
-                "call_id": "call_sub_1",
-                "name": "bash",
-                "arguments": json!({
-                    "command": "printf '{\"value\": 42.5}\\n' > solution.json && s=$(submit solution.json) && until results | grep -q \"^$s\t\"; do sleep 0.02; done && results"
-                }).to_string(),
-            }
-        }),
-        json!({
-            "type": "response.completed",
-            "response": {
-                "usage": {
-                    "input_tokens": 100,
-                    "input_tokens_details": { "cached_tokens": 0 },
-                    "output_tokens": 25,
-                }
-            }
-        })
+    let sse_turn_1 = openai_sse_bash_with_usage(
+        "call_sub_1",
+        "printf '{\"value\": 42.5}\\n' > solution.json && s=$(submit solution.json) && until results | grep -q \"^$s\t\"; do sleep 0.02; done && results",
+        100,
+        25,
     );
-    let sse_turn_2 = format!(
-        "data: {}\n\ndata: {}\n\n",
-        json!({
-            "type": "response.output_item.done",
-            "item": {
-                "type": "message",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": "Submitted value 42.5." }],
-            }
-        }),
-        json!({
-            "type": "response.completed",
-            "response": {
-                "usage": {
-                    "input_tokens": 140,
-                    "input_tokens_details": { "cached_tokens": 50 },
-                    "output_tokens": 12,
-                }
-            }
-        })
-    );
-
-    let model_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock openai");
-    let model_port = model_listener.local_addr().expect("addr").port();
-    let seen_auth = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
-    let seen_auth_bg = Arc::clone(&seen_auth);
-    std::thread::spawn(move || {
-        for (stream, sse_body) in model_listener
-            .incoming()
-            .flatten()
-            .zip(vec![sse_turn_1, sse_turn_2])
-        {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut content_length = 0_usize;
-            let mut auth_header = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, val)) = trimmed.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        auth_header = Some(val.trim().to_owned());
-                    }
-                }
-            }
-            if content_length > 0 {
-                let mut body = vec![0_u8; content_length];
-                let _ = reader.read_exact(&mut body);
-            }
-            seen_auth_bg
-                .lock()
-                .expect("lock")
-                .push((req_line.trim().to_owned(), auth_header));
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sse_body.len(),
-                sse_body
-            );
-            let mut writer = stream;
-            let _ = writer.write_all(resp.as_bytes());
-            let _ = writer.flush();
-        }
-    });
+    let sse_turn_2 = openai_sse_message_with_usage("Submitted value 42.5.", 140, 12);
+    let mock_model = MockServer::start(vec![
+        MockReply {
+            content_type: "text/event-stream",
+            body: sse_turn_1,
+        },
+        MockReply {
+            content_type: "text/event-stream",
+            body: sse_turn_2,
+        },
+    ]);
 
     let run_dir = root.join("runs/live-oai");
-    let mut minimal_cfg: Value =
-        serde_json::from_str(&read(&run_dir.join("config.json"))).expect("read oai cfg");
+    let mut minimal_cfg = read_json(&run_dir.join("config.json"));
     minimal_cfg
         .as_object_mut()
         .expect("cfg obj")
         .remove("provider");
     minimal_cfg["package"] = json!("../../pkg-single");
-    minimal_cfg["api_base"] = json!(format!("http://127.0.0.1:{model_port}/v1"));
+    minimal_cfg["api_base"] = json!(format!("{}/v1", mock_model.base_url));
     minimal_cfg["minutes"] = json!(1.0);
-    std::fs::write(run_dir.join("config.json"), minimal_cfg.to_string()).expect("write minimal");
+    write_json(&run_dir.join("config.json"), &minimal_cfg);
 
-    let run_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &config_dir)
-        .current_dir(&root)
-        .args(["run", "./runs/live-oai"])
-        .output()
-        .expect("run minimal smenos");
+    let run_out = run_smenos_in_root(&["run", "./runs/live-oai"], "run minimal smenos");
     assert!(
         run_out.status.success(),
         "{}",
@@ -807,8 +647,7 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
 
     let embedded_prompt = include_str!("../../../agent/prompt.md");
     assert_eq!(read(&run_dir.join("agents/1/prompt.md")), embedded_prompt);
-    let agent_snap: Value =
-        serde_json::from_str(&read(&run_dir.join("agents/1/config.json"))).expect("agent config");
+    let agent_snap = read_json(&run_dir.join("agents/1/config.json"));
     assert_eq!(agent_snap["reasoning_effort"], "high");
     assert_eq!(agent_snap["bash_timeout_seconds"], 120);
     assert_eq!(agent_snap["bash_timeout_seconds_max"], 300);
@@ -819,18 +658,18 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     assert_eq!(agent_snap["retry_wait_seconds"], 10);
     assert_eq!(agent_snap["refusals_max"], 3);
 
-    let record_sol: Value =
-        serde_json::from_str(&read(&run_dir.join("record/solution.json"))).expect("record");
+    let record_sol = read_json(&run_dir.join("record/solution.json"));
     assert_eq!(record_sol["value"], 42.5);
 
-    let seen = seen_auth.lock().expect("lock seen");
+    let seen = mock_model.requests();
     assert_eq!(seen.len(), 2);
-    for (req_line, auth) in seen.iter() {
-        assert_eq!(req_line, "POST /v1/responses HTTP/1.1");
-        assert_eq!(auth.as_deref(), Some("Bearer sk-static-openai-e2e"));
+    for req in &seen {
+        assert_eq!(req.line, "POST /v1/responses HTTP/1.1");
+        assert_eq!(
+            req.headers.get("authorization").map(String::as_str),
+            Some("Bearer sk-static-openai-e2e")
+        );
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -949,84 +788,40 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
 
 #[test]
 fn smenos_stop_status_json_and_live_replace_account() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy upstream");
-    let port = listener.local_addr().expect("addr").port();
-    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_bg = Arc::clone(&seen_tokens);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut content_length = 0_usize;
-            let mut auth_val = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, val)) = trimmed.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        auth_val = val.trim().to_owned();
-                    }
-                }
-            }
-            if content_length > 0 {
-                let mut discard = vec![0_u8; content_length];
-                let _ = reader.read_exact(&mut discard);
-            }
-            seen_bg.lock().expect("lock").push(auth_val.clone());
-            let body = format!("{{\"seen\":{auth_val:?}}}");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let mut writer = stream;
-            let _ = writer.write_all(resp.as_bytes());
-            let _ = writer.flush();
-        }
+    let (port, seen_reqs) = spawn_http_server(|req, _idx| {
+        let auth_val = req
+            .headers
+            .get("authorization")
+            .cloned()
+            .unwrap_or_default();
+        (
+            200,
+            "application/json",
+            format!("{{\"seen\":{auth_val:?}}}"),
+        )
     });
 
-    let probe_py = r#"python3 -c '
+    let probe_py = format!(
+        r#"python3 - <<'PY'
 import json, socket
+{py_unix_raw}
 sock_path = json.load(open("../config.json"))["proxy_socket"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect(sock_path)
-req = b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-s.sendall(req)
-chunks = []
-while True:
-    d = s.recv(4096)
-    if not d:
-        break
-    chunks.append(d)
-s.close()
-raw = b"".join(chunks).decode("utf-8", "replace")
-body = raw.split("\r\n\r\n", 1)[1]
-open("proxy_reply.json", "w").write(body)
-'"#;
+raw = unix_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", sock_path)
+open("proxy_reply.json", "w").write(raw.split("\r\n\r\n", 1)[1])
+PY"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
     let agent1_script =
         format!("{probe_py}\ncp proxy_reply.json answer\nsubmit answer >/dev/null\nidle");
     let swarm = Swarm::new(&[&agent1_script])
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": r#"v=$(cat answer)
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"v=$(cat answer)
 case "$v" in
   *sk-acct-one*) echo '{"status":"valid","score":10,"feedback":"acct1"}' ;;
   *sk-acct-two*)
@@ -1036,24 +831,14 @@ case "$v" in
     ;;
   *) echo '{"status":"invalid","feedback":"unexpected"}' ;;
 esac"#,
-            "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 60,
-            "memory_bytes": 67108864,
+                "time_limit_seconds": 60,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }));
 
-    let cfg_dir = swarm.root.join("smenos-config");
-    std::fs::create_dir_all(cfg_dir.join("accounts/acct-one")).expect("mkdir acct-one");
-    std::fs::write(
-        cfg_dir.join("accounts/acct-one/auth.json"),
-        json!({"provider": "openai-responses", "api_key": "sk-acct-one"}).to_string(),
-    )
-    .expect("write acct-one");
-    std::fs::create_dir_all(cfg_dir.join("accounts/acct-two")).expect("mkdir acct-two");
-    std::fs::write(
-        cfg_dir.join("accounts/acct-two/auth.json"),
-        json!({"provider": "openai-responses", "api_key": "sk-acct-two"}).to_string(),
-    )
-    .expect("write acct-two");
+    let cfg_dir = swarm.config_dir();
+    swarm.add_api_key_account("acct-one", "openai-responses", "sk-acct-one");
+    swarm.add_api_key_account("acct-two", "openai-responses", "sk-acct-two");
 
     let mut swarm = swarm.with("account", json!("acct-one"));
     swarm
@@ -1085,7 +870,12 @@ esac"#,
         swarm.package.join("acct2-judging").exists()
     });
     {
-        let tokens = seen_tokens.lock().expect("lock tokens");
+        let tokens: Vec<String> = seen_reqs
+            .lock()
+            .expect("lock tokens")
+            .iter()
+            .map(|r| r.headers.get("authorization").cloned().unwrap_or_default())
+            .collect();
         assert_eq!(
             tokens.as_slice(),
             ["Bearer sk-acct-one", "Bearer sk-acct-two"]
@@ -1122,9 +912,11 @@ esac"#,
     assert_eq!(swarm.end()["reason"], "interrupted");
 
     let drain_stop = Swarm::new(&[r#"echo "3" > answer; submit answer; idle"#])
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": r#"if [ -e "$PACKAGE/judge-limit" ]; then
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"if [ -e "$PACKAGE/judge-limit" ]; then
   python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'
   echo quota >&2
   exit 3
@@ -1132,9 +924,9 @@ fi
 touch "$PACKAGE/started-drain-gate"
 until [ -e "$PACKAGE/open-drain-gate" ]; do sleep 0.02; done
 echo '{"status":"valid","score":3,"feedback":"ok"}'"#,
-            "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 60,
-            "memory_bytes": 67108864,
+                "time_limit_seconds": 60,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }))
         .enable_judge_limit();
     std::fs::write(drain_stop.package.join("judge-limit"), "1").expect("arm judge limit");
@@ -1167,15 +959,7 @@ echo '{"status":"valid","score":3,"feedback":"ok"}'"#,
 
 #[test]
 fn scaffolded_judges_reject_control_chars_nul_and_huge_ints_as_invalid_not_fault() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("canonical tmpdir")
-        .join(format!(
-            "scaffold-judge-edge-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = TempDir::new("scaffold-judge-edge");
     let cfg_dir = root.join("cfg");
     std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
 
@@ -1278,8 +1062,6 @@ fn scaffolded_judges_reject_control_chars_nul_and_huge_ints_as_invalid_not_fault
             "{obj} huge integer must be invalid, not judge_fault: {parsed}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
