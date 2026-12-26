@@ -1,11 +1,15 @@
 mod manifest;
 mod validation;
 
-use crate::auth::{default_account_for_provider, resolve_account_auth_file, validate_account_name};
+use crate::auth::{
+    accounts_root, default_account_for_provider, resolve_account_auth_file, validate_account_name,
+};
+pub use crate::fs_safe::file_write_atomic;
 use crate::fs_safe::{
     copy_regular_file, create_dir_all_regular, open_dir_nofollow, read_dir_at, read_regular_capped,
     read_regular_nofollow,
 };
+use crate::session_dir::paths_overlap;
 pub use manifest::{BatonMode, Judge, MetricSpec, Objective, Package, RefereeSpec, Requires};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -252,22 +256,6 @@ pub(crate) struct RawAgentSpec {
 }
 
 impl RawAgentSpec {
-    fn is_empty_fields(&self) -> bool {
-        self.name.is_none()
-            && self.role.is_none()
-            && self.baton.is_none()
-            && self.leg_dollars.is_none()
-            && self.provider.is_none()
-            && self.account.is_none()
-            && self.model.is_none()
-            && self.prices.is_none()
-            && self.reasoning_effort.is_none()
-            && self.api_base.is_none()
-            && self.max_output_tokens.is_none()
-            && self.allow_host_network.is_none()
-            && self.brief.is_none()
-    }
-
     fn same_fields(&self, other: &Self) -> bool {
         self.name == other.name
             && self.role == other.role
@@ -441,10 +429,6 @@ pub fn file_read(path: &Path) -> Result<Vec<u8>, String> {
     read_regular_capped(path, CONFIG_READ_BYTES_MAX)
 }
 
-pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    crate::fs_safe::file_write_atomic(path, bytes)
-}
-
 pub fn directory_create(path: &Path) -> Result<(), String> {
     create_dir_all_regular(path)
 }
@@ -493,6 +477,14 @@ pub fn scrub_proxy_env(command: &mut std::process::Command) {
         .env_remove(TEST_CONTINUE_WAIT_SECONDS_VARIABLE);
 }
 
+struct ResolvedProviderFields {
+    account: String,
+    auth_file: PathBuf,
+    api_base: String,
+    max_output_tokens: Option<u64>,
+    reasoning_effort: String,
+}
+
 struct TopModelDefaults<'a> {
     top_provider: Provider,
     raw_provider: Option<Provider>,
@@ -501,6 +493,51 @@ struct TopModelDefaults<'a> {
     top_max_output_tokens: Option<u64>,
     top_reasoning_effort: &'a str,
     top_prices: Option<&'a Prices>,
+}
+
+impl TopModelDefaults<'_> {
+    fn resolve_fields(
+        &self,
+        label: &str,
+        provider: Provider,
+        account: Option<String>,
+        api_base: Option<String>,
+        max_output_tokens: Option<u64>,
+        reasoning_effort: Option<String>,
+    ) -> Result<ResolvedProviderFields, String> {
+        let switched = provider != self.top_provider;
+        let account = match account {
+            Some(account) => {
+                validate_account_name(&account).map_err(|error| format!("{label}: {error}"))?;
+                account
+            }
+            None if switched => default_account_for_provider(provider).to_owned(),
+            None => self.top_account.to_owned(),
+        };
+        let auth_file = resolve_account_auth_file(&account)?;
+        let api_base = match api_base {
+            Some(base) => base,
+            None if switched => provider.default_api_base().to_owned(),
+            None => self.top_api_base.to_owned(),
+        };
+        let max_output_tokens = match max_output_tokens {
+            Some(tokens) => Some(tokens),
+            None if switched && provider == Provider::Anthropic => {
+                Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+            }
+            None if switched => None,
+            None => self.top_max_output_tokens,
+        };
+        let reasoning_effort =
+            reasoning_effort.unwrap_or_else(|| self.top_reasoning_effort.to_owned());
+        Ok(ResolvedProviderFields {
+            account,
+            auth_file,
+            api_base,
+            max_output_tokens,
+            reasoning_effort,
+        })
+    }
 }
 
 fn resolve_model_spec(
@@ -522,7 +559,6 @@ fn resolve_model_spec(
         RawModelSpec::Object(obj) => obj,
     };
     let provider = obj.provider.unwrap_or(defaults.top_provider);
-    let switched = provider != defaults.top_provider;
     let configured_provider = obj.provider.or(defaults.raw_provider);
     let prices_raw = match obj.prices.or_else(|| defaults.top_prices.cloned()) {
         Some(prices) => prices,
@@ -534,47 +570,80 @@ fn resolve_model_spec(
     };
     let prices = prices_raw.resolved_for_provider(provider);
     let account_configured = obj.account.is_some();
-    let account = match obj.account {
-        Some(account) => {
-            validate_account_name(&account).map_err(|error| format!("{field_name}: {error}"))?;
-            account
-        }
-        None if switched => default_account_for_provider(provider).to_owned(),
-        None => defaults.top_account.to_owned(),
-    };
-    let auth_file = resolve_account_auth_file(&account)?;
     let api_base_configured = obj.api_base.is_some();
-    let api_base = match obj.api_base {
-        Some(base) => base,
-        None if switched => provider.default_api_base().to_owned(),
-        None => defaults.top_api_base.to_owned(),
-    };
-    let max_output_tokens = match obj.max_output_tokens {
-        Some(tokens) => Some(tokens),
-        None if switched && provider == Provider::Anthropic => {
-            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-        }
-        None if switched => None,
-        None => defaults.top_max_output_tokens,
-    };
-    let reasoning_effort = obj
-        .reasoning_effort
-        .unwrap_or_else(|| defaults.top_reasoning_effort.to_owned());
+    let resolved = defaults.resolve_fields(
+        field_name,
+        provider,
+        obj.account,
+        obj.api_base,
+        obj.max_output_tokens,
+        obj.reasoning_effort,
+    )?;
     Ok(ModelSpec {
         provider,
         configured_provider,
         model: obj.model,
-        reasoning_effort,
-        api_base,
+        reasoning_effort: resolved.reasoning_effort,
+        api_base: resolved.api_base,
         api_base_configured,
-        account,
+        account: resolved.account,
         account_configured,
-        auth_file,
-        max_output_tokens,
+        auth_file: resolved.auth_file,
+        max_output_tokens: resolved.max_output_tokens,
         prices,
         prices_raw,
         timeout_seconds: obj.timeout_seconds,
     })
+}
+
+fn split_rle_slot<T: Clone>(
+    items: &mut Vec<T>,
+    agent: u32,
+    total_agents: u32,
+    get_count: impl Fn(&T) -> u32,
+    set_count: impl Fn(&mut T, u32),
+) -> &mut T {
+    assert!(
+        agent >= 1 && agent <= total_agents,
+        "agent {agent} is out of range 1..={total_agents}"
+    );
+    let mut remaining = agent - 1;
+    let mut found = None;
+    for (index, item) in items.iter().enumerate() {
+        let count = get_count(item);
+        assert!(count >= 1, "agent group count must be at least 1");
+        if remaining < count {
+            found = Some((index, remaining, count));
+            break;
+        }
+        remaining -= count;
+    }
+    let Some((index, offset, total)) = found else {
+        unreachable!("agent {agent} must fall within validated groups");
+    };
+    if total == 1 {
+        return &mut items[index];
+    }
+    let before = offset;
+    let after = total - offset - 1;
+    let base = items[index].clone();
+    let mut replacement = Vec::with_capacity(3);
+    if before > 0 {
+        let mut head = base.clone();
+        set_count(&mut head, before);
+        replacement.push(head);
+    }
+    let target_offset = replacement.len();
+    let mut middle = base.clone();
+    set_count(&mut middle, 1);
+    replacement.push(middle);
+    if after > 0 {
+        let mut tail = base;
+        set_count(&mut tail, after);
+        replacement.push(tail);
+    }
+    items.splice(index..=index, replacement);
+    &mut items[index + target_offset]
 }
 
 impl Config {
@@ -644,6 +713,15 @@ impl Config {
             .clone()
             .unwrap_or_else(|| default_account_for_provider(top_provider).to_owned());
         let top_auth_file = resolve_account_auth_file(&top_account)?;
+        let defaults = TopModelDefaults {
+            top_provider,
+            raw_provider: raw.provider,
+            top_account: &top_account,
+            top_api_base: &api_base,
+            top_max_output_tokens: max_output_tokens,
+            top_reasoning_effort: &reasoning_effort,
+            top_prices: raw.prices.as_ref(),
+        };
 
         let (raw_agents_was_list, agents, groups) = match raw.agents {
             RawAgents::Count(count) => {
@@ -742,34 +820,16 @@ impl Config {
                         }
                     };
                     let prices = prices_raw.resolved_for_provider(spec_provider);
-                    let account = match spec.account {
-                        Some(account) => {
-                            validate_account_name(&account)
-                                .map_err(|error| format!("{label}: {error}"))?;
-                            account
-                        }
-                        None if switched => default_account_for_provider(spec_provider).to_owned(),
-                        None => top_account.clone(),
-                    };
-                    let auth_file = resolve_account_auth_file(&account)?;
-                    let spec_api_base = match spec.api_base {
-                        Some(base) => base,
-                        None if switched => spec_provider.default_api_base().to_owned(),
-                        None => api_base.clone(),
-                    };
-                    let spec_max_output_tokens = match spec.max_output_tokens {
-                        Some(tokens) => Some(tokens),
-                        None if switched && spec_provider == Provider::Anthropic => {
-                            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-                        }
-                        None if switched => None,
-                        None => max_output_tokens,
-                    };
+                    let resolved = defaults.resolve_fields(
+                        &label,
+                        spec_provider,
+                        spec.account,
+                        spec.api_base,
+                        spec.max_output_tokens,
+                        spec.reasoning_effort,
+                    )?;
                     let spec_context_window_tokens = context_window_tokens_override
                         .unwrap_or_else(|| default_context_window_tokens(spec_provider));
-                    let spec_reasoning_effort = spec
-                        .reasoning_effort
-                        .unwrap_or_else(|| reasoning_effort.clone());
                     let spec_allow_host_network = spec
                         .allow_host_network
                         .or(raw.allow_host_network)
@@ -791,11 +851,11 @@ impl Config {
                         provider: spec_provider,
                         configured_provider,
                         model,
-                        reasoning_effort: spec_reasoning_effort,
-                        api_base: spec_api_base,
-                        account,
-                        auth_file,
-                        max_output_tokens: spec_max_output_tokens,
+                        reasoning_effort: resolved.reasoning_effort,
+                        api_base: resolved.api_base,
+                        account: resolved.account,
+                        auth_file: resolved.auth_file,
+                        max_output_tokens: resolved.max_output_tokens,
                         context_window_tokens: spec_context_window_tokens,
                         prices,
                         prices_raw,
@@ -807,15 +867,6 @@ impl Config {
             }
         };
 
-        let defaults = TopModelDefaults {
-            top_provider,
-            raw_provider: raw.provider,
-            top_account: &top_account,
-            top_api_base: &api_base,
-            top_max_output_tokens: max_output_tokens,
-            top_reasoning_effort: &reasoning_effort,
-            top_prices: raw.prices.as_ref(),
-        };
         let judge_model = raw
             .judge_model
             .map(|spec| resolve_model_spec(spec, "judge_model", &defaults))
@@ -866,19 +917,24 @@ impl Config {
         self.referee.as_ref().unwrap_or(&package.manifest.referee)
     }
 
-    pub fn resolved_slot_role_and_baton<'a>(
+    pub(super) fn resolve_slot_role_and_baton<'a>(
         &'a self,
+        slot: &'a AgentSlot,
         package: &'a Package,
         agent: u32,
     ) -> Result<(&'a str, BatonMode, Option<f64>), String> {
-        let slot = self.slot(agent);
         assert!(
             !package.manifest.roles.is_empty(),
             "validated package manifest declares at least one role"
         );
         let (role_name, manifest_baton) = match slot.role.as_deref() {
             Some(requested) => {
-                let Some(manifest_baton) = package.manifest.role_baton(requested) else {
+                let Some((declared, manifest_baton)) = package
+                    .manifest
+                    .roles
+                    .iter()
+                    .find(|(declared, _)| declared == requested)
+                else {
                     let declared: Vec<&str> = package
                         .manifest
                         .roles
@@ -890,15 +946,7 @@ impl Config {
                         declared.join(", ")
                     ));
                 };
-                let Some((declared, _)) = package
-                    .manifest
-                    .roles
-                    .iter()
-                    .find(|(declared, _)| declared == requested)
-                else {
-                    unreachable!("role_baton found declared role");
-                };
-                (declared.as_str(), manifest_baton)
+                (declared.as_str(), *manifest_baton)
             }
             None => {
                 let index = ((agent - 1) as usize) % package.manifest.roles.len();
@@ -918,15 +966,19 @@ impl Config {
         Ok((role_name, baton, leg_dollars))
     }
 
-    pub fn agent_count(&self) -> u32 {
-        self.agents
+    pub fn resolved_slot_role_and_baton<'a>(
+        &'a self,
+        package: &'a Package,
+        agent: u32,
+    ) -> Result<(&'a str, BatonMode, Option<f64>), String> {
+        self.resolve_slot_role_and_baton(self.slot(agent), package, agent)
     }
 
     pub fn slot(&self, agent: u32) -> &AgentSlot {
-        let count = self.agent_count();
         assert!(
-            agent >= 1 && agent <= count,
-            "agent {agent} is out of range 1..={count}"
+            agent >= 1 && agent <= self.agents,
+            "agent {agent} is out of range 1..={}",
+            self.agents
         );
         let mut remaining = agent - 1;
         for group in &self.groups {
@@ -940,48 +992,14 @@ impl Config {
     }
 
     pub(crate) fn slot_mut(&mut self, agent: u32) -> &mut AgentSlot {
-        assert!(
-            agent >= 1 && agent <= self.agents,
-            "agent {agent} is out of range 1..={}",
-            self.agents
+        let group = split_rle_slot(
+            &mut self.groups,
+            agent,
+            self.agents,
+            |group| group.count,
+            |group, count| group.count = count,
         );
-        let mut remaining = agent - 1;
-        let mut found = None;
-        for (index, group) in self.groups.iter().enumerate() {
-            assert!(group.count >= 1, "agent group count must be at least 1");
-            if remaining < group.count {
-                found = Some((index, remaining));
-                break;
-            }
-            remaining -= group.count;
-        }
-        let Some((index, offset)) = found else {
-            unreachable!("agent {agent} must fall within validated groups");
-        };
-        if self.groups[index].count == 1 {
-            return &mut self.groups[index].slot;
-        }
-        let total = self.groups[index].count;
-        let before = offset;
-        let after = total - offset - 1;
-        let slot = self.groups[index].slot.clone();
-        let mut replacement = Vec::with_capacity(3);
-        if before > 0 {
-            replacement.push(AgentGroup {
-                slot: slot.clone(),
-                count: before,
-            });
-        }
-        let target_offset = replacement.len();
-        replacement.push(AgentGroup {
-            slot: slot.clone(),
-            count: 1,
-        });
-        if after > 0 {
-            replacement.push(AgentGroup { slot, count: after });
-        }
-        self.groups.splice(index..=index, replacement);
-        &mut self.groups[index + target_offset].slot
+        &mut group.slot
     }
 
     pub(crate) fn set_extended_limits(
@@ -1010,75 +1028,23 @@ impl Config {
     }
 
     pub(crate) fn update_raw_slot(&mut self, agent: u32, f: impl FnOnce(&mut RawAgentSpec)) {
-        assert!(
-            agent >= 1 && agent <= self.agents,
-            "agent {agent} is out of range 1..={}",
-            self.agents
-        );
         if let RawAgents::Count(total) = self.raw.agents {
-            let mut specs = Vec::with_capacity(3);
-            let before = agent - 1;
-            let after = total - agent;
-            if before > 0 {
-                specs.push(RawAgentSpec {
-                    count: (before > 1).then_some(before),
-                    ..RawAgentSpec::default()
-                });
-            }
-            let target_idx = specs.len();
-            specs.push(RawAgentSpec::default());
-            if after > 0 {
-                specs.push(RawAgentSpec {
-                    count: (after > 1).then_some(after),
-                    ..RawAgentSpec::default()
-                });
-            }
-            f(&mut specs[target_idx]);
-            self.raw.agents = RawAgents::Specs(specs);
-            self.coalesce_raw_and_groups();
-            return;
+            self.raw.agents = RawAgents::Specs(vec![RawAgentSpec {
+                count: (total > 1).then_some(total),
+                ..RawAgentSpec::default()
+            }]);
         }
         let RawAgents::Specs(specs) = &mut self.raw.agents else {
-            unreachable!("Count handled above");
+            unreachable!("Count normalized above");
         };
-        let mut remaining = agent - 1;
-        let mut found = None;
-        for (index, spec) in specs.iter().enumerate() {
-            let count = spec.count.unwrap_or(1);
-            assert!(count >= 1, "raw agent spec count must be at least 1");
-            if remaining < count {
-                found = Some((index, remaining, count));
-                break;
-            }
-            remaining -= count;
-        }
-        let Some((index, offset, total)) = found else {
-            unreachable!("agent {agent} must fall within validated raw specs");
-        };
-        let target_idx = if total == 1 {
-            index
-        } else {
-            let before = offset;
-            let after = total - offset - 1;
-            let mut base = specs[index].clone();
-            base.count = None;
-            let mut replacement = Vec::with_capacity(3);
-            if before > 0 {
-                let mut head = base.clone();
-                head.count = (before > 1).then_some(before);
-                replacement.push(head);
-            }
-            let target_offset = replacement.len();
-            replacement.push(base.clone());
-            if after > 0 {
-                let mut tail = base;
-                tail.count = (after > 1).then_some(after);
-                replacement.push(tail);
-            }
-            specs.splice(index..=index, replacement);
-            index + target_offset
-        };
-        f(&mut specs[target_idx]);
+        let target = split_rle_slot(
+            specs,
+            agent,
+            self.agents,
+            |spec| spec.count.unwrap_or(1),
+            |spec, count| spec.count = (count > 1).then_some(count),
+        );
+        f(target);
         self.coalesce_raw_and_groups();
     }
 
@@ -1116,7 +1082,10 @@ impl Config {
                 merged.push(spec);
             }
         }
-        if !self.raw_agents_was_list && merged.len() == 1 && merged[0].is_empty_fields() {
+        if !self.raw_agents_was_list
+            && merged.len() == 1
+            && merged[0].same_fields(&RawAgentSpec::default())
+        {
             self.raw.agents = RawAgents::Count(self.agents);
         } else {
             *specs = merged;
@@ -1138,6 +1107,10 @@ impl Config {
     }
 
     pub fn briefs_read(&self) -> Result<BTreeMap<PathBuf, String>, String> {
+        let accounts = accounts_root().ok().map(|dir| {
+            let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            (dir, canonical)
+        });
         let mut texts = BTreeMap::new();
         let mut first_agent: u32 = 1;
         for group in &self.groups {
@@ -1149,8 +1122,33 @@ impl Config {
             if let Some(brief) = &slot.brief
                 && !texts.contains_key(brief)
             {
+                let overlap_err = |accounts_dir: &Path| {
+                    format!(
+                        "brief {} of {label} overlaps the protected accounts directory {}; place briefs outside credential directories",
+                        brief.display(),
+                        accounts_dir.display()
+                    )
+                };
+                if let Some((accounts_dir, _)) = &accounts
+                    && paths_overlap(brief, accounts_dir)
+                {
+                    return Err(overlap_err(accounts_dir));
+                }
                 let bytes = read_regular_nofollow(brief, CONFIG_READ_BYTES_MAX)
                     .map_err(|error| format!("{error}; give {label} a readable UTF-8 brief"))?;
+                if let Some((accounts_dir, accounts_canonical)) = &accounts {
+                    let canonical = brief.canonicalize().map_err(|error| {
+                        format!(
+                            "cannot resolve brief {} of {label}: {error}",
+                            brief.display()
+                        )
+                    })?;
+                    if paths_overlap(&canonical, accounts_dir)
+                        || paths_overlap(&canonical, accounts_canonical)
+                    {
+                        return Err(overlap_err(accounts_dir));
+                    }
+                }
                 let text = String::from_utf8(bytes).map_err(|_| {
                     format!(
                         "{} is not UTF-8 text; give {label} a readable UTF-8 brief",
@@ -1186,7 +1184,7 @@ impl Config {
             model: &slot.model,
             reasoning_effort: &slot.reasoning_effort,
             api_base: &slot.api_base,
-            account: self.account_for_agent(agent),
+            account: &slot.account,
             auth_file: &slot.auth_file,
             max_output_tokens: slot.max_output_tokens,
             context_window_tokens: slot.context_window_tokens,
@@ -1202,10 +1200,6 @@ impl Config {
         &self.slot(agent).model
     }
 
-    pub fn account_for_agent(&self, agent: u32) -> &str {
-        &self.slot(agent).account
-    }
-
     pub fn context_window_for_agent(&self, agent: u32) -> u64 {
         self.slot(agent).context_window_tokens
     }
@@ -1215,15 +1209,12 @@ impl Config {
         native: &NativeRunner<'_>,
         proxy_socket: Option<&Path>,
     ) -> agent::SessionConfig {
-        let configured_provider = native
-            .configured_provider
-            .or_else(|| (native.provider != Provider::OpenAiResponses).then_some(native.provider));
         let credentials = match proxy_socket {
             Some(socket) => agent::Credentials::ProxySocket(socket.to_path_buf()),
             None => agent::Credentials::AuthFile(native.auth_file.to_path_buf()),
         };
         agent::SessionConfig {
-            configured_provider,
+            configured_provider: native.configured_provider,
             provider: native.provider,
             model: native.model.to_owned(),
             reasoning_effort: native.reasoning_effort.to_owned(),
@@ -1243,10 +1234,7 @@ impl Config {
     }
 
     pub fn to_json_value(&self) -> Value {
-        let mut raw = self.raw.clone();
-        raw.budget_dollars = self.budget_dollars;
-        raw.judge_budget_dollars = self.judge_budget_dollars;
-        let Ok(value) = serde_json::to_value(&raw) else {
+        let Ok(value) = serde_json::to_value(&self.raw) else {
             unreachable!("validated RawConfig serializes to JSON");
         };
         value
