@@ -383,6 +383,15 @@ exit 1"#]);
 
 #[test]
 fn baton_blind_hides_the_results_and_the_record_of_others() {
+    let single_dir_blind = Swarm::new(&["exit 1"]).with("baton", json!("blind"));
+    assert!(
+        single_dir_blind
+            .refused()
+            .contains("\"blind\" slots are unsupported on single-direction objectives")
+    );
+
+    let one_metric_judge =
+        r#"echo "{\"status\":\"valid\",\"score\":{\"m\":$(cat answer)},\"feedback\":\"ok\"}""#;
     let swarm = Swarm::new(&[
         r#"
 echo 5 > answer; submit answer
@@ -399,15 +408,24 @@ results > listing
 touch $ROOT/two-listed
 exit 1"#,
     ])
-    .with("baton", json!("blind"));
+    .with("baton", json!("blind"))
+    .manifest_json(json!({
+        "objective": { "kind": "pareto-frontier", "metrics": { "m": "lower" } },
+        "judge": {
+            "sandbox": "none",
+            "command": one_metric_judge,
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+    }));
     swarm.ended("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "listing")),
-        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t5\trecord\t\"ok\"\n"
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n1\tvalid\tm=5\tfrontier\t\"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t4\trecord\t\"ok\"\n"
+        "number\tverdict\tmetrics\tfrontier\tfeedback\n1\tvalid\tm=4\tfrontier\t\"ok\"\n"
     );
     assert_eq!(
         read(&swarm.run.join("agents/2/task.md")),
@@ -446,21 +464,30 @@ take_inbox result-2 verdict2
 exit 1"#,
     ])
     .starting_record("8\n")
-    .with("baton", json!("blind"));
+    .with("baton", json!("blind"))
+    .manifest_json(json!({
+        "objective": { "kind": "pareto-frontier", "metrics": { "m": "lower" } },
+        "judge": {
+            "sandbox": "none",
+            "command": r#"echo "{\"status\":\"valid\",\"score\":{\"m\":$(cat answer)},\"feedback\":\"ok\"}""#,
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+    }));
     swarm.ended("agents_ended");
     assert_eq!(
         read(&swarm.work(1, "verdict1")),
-        "Submission 1 is valid: measure 5. Feedback: \"ok\"\n"
+        "Submission 1 is valid: m=5. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict1")),
-        "Submission 1 is valid: measure 10. Feedback: \"ok\"\n"
+        "Submission 1 is valid: m=10. Feedback: \"ok\"\n"
     );
     assert_eq!(
         read(&swarm.work(2, "verdict2")),
-        "Submission 2 is valid: measure 7. Feedback: \"ok\"\n"
+        "Submission 2 is valid: m=7. Feedback: \"ok\"\n"
     );
-    assert_eq!(read(&swarm.run.join("record/answer")), "5\n");
+    assert_eq!(read(&swarm.run.join("frontier/1/answer")), "5\n");
 }
 
 #[test]
@@ -620,7 +647,7 @@ fn bwrap_preflight_respects_config_referee_override_and_rejects_system_package_f
         },
     }));
     let mut cfg = swarm.config.clone();
-    cfg["referee"] = json!("plateau");
+    cfg["referee"] = json!("relay");
     std::fs::write(tmp_run.join("config.json"), cfg.to_string()).expect("write tmp config");
     let override_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
@@ -843,6 +870,8 @@ exit 1
         },
         "referee": {
             "command": "referee/run.sh",
+            "scope": "swarm",
+            "check_every_turns": 25,
             "sandbox": "none",
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,

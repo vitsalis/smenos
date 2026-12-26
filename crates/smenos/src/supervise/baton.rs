@@ -1,11 +1,11 @@
-use super::{STARTING_RECORD_NUMBER, Standing, Supervisor};
+use super::{Life, STARTING_RECORD_NUMBER, Standing, Supervisor};
 use crate::config::{
     BatonMode, CATALOG_DIRECTORY_NAME, CATALOG_FILE_NAME, Direction, FRONTIER_DIRECTORY_NAME,
-    FRONTIER_FILE_NAME, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, directory_create,
-    files_copy,
+    FRONTIER_FILE_NAME, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, SELF_SETTLED_FILE_NAME,
+    SandboxMode, directory_create, files_copy,
 };
 use crate::events::{RunEvent, since_epoch};
-use crate::fs_safe::{copy_workspace_tree_nofollow, file_write_atomic};
+use crate::fs_safe::{copy_workspace_tree_nofollow, file_write_atomic, remove_dir_all_safe};
 use crate::results::{self, Judged, files_directory};
 use crate::session_dir::{
     WORK_DIRECTORY_NAME, session_directory, sync_entry_dir_baton_fs, sync_record_baton_fs,
@@ -13,6 +13,7 @@ use crate::session_dir::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Serialize)]
 struct RecordBatonMeta {
@@ -29,6 +30,13 @@ struct FrontierBatonEntry<'a> {
 #[derive(Serialize)]
 struct CatalogBatonEntry<'a> {
     id: u64,
+    key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    score: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct SelfSettledCatalogEntry<'a> {
     key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f64>,
@@ -149,6 +157,7 @@ impl Supervisor {
     }
 
     fn on_baton_moved(&mut self, at: u64, spend_at_move: f64) {
+        self.baton_move_generation = self.baton_move_generation.saturating_add(1);
         self.last_move_active_secs = Some(
             self.prior_active_seconds
                 .saturating_add(at.saturating_sub(self.part_start_at)),
@@ -158,6 +167,10 @@ impl Supervisor {
             let number = self.agents[idx].number;
             if self.slot_baton_mode(number) != BatonMode::Blind {
                 self.agents[idx].leg.quiesced_idle = false;
+                self.agents[idx].zero_sub_completed_streak = 0;
+                if let Life::WaitingContinue { after } = &mut self.agents[idx].life {
+                    *after = Instant::now();
+                }
             }
         }
     }
@@ -288,7 +301,66 @@ impl Supervisor {
         Ok(())
     }
 
+    pub(super) fn sync_slot_leg_baton(
+        &mut self,
+        index: usize,
+        preserve_existing_seed: bool,
+    ) -> Result<(), String> {
+        let agent = self.agents[index].number;
+        let current_leg = self.agents[index].leg.current;
+        let (_, baton_mode, _) = self.setup.slot_role_baton_leg(agent)?;
+        let slot_dir = self.setup.leg_baton_directory(agent);
+        match (
+            self.setup.config.sandbox,
+            baton_mode,
+            &self.setup.package.manifest.objective,
+            current_leg,
+        ) {
+            (SandboxMode::Bwrap, BatonMode::Seed, _, _) => {
+                if preserve_existing_seed && slot_dir.is_dir() {
+                    return Ok(());
+                }
+                remove_dir_all_safe(&slot_dir)?;
+                let host_baton = self.setup.baton_directory();
+                if host_baton.exists() {
+                    copy_workspace_tree_nofollow(&host_baton, &slot_dir)?;
+                } else {
+                    directory_create(&slot_dir)?;
+                }
+            }
+            (_, BatonMode::Blind, Objective::Catalog { .. }, leg) if leg >= 2 => {
+                remove_dir_all_safe(&slot_dir)?;
+                directory_create(&slot_dir)?;
+                let own_prior: Vec<Judged> = results::blind_visible_results(&self.results, agent)
+                    .into_iter()
+                    .filter(|r| r.leg().is_some_and(|l| l < leg))
+                    .collect();
+                let accepted =
+                    results::frontier(&own_prior, &self.setup.package.manifest.objective);
+                let entries: Vec<SelfSettledCatalogEntry<'_>> = accepted
+                    .iter()
+                    .map(|entry| {
+                        let Some((key, score)) = entry.finding() else {
+                            unreachable!("accepted catalog entry {} has finding", entry.number);
+                        };
+                        SelfSettledCatalogEntry { key, score }
+                    })
+                    .collect();
+                let Ok(mut bytes) = serde_json::to_vec_pretty(&entries) else {
+                    unreachable!("self_settled entries serialize");
+                };
+                bytes.push(b'\n');
+                file_write_atomic(&slot_dir.join(SELF_SETTLED_FILE_NAME), &bytes)?;
+            }
+            _ => {
+                remove_dir_all_safe(&slot_dir)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn seed_leg_workspace(&mut self, index: usize) -> Result<(), String> {
+        self.sync_slot_leg_baton(index, false)?;
         let agent = self.agents[index].number;
         let new_leg = self.agents[index].leg.current;
         let (_, baton_mode, _) = self.setup.slot_role_baton_leg(agent)?;
@@ -299,31 +371,6 @@ impl Supervisor {
             copy_workspace_tree_nofollow(ws, &work_dir)?;
         }
         self.agents[index].leg.seeded_line = None;
-        if baton_mode == BatonMode::Blind {
-            if matches!(
-                self.setup.package.manifest.objective,
-                Objective::Catalog { .. }
-            ) && new_leg >= 2
-            {
-                let mut prior_keys: Vec<String> = Vec::new();
-                for res in &self.results {
-                    if res.agent() == Some(agent)
-                        && res.leg().is_some_and(|l| l < new_leg)
-                        && let Some((key, _)) = res.finding()
-                        && !prior_keys.iter().any(|existing| existing == key)
-                    {
-                        prior_keys.push(key.to_owned());
-                    }
-                }
-                if !prior_keys.is_empty() {
-                    self.agents[index].leg.seeded_line = Some(format!(
-                        "- Earlier legs of your slot already settled valid findings for key(s): {}; focus on distinct findings.",
-                        prior_keys.join(", ")
-                    ));
-                }
-            }
-            return Ok(());
-        }
         if baton_mode != BatonMode::Seed {
             return Ok(());
         }

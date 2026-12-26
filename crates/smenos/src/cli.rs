@@ -22,7 +22,7 @@ pub const TEST_JUDGE_COMMAND: &str = "test-judge";
 
 macro_rules! init_package_usage {
     () => {
-        "smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]"
+        "smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>] [--referee <relay|plateau>]"
     };
 }
 macro_rules! init_run_usage {

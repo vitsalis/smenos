@@ -468,6 +468,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     let mut effective_ends_at = *started_ends_at;
     let mut effective_budget = *started_budget;
     let mut effective_judge_budget = (*started_judge_budget).or(config.judge_budget_dollars);
+    let mut effective_stall_dollars = config.stall_dollars;
     for rec in &latest_part[1..] {
         match &rec.event {
             RunEvent::End { .. } => break,
@@ -475,6 +476,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 ends_at,
                 budget_dollars,
                 judge_budget_dollars,
+                stall_dollars,
             } => {
                 if let Some(ends_at) = ends_at {
                     effective_ends_at = Some(*ends_at);
@@ -484,6 +486,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 }
                 if let Some(jbudget) = judge_budget_dollars {
                     effective_judge_budget = Some(*jbudget);
+                }
+                if let Some(stall) = stall_dollars {
+                    effective_stall_dollars = Some(*stall);
                 }
             }
             _ => {}
@@ -755,7 +760,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         config.judge_model.as_ref().map(|spec| &spec.prices),
         &events,
     )?;
-    let referee_spend = referee_spend_total(run, &events)?;
+    let referee_spend = referee_spend_total(
+        run,
+        config.referee_model.as_ref().map(|spec| &spec.prices),
+        &events,
+    )?;
     let mut spend_total = referee_spend;
     let mut submissions = 0;
     let mut valid_count = 0;
@@ -1062,6 +1071,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         if let Some(jbudget) = effective_judge_budget {
             root.insert("judge_budget_dollars".to_owned(), json!(jbudget));
         }
+        if let Some(stall) = effective_stall_dollars {
+            root.insert("stall_dollars".to_owned(), json!(stall));
+        }
         root.insert("objective".to_owned(), objective_json);
         root.insert(
             "submissions".to_owned(),
@@ -1112,6 +1124,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         println!("time\t{span}");
     }
     println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
+    if let Some(stall) = effective_stall_dollars {
+        println!("stall_dollars\t${stall:.2}");
+    }
     if config.judge_model.is_some() || judge_spend > 0.0 {
         match effective_judge_budget {
             Some(jbudget) => println!(

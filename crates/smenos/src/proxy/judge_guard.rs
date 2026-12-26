@@ -27,6 +27,7 @@ pub(super) struct SharedJudgeState {
     ledger: SlotUsageLedger,
     prices: Prices,
     expected_model: String,
+    label: &'static str,
     budget_dollars: Mutex<f64>,
 }
 
@@ -37,16 +38,33 @@ impl SharedJudgeState {
         expected_model: String,
         budget_dollars: f64,
     ) -> Self {
+        Self::new_with_label(ledger, prices, expected_model, budget_dollars, "judge")
+    }
+
+    pub(super) fn new_with_label(
+        ledger: SlotUsageLedger,
+        prices: Prices,
+        expected_model: String,
+        budget_dollars: f64,
+        label: &'static str,
+    ) -> Self {
         assert!(
-            budget_dollars.is_finite() && budget_dollars > 0.0,
-            "judge_budget_dollars must be finite and positive"
+            budget_dollars.is_finite()
+                && budget_dollars >= 0.0
+                && (label != "judge" || budget_dollars > 0.0),
+            "{label} budget_dollars must be finite and valid"
         );
         Self {
             ledger,
             prices,
             expected_model,
+            label,
             budget_dollars: Mutex::new(budget_dollars),
         }
+    }
+
+    pub(super) fn label(&self) -> &'static str {
+        self.label
     }
 
     pub(super) fn expected_model(&self) -> &str {
@@ -58,7 +76,7 @@ impl SharedJudgeState {
     }
 
     pub(super) fn spent_dollars(&self) -> Result<f64, String> {
-        self.ledger.spent_dollars(&self.prices)
+        self.ledger.spent_dollars_labeled(&self.prices, self.label)
     }
 
     pub(super) fn ensure_persisted(&self) -> Result<(), String> {
@@ -74,20 +92,26 @@ impl SharedJudgeState {
             return Ok(());
         }
         self.ledger
-            .record_priced_with_peak(0, delta, peak_context, &self.prices)
+            .record_priced_with_peak(0, delta, peak_context, &self.prices, self.label)
     }
 
     pub(super) fn set_budget_dollars(&self, budget_dollars: f64) {
         assert!(
-            budget_dollars.is_finite() && budget_dollars > 0.0,
-            "judge_budget_dollars must be finite and positive"
+            budget_dollars.is_finite()
+                && budget_dollars >= 0.0
+                && (self.label != "judge" || budget_dollars > 0.0),
+            "{} budget_dollars must be finite and valid",
+            self.label
         );
         *lock_or_recover(&self.budget_dollars) = budget_dollars;
     }
 
     pub(super) fn is_budget_exceeded(&self) -> bool {
         let budget_dollars = *lock_or_recover(&self.budget_dollars);
-        match self.ledger.persisted_spent_dollars(&self.prices) {
+        match self
+            .ledger
+            .persisted_spent_dollars_labeled(&self.prices, self.label)
+        {
             Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
             None => false,
         }
@@ -396,10 +420,10 @@ impl JudgeSlotState {
                         fallback_record = Some((unpaid, peak));
                     }
                     if meter.metering_error.is_none() {
-                        meter.metering_error = Some(
-                            "judge model returned a 2xx response without token usage metadata"
-                                .to_owned(),
-                        );
+                        meter.metering_error = Some(format!(
+                            "{} model returned a 2xx response without token usage metadata",
+                            self.shared.label()
+                        ));
                     }
                 }
                 if let Some(msg) = quota_msg
@@ -425,7 +449,7 @@ impl JudgeSlotState {
         if persisted { Ok(()) } else { Err(()) }
     }
 
-    fn settle_in_flight_for_invocation(&self, invocation_id: u64) {
+    pub(super) fn settle_in_flight_for_invocation(&self, invocation_id: u64) {
         let mut to_record: Vec<(TokenCounts, u64)> = Vec::new();
         {
             let mut map = lock_or_recover(&self.invocations);
@@ -445,10 +469,10 @@ impl JudgeSlotState {
                     }
                 }
                 if saw_unmetered_in_flight && meter.metering_error.is_none() {
-                    meter.metering_error = Some(
-                        "judge exited before an in-flight model request reported token usage"
-                            .to_owned(),
-                    );
+                    meter.metering_error = Some(format!(
+                        "{} exited before an in-flight model request reported token usage",
+                        self.shared.label()
+                    ));
                 }
             }
         }
@@ -495,20 +519,21 @@ impl JudgeSlotState {
 pub(super) fn validate_and_normalize_judge_request_body(
     provider: Provider,
     expected_model: &str,
+    label: &str,
     body: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let Ok(mut parsed) = serde_json::from_slice::<Value>(&body) else {
-        return Err("judge model request body must be valid JSON".to_owned());
+        return Err(format!("{label} model request body must be valid JSON"));
     };
     let Some(obj) = parsed.as_object_mut() else {
-        return Err("judge model request body must be a JSON object".to_owned());
+        return Err(format!("{label} model request body must be a JSON object"));
     };
     let mut needs_rewrite = false;
     match obj.get("model") {
         Some(Value::String(model)) if model == expected_model => {}
         Some(Value::String(_)) => {
             return Err(format!(
-                "judge proxy requires model {expected_model:?}; omit \"model\" or set it to {expected_model:?}"
+                "{label} proxy requires model {expected_model:?}; omit \"model\" or set it to {expected_model:?}"
             ));
         }
         Some(Value::Null) | None => {
@@ -516,20 +541,22 @@ pub(super) fn validate_and_normalize_judge_request_body(
             needs_rewrite = true;
         }
         Some(_) => {
-            return Err("judge proxy requires string \"model\" field".to_owned());
+            return Err(format!("{label} proxy requires string \"model\" field"));
         }
     }
     match obj.get("service_tier") {
         None | Some(Value::Null) => {}
         Some(Value::String(tier)) if tier == "auto" || tier == "default" => {}
         Some(_) => {
-            return Err("judge proxy only permits \"auto\" or \"default\" service_tier".to_owned());
+            return Err(format!(
+                "{label} proxy only permits \"auto\" or \"default\" service_tier"
+            ));
         }
     }
     match obj.get("background") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => {}
         Some(_) => {
-            return Err("judge proxy does not permit background requests".to_owned());
+            return Err(format!("{label} proxy does not permit background requests"));
         }
     }
     if ensure_openrouter_stream_usage(provider, obj).map_err(str::to_owned)? {
@@ -979,6 +1006,7 @@ mod tests {
             validate_and_normalize_judge_request_body(
                 Provider::OpenAiResponses,
                 "gpt-5-judge",
+                "judge",
                 br#"{"model":"gpt-5-judge","input":"ok","service_tier":"auto","background":false}"#
                     .to_vec(),
             )
@@ -987,6 +1015,7 @@ mod tests {
         let Ok(filled) = validate_and_normalize_judge_request_body(
             Provider::OpenAiResponses,
             "gpt-5-judge",
+            "judge",
             br#"{"input":"missing model"}"#.to_vec(),
         ) else {
             panic!("missing model should be injected");
@@ -999,14 +1028,24 @@ mod tests {
             validate_and_normalize_judge_request_body(
                 Provider::OpenAiResponses,
                 "gpt-5-judge",
+                "judge",
                 br#"{"model":"gpt-5-pro","input":"spoofed"}"#.to_vec(),
             )
             .is_err()
         );
+        let referee_err = validate_and_normalize_judge_request_body(
+            Provider::OpenAiResponses,
+            "gpt-5-referee",
+            "referee",
+            br#"{"model":"gpt-5-pro","input":"spoofed"}"#.to_vec(),
+        )
+        .expect_err("referee model spoof must fail");
+        assert!(referee_err.contains("referee proxy"), "{referee_err}");
         assert!(
             validate_and_normalize_judge_request_body(
                 Provider::OpenAiResponses,
                 "gpt-5-judge",
+                "judge",
                 br#"{"model":"gpt-5-judge","service_tier":"priority","input":"x"}"#.to_vec(),
             )
             .is_err()
@@ -1015,6 +1054,7 @@ mod tests {
             validate_and_normalize_judge_request_body(
                 Provider::OpenAiResponses,
                 "gpt-5-judge",
+                "judge",
                 br#"{"model":"gpt-5-judge","background":true,"input":"x"}"#.to_vec(),
             )
             .is_err()
@@ -1023,6 +1063,7 @@ mod tests {
         let Ok(rewritten) = validate_and_normalize_judge_request_body(
             Provider::OpenRouter,
             "openai/gpt-5",
+            "judge",
             br#"{"model":"openai/gpt-5","stream":true,"messages":[]}"#.to_vec(),
         ) else {
             panic!("openrouter stream rewrite");
@@ -1099,6 +1140,7 @@ mod tests {
         let Err(err) = validate_and_normalize_judge_request_body(
             Provider::OpenAiResponses,
             "gpt-5-judge",
+            "judge",
             body.into_bytes(),
         ) else {
             panic!("expected spoofed model rejection");

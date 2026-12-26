@@ -1,13 +1,15 @@
 use super::{
     Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT, INBOX_CONTINUE_IMMEDIATE,
-    INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, LegState, Life, Phase, Reason, Running, Setup,
-    Supervisor, continue_wait_seconds, shares_credential,
+    INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, INBOX_WRAP_UP_CONTINUE, INBOX_WRAP_UP_EXIT,
+    INBOX_WRAP_UP_EXIT_KIND, LegResetReason, LegState, Life, Phase, Reason, Running, Setup,
+    Supervisor, WrapUp, continue_wait_seconds, shares_credential,
 };
 use crate::config::{
     AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONTINUE_MIN,
-    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, FRONTIER_FILE_NAME, Objective,
+    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, Direction, FRONTIER_FILE_NAME, Objective,
     PACKAGE_VARIABLE, Prices, RECORD_FILE_NAME, REJECTED_FILE_NAME, RESTART_WINDOW,
-    RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND, SandboxMode, scrub_proxy_env,
+    RESULTS_COMMAND, RUN_VARIABLE, SELF_SETTLED_FILE_NAME, SUBMIT_COMMAND, SandboxMode,
+    scrub_proxy_env,
 };
 use crate::events::{
     EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT,
@@ -25,8 +27,8 @@ use crate::sandbox::{
 use crate::session_dir::{
     HOME_DIRECTORY_NAME, TASK_FILE_NAME, WORK_DIRECTORY_NAME, begin_disk_leg_retirement,
     finish_disk_leg_retirement, inbox_put_to_session, open_agent_command_io,
-    open_output_tail_handle, prepare_session_for_start, read_output_last_line,
-    restore_session_files, session_directory, write_session_files,
+    open_output_tail_handle, prepare_session_for_start, restore_session_files, session_directory,
+    write_session_files,
 };
 use crate::spend::{AgentEpoch, AgentJournal, TokenCounts};
 use crate::spool;
@@ -47,6 +49,8 @@ const AGENT_FAILED_STATUS: i32 = 1;
 const AGENT_USAGE_LIMIT_STATUS: i32 = 3;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const AGENT_JOURNAL_REJECTED_PER_START_MAX: usize = 8;
+pub(super) const LOW_TOOL_EXIT_MAX_CALLS: u64 = 2;
+const MIN_REFUSAL_RESET_TURNS: u64 = 5;
 
 static AGENT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -55,7 +59,7 @@ fn next_agent_unit_name() -> String {
     next_scope_unit_name("agent", seq)
 }
 
-fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
+pub(super) fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
     assert!(wait_base > 0, "backoff requires a positive wait base");
     assert!(streak > 0, "backoff requires a positive streak");
     let shift = (streak - 1).min(CONTINUE_BACKOFF_MAX_SHIFT);
@@ -140,6 +144,20 @@ pub(super) fn inbox_deliver(agent: &mut Agent, kind: &str, text: &str) -> Result
     }
     inbox_put_to_session(&agent.session, kind, text)?;
     agent.continue_streak = 0;
+    agent.zero_sub_completed_streak = 0;
+    agent.leg.quiesced_idle = false;
+    match &mut agent.leg.wrap_up {
+        WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+            agent.leg.wrap_up = WrapUp::Active;
+        }
+        WrapUp::CapWarned { low_tool_exits } => {
+            *low_tool_exits = 0;
+        }
+        WrapUp::Active => {}
+    }
+    if let Life::Running(running) = &mut agent.life {
+        running.started_in_wrap_up = false;
+    }
     if let Life::WaitingContinue { after } = &mut agent.life {
         *after = Instant::now();
     }
@@ -170,6 +188,7 @@ pub(super) struct RetiredLegSnapshot {
     pub(super) old_leg: u64,
     pub(super) new_leg: u64,
     pub(super) tokens: TokenCounts,
+    pub(super) tool_calls: u64,
     pub(super) session_dollars: f64,
     pub(super) active_model: String,
     pub(super) active_prices: Prices,
@@ -195,7 +214,18 @@ impl Setup {
         }
     }
 
-    pub(super) fn task(&self, agent: u32, seeded_line: Option<&str>) -> Result<String, String> {
+    pub(super) fn has_blind_self_settled(&self, baton_mode: BatonMode, current_leg: u64) -> bool {
+        baton_mode == BatonMode::Blind
+            && matches!(self.package.manifest.objective, Objective::Catalog { .. })
+            && current_leg >= 2
+    }
+
+    pub(super) fn task(
+        &self,
+        agent: u32,
+        current_leg: u64,
+        seeded_line: Option<&str>,
+    ) -> Result<String, String> {
         let config = &self.config;
         let run = &self.run;
         let (role_name, baton_mode, _) = self.slot_role_baton_leg(agent)?;
@@ -230,7 +260,7 @@ impl Setup {
                 .to_owned()
         } else {
             format!(
-                "- A reply without a tool call does not end your work: a message then tells you to continue, until the last {} min of the run.",
+                "- A reply without a tool call pauses your turn: after tool calls it prompts wrap-up and rotates to a fresh leg, and repeated idle replies pause this slot, until the last {} min of the run.",
                 DEFAULT_CONTINUE_MINUTES_MIN
             )
         });
@@ -246,28 +276,60 @@ impl Setup {
         );
         if baton_mode != BatonMode::Blind {
             let baton_path = self.baton_seen();
+            let baton_label =
+                if baton_mode == BatonMode::Seed && config.sandbox == SandboxMode::Bwrap {
+                    "The leg-start snapshot of the"
+                } else {
+                    "The current"
+                };
             let baton_fact = match &self.package.manifest.objective {
                 Objective::SingleDirection { .. } => format!(
-                    "- The current record metadata ({RECORD_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and winning files are read-only in {} (${BATON_VARIABLE}).",
+                    "- {baton_label} record metadata ({RECORD_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and winning files are read-only in {} (${BATON_VARIABLE}).",
                     baton_path.display()
                 ),
                 Objective::ParetoFrontier { .. } => format!(
-                    "- The current non-dominated frontier metadata ({FRONTIER_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}).",
+                    "- {baton_label} non-dominated frontier metadata ({FRONTIER_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}).",
                     baton_path.display()
                 ),
                 Objective::Catalog { .. } => format!(
-                    "- The current catalog of accepted findings ({CATALOG_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}). Check key entries in {CATALOG_FILE_NAME} and {{id, code, feedback}} entries in {REJECTED_FILE_NAME} first to avoid duplicate work; inspect an entry directory only when challenging or extending it.",
+                    "- {baton_label} catalog of accepted findings ({CATALOG_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}). Check key entries in {CATALOG_FILE_NAME} and {{id, code, feedback}} entries in {REJECTED_FILE_NAME} first to avoid duplicate work; inspect an entry directory only when challenging or extending it.",
                     baton_path.display()
                 ),
             };
             facts.push(baton_fact);
             if baton_mode == BatonMode::Seed
-                && let Some(line) = seeded_line
+                && let Some(seeded) = seeded_line
             {
-                facts.push(line.to_owned());
+                facts.push(seeded.to_owned());
             }
-        } else if let Some(line) = seeded_line {
-            facts.push(line.to_owned());
+        } else {
+            assert!(
+                seeded_line.is_none(),
+                "blind slots never carry seeded baton hints"
+            );
+            if self.has_blind_self_settled(baton_mode, current_leg) {
+                let self_baton_path = match config.sandbox {
+                    SandboxMode::Bwrap => PathBuf::from(BATON_INSIDE),
+                    SandboxMode::None => self.leg_baton_directory(agent),
+                };
+                let hint = match &self.package.manifest.objective {
+                    Objective::Catalog { rank: Some(spec) } => {
+                        let dir_word = match spec.direction {
+                            Direction::Higher => "higher",
+                            Direction::Lower => "lower",
+                        };
+                        format!(
+                            "- Your own accepted findings and best scores from earlier legs of this slot ({SELF_SETTLED_FILE_NAME}) are read-only in {} (${BATON_VARIABLE}); avoid resubmitting a key unless your new candidate achieves a {dir_word} score.",
+                            self_baton_path.display()
+                        )
+                    }
+                    _ => format!(
+                        "- Your own accepted finding keys from earlier legs of this slot ({SELF_SETTLED_FILE_NAME}) are read-only in {} (${BATON_VARIABLE}); avoid resubmitting keys you already settled.",
+                        self_baton_path.display()
+                    ),
+                };
+                facts.push(hint);
+            }
         }
         let host_cpus = std::thread::available_parallelism()
             .map(NonZeroUsize::get)
@@ -315,16 +377,17 @@ impl Setup {
         }
     }
 
-    pub(super) fn session_refresh_with_hints(
+    pub(super) fn session_refresh(
         &self,
         agent: u32,
+        current_leg: u64,
         seeded_line: Option<&str>,
     ) -> Result<bool, String> {
         let slot = self.config.slot(agent);
         let session_config = self
             .config
             .agent_config(slot, self.proxy_socket_for_session(agent));
-        let next_task = self.task(agent, seeded_line)?;
+        let next_task = self.task(agent, current_leg, seeded_line)?;
         write_session_files(
             &self.run,
             agent,
@@ -334,13 +397,18 @@ impl Setup {
         )
     }
 
-    pub(super) fn restore_session_config(&self, agent: u32, seeded_line: Option<&str>) {
+    pub(super) fn restore_session_config(
+        &self,
+        agent: u32,
+        current_leg: u64,
+        seeded_line: Option<&str>,
+    ) {
         let slot = self.config.slot(agent);
         let session_config = self
             .config
             .agent_config(slot, self.proxy_socket_for_session(agent));
         restore_session_files(&self.run, agent, DEFAULT_AGENT_PROMPT, &session_config);
-        if let Ok(task_text) = self.task(agent, seeded_line) {
+        if let Ok(task_text) = self.task(agent, current_leg, seeded_line) {
             let session = session_directory(&self.run, agent);
             if let Ok(session_dir) = open_dir_nofollow(&session) {
                 let _ = write_atomic_in_dir_nofollow(
@@ -353,7 +421,12 @@ impl Setup {
         }
     }
 
-    pub(super) fn command(&self, agent: u32, unit: Option<&str>) -> Result<Command, String> {
+    pub(super) fn command(
+        &self,
+        agent: u32,
+        current_leg: u64,
+        unit: Option<&str>,
+    ) -> Result<Command, String> {
         let run = &self.run;
         let session = session_directory(run, agent);
         let work = session.join(WORK_DIRECTORY_NAME);
@@ -362,6 +435,8 @@ impl Setup {
         let package = self.package_seen();
         let (_, baton_mode, _) = self.slot_role_baton_leg(agent)?;
         let host_baton_dir = self.baton_directory();
+        let slot_baton_dir = self.leg_baton_directory(agent);
+        let has_blind_self_settled = self.has_blind_self_settled(baton_mode, current_leg);
         let slot = self.config.slot(agent);
         let Some(launch) = &self.launch else {
             unreachable!("validated run has agent launch");
@@ -383,6 +458,7 @@ impl Setup {
                     ));
                 };
                 let mut command = host_command(program, self.memory.as_ref(), unit);
+                scrub_proxy_env(&mut command);
                 if built_in {
                     command.arg("agent");
                 }
@@ -395,10 +471,9 @@ impl Setup {
                     .env(AGENT_VARIABLE, &agent_value);
                 if baton_mode != BatonMode::Blind {
                     command.env(BATON_VARIABLE, &host_baton_dir);
-                } else {
-                    command.env_remove(BATON_VARIABLE);
+                } else if has_blind_self_settled {
+                    command.env(BATON_VARIABLE, &slot_baton_dir);
                 }
-                scrub_proxy_env(&mut command);
                 command
             }
             SandboxMode::Bwrap => {
@@ -434,12 +509,30 @@ impl Setup {
                     (PACKAGE_VARIABLE, package.as_os_str()),
                     (AGENT_VARIABLE, OsStr::new(&agent_value)),
                 ];
-                if baton_mode != BatonMode::Blind {
-                    binds.push(Bind::read_only_mapped(
-                        host_baton_dir,
-                        PathBuf::from(BATON_INSIDE),
-                    ));
-                    env.push((BATON_VARIABLE, OsStr::new(BATON_INSIDE)));
+                match baton_mode {
+                    BatonMode::Observe => {
+                        binds.push(Bind::read_only_mapped(
+                            host_baton_dir,
+                            PathBuf::from(BATON_INSIDE),
+                        ));
+                        env.push((BATON_VARIABLE, OsStr::new(BATON_INSIDE)));
+                    }
+                    BatonMode::Seed => {
+                        binds.push(Bind::read_only_mapped(
+                            slot_baton_dir,
+                            PathBuf::from(BATON_INSIDE),
+                        ));
+                        env.push((BATON_VARIABLE, OsStr::new(BATON_INSIDE)));
+                    }
+                    BatonMode::Blind => {
+                        if has_blind_self_settled {
+                            binds.push(Bind::read_only_mapped(
+                                slot_baton_dir,
+                                PathBuf::from(BATON_INSIDE),
+                            ));
+                            env.push((BATON_VARIABLE, OsStr::new(BATON_INSIDE)));
+                        }
+                    }
                 }
                 binds.push(Bind::read_only_mapped(
                     proxy.socket_for_agent(agent).to_path_buf(),
@@ -537,6 +630,7 @@ impl Supervisor {
             old_leg,
             new_leg,
             tokens,
+            tool_calls: leg_tools,
             session_dollars,
             active_model,
             active_prices,
@@ -702,7 +796,12 @@ impl Supervisor {
             }
         }
         let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
-        let mut command = self.setup.command(number, unit.as_deref())?;
+        let current_leg = self.agents[index].leg.current;
+        let started_in_wrap_up = matches!(
+            self.agents[index].leg.wrap_up,
+            WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
+        );
+        let mut command = self.setup.command(number, current_leg, unit.as_deref())?;
         let (output, output_start) =
             open_output_tail_handle(&session_dir, &self.agents[index].session)?;
         let Some(launch_program) = self.setup.launch_program() else {
@@ -728,6 +827,7 @@ impl Supervisor {
             started_at: Instant::now(),
             start_tool_calls: self.agents[index].journal.tool_calls,
             wrap_up_delivered: false,
+            started_in_wrap_up,
         })
     }
 
@@ -761,6 +861,44 @@ impl Supervisor {
         }
     }
 
+    pub(super) fn launch_continuation(
+        &mut self,
+        index: usize,
+        immediate: bool,
+    ) -> Result<(), String> {
+        if self.agents[index].leg.starts == 0 {
+            return self.agent_start(index);
+        }
+        let number = self.agents[index].number;
+        let current_leg = self.agents[index].leg.current;
+        let has_unsettled = self.has_unsettled_submission(number, current_leg);
+        let (kind, text, promoted_wrap_up) = match self.agents[index].leg.wrap_up {
+            WrapUp::ExitPending { low_tool_exits } if !has_unsettled => (
+                INBOX_WRAP_UP_EXIT_KIND,
+                INBOX_WRAP_UP_EXIT,
+                Some(WrapUp::ExitPrompted { low_tool_exits }),
+            ),
+            WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. } if !has_unsettled => {
+                (EXIT_CONTINUE, INBOX_WRAP_UP_CONTINUE, None)
+            }
+            _ if immediate => (EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE, None),
+            _ if self.agents[index].continue_streak > 0 => {
+                (EXIT_CONTINUE, INBOX_CONTINUES_BACKOFF, None)
+            }
+            _ => (EXIT_CONTINUE, INBOX_CONTINUES, None),
+        };
+        if self.put_inbox_or_fault(index, kind, text)? {
+            if let Some(next_wrap_up) = promoted_wrap_up {
+                self.agents[index].leg.wrap_up = next_wrap_up;
+                if next_wrap_up.is_in_wrap_up() {
+                    self.cancel_in_flight_referee(index);
+                }
+            }
+            self.agent_start(index)?;
+        }
+        Ok(())
+    }
+
     fn agent_exited(&mut self, index: usize, status: ExitStatus) -> Result<Option<Reason>, String> {
         let Life::Running(mut running) =
             std::mem::replace(&mut self.agents[index].life, Life::Ended)
@@ -773,7 +911,56 @@ impl Supervisor {
             && self.agents[index].journal.ended_rejected();
         let fatal_end =
             status.code() == Some(AGENT_FAILED_STATUS) && self.agents[index].journal.ended_fatal();
+        let refused_give_up = status.code() == Some(AGENT_FAILED_STATUS)
+            && self.agents[index].journal.ended_refused();
+        let journal_end_error = self.agents[index]
+            .journal
+            .last_end_error()
+            .map(str::to_owned);
         self.agents[index].journal.clear_last_end();
+        let mut output_last_line = None;
+        let event_output_last_line = if status.code() != Some(AGENT_REPLIED_STATUS) {
+            output_last_line = running
+                .output_last_line()
+                .map_err(|error| format!("cannot read the output of agent {number}: {error}"))?;
+            self.agents[index].last_exit_failed = true;
+            self.agents[index].last_failure_detail = output_last_line
+                .clone()
+                .or_else(|| journal_end_error.clone())
+                .or_else(|| match (status.code(), status.signal()) {
+                    (Some(code), _) => Some(format!("exit {code}")),
+                    (None, Some(sig)) => Some(format!("signal {sig}")),
+                    (None, None) => Some("exited without status".to_owned()),
+                });
+            Some(output_last_line.clone())
+        } else {
+            self.agents[index].had_success_exit = true;
+            self.agents[index].last_exit_failed = false;
+            self.agents[index].last_failure_detail = None;
+            None
+        };
+        if refused_give_up && self.agents[index].journal.tool_calls >= MIN_REFUSAL_RESET_TURNS {
+            self.agents[index].continue_streak = 0;
+            self.agents[index].unhealthy_streak = 0;
+            let diagnosis = journal_end_error
+                .or_else(|| output_last_line.clone())
+                .unwrap_or_else(|| "gave up after refused transcripts".to_owned());
+            self.journal.event(&RunEvent::AgentExit {
+                agent: number,
+                reason: None,
+                exit: status.code(),
+                signal: status.signal(),
+                then: EXIT_RESTART.to_owned(),
+                window_restarts: None,
+                wait_seconds: None,
+                output_last_line: event_output_last_line,
+            })?;
+            return self.begin_or_defer_cap_reset(
+                index,
+                LegResetReason::Refusal { diagnosis },
+                None,
+            );
+        }
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);
         let mut window_restarts = None;
@@ -783,7 +970,7 @@ impl Supervisor {
             Some(AGENT_REPLIED_STATUS) => EXIT_CONTINUE,
             Some(AGENT_USAGE_LIMIT_STATUS) => EXIT_USAGE_LIMIT,
             Some(AGENT_FAILED_STATUS) if fresh_rejected => EXIT_REJECTED,
-            Some(AGENT_FAILED_STATUS) if fatal_end => {
+            Some(AGENT_FAILED_STATUS) if fatal_end || refused_give_up => {
                 prune_restart_window(&mut self.agents[index].restart_times, now);
                 window_restarts = Some(self.agents[index].restart_times.len() as u64);
                 EXIT_ENDED
@@ -810,26 +997,6 @@ impl Supervisor {
             &mut agent.continue_streak,
             &mut agent.unhealthy_streak,
         );
-        let mut output_last_line = None;
-        let event_output_last_line = if status.code() != Some(AGENT_REPLIED_STATUS) {
-            output_last_line = read_output_last_line(&mut running.output, running.output_start)
-                .map_err(|error| format!("cannot read the output of agent {number}: {error}"))?;
-            self.agents[index].last_exit_failed = true;
-            self.agents[index].last_failure_detail =
-                output_last_line
-                    .clone()
-                    .or_else(|| match (status.code(), status.signal()) {
-                        (Some(code), _) => Some(format!("exit {code}")),
-                        (None, Some(sig)) => Some(format!("signal {sig}")),
-                        (None, None) => unreachable!("a process ends with a code or a signal"),
-                    });
-            Some(output_last_line.clone())
-        } else {
-            self.agents[index].had_success_exit = true;
-            self.agents[index].last_exit_failed = false;
-            self.agents[index].last_failure_detail = None;
-            None
-        };
         self.journal.event(&RunEvent::AgentExit {
             agent: number,
             reason: None,
@@ -859,6 +1026,73 @@ impl Supervisor {
                 if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
                     return self.begin_or_defer_cap_reset(index, hard_reason, None);
                 }
+                let current_leg = self.agents[index].leg.current;
+                let has_unsettled = self.has_unsettled_submission(number, current_leg);
+                let leg_tool_calls = self.agents[index].journal.tool_calls;
+
+                if has_unsettled {
+                    self.agents[index].leg.quiesced_idle = false;
+                    match &mut self.agents[index].leg.wrap_up {
+                        WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+                            self.agents[index].leg.wrap_up = WrapUp::Active;
+                        }
+                        WrapUp::CapWarned { low_tool_exits } => {
+                            *low_tool_exits = 0;
+                        }
+                        WrapUp::Active => {}
+                    }
+                } else if leg_tool_calls > 0 {
+                    self.agents[index].leg.quiesced_idle = false;
+                    let prev_wrap = self.agents[index].leg.wrap_up;
+                    let prev_streak = match prev_wrap {
+                        WrapUp::Active => 0,
+                        WrapUp::ExitPending { low_tool_exits }
+                        | WrapUp::ExitPrompted { low_tool_exits }
+                        | WrapUp::CapWarned { low_tool_exits } => low_tool_exits,
+                    };
+                    let next_streak = if turn_tool_calls <= LOW_TOOL_EXIT_MAX_CALLS {
+                        prev_streak.saturating_add(1)
+                    } else {
+                        0
+                    };
+                    let already_prompted = matches!(
+                        prev_wrap,
+                        WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
+                    );
+                    let should_rotate = (running.started_in_wrap_up && turn_tool_calls == 0)
+                        || (already_prompted && next_streak >= 2);
+                    if should_rotate {
+                        if let Some(reason) =
+                            self.begin_or_defer_cap_reset(index, LegResetReason::Completed, None)?
+                        {
+                            return Ok(Some(reason));
+                        }
+                        if self.is_quiesced_stalled() {
+                            return Ok(Some(Reason::Stalled(None)));
+                        }
+                        return Ok(None);
+                    }
+                    self.agents[index].leg.wrap_up = match prev_wrap {
+                        WrapUp::CapWarned { .. } => WrapUp::CapWarned {
+                            low_tool_exits: next_streak,
+                        },
+                        WrapUp::ExitPrompted { .. }
+                            if turn_tool_calls > LOW_TOOL_EXIT_MAX_CALLS =>
+                        {
+                            WrapUp::Active
+                        }
+                        WrapUp::ExitPrompted { .. } => WrapUp::ExitPrompted {
+                            low_tool_exits: next_streak,
+                        },
+                        WrapUp::Active | WrapUp::ExitPending { .. } => WrapUp::ExitPending {
+                            low_tool_exits: next_streak,
+                        },
+                    };
+                    if self.agents[index].leg.wrap_up.is_in_wrap_up() {
+                        self.cancel_in_flight_referee(index);
+                    }
+                }
+
                 self.agents[index].life = Life::WaitingContinue {
                     after: wait_after.unwrap_or(now),
                 };
@@ -868,20 +1102,28 @@ impl Supervisor {
                     return Ok(None);
                 }
                 if !delivered_wrap_up
+                    && !has_unsettled
+                    && leg_tool_calls == 0
                     && self.agents[index].leg.starts > 1
-                    && turn_tool_calls == 0
-                    && !self.has_unsettled_submission(number, self.agents[index].leg.current)
                 {
                     self.agents[index].leg.quiesced_idle = true;
+                    self.cancel_in_flight_referee(index);
+                    if wait_after.is_none() {
+                        self.agents[index].continue_streak =
+                            self.agents[index].continue_streak.saturating_add(1);
+                    }
+                    self.agents[index].life = Life::WaitingContinue {
+                        after: self.deadline,
+                    };
                 }
                 if self.is_quiesced_stalled() {
-                    return Ok(Some(Reason::Stalled));
+                    return Ok(Some(Reason::Stalled(None)));
                 }
-                if wait_after.is_none()
+                if !self.agents[index].leg.quiesced_idle
+                    && wait_after.is_none()
                     && matches!(self.agents[index].life, Life::WaitingContinue { .. })
-                    && self.put_inbox_or_fault(index, EXIT_CONTINUE, INBOX_CONTINUE_IMMEDIATE)?
                 {
-                    self.agent_start(index)?;
+                    self.launch_continuation(index, true)?;
                 }
             }
             EXIT_RESTART => {
@@ -1046,7 +1288,10 @@ impl Supervisor {
                         self.agents[index].leg.quiesced_idle = false;
                         self.journal
                             .event(&RunEvent::AgentFinished { agent: number })?;
-                    } else if now >= after {
+                    } else if !self.agents[index].leg.quiesced_idle
+                        && now >= after
+                        && now < self.deadline
+                    {
                         if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
                             if let Some(reason) =
                                 self.begin_or_defer_cap_reset(index, hard_reason, None)?
@@ -1054,14 +1299,7 @@ impl Supervisor {
                                 return Ok(Some(reason));
                             }
                         } else {
-                            let text = if self.agents[index].continue_streak > 0 {
-                                INBOX_CONTINUES_BACKOFF
-                            } else {
-                                INBOX_CONTINUES
-                            };
-                            if self.put_inbox_or_fault(index, EXIT_CONTINUE, text)? {
-                                self.agent_start(index)?;
-                            }
+                            self.launch_continuation(index, false)?;
                         }
                     }
                 }
@@ -1125,9 +1363,7 @@ impl Supervisor {
     }
 
     pub(super) fn agents_end(&mut self) -> Result<(), String> {
-        if let Some(mut custom_ref) = self.in_flight_custom_referee.take() {
-            custom_ref.run.kill();
-        }
+        self.cancel_in_flight_swarm_referee();
         let mut first_error: Option<String> = None;
         for index in 0..self.agents.len() {
             self.cancel_in_flight_referee(index);

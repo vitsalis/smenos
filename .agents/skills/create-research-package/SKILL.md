@@ -41,11 +41,30 @@ Record and frontier advancement checks strict inequality
 cycles), set `min_delta: 0` (or `0.5`, never `1.0`, because `1.0` blocks `10`
 to `9` 1-unit improvements while `0` already ignores `10` to `10` ties).
 
+- **Never scalarize orthogonal multi-bottleneck targets into
+  `single-direction`**: Avoid collapsing independent bottlenecks via weighted
+  sums or Chebyshev distance-to-goal. Scalarizing discards off-diagonal
+  building-block inventions, whereas `pareto-frontier` acts as a diversity
+  archive preserving extreme stepping stones so `"observe"` builders can
+  compose them across legs.
+- **Size `pareto-frontier` `min_delta` coarsely and keep `max_entries`
+  compact**: Set per-metric `min_delta` coarser than intra-family
+  hyperparameter noise and keep `max_entries` compact (`10-12` rather than
+  `25+`) so minor curve retunes stay off the active frontier (covered
+  candidates settle as `valid` without replacing frontier points) and the
+  archive fills with distinct mechanisms. To reject covered points at `$0`
+  before an LLM call, add a pre-proxy check in `judge.py` against
+  `$SMENOS_BATON/frontier.json`.
+- **Scale `judge.concurrency` for large swarms with slow LLM judges**: Run
+  roughly `1` judge worker per `4-5` agents (for example `6-8` for `30`
+  agents), paired with `$0` preflight gates before any `$SMENOS_PROXY_SOCKET`
+  call.
+
 | Problem shape | `objective` in `manifest.json` | Recommended `roles` & `baton` | Referee & leg budget policy |
 |---|---|---|---|
-| 1D optimization | `{"kind": "single-direction", "direction": "lower"\|"higher", "min_delta"?: <num>}` | `{"solver": "seed", "explorer": "blind"}` (`75% seed / 25% blind`) | `"plateau"` (`check_every_turns: 25-40`) with `$10-$15` `leg_dollars` (`0` `min_delta` on exact integers). |
-| Multi-tradeoff frontier | `{"kind": "pareto-frontier", "metrics": {"m": {"direction": ..., "min_delta"?: ...}}, "max_entries"?: <int>}` | `{"solver": "seed", "explorer": "blind"}` | Bound 2-3 axes with per-metric `min_delta` and `max_entries` crowding thinning. |
-| Security / bug hunting | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"hunter": "blind", "auditor": "observe"}` (`50/50`) | Give `"blind"` hunters full-context single-leg `leg_dollars`; give `"observe"` slots `"plateau"` resets (`"seed"` is forbidden on `catalog`). |
+| 1D optimization | `{"kind": "single-direction", "direction": "lower"\|"higher", "min_delta"?: <num>}` | `{"solver": "seed", "explorer": "observe"}` | `"relay"` or scaffolded executable `referee/plateau.py` (`smenos init-package <dir> --referee plateau`) with `$10-$15` `leg_dollars` (`0` `min_delta` on exact integers). |
+| Multi-bottleneck frontier | `{"kind": "pareto-frontier", "metrics": {"m": {"direction": ..., "min_delta"?: ...}}, "max_entries"?: 12}` | `{"builder": "observe", "explorer": "blind"}` or `{"solver": "seed", "explorer": "blind"}` | Coarse per-metric `min_delta` above tuning noise and compact `max_entries` (`10-12`) to preserve distinct stepping stones. |
+| Security / bug hunting | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"hunter": "blind", "auditor": "observe"}` (`50/50`) | Give `"blind"` hunters full-context single-leg `leg_dollars`; give `"observe"` slots executable `"slot"` resets (`"seed"` is forbidden on `catalog`). |
 | Open-ended theory | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"builder": "blind", "prover": "observe"}` (`50/50`) | `"blind"` builders explore unanchored while `"observe"` provers audit and supersede active `/baton` entries. |
 
 ## 3. Enforce `$0` Pre-Proxy Gates, Sandbox Isolation, and Multi-Provider Proxy
@@ -73,8 +92,12 @@ to `9` 1-unit improvements while `0` already ignores `10` to `10` ties).
     "memory_bytes": 2147483648
   },
   "referee": {
-    "kind": "plateau",
-    "check_every_turns": 25
+    "command": "python3 \"$PACKAGE/referee/plateau.py\"",
+    "scope": "slot",
+    "check_every_turns": 25,
+    "sandbox": "bwrap",
+    "time_limit_seconds": 60,
+    "memory_bytes": 536870912
   }
 }
 ```

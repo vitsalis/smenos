@@ -8,7 +8,9 @@ use crate::fs_safe::{
     copy_regular_file, file_write_atomic, open_dir_nofollow, read_dir_at, read_regular_capped,
 };
 use crate::session_dir::{WORK_DIRECTORY_NAME, validate_brief_file};
-pub use manifest::{BatonMode, Judge, MetricSpec, Objective, Package, RefereeSpec, Requires};
+pub use manifest::{
+    BatonMode, Judge, MetricSpec, Objective, Package, RefereeScope, RefereeSpec, Requires,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -45,6 +47,9 @@ pub const CATALOG_DIRECTORY_NAME: &str = "catalog";
 pub const RECORD_FILE_NAME: &str = "record.json";
 pub const FRONTIER_FILE_NAME: &str = "frontier.json";
 pub const CATALOG_FILE_NAME: &str = "catalog.json";
+pub const SELF_SETTLED_FILE_NAME: &str = "self_settled.json";
+pub const LEG_ARCHIVES_DIRECTORY_NAME: &str = "leg-archives";
+pub const LEG_BATON_DIRECTORY_NAME: &str = "leg-baton";
 pub const SUBMIT_COMMAND: &str = "submit";
 pub const RESULTS_COMMAND: &str = "results";
 pub const RUN_VARIABLE: &str = "SMENOS_RUN";
@@ -55,17 +60,21 @@ pub const PACKAGE_VARIABLE: &str = "PACKAGE";
 pub const PROXY_SOCKET_VARIABLE: &str = "SMENOS_PROXY_SOCKET";
 pub const JUDGE_MODEL_VARIABLE: &str = "SMENOS_JUDGE_MODEL";
 pub const JUDGE_PROVIDER_VARIABLE: &str = "SMENOS_JUDGE_PROVIDER";
+pub const REFEREE_MODEL_VARIABLE: &str = "SMENOS_REFEREE_MODEL";
+pub const REFEREE_PROVIDER_VARIABLE: &str = "SMENOS_REFEREE_PROVIDER";
+pub const REFEREE_MAX_OUTPUT_TOKENS_VARIABLE: &str = "SMENOS_REFEREE_MAX_OUTPUT_TOKENS";
+pub const REFEREE_STATE_VARIABLE: &str = "SMENOS_REFEREE_STATE";
+pub const REFEREE_STATE_DIRECTORY_NAME: &str = "referee-state";
 pub const TEST_AGENT_PROGRAM_VARIABLE: &str = "SMENOS_TEST_AGENT_PROGRAM";
 pub const TEST_CONTINUE_WAIT_SECONDS_VARIABLE: &str = "SMENOS_TEST_CONTINUE_WAIT_SECONDS";
-pub const DEFAULT_CHECK_EVERY_TURNS: u64 = 25;
+pub const DEFAULT_REFEREE_EVERY_SECONDS: u64 = 60;
 pub const DEFAULT_REFEREE_TIME_LIMIT_SECONDS: u64 = 60;
 pub const DEFAULT_REFEREE_MEMORY_BYTES: u64 = 536_870_912;
 pub const WRAP_UP_FRACTION: f64 = 0.85;
-pub const RELAY_PLATEAU_THRESHOLD: u8 = 80;
-pub const RELAY_REFEREE_REASONING_EFFORT: &str = "medium";
 pub(crate) const SECONDS_PER_MINUTE: f64 = 60.0;
 pub const DEFAULT_REASONING_EFFORT: &str = "high";
-pub const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 32_768;
+pub const DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS: u64 = 128_000;
+pub const DEFAULT_ANTHROPIC_LEGACY_MAX_OUTPUT_TOKENS: u64 = 64_000;
 pub const ANTHROPIC_DEFAULT_CACHE_WRITE_MULTIPLIER: f64 = 1.25;
 pub const DEFAULT_RESTARTS_MAX: u32 = 3;
 pub const DEFAULT_RESTART_WINDOW_SECONDS: u64 = 3_600;
@@ -83,16 +92,61 @@ pub const DEFAULT_MODEL_CALL_SECONDS_MAX: u64 = 900;
 pub const DEFAULT_RETRIES: u64 = 3;
 pub const DEFAULT_RETRY_WAIT_SECONDS: u64 = 10;
 pub const DEFAULT_REFUSALS_MAX: u64 = 3;
-const DEFAULT_CONTEXT_WINDOW_ANTHROPIC: u64 = 200_000;
+const DEFAULT_CONTEXT_WINDOW_ANTHROPIC: u64 = 960_000;
+const DEFAULT_CONTEXT_WINDOW_ANTHROPIC_LEGACY: u64 = 200_000;
 const DEFAULT_CONTEXT_WINDOW_OPENAI: u64 = 272_000;
 const DEFAULT_CONTEXT_WINDOW_OPENROUTER: u64 = 128_000;
 const CONFIG_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
 pub use agent::Provider;
 
-pub fn default_context_window_tokens(provider: Provider) -> u64 {
+fn strip_anthropic_prefix(model: &str) -> String {
+    let lower = model.trim().to_ascii_lowercase();
+    for prefix in [
+        "anthropic/",
+        "us.anthropic.",
+        "eu.anthropic.",
+        "global.anthropic.",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.to_owned();
+        }
+    }
+    lower
+}
+
+fn is_anthropic_960k_128k_model(model: &str) -> bool {
+    let name = strip_anthropic_prefix(model);
+    name.starts_with("claude-opus-4-6")
+        || name.starts_with("claude-opus-4-7")
+        || name.starts_with("claude-opus-5")
+        || name.starts_with("claude-fable-5")
+        || name.starts_with("claude-sonnet-5")
+}
+
+fn is_anthropic_960k_64k_model(model: &str) -> bool {
+    strip_anthropic_prefix(model).starts_with("claude-sonnet-4-6")
+}
+
+pub fn default_max_output_tokens(provider: Provider, model: &str) -> Option<u64> {
+    if provider != Provider::Anthropic {
+        return None;
+    }
+    if is_anthropic_960k_128k_model(model) {
+        Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+    } else {
+        Some(DEFAULT_ANTHROPIC_LEGACY_MAX_OUTPUT_TOKENS)
+    }
+}
+
+pub fn default_context_window_tokens_for_model(provider: Provider, model: &str) -> u64 {
     match provider {
-        Provider::Anthropic => DEFAULT_CONTEXT_WINDOW_ANTHROPIC,
+        Provider::Anthropic
+            if is_anthropic_960k_128k_model(model) || is_anthropic_960k_64k_model(model) =>
+        {
+            DEFAULT_CONTEXT_WINDOW_ANTHROPIC
+        }
+        Provider::Anthropic => DEFAULT_CONTEXT_WINDOW_ANTHROPIC_LEGACY,
         Provider::OpenAiResponses => DEFAULT_CONTEXT_WINDOW_OPENAI,
         Provider::OpenRouter => DEFAULT_CONTEXT_WINDOW_OPENROUTER,
     }
@@ -149,6 +203,7 @@ pub struct ModelSpec {
     pub account: String,
     pub auth_file: PathBuf,
     pub max_output_tokens: Option<u64>,
+    pub max_output_tokens_configured: bool,
     pub prices: Prices,
     pub timeout_seconds: Option<u64>,
 }
@@ -308,6 +363,7 @@ pub struct AgentSlot {
     pub account: String,
     pub auth_file: PathBuf,
     pub max_output_tokens: Option<u64>,
+    pub max_output_tokens_configured: bool,
     pub context_window_tokens: u64,
     pub prices: Prices,
     pub prices_raw: Prices,
@@ -455,6 +511,11 @@ pub fn scrub_proxy_env(command: &mut std::process::Command) {
         .env_remove(PROXY_SOCKET_VARIABLE)
         .env_remove(JUDGE_MODEL_VARIABLE)
         .env_remove(JUDGE_PROVIDER_VARIABLE)
+        .env_remove(REFEREE_MODEL_VARIABLE)
+        .env_remove(REFEREE_PROVIDER_VARIABLE)
+        .env_remove(REFEREE_MAX_OUTPUT_TOKENS_VARIABLE)
+        .env_remove(REFEREE_STATE_VARIABLE)
+        .env_remove(BATON_VARIABLE)
         .env_remove(TEST_AGENT_PROGRAM_VARIABLE)
         .env_remove(TEST_CONTINUE_WAIT_SECONDS_VARIABLE);
 }
@@ -464,6 +525,7 @@ struct ResolvedProviderFields {
     auth_file: PathBuf,
     api_base: String,
     max_output_tokens: Option<u64>,
+    max_output_tokens_configured: bool,
     reasoning_effort: String,
 }
 
@@ -476,46 +538,48 @@ struct TopModelDefaults<'a> {
     top_prices: Option<&'a Prices>,
 }
 
+struct RawProviderFields<'a> {
+    label: &'a str,
+    provider: Provider,
+    model: &'a str,
+    account: Option<String>,
+    api_base: Option<String>,
+    max_output_tokens: Option<u64>,
+    reasoning_effort: Option<String>,
+}
+
 impl TopModelDefaults<'_> {
-    fn resolve_fields(
-        &self,
-        label: &str,
-        provider: Provider,
-        account: Option<String>,
-        api_base: Option<String>,
-        max_output_tokens: Option<u64>,
-        reasoning_effort: Option<String>,
-    ) -> Result<ResolvedProviderFields, String> {
-        let switched = provider != self.top_provider;
-        let account = match account {
+    fn resolve_fields(&self, raw: RawProviderFields<'_>) -> Result<ResolvedProviderFields, String> {
+        let switched = raw.provider != self.top_provider;
+        let account = match raw.account {
             Some(account) => {
-                validate_account_name(&account).map_err(|error| format!("{label}: {error}"))?;
+                validate_account_name(&account)
+                    .map_err(|error| format!("{}: {error}", raw.label))?;
                 account
             }
-            None if switched => default_account_for_provider(provider).to_owned(),
+            None if switched => default_account_for_provider(raw.provider).to_owned(),
             None => self.top_account.to_owned(),
         };
         let auth_file = resolve_account_auth_file(&account)?;
-        let api_base = match api_base {
+        let api_base = match raw.api_base {
             Some(base) => base,
-            None if switched => provider.default_api_base().to_owned(),
+            None if switched => raw.provider.default_api_base().to_owned(),
             None => self.top_api_base.to_owned(),
         };
-        let max_output_tokens = match max_output_tokens {
-            Some(tokens) => Some(tokens),
-            None if switched && provider == Provider::Anthropic => {
-                Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-            }
-            None if switched => None,
-            None => self.top_max_output_tokens,
-        };
-        let reasoning_effort =
-            reasoning_effort.unwrap_or_else(|| self.top_reasoning_effort.to_owned());
+        let explicit_max_output = raw
+            .max_output_tokens
+            .or((!switched).then_some(self.top_max_output_tokens).flatten());
+        let max_output_tokens =
+            explicit_max_output.or_else(|| default_max_output_tokens(raw.provider, raw.model));
+        let reasoning_effort = raw
+            .reasoning_effort
+            .unwrap_or_else(|| self.top_reasoning_effort.to_owned());
         Ok(ResolvedProviderFields {
             account,
             auth_file,
             api_base,
             max_output_tokens,
+            max_output_tokens_configured: explicit_max_output.is_some(),
             reasoning_effort,
         })
     }
@@ -549,14 +613,15 @@ fn resolve_model_spec(
         }
     };
     let prices = prices_raw.resolved_for_provider(provider);
-    let resolved = defaults.resolve_fields(
-        field_name,
+    let resolved = defaults.resolve_fields(RawProviderFields {
+        label: field_name,
         provider,
-        obj.account,
-        obj.api_base,
-        obj.max_output_tokens,
-        obj.reasoning_effort,
-    )?;
+        model: &obj.model,
+        account: obj.account,
+        api_base: obj.api_base,
+        max_output_tokens: obj.max_output_tokens,
+        reasoning_effort: obj.reasoning_effort,
+    })?;
     Ok(ModelSpec {
         provider,
         model: obj.model,
@@ -565,6 +630,7 @@ fn resolve_model_spec(
         account: resolved.account,
         auth_file: resolved.auth_file,
         max_output_tokens: resolved.max_output_tokens,
+        max_output_tokens_configured: resolved.max_output_tokens_configured,
         prices,
         timeout_seconds: obj.timeout_seconds,
     })
@@ -661,13 +727,7 @@ impl Config {
         let api_base = raw
             .api_base
             .unwrap_or_else(|| top_provider.default_api_base().to_owned());
-        let max_output_tokens = match raw.max_output_tokens {
-            Some(tokens) => Some(tokens),
-            None if top_provider == Provider::Anthropic => {
-                Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-            }
-            None => None,
-        };
+        let max_output_tokens = raw.max_output_tokens;
         let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
         let max_submission_bytes = raw
             .max_submission_bytes
@@ -713,8 +773,11 @@ impl Config {
                             .to_owned(),
                     );
                 };
-                let context_window_tokens = context_window_tokens_override
-                    .unwrap_or_else(|| default_context_window_tokens(top_provider));
+                let context_window_tokens = context_window_tokens_override.unwrap_or_else(|| {
+                    default_context_window_tokens_for_model(top_provider, model)
+                });
+                let slot_max_output =
+                    max_output_tokens.or_else(|| default_max_output_tokens(top_provider, model));
                 let slot = AgentSlot {
                     name: None,
                     role: None,
@@ -728,7 +791,8 @@ impl Config {
                     api_base: api_base.clone(),
                     account: top_account.clone(),
                     auth_file: top_auth_file.clone(),
-                    max_output_tokens,
+                    max_output_tokens: slot_max_output,
+                    max_output_tokens_configured: max_output_tokens.is_some(),
                     context_window_tokens,
                     prices: prices_raw.resolved_for_provider(top_provider),
                     prices_raw: prices_raw.clone(),
@@ -793,16 +857,19 @@ impl Config {
                         }
                     };
                     let prices = prices_raw.resolved_for_provider(spec_provider);
-                    let resolved = defaults.resolve_fields(
-                        &label,
-                        spec_provider,
-                        spec.account,
-                        spec.api_base,
-                        spec.max_output_tokens,
-                        spec.reasoning_effort,
-                    )?;
-                    let spec_context_window_tokens = context_window_tokens_override
-                        .unwrap_or_else(|| default_context_window_tokens(spec_provider));
+                    let resolved = defaults.resolve_fields(RawProviderFields {
+                        label: &label,
+                        provider: spec_provider,
+                        model: &model,
+                        account: spec.account,
+                        api_base: spec.api_base,
+                        max_output_tokens: spec.max_output_tokens,
+                        reasoning_effort: spec.reasoning_effort,
+                    })?;
+                    let spec_context_window_tokens =
+                        context_window_tokens_override.unwrap_or_else(|| {
+                            default_context_window_tokens_for_model(spec_provider, &model)
+                        });
                     let spec_allow_host_network = spec
                         .allow_host_network
                         .or(raw.allow_host_network)
@@ -829,6 +896,7 @@ impl Config {
                         account: resolved.account,
                         auth_file: resolved.auth_file,
                         max_output_tokens: resolved.max_output_tokens,
+                        max_output_tokens_configured: resolved.max_output_tokens_configured,
                         context_window_tokens: spec_context_window_tokens,
                         prices,
                         prices_raw,
@@ -933,6 +1001,16 @@ impl Config {
         {
             return Err(format!(
                 "agent {agent} (role {role_name:?}) resolves to baton mode \"seed\" on a catalog objective; use \"blind\" or \"observe\""
+            ));
+        }
+        if baton == BatonMode::Blind
+            && matches!(
+                package.manifest.objective,
+                Objective::SingleDirection { .. }
+            )
+        {
+            return Err(format!(
+                "agent {agent} (role {role_name:?}) resolves to baton mode \"blind\" on a single-direction objective; \"blind\" slots are unsupported on single-direction objectives (use \"seed\" or \"observe\")"
             ));
         }
         let leg_dollars = slot.leg_dollars.or(self.leg_dollars);
@@ -1118,6 +1196,7 @@ impl Config {
     pub(crate) fn default_provider_fields(
         &self,
         provider: Provider,
+        model: &str,
     ) -> (&str, &str, Option<u64>, u64) {
         let matches_top = provider == self.top_provider();
         let account = if matches_top {
@@ -1130,16 +1209,13 @@ impl Config {
         } else {
             provider.default_api_base()
         };
-        let max_output_tokens = if matches_top {
-            self.max_output_tokens
-        } else if provider == Provider::Anthropic {
-            Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-        } else {
-            None
-        };
+        let max_output_tokens = matches_top
+            .then_some(self.max_output_tokens)
+            .flatten()
+            .or_else(|| default_max_output_tokens(provider, model));
         let context_window_tokens = self
             .context_window_tokens_override
-            .unwrap_or_else(|| default_context_window_tokens(provider));
+            .unwrap_or_else(|| default_context_window_tokens_for_model(provider, model));
         (account, api_base, max_output_tokens, context_window_tokens)
     }
 

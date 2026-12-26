@@ -242,6 +242,7 @@ impl Supervisor {
                     self.submissions = number;
                     self.agents[agent_index].leg.submissions = leg_number;
                     self.agents[agent_index].leg.quiesced_idle = false;
+                    self.agents[agent_index].zero_sub_completed_streak = 0;
                     let sub_event = RunEvent::Submission {
                         number,
                         agent: staged_spool.agent,

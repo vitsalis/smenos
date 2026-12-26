@@ -1,8 +1,12 @@
+mod archive;
+
+pub(crate) use archive::{archive_leg_workspace, list_work_inventory};
+
 use crate::config::{
     AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, BatonMode, CONFIG_FILE_NAME,
-    CONTROL_SOCKET_FILE_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Provider,
-    RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, REJECTED_FILE_NAME, SUBMIT_DIRECTORY_NAME,
-    clean_absolute_path, directory_create, files_copy,
+    CONTROL_SOCKET_FILE_NAME, JOURNAL_FILE_NAME, LEG_BATON_DIRECTORY_NAME,
+    PROXY_USAGE_DIRECTORY_NAME, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME,
+    REJECTED_FILE_NAME, SUBMIT_DIRECTORY_NAME, clean_absolute_path, directory_create, files_copy,
 };
 use crate::events::{Journal, since_epoch};
 use crate::fs_safe::{
@@ -216,6 +220,7 @@ pub(crate) fn retire_session_directory(run: &Path, agent: u32) -> Result<(), Str
             CleanupMode::Stopped,
         )?;
     }
+    remove_dir_all_safe(&run.join(LEG_BATON_DIRECTORY_NAME).join(agent.to_string()))?;
     let agents_dir = run.join(AGENTS_DIRECTORY_NAME);
     match std::fs::symlink_metadata(&agents_dir) {
         Ok(_) => {}
@@ -531,7 +536,7 @@ pub(crate) fn read_existing_seeded_line(
     session: &Path,
     baton_mode: BatonMode,
 ) -> Result<Option<String>, String> {
-    if !matches!(baton_mode, BatonMode::Seed | BatonMode::Blind) {
+    if baton_mode != BatonMode::Seed {
         return Ok(None);
     }
     let session_dir = open_dir_nofollow(session)?;
@@ -547,19 +552,13 @@ pub(crate) fn read_existing_seeded_line(
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(None);
     };
-    let mut seeded_line = None;
+    let mut seeded = None;
     for line in text.lines() {
-        if (baton_mode == BatonMode::Seed
-            && line.starts_with("- Your working directory was seeded with "))
-            || (baton_mode == BatonMode::Blind
-                && line.starts_with(
-                    "- Earlier legs of your slot already settled valid findings for key(s): ",
-                ))
-        {
-            seeded_line = Some(line.to_owned());
+        if line.starts_with("- Your working directory was seeded with ") {
+            seeded = Some(line.to_owned());
         }
     }
-    Ok(seeded_line)
+    Ok(seeded)
 }
 
 fn session_state_dir_open_at(session_dir: &File, session: &Path) -> Result<Option<File>, String> {

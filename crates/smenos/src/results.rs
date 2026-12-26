@@ -12,8 +12,8 @@ use crate::status::{
 };
 use crate::supervise::canonicalize_run_cli;
 pub use pareto::{
-    blind_visible_results, canonical_zero, frontier, frontier_by_crowding, historical_milestones,
-    hydrate_from_events, record, rejected_entries,
+    blind_visible_results, canonical_zero, frontier, frontier_by_crowding, hydrate_from_events,
+    record, rejected_entries,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -295,6 +295,10 @@ impl Judged {
                 ..
             }
         )
+    }
+
+    pub fn was_accepted_valid(&self) -> bool {
+        matches!(self.verdict, Verdict::Valid { .. })
     }
 
     pub fn is_withdrawn(&self) -> bool {

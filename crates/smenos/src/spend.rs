@@ -16,6 +16,7 @@ const AGENT_JOURNAL_LINE_BYTES_MAX: usize = 1024 * 1024;
 const AGENT_JOURNAL_REJECTED_PER_READ_MAX: usize = 1024;
 pub(crate) const PROXY_USAGE_BYTES_MAX: u64 = 64 * 1024;
 pub const JUDGE_USAGE_FILE_NAME: &str = "judge.json";
+pub const REFEREE_USAGE_FILE_NAME: &str = "referee.json";
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
@@ -52,12 +53,24 @@ pub struct ProxyUsageSnapshot {
 
 impl ProxyUsageSnapshot {
     pub fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
-        prices_check(current_prices, Some("judge_model prices"))?;
+        self.spent_dollars_labeled(current_prices, "judge")
+    }
+
+    pub fn spent_dollars_labeled(
+        &self,
+        current_prices: &Prices,
+        label: &str,
+    ) -> Result<f64, String> {
+        prices_check(current_prices, Some(&format!("{label}_model prices")))?;
         let unpriced = self
             .tokens
             .checked_delta_from(self.priced_tokens, "proxy usage snapshot")?;
         let unpriced_dollars = unpriced.dollars(current_prices)?;
-        add_finite_dollars(self.settled_dollars, unpriced_dollars, "judge spend")
+        add_finite_dollars(
+            self.settled_dollars,
+            unpriced_dollars,
+            &format!("{label} spend"),
+        )
     }
 }
 
@@ -447,7 +460,23 @@ pub fn agent_spend_state(
     Ok(state)
 }
 
-pub fn referee_spend_total(run: &Path, records: &[JournalRecord]) -> Result<f64, String> {
+pub fn referee_ledger_spend_dollars(
+    run: &Path,
+    referee_prices: Option<&Prices>,
+) -> Result<f64, String> {
+    let usage_path = run
+        .join(PROXY_USAGE_DIRECTORY_NAME)
+        .join(REFEREE_USAGE_FILE_NAME);
+    if let Some(snapshot) = read_proxy_usage_snapshot(&usage_path)? {
+        return match referee_prices {
+            Some(prices) => snapshot.spent_dollars_labeled(prices, "referee"),
+            None => Ok(snapshot.settled_dollars),
+        };
+    }
+    Ok(0.0)
+}
+
+pub fn referee_events_spend_total(run: &Path, records: &[JournalRecord]) -> Result<f64, String> {
     let mut total = 0.0_f64;
     for item in records {
         let event = &item.event;
@@ -467,6 +496,16 @@ pub fn referee_spend_total(run: &Path, records: &[JournalRecord]) -> Result<f64,
         }
     }
     Ok(total)
+}
+
+pub fn referee_spend_total(
+    run: &Path,
+    referee_prices: Option<&Prices>,
+    records: &[JournalRecord],
+) -> Result<f64, String> {
+    let settled_total = referee_events_spend_total(run, records)?;
+    let live_dollars = referee_ledger_spend_dollars(run, referee_prices)?;
+    Ok(settled_total.max(live_dollars))
 }
 
 pub fn judge_spend_dollars(
@@ -541,6 +580,8 @@ pub struct AgentJournal {
     pub last_event: Option<String>,
     last_end_reason: Option<EndReason>,
     last_end_fatal: bool,
+    last_end_refused: bool,
+    last_end_error: Option<String>,
 }
 
 impl AgentJournal {
@@ -562,6 +603,8 @@ impl AgentJournal {
             last_event: None,
             last_end_reason: None,
             last_end_fatal: false,
+            last_end_refused: false,
+            last_end_error: None,
         }
     }
 
@@ -592,11 +635,12 @@ impl AgentJournal {
     pub fn clear_last_end(&mut self) {
         self.last_end_reason = None;
         self.last_end_fatal = false;
+        self.last_end_refused = false;
+        self.last_end_error = None;
     }
 
     pub fn mark_process_start(&mut self) -> Result<(), String> {
-        self.last_end_reason = None;
-        self.last_end_fatal = false;
+        self.clear_last_end();
         let len = agent_journal_len_nofollow(&self.path)?;
         self.min_end_offset = self.offset.max(len);
         Ok(())
@@ -608,6 +652,14 @@ impl AgentJournal {
 
     pub fn ended_fatal(&self) -> bool {
         self.last_end_reason == Some(EndReason::Failed) && self.last_end_fatal
+    }
+
+    pub fn ended_refused(&self) -> bool {
+        self.last_end_reason == Some(EndReason::Failed) && self.last_end_refused
+    }
+
+    pub fn last_end_error(&self) -> Option<&str> {
+        self.last_end_error.as_deref()
     }
 
     pub fn read_for_replace(&mut self) -> Result<Option<String>, String> {
@@ -837,13 +889,21 @@ impl AgentJournal {
                 self.tool_calls += 1;
                 self.clear_last_end();
             }
-            JournalEvent::End { reason, fatal, .. } => {
+            JournalEvent::End {
+                reason,
+                error,
+                fatal,
+                refused,
+                ..
+            } => {
                 self.last_end_reason = allow_end.then_some(*reason);
                 self.last_end_fatal = allow_end && *fatal;
+                self.last_end_refused = allow_end && *refused;
+                self.last_end_error = if allow_end { error.clone() } else { None };
             }
-            JournalEvent::Retry { .. }
-            | JournalEvent::Overflow { .. }
-            | JournalEvent::Rejected { .. } => {
+            JournalEvent::Rejected { .. }
+            | JournalEvent::Retry { .. }
+            | JournalEvent::Overflow { .. } => {
                 self.clear_last_end();
             }
         }

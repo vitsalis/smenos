@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
+const STREAM_WALL_CLOCK_MULTIPLIER: u32 = 4;
+
 const BODY_BYTES_MAX: u64 = 10 * 1024 * 1024;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const REJECTION_TYPES: [&str; 2] = ["invalid_request", "invalid_request_error"];
@@ -330,13 +332,49 @@ fn duration_fits_instant(duration: Duration) -> bool {
         .is_some()
 }
 
+struct DeadlineReader<R> {
+    inner: R,
+    deadline: Option<Instant>,
+}
+
+impl<R> DeadlineReader<R> {
+    fn new(inner: R, started: Instant, timeout: Option<Duration>) -> Self {
+        let deadline = timeout.and_then(|idle| {
+            started.checked_add(idle.saturating_mul(STREAM_WALL_CLOCK_MULTIPLIER))
+        });
+        Self { inner, deadline }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for DeadlineReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the model stream exceeded its wall-clock limit",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
 fn build_post(
     http: &ureq::Agent,
     url: &str,
     timeout: Option<Duration>,
 ) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
     match timeout.filter(|limit| duration_fits_instant(*limit)) {
-        Some(limit) => http.post(url).config().timeout_global(Some(limit)).build(),
+        Some(limit) => http
+            .post(url)
+            .config()
+            .timeout_resolve(Some(limit))
+            .timeout_connect(Some(limit))
+            .timeout_send_request(Some(limit))
+            .timeout_send_body(Some(limit))
+            .timeout_recv_response(Some(limit))
+            .timeout_per_read(Some(limit))
+            .timeout_per_write(Some(limit))
+            .build(),
         None => http.post(url),
     }
 }
@@ -459,10 +497,13 @@ pub(super) fn send_model_request(
 
 pub(super) fn read_sse_events<T>(
     body: ureq::Body,
+    started: Instant,
+    timeout: Option<Duration>,
     mut on_data: impl FnMut(&str, bool) -> Result<Option<T>, Failure>,
 ) -> Result<Option<T>, Failure> {
     let mut data = String::new();
-    for line in BufReader::new(body.into_reader()).lines() {
+    let reader = DeadlineReader::new(body.into_reader(), started, timeout);
+    for line in BufReader::new(reader).lines() {
         let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
         if let Some(rest) = line.strip_prefix("data:") {
             if !data.is_empty() {

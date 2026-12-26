@@ -149,18 +149,23 @@ impl SlotUsageLedger {
         lock_or_recover(&self.state).snapshot.tokens
     }
 
-    pub(super) fn persisted_spent_dollars(
+    pub(super) fn persisted_spent_dollars_labeled(
         &self,
         current_prices: &Prices,
+        label: &str,
     ) -> Option<Result<f64, String>> {
         let guard = lock_or_recover(&self.state);
         if guard.persist_error.is_some() {
             return None;
         }
-        Some(guard.snapshot.spent_dollars(current_prices))
+        Some(guard.snapshot.spent_dollars_labeled(current_prices, label))
     }
 
-    pub(super) fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
+    pub(super) fn spent_dollars_labeled(
+        &self,
+        current_prices: &Prices,
+        label: &str,
+    ) -> Result<f64, String> {
         let (snapshot, persist_error) = {
             let guard = lock_or_recover(&self.state);
             (guard.snapshot, guard.persist_error.clone())
@@ -168,7 +173,7 @@ impl SlotUsageLedger {
         if let Some(error) = persist_error {
             return Err(format!("authoritative usage persistence failed: {error}"));
         }
-        snapshot.spent_dollars(current_prices)
+        snapshot.spent_dollars_labeled(current_prices, label)
     }
 
     pub(super) fn ensure_persisted(&self) -> Result<(), String> {
@@ -217,6 +222,7 @@ impl SlotUsageLedger {
         delta_tokens: TokenCounts,
         call_peak_context: u64,
         prices: &Prices,
+        label: &str,
     ) -> Result<(), String> {
         let mut guard = lock_or_recover(&self.state);
         if guard.generation != generation {
@@ -228,8 +234,11 @@ impl SlotUsageLedger {
         guard.snapshot.peak_context_tokens =
             guard.snapshot.peak_context_tokens.max(call_peak_context);
         if let Ok(added) = newly_priced.dollars(prices)
-            && let Ok(total) =
-                add_finite_dollars(guard.snapshot.settled_dollars, added, "judge spend")
+            && let Ok(total) = add_finite_dollars(
+                guard.snapshot.settled_dollars,
+                added,
+                &format!("{label} spend"),
+            )
         {
             guard.snapshot.settled_dollars = total;
             guard.snapshot.priced_tokens = next_tokens;
@@ -967,18 +976,22 @@ mod tests {
 
         assert!(
             judge_ledger
-                .record_priced_with_peak(0, delta, 1_500, &prices)
+                .record_priced_with_peak(0, delta, 1_500, &prices, "judge")
                 .is_err()
         );
         assert!(judge_ledger.ensure_persisted().is_err());
-        assert!(judge_ledger.spent_dollars(&prices).is_err());
+        assert!(
+            judge_ledger
+                .spent_dollars_labeled(&prices, "judge")
+                .is_err()
+        );
 
         if let Err(err) = ensure_dir_exists(&usage_dir) {
             panic!("recreate usage dir: {err}");
         }
         assert!(agent_ledger.ensure_persisted().is_ok());
         assert!(judge_ledger.ensure_persisted().is_ok());
-        assert!(judge_ledger.spent_dollars(&prices).is_ok());
+        assert!(judge_ledger.spent_dollars_labeled(&prices, "judge").is_ok());
         let Ok(Some(reloaded)) = read_proxy_usage_snapshot(&usage_dir.join("1.json")) else {
             panic!("read recovered agent snapshot");
         };

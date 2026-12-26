@@ -572,6 +572,20 @@ pub(crate) fn open_append_regular_in_dir_nofollow(
     .ok_or_else(|| not_found_err("cannot open", &label))
 }
 
+pub(crate) fn create_new_regular_in_dir_nofollow(
+    dir: &File,
+    name: &str,
+    mode: u32,
+) -> std::io::Result<File> {
+    validate_filename(name).map_err(|err| std::io::Error::new(ErrorKind::InvalidInput, err))?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        .open(proc_fd_child_path(dir, name))
+}
+
 fn open_staged_regular_with_len(
     dir: &File,
     display_dir: &Path,

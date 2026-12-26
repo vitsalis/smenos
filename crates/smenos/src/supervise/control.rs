@@ -88,15 +88,15 @@ pub(super) struct LiveAgentUpdate {
 pub(super) enum ControlRequest {
     Stop,
     Extend {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         add_minutes: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         budget_dollars: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         judge_budget_dollars: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         leg_dollars: Option<f64>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         stall_dollars: Option<f64>,
     },
     Replace {
@@ -151,6 +151,8 @@ pub(super) enum ControlReply {
         budget_dollars: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         judge_budget_dollars: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall_dollars: Option<f64>,
     },
     AgentReplaced {
         agent: u32,
@@ -839,15 +841,18 @@ pub fn extend(run_raw: &str, arguments: &[String]) -> Result<(), String> {
             part_minutes,
             budget_dollars,
             judge_budget_dollars,
+            stall_dollars,
         } => {
-            match judge_budget_dollars {
-                Some(jbudget) => println!(
-                    "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}, judge_budget ${jbudget:.2}"
-                ),
-                None => println!(
-                    "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}"
-                ),
+            let mut summary = format!(
+                "smenos: extended current part to {part_minutes:.1} min ({remaining_minutes:.1} min remaining), budget ${budget_dollars:.2}"
+            );
+            if let Some(jbudget) = judge_budget_dollars {
+                summary.push_str(&format!(", judge_budget ${jbudget:.2}"));
             }
+            if let Some(stall) = stall_dollars {
+                summary.push_str(&format!(", stall ${stall:.2}"));
+            }
+            println!("{summary}");
             Ok(())
         }
         ControlReply::Error { error } => Err(error),
@@ -955,6 +960,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         );
     }
     let tokens = agent_journal.tokens();
+    let tool_calls = agent_journal.tool_calls;
     let spend_state = agent_spend_state(run, &records, number)?;
     let session_dollars = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
     let (active_model, active_prices) = match spend_state.active_epoch() {
@@ -979,6 +985,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         dollars: session_dollars,
         new_epoch: None,
         trace_offset,
+        tool_calls: Some(tool_calls),
     })?;
     finish_disk_leg_retirement(run, number, None)?;
     println!(

@@ -170,6 +170,8 @@ pub enum JournalEvent {
         error: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         fatal: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refused: bool,
     },
 }
 
@@ -209,6 +211,7 @@ pub struct TraceTurn {
 pub enum Stop {
     UsageLimit(String),
     Rejected(String),
+    Refused(String),
     Locked,
     Failed(String),
     Fatal(String),

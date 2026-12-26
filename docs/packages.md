@@ -5,8 +5,9 @@ starter files given to workers, the executable **Judge** that verifies
 submissions, and the **Referee** that manages legs and stall detection.
 Packages contain zero model names, credential accounts, API URLs, or dollar
 figures. Scaffold a starter package with `smenos init-package <dir>` (passing
-`--objective single-direction`, `pareto-frontier`, or `catalog`), and validate
-any package or run directory with `smenos check <package-or-run> [--json]`.
+`--objective single-direction`, `pareto-frontier`, or `catalog`, and
+`--referee relay` or `plateau`), and validate any package or run directory with
+`smenos check <package-or-run> [--json]`.
 
 ## Package Directory Layout
 
@@ -57,11 +58,11 @@ regular-file copy fallback).
 
 | Key of `manifest.json` | Default | Meaning |
 |---|---|---|
-| `roles` | `{"worker": "seed"}` (`"observe"` on `catalog`) | Non-empty map of role names to default baton visibility: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`). Preserves declaration order for round-robin slot assignment. |
+| `roles` | `{"worker": "seed"}` (`"observe"` on `catalog`) | Non-empty map of role names to default baton visibility: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`; `"blind"` is refused on `single-direction`). Preserves declaration order for round-robin slot assignment. |
 | `requires` | none | Optional `{ "cpus"?, "memory_bytes"?, "context_tokens"? }` intrinsic minimums checked by `smenos check` and `smenos run`. |
 | `objective` | required | Tagged objective object: `single-direction`, `pareto-frontier`, or `catalog`. |
 | `judge` | required | `{ "command", "concurrency"?: 1..64, "sandbox"?: "bwrap", "time_limit_seconds", "memory_bytes" }` single executable specification. |
-| `referee` | `"relay"` | `"relay"`, `"plateau"`, `{"kind": "plateau", "check_every_turns"?: 25}`, or `{"command": "...", "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
+| `referee` | `"relay"` | `"relay"` or `{"command": "...", "scope"?: "slot" \| "swarm", "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
 
 ## Baton Visibility Modes (`"blind"`, `"observe"`, `"seed"`)
 
@@ -69,17 +70,22 @@ Each role declares how assigned slots interact with the active baton directory
 (`record/`, `frontier/`, or `catalog/`), overridable in `config.json` per run
 or per `agents` entry:
 
-- **`"blind"`**: Omits `/baton` and `$SMENOS_BATON` from the worker sandbox and
-  `task.md`, starts `work/` strictly from `workspace/`, excludes the slot's
+- **`"blind"`**: Starts `work/` strictly from `workspace/`, excludes the slot's
   rejections from `<baton>/rejected.json`, and omits peer standings from inbox
   notices and `results` output so independent exploration never anchors on
-  peers.
-- **`"observe"`**: Mounts the active baton directory read-only at `/baton`
+  peers. Forbidden on `single-direction` packages (use `"seed"` or `"observe"`).
+  On `pareto-frontier` (and `catalog` leg `1`), `/baton` and `$SMENOS_BATON` are
+  omitted; on `catalog` legs `k >= 2`, `/baton` exposes a read-only
+  `self_settled.json` listing only that same slot's own prior-leg accepted
+  `{"key", "score"?}` entries (`0` peer entries, `0` peer rejections).
+- **`"observe"`**: Mounts the live active baton directory read-only at `/baton`
   (`$SMENOS_BATON=/baton`, including `rejected.json` from non-blind slots)
   while starting and resetting `work/` cleanly from `workspace/`.
-- **`"seed"`**: Mounts `/baton` read-only and copies the active winning baton
-  files (`record/` or a crowding-selected `frontier/<id>/` entry) on top of
-  `work/` at the start of each leg. Forbidden on `catalog` packages.
+- **`"seed"`**: Snapshots the active baton directory at leg start into a
+  read-only `/baton` mount (frozen for the duration of the leg under `"bwrap"`)
+  and copies the winning baton files (`record/` or a crowding-selected
+  `frontier/<id>/` entry) on top of `work/` at the start of each leg. Forbidden
+  on `catalog` packages.
 
 ## Objectives and Baton Directories
 
@@ -122,6 +128,17 @@ feedback truncated to 2 KiB while full feedback stays in `<run>/results/`).
   otherwise-tying frontier point beyond `min_delta` on at least one axis.
 - `max_entries`: Optional integer (`>= 1`). Thins excess non-dominated points
   via normalized L1 NSGA-II crowding distance while preserving axis extremes.
+- **Diversity archive design**: Never scalarize orthogonal multi-bottleneck
+  research or engineering targets (for example via weighted or Chebyshev
+  distance-to-goal) into `single-direction`: scalarizing discards off-diagonal
+  stepping stones, whereas `pareto-frontier` preserves extreme building blocks
+  so `"observe"` builders can compose them across legs. Size per-metric
+  `min_delta` coarser than intra-family hyperparameter noise and keep
+  `max_entries` compact (`10-12` rather than `25+`) so minor curve retunes stay
+  off the active frontier (covered candidates settle as `valid` without
+  replacing frontier points) and the archive fills with distinct mechanisms; to
+  reject covered points at `$0` before an LLM call, check
+  `$SMENOS_BATON/frontier.json` inside `judge.py`.
 - Baton layout: `<run>/frontier/frontier.json` (`[{"id": <u64>, "metrics":
   {...}}, ...]`), `rejected.json`, and `<run>/frontier/<id>/` file directories.
 
@@ -151,7 +168,10 @@ feedback truncated to 2 KiB while full feedback stays in `<run>/results/`).
 
 Every submission is evaluated by `manifest.json` `judge.command` (up to
 `judge.concurrency` submissions in parallel). Fast deterministic checks, build
-gates, simulations, or LLM calls compose inside that single executable.
+gates, simulations, or LLM calls compose inside that single executable. For
+large swarms with slow LLM judges, scale `judge.concurrency` proportionally
+(`~1` judge worker per `4-5` agents, e.g. `6-8` for `30` agents) alongside `$0`
+preflight filtering before any `$SMENOS_PROXY_SOCKET` call.
 
 ### Judge Environment and Standard Input
 
@@ -190,36 +210,67 @@ fields, including self-reported `spend_dollars`, are rejected as
 | Exit `3` or upstream `judge_model` quota response | Provider usage limit: submission stays pending and run ends with `judge_usage_limit`. |
 | Non-zero exit, OOM kill, timeout, empty `stdout`, malformed JSON, or invalid `withdraws` | `judge_fault` (`judge_error`, `judge_timeout`, `invalid_output`, or `invalid_withdrawal`), tracked separately from domain `invalid` rejections. |
 
-## Composable Referee (`"relay"`, `"plateau"`, or Custom `command`)
+## Composable Referee (`"relay"` or Executable `command`)
 
 The referee governs leg resets and stall termination (defaulting to `"relay"`
-in `manifest.json`, overridable via `referee` in `config.json`):
+in `manifest.json`, overridable via `referee` in `config.json`). Legacy
+`"plateau"` and `{"kind": ...}` referee specs are rejected; scaffold a custom
+plateau referee script with `smenos init-package <dir> --referee plateau`.
 
 1. **`"relay"` (default, `$0` LLM cost)**:
    - Sends a one-time `85%` wrap-up warning to `$SMENOS_SESSION/inbox` when a
-     leg reaches `85%` of `context_window_tokens` or `leg_dollars`.
+     leg reaches `85%` of `context_window_tokens` or `leg_dollars` (instructing
+     the worker to call `submit` only if its candidate passes all package
+     checks and otherwise stop cleanly before the leg resets).
    - Resets the leg at `100%` of `context_window_tokens` or `leg_dollars`,
-     pausing the slot if an unsettled submission is in flight until it settles.
-   - `exit 0` always continues in place with `work/` intact.
+     archiving regular non-symlink files from `work/` (up to `2 MiB`) into
+     `<run>/leg-archives/<agent>/<leg>/` and pausing the slot if an unsettled
+     submission is in flight until it settles.
+   - When a worker exits `0` after doing work with no unsettled submission,
+     delivers one wrap-up inbox prompt and rotates the leg cleanly
+     (`"completed"`) if the worker exits `0` again with `0` tool calls on that
+     wrap-up turn (or after `2` consecutive `<= 2`-tool-call `exit 0` turns).
+   - Recovers from mid-leg classifier refusals (structured `refused` session
+     exits after `>= 5` tool calls) via clean `"refusal"` leg reset while
+     failing fast on early (`< 5` tool calls) refusals.
    - Stops the run (`stalled`) when `stall_dollars` elapses without baton
-     movement or when all active slots quiesce (`0` tool calls on a resumed
-     turn with `0` unsettled submissions).
-2. **`"plateau"` or `{"kind": "plateau", "check_every_turns": 25}`**:
-   - Adds periodic stateless two-gate transcript checks every
-     `check_every_turns` worker tool calls (via `referee_model` or the default
-     worker model at `"medium"` reasoning effort). If a submission arrives
-     while a discretionary check is in flight, stale `"RESET"` recommendations
-     are discarded.
-3. **Custom command** (`{"command": "...", "sandbox"?: "bwrap",
+     movement or when all active slots quiesce (repeated `0`-tool-call exits
+     within a leg or `2` consecutive zero-submission `"completed"` legs with
+     `0` unsettled submissions).
+2. **Executable command** (`{"command": "...", "scope"?: "slot" | "swarm",
+   "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap",
    "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`):
+   - When neither `every_seconds` nor `check_every_turns` is set,
+     `every_seconds` defaults to `60`. When both are set, a check fires when
+     either threshold elapses.
    - Executes inside a `"bwrap"` sandbox by default (`PACKAGE=/package`
-     exposing `public/` and `referee/` read-only, `SMENOS_BATON=/baton`
-     read-only, `--unshare-net`, and no credentials or proxy sockets), reading
-     `RefereeInput` JSON on `stdin` (`elapsed_seconds`, `remaining_seconds`,
-     `spent_dollars`, `budget_dollars`, `stall_dollars`,
-     `dollars_since_last_move`, `seconds_since_last_move`, `total_submissions`,
-     `valid_submissions`, `active_baton_ids`, and `agents`) and parsing
-     `RefereeOutput` JSON from `stdout`:
+     exposing `public/` and `referee/` read-only, persistent writable
+     `$SMENOS_REFEREE_STATE=/referee-state`, `--unshare-net`).
+   - For `"scope": "slot"` (default), receives `SlotRefereeInput` JSON on
+     `stdin` (`scope`, `agent`, `role`, `baton`, `leg`, `tool_calls`,
+     `leg_submissions`, `leg_valid_submissions`, `leg_elapsed_seconds`,
+     `leg_budget_fraction`, `context_fraction`, `work_inventory`,
+     `work_total_files`, `work_inventory_truncated`, `recent_trace`,
+     `visible_results` capped to the 64 most recent entries,
+     `visible_results_total`, `referee_warn_count`, and `active_baton_ids`). On
+     `"blind"` slots, `$SMENOS_BATON` is omitted, `active_baton_ids` is
+     omitted, `visible_results` contains only that agent's own submissions, and
+     `leg_budget_fraction` hides raw USD. Cross-slot actions and `stop_run` are
+     discarded (`stale_discarded: true`).
+   - For `"scope": "swarm"`, receives `SwarmRefereeInput` JSON on `stdin`
+     (`scope`, `elapsed_seconds`, `remaining_seconds`, `spent_dollars`,
+     `budget_dollars`, `stall_dollars`, `dollars_since_last_move`,
+     `seconds_since_last_move`, `total_submissions`, `valid_submissions`,
+     `active_baton_ids`, and `agents`) with read-only `$SMENOS_BATON=/baton`.
+     `warn_agent` actions targeting `"blind"` slots are discarded
+     (`stale_discarded: true`).
+   - When `config.json` sets `referee_model` (requires `sandbox: "bwrap"`),
+     `smenos` mounts a host-authenticated `/run/smenos-proxy.sock`
+     (`$SMENOS_PROXY_SOCKET`, `$SMENOS_REFEREE_MODEL`,
+     `$SMENOS_REFEREE_PROVIDER`, and optional
+     `$SMENOS_REFEREE_MAX_OUTPUT_TOKENS`) metered against `budget_dollars` into
+     `<run>/proxy-usage/referee.json`.
+   - Parses `RefereeOutput` JSON from `stdout`:
 
 ```text
 {"actions": [
@@ -232,9 +283,9 @@ in `manifest.json`, overridable via `referee` in `config.json`):
 ## Worker Commands (`submit`, `results`) and Local Judge Testing
 
 Workers receive `submit` and `results` on `PATH` plus `$SMENOS_RUN`,
-`$SMENOS_AGENT`, `PACKAGE`, `$SMENOS_SESSION`, and (when not `"blind"`)
-`$SMENOS_BATON`. Test a package judge locally inside its configured sandbox
-before launching a swarm:
+`$SMENOS_AGENT`, `PACKAGE`, `$SMENOS_SESSION`, and (when not `"blind"`, or on
+`"blind"` `catalog` legs `>= 2`) `$SMENOS_BATON`. Test a package judge locally
+inside its configured sandbox before launching a swarm:
 
 ```sh
 smenos check <package-or-run> [--json]

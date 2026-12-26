@@ -115,6 +115,8 @@ pub enum RunEvent {
         budget_dollars: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         judge_budget_dollars: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stall_dollars: Option<f64>,
     },
     AgentStart {
         agent: u32,
@@ -148,6 +150,10 @@ pub enum RunEvent {
         agent: u32,
         leg: u64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnosis: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_at_defer: Option<u64>,
     },
     AgentJournalRejected {
         agent: u32,
@@ -235,6 +241,8 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_epoch: Option<AgentEpoch>,
         trace_offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<u64>,
     },
     AgentModified {
         agent: u32,
@@ -251,8 +259,6 @@ pub enum RunEvent {
         leg: u64,
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        plateau_score: Option<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         diagnosis: Option<String>,
         model: String,
         prices: Prices,
@@ -264,6 +270,8 @@ pub enum RunEvent {
         dollars: f64,
         new_epoch: AgentEpoch,
         trace_offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<u64>,
     },
     RefereeCheck {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,15 +290,11 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actions_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        verdict: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        plateau_score: Option<u8>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diagnosis: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warned_agents: Option<Vec<u32>>,
         #[serde(default)]
         input_tokens: u64,
         #[serde(default)]

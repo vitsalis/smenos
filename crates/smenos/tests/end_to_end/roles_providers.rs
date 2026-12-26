@@ -225,13 +225,15 @@ fn rapid_exit_zero_backs_off_exponentially_and_wakes_immediately_on_inbox() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
 count=$(wc -l < starts)
-if [ "$count" -le 4 ]; then printf '{"event":"tool","command":"noop"}\n' >> "$session/journal.jsonl"; fi
+if [ "$count" -le 4 ]; then
+    for t in 1 2 3; do printf '{"event":"tool","command":"noop_%s"}\n' "$t" >> "$session/journal.jsonl"; done
+fi
 case "$count" in
 1)
     exit 0
     ;;
 2)
-    cat "$session"/inbox/*-continue.md > continue_2
+    cat "$session"/inbox/*-wrap-up.md > continue_2
     rm -f "$session"/inbox/*.md
     exit 0
     ;;
@@ -301,8 +303,9 @@ esac
     assert_eq!(agent1_exits[3]["wait_seconds"], 1);
     assert_eq!(agent1_exits[4]["then"], "ended");
 
+    let expected_wrap_up_msg = "If your current line of work is complete, call `submit` ONLY if you already have a candidate that passes all package validity checks; otherwise reply without tool calls on this turn to cleanly rotate to a fresh leg.\n";
     let expected_backoff_msg = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
-    assert_eq!(read(&swarm.work(1, "continue_2")), expected_backoff_msg);
+    assert_eq!(read(&swarm.work(1, "continue_2")), expected_wrap_up_msg);
     assert_eq!(read(&swarm.work(1, "continue_3")), expected_backoff_msg);
     assert_eq!(read(&swarm.work(1, "continue_4")), "The run continues.\n");
 

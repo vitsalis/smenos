@@ -1,27 +1,26 @@
 use super::{
     Agent, AgentLaunch, INBOX_CONTINUES, INBOX_CONTINUES_TASK_CHANGED, INBOX_PART_KIND,
-    JUDGE_BATON_DIRECTORY_NAME, LegState, Life, Part, Phase, Reason, STARTING_RECORD_NUMBER, Setup,
-    Standing, Supervisor, agent_credential,
+    JUDGE_BATON_DIRECTORY_NAME, LegResetReason, LegState, Life, Part, Phase, Reason,
+    STARTING_RECORD_NUMBER, Setup, Standing, Supervisor, WrapUp, agent_credential,
     control::{ControlSocket, canonicalize_run_cli},
     custom_agent_inside_package_error,
+    leg_ops::should_forgive_deferred_referee_reset,
     lifecycle::inbox_deliver,
+    prior::{LEGACY_REFEREE_WATERMARK_SENTINEL, prior},
     resolve_agent_launch, spawn_interrupt_watcher,
 };
 use crate::auth::{accounts_root, validate_and_canonicalize_account_auth};
 use crate::config::{
     BIN_DIRECTORY_NAME, CONFIG_FILE_NAME, Config, JOURNAL_FILE_NAME, JUDGE_DIRECTORY_NAME,
-    Objective, PROXY_USAGE_DIRECTORY_NAME, Package, RESULTS_COMMAND, RefereeSpec, SUBMIT_COMMAND,
-    SandboxMode, WRAP_UP_FRACTION, directory_create, files_copy, files_regular,
-    relative_package_hint,
+    Objective, PROXY_USAGE_DIRECTORY_NAME, Package, REFEREE_DIRECTORY_NAME, RESULTS_COMMAND,
+    RefereeScope, RefereeSpec, SUBMIT_COMMAND, SandboxMode, WRAP_UP_FRACTION, directory_create,
+    files_copy, relative_package_hint,
 };
-use crate::events::{
-    EXIT_STALLED, JournalRecord, RunEvent, events, part_last, since_epoch,
-    validate_submission_event,
-};
+use crate::events::{JournalRecord, RunEvent, since_epoch};
 use crate::fs_safe::{prepare_agent_overlay_workdir, remove_dir_all_safe};
 use crate::judge::{Judgment, evaluate_baseline_synchronously, prepare_empty_baton_dir};
 use crate::proxy::Proxy;
-use crate::results::{self, Judged, Verdict, author_directory, files_directory};
+use crate::results::{self, Verdict, author_directory, files_directory};
 use crate::sandbox::{
     Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, is_bwrap_reserved_path,
     package_binds_for_agent, path_has_overlay_metachar,
@@ -30,438 +29,17 @@ use crate::session_dir::{
     AGENT_OVERLAY_DIRECTORY_NAME, SessionLegMarker, TRACES_DIRECTORY_NAME, create_session_subdirs,
     link_bin_command, lock_run_exclusive, open_journal_append, open_journal_create_new,
     paths_overlap, read_existing_seeded_line, reset_agent_spool_directory,
-    retire_session_directory, session_directory, session_matches_expected_leg, session_provider,
+    retire_session_directory, session_directory, session_matches_expected_leg,
     sweep_agents_directory, sweep_inbox_atomic_temp_files, trace_file_len, write_session_leg,
 };
 use crate::spend::{
     AgentEpoch, AgentJournal, add_finite_dollars, agent_spend_state, budget_cap_reached,
-    judge_spend_dollars, referee_spend_total,
+    judge_spend_dollars,
 };
-use crate::spool::{self, Accepted};
-use serde_json::json;
+use crate::spool;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::path::Path;
-use std::time::Instant;
-
-struct Prior {
-    ended: bool,
-    ended_stalled: bool,
-    spend_at_last_move: f64,
-    last_move_active_secs: Option<u64>,
-    prior_active_seconds: u64,
-    start_count: u64,
-    agents: u32,
-    effective_names: Vec<Option<String>>,
-    events: Vec<JournalRecord>,
-    last_event_at: u64,
-    starts: Vec<u64>,
-    leg_starts: Vec<u64>,
-    current_legs: Vec<u64>,
-    leg_trace_offsets: Vec<u64>,
-    leg_submissions: Vec<u64>,
-    last_referee_tool_calls: Vec<Option<u64>>,
-    referee_spent: f64,
-    submissions: u64,
-    unjudged: VecDeque<Accepted>,
-    record: Option<u64>,
-    frontier: Vec<u64>,
-    catalog: Vec<u64>,
-    results: Vec<Judged>,
-}
-
-const LEGACY_REFEREE_WATERMARK_SENTINEL: u64 = u64::MAX;
-
-fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior, String> {
-    let journal = run.join(JOURNAL_FILE_NAME);
-    let records = events(run)?;
-    let Some((started_rec, end_rec)) = part_last(&records) else {
-        return Err(format!(
-            "{} has no start event, so the run never started; remove it and start the run with `smenos run`",
-            journal.display()
-        ));
-    };
-    let RunEvent::Start {
-        agents,
-        sandbox,
-        names,
-        ..
-    } = &started_rec.event
-    else {
-        unreachable!("part_last returned a Start event");
-    };
-    let agents = *agents;
-    let sandbox = *sandbox;
-    if config.agents < agents {
-        return Err(format!(
-            "agents is {} but the run had {agents}; the results and the spend of every agent stay in the run, so agents may grow, never shrink: set it to {agents} or more",
-            config.agents
-        ));
-    }
-    if config.sandbox != sandbox {
-        return Err(format!(
-            "sandbox is {} but the run started with {}; its sessions hold the paths that value shows: set it back",
-            json!(config.sandbox),
-            json!(sandbox)
-        ));
-    }
-    if !names.is_empty() && names.len() != agents as usize {
-        return Err(format!(
-            "the last start event of {} has {} names for {agents} agents; fix that event to list one name per agent",
-            journal.display(),
-            names.len()
-        ));
-    }
-    let mut effective_names: Vec<Option<String>> = if names.is_empty() {
-        vec![None; agents as usize]
-    } else {
-        names.clone()
-    };
-    let Some(start_index) = records
-        .iter()
-        .rposition(|rec| matches!(rec.event, RunEvent::Start { .. }))
-    else {
-        unreachable!("part_last confirmed a Start event exists");
-    };
-    for rec in &records[start_index + 1..] {
-        match &rec.event {
-            RunEvent::AgentReplaced { agent, name, .. }
-            | RunEvent::AgentModified { agent, name, .. } => {
-                if let Some(slot) = agent
-                    .checked_sub(1)
-                    .and_then(|index| effective_names.get_mut(index as usize))
-                {
-                    slot.clone_from(name);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut current_legs = vec![1_u64; config.agents as usize];
-    let mut leg_trace_offsets = vec![0_u64; config.agents as usize];
-    let mut starts = vec![0_u64; config.agents as usize];
-    let mut leg_starts = vec![0_u64; config.agents as usize];
-    let mut last_referee_tool_calls: Vec<Option<u64>> = vec![None; config.agents as usize];
-    for rec in &records {
-        match &rec.event {
-            RunEvent::AgentStart { agent, .. } => {
-                if let Some(idx) = agent
-                    .checked_sub(1)
-                    .map(|idx| idx as usize)
-                    .filter(|&idx| idx < leg_starts.len())
-                {
-                    starts[idx] = starts[idx].saturating_add(1);
-                    leg_starts[idx] = leg_starts[idx].saturating_add(1);
-                }
-            }
-            RunEvent::AgentReplaced {
-                agent,
-                leg,
-                trace_offset,
-                ..
-            }
-            | RunEvent::LegReset {
-                agent,
-                leg,
-                trace_offset,
-                ..
-            } => {
-                let event_name = rec.event.event_name();
-                if *agent == 0 {
-                    return Err(format!(
-                        "{} has a {event_name} event for agent 0",
-                        journal.display()
-                    ));
-                }
-                let idx = *agent as usize - 1;
-                if let Some(slot) = current_legs.get_mut(idx) {
-                    if let RunEvent::LegReset { from_leg, .. } = &rec.event
-                        && *from_leg != *slot
-                    {
-                        return Err(format!(
-                            "{} has a {event_name} event for agent {agent} with from_leg {from_leg}, expected {}",
-                            journal.display(),
-                            *slot
-                        ));
-                    }
-                    let Some(next) = slot.checked_add(1) else {
-                        return Err("agent leg counter reached maximum value".to_owned());
-                    };
-                    if *leg != next {
-                        return Err(format!(
-                            "{} has a {event_name} event for agent {agent} with leg {leg}, expected {next}",
-                            journal.display()
-                        ));
-                    }
-                    *slot = next;
-                    leg_starts[idx] = 0;
-                    leg_trace_offsets[idx] = *trace_offset;
-                    last_referee_tool_calls[idx] = None;
-                }
-            }
-            RunEvent::AgentModified {
-                agent,
-                task_changed,
-                restarted,
-                ..
-            } => {
-                if (*task_changed || *restarted)
-                    && let Some(slot) = agent
-                        .checked_sub(1)
-                        .and_then(|idx| last_referee_tool_calls.get_mut(idx as usize))
-                {
-                    *slot = Some(LEGACY_REFEREE_WATERMARK_SENTINEL);
-                }
-            }
-            RunEvent::RefereeCheck {
-                agent: Some(agent),
-                leg: Some(leg),
-                tool_calls: Some(tool_calls),
-                cancelled: false,
-                ..
-            } => {
-                if let Some(idx) = agent.checked_sub(1).map(|i| i as usize)
-                    && current_legs.get(idx) == Some(leg)
-                {
-                    last_referee_tool_calls[idx] = Some(*tool_calls);
-                }
-            }
-            _ => {}
-        }
-    }
-    if !is_drain {
-        for number in 1..=agents {
-            let expected_leg = current_legs[number as usize - 1];
-            if !session_directory(run, number).is_dir()
-                || !session_matches_expected_leg(run, number, expected_leg)?
-            {
-                continue;
-            }
-            let old_name = effective_names
-                .get(number as usize - 1)
-                .and_then(Option::as_deref);
-            let new_name = config.slot_name(number);
-            match (old_name, new_name) {
-                (Some(old), Some(new)) if old != new => {
-                    return Err(format!(
-                        "agent {number} ran as \"{old}\" and is now \"{new}\"; keep its name in agents, or run `smenos replace {} {number}` first",
-                        run.display()
-                    ));
-                }
-                (Some(old), None) => {
-                    return Err(format!(
-                        "agent {number} ran as \"{old}\" and now has no name; keep its name in agents, or run `smenos replace {} {number}` first",
-                        run.display()
-                    ));
-                }
-                (None, Some(new)) => {
-                    return Err(format!(
-                        "agent {number} ran without a name and is now \"{new}\"; omit its name, or run `smenos replace {} {number}` first",
-                        run.display()
-                    ));
-                }
-                (Some(_), Some(_)) | (None, None) => {}
-            }
-        }
-        for number in 1..=config.agents {
-            let session = session_directory(run, number);
-            let expected_leg = current_legs[number as usize - 1];
-            if !session.is_dir() || !session_matches_expected_leg(run, number, expected_leg)? {
-                continue;
-            }
-            let Some(old_provider) = session_provider(&session)? else {
-                continue;
-            };
-            let new_slot = config.slot(number);
-            if old_provider != new_slot.provider {
-                return Err(format!(
-                    "agent {number} ran with provider \"{}\" and is now \"{}\"; keep its provider, or run `smenos replace {} {number}` first",
-                    old_provider.as_str(),
-                    new_slot.provider.as_str(),
-                    run.display()
-                ));
-            }
-        }
-    }
-    let referee_spent = referee_spend_total(run, &records)?;
-    let mut results = results::read_all_reconciling(run)?;
-    results::hydrate_from_events(&mut results, &records);
-    for rec in &records {
-        if let RunEvent::Withdrawn {
-            number,
-            withdrawn_by,
-            ..
-        } = rec.event
-            && let Some(res) = results.iter_mut().find(|r| r.number == number)
-            && let Verdict::Valid {
-                withdrawn_by: slot, ..
-            } = &mut res.verdict
-            && slot.is_none()
-        {
-            *slot = Some(withdrawn_by);
-            res.write(run)?;
-        }
-    }
-    let mut leg_submissions = vec![0_u64; config.agents as usize];
-    let mut seen_submissions = HashSet::new();
-    let mut unjudged = VecDeque::new();
-    let mut submissions = STARTING_RECORD_NUMBER;
-    let mut record = None;
-    let mut frontier = Vec::new();
-    let mut catalog = Vec::new();
-    let mut checkpoint_spend: f64 = 0.0;
-    let mut post_checkpoint_spend: f64 = 0.0;
-    let mut had_agent_move = false;
-    let mut spend_at_last_move: f64 = 0.0;
-    for rec in &records {
-        match &rec.event {
-            RunEvent::End {
-                spend_dollars: Some(dollars),
-                ..
-            } if dollars.is_finite() && *dollars >= 0.0 => {
-                checkpoint_spend = *dollars;
-                post_checkpoint_spend = 0.0;
-            }
-            RunEvent::AgentReplaced { dollars, .. } | RunEvent::LegReset { dollars, .. }
-                if dollars.is_finite() && *dollars >= 0.0 =>
-            {
-                post_checkpoint_spend += *dollars;
-            }
-            RunEvent::RefereeCheck {
-                referee_spend_dollars: dollars,
-                ..
-            } if dollars.is_finite() && *dollars >= 0.0 => {
-                post_checkpoint_spend += *dollars;
-            }
-            RunEvent::Submission {
-                number,
-                agent,
-                leg,
-                leg_number,
-                role,
-                baton,
-            } => {
-                validate_submission_event(
-                    &journal,
-                    &mut seen_submissions,
-                    *number,
-                    *agent,
-                    *leg,
-                    *leg_number,
-                )?;
-                submissions = submissions.max(*number);
-                if let Some(index) = agent.checked_sub(1).map(|idx| idx as usize)
-                    && current_legs.get(index) == Some(leg)
-                {
-                    leg_submissions[index] = leg_submissions[index].max(*leg_number);
-                }
-                if results.iter().all(|result| result.number != *number) {
-                    let (Some(role), Some(baton)) = (role, baton) else {
-                        return Err(format!(
-                            "{} has an unjudged submission event {number} without role or baton",
-                            journal.display()
-                        ));
-                    };
-                    unjudged.push_back(Accepted {
-                        number: *number,
-                        agent: *agent,
-                        leg: *leg,
-                        leg_number: *leg_number,
-                        role: role.clone(),
-                        baton: *baton,
-                        files: files_regular(&files_directory(run, Some(*agent), *number))?,
-                    });
-                }
-            }
-            RunEvent::Record { spend_dollars, .. }
-            | RunEvent::RecordNone { spend_dollars }
-            | RunEvent::Frontier { spend_dollars, .. }
-            | RunEvent::Catalog { spend_dollars, .. } => {
-                let is_initial_baseline = match &rec.event {
-                    RunEvent::Record { number, agent, .. } => {
-                        let initial = !had_agent_move
-                            && record.is_none()
-                            && *number == STARTING_RECORD_NUMBER
-                            && agent.is_none();
-                        record = Some(*number);
-                        initial
-                    }
-                    RunEvent::RecordNone { .. } => {
-                        record = None;
-                        false
-                    }
-                    RunEvent::Frontier { numbers, .. } => {
-                        let initial = !had_agent_move
-                            && frontier.is_empty()
-                            && numbers.as_slice() == [STARTING_RECORD_NUMBER];
-                        frontier.clone_from(numbers);
-                        initial
-                    }
-                    RunEvent::Catalog { numbers, .. } => {
-                        let initial = !had_agent_move
-                            && catalog.is_empty()
-                            && numbers.as_slice() == [STARTING_RECORD_NUMBER];
-                        catalog.clone_from(numbers);
-                        initial
-                    }
-                    _ => unreachable!("matched standing event"),
-                };
-                if !is_initial_baseline {
-                    had_agent_move = true;
-                    spend_at_last_move = spend_dollars
-                        .filter(|d| d.is_finite() && *d >= 0.0)
-                        .unwrap_or(checkpoint_spend + post_checkpoint_spend);
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(last_event_at) = records[start_index..]
-        .iter()
-        .rfind(|rec| !rec.event.is_offline_replace())
-        .map(|rec| rec.at)
-    else {
-        unreachable!("records[start_index] is a non-offline-replace Start event");
-    };
-    let ended = end_rec.is_some();
-    let (prior_active_seconds, prior_last_move_secs) =
-        crate::status::frontier_movement(&records, None);
-    let ended_stalled = matches!(
-        end_rec.map(|rec| &rec.event),
-        Some(RunEvent::End { reason, .. }) if reason == EXIT_STALLED
-    );
-    let last_move_active_secs = had_agent_move.then_some(prior_last_move_secs).flatten();
-    let start_count = records
-        .iter()
-        .filter(|rec| matches!(rec.event, RunEvent::Start { .. }))
-        .count() as u64;
-    assert!(start_count >= 1, "prior run has at least one start event");
-    Ok(Prior {
-        ended,
-        ended_stalled,
-        spend_at_last_move,
-        last_move_active_secs,
-        prior_active_seconds,
-        start_count,
-        agents,
-        effective_names,
-        events: records,
-        last_event_at,
-        starts,
-        leg_starts,
-        current_legs,
-        leg_trace_offsets,
-        leg_submissions,
-        last_referee_tool_calls,
-        referee_spent,
-        submissions,
-        unjudged,
-        record,
-        frontier,
-        catalog,
-        results,
-    })
-}
+use std::time::{Duration, Instant};
 
 pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
     let is_drain = matches!(part, Part::Drain { .. });
@@ -624,7 +202,10 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
     let mut agents = Vec::with_capacity(config.agents as usize);
     let mut agent_epochs = Vec::with_capacity(config.agents as usize);
     let prior_referee_spent = prior.as_ref().map_or(0.0, |prior| prior.referee_spent);
-    let mut spent = prior_referee_spent;
+    let unledgered_prior_referee_spent = prior
+        .as_ref()
+        .map_or(0.0, |prior| prior.unledgered_prior_referee_spent);
+    let mut worker_spent = 0.0_f64;
     let boot_at = since_epoch().as_secs();
     for number in 1..=config.agents {
         let idx = number as usize - 1;
@@ -659,10 +240,8 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         let fallback_prices = config.prices_for_agent(number);
         let mut spend_state = agent_spend_state(&run, prior_events, number)?;
         let tokens = journal.tokens();
-        let leg_session_spent =
-            spend_state.current_session_dollars(tokens, fallback_prices, number)?;
         let agent_spent = spend_state.total_dollars(tokens, fallback_prices, number)?;
-        spent = add_finite_dollars(spent, agent_spent, "total run spend")?;
+        worker_spent = add_finite_dollars(worker_spent, agent_spent, "total run spend")?;
         let (epoch_model, epoch_prices) = if is_drain {
             match spend_state.active_epoch() {
                 Some(active) => (active.model.clone(), active.prices.clone()),
@@ -710,6 +289,14 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                 .and_then(|prior| prior.leg_trace_offsets.get(idx).copied())
                 .unwrap_or(0)
         };
+        let leg_start_at = if fresh {
+            boot_at
+        } else {
+            prior
+                .as_ref()
+                .and_then(|prior| prior.leg_start_ats.get(idx).copied().flatten())
+                .unwrap_or(boot_at)
+        };
         let seeded_line = if fresh || is_drain {
             None
         } else {
@@ -724,15 +311,49 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                 .and_then(|prior| prior.last_referee_tool_calls.get(idx).copied().flatten())
                 .map_or(0, |recorded| recorded.min(initial_tools))
         };
+        let last_referee_check_at = if fresh {
+            Instant::now()
+        } else {
+            let elapsed = prior
+                .as_ref()
+                .and_then(|prior| prior.slot_referee_elapsed_secs.get(idx).copied())
+                .unwrap_or(0);
+            Instant::now()
+                .checked_sub(Duration::from_secs(elapsed))
+                .unwrap_or_else(Instant::now)
+        };
+        let referee_warn_count = if fresh {
+            0
+        } else {
+            prior
+                .as_ref()
+                .and_then(|prior| prior.leg_referee_warn_counts.get(idx).copied())
+                .unwrap_or(0)
+        };
+        let prior_legs_tool_calls = prior
+            .as_ref()
+            .and_then(|prior| prior.prior_legs_tool_calls.get(idx).copied())
+            .unwrap_or(0);
         let window = config.context_window_for_agent(number);
         let ctx_threshold = (WRAP_UP_FRACTION * window as f64) as u64;
-        let peak_ctx = journal.peak_context_tokens();
-        let warned_context_wrap_up =
-            !fresh && !is_drain && ctx_threshold > 0 && peak_ctx >= ctx_threshold;
-        let warned_budget_wrap_up = !fresh
+        let warned_context = !fresh
             && !is_drain
-            && slot_leg_cap
-                .is_some_and(|cap| budget_cap_reached(leg_session_spent, WRAP_UP_FRACTION * cap));
+            && ctx_threshold > 0
+            && journal.peak_context_tokens() >= ctx_threshold;
+        let warned_budget = if !fresh
+            && !is_drain
+            && let Some(leg_cap) = slot_leg_cap
+        {
+            let leg_spend = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
+            budget_cap_reached(leg_spend, WRAP_UP_FRACTION * leg_cap)
+        } else {
+            false
+        };
+        let wrap_up = if warned_context || warned_budget {
+            WrapUp::CapWarned { low_tool_exits: 0 }
+        } else {
+            WrapUp::Active
+        };
         agents.push((
             Agent {
                 number,
@@ -741,17 +362,21 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                     starts: leg_starts,
                     submissions: leg_submissions,
                     trace_start_offset: leg_trace_start_offset,
-                    start_at: boot_at,
+                    start_at: leg_start_at,
                     last_referee_tool_calls,
-                    warned_context_wrap_up,
-                    warned_budget_wrap_up,
+                    last_referee_check_at,
+                    referee_warn_count,
+                    warned_context,
+                    warned_budget,
+                    wrap_up,
                     quiesced_idle: false,
                     in_flight_referee: None,
                     seeded_line,
                     pending_initial_notice: None,
                 },
-                prior_legs_tool_calls: 0,
-                referee_disabled: false,
+                prior_legs_tool_calls,
+                zero_sub_completed_streak: 0,
+                steering_generation: 0,
                 credential,
                 journal,
                 spend_state,
@@ -776,6 +401,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             session_matches_leg,
         ));
     }
+    let spent = add_finite_dollars(worker_spent, prior_referee_spent, "total run spend")?;
     if part == Part::Next && budget_cap_reached(spent, config.budget_dollars) {
         return Err(format!(
             "the run has spent ${spent:.2} and budget_dollars is {}; raise budget_dollars in {} to continue",
@@ -797,6 +423,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
     let judge = run.join(JUDGE_DIRECTORY_NAME);
     remove_dir_all_safe(&judge)?;
     remove_dir_all_safe(&run.join(JUDGE_BATON_DIRECTORY_NAME))?;
+    remove_dir_all_safe(&run.join(REFEREE_DIRECTORY_NAME))?;
     if matches!(part, Part::Next | Part::Drain { .. }) {
         spool::clear_work_directory(&run)?;
     }
@@ -843,7 +470,12 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
     let start_agent_proxies =
         !is_drain && (config.sandbox == SandboxMode::Bwrap || authoritative_builtin);
     let judge_proxy_spec = match (&config.judge_model, config.judge_budget_dollars) {
-        (Some(spec), Some(jbudget)) => Some((spec, package.manifest.judge.concurrency, jbudget)),
+        (Some(spec), Some(jbudget)) => Some((
+            spec,
+            package.manifest.judge.concurrency,
+            jbudget,
+            package.manifest.judge.time_limit_seconds,
+        )),
         (None, None) => None,
         _ => unreachable!("validated config has judge_model and judge_budget_dollars together"),
     };
@@ -860,12 +492,34 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             }
         }
     }
-    let proxy = if start_agent_proxies || judge_proxy_spec.is_some() {
+    let referee_proxy_spec = match (&effective_referee, &config.referee_model, is_drain) {
+        (
+            RefereeSpec::Command {
+                scope,
+                sandbox: SandboxMode::Bwrap,
+                time_limit_seconds,
+                ..
+            },
+            Some(spec),
+            false,
+        ) => {
+            let slot_count = match scope {
+                RefereeScope::Swarm => 1,
+                RefereeScope::Slot => config.agents as usize,
+            };
+            let ceiling =
+                (config.budget_dollars - worker_spent - unledgered_prior_referee_spent).max(0.0);
+            Some((spec, slot_count, ceiling, *time_limit_seconds))
+        }
+        _ => None,
+    };
+    let proxy = if start_agent_proxies || judge_proxy_spec.is_some() || referee_proxy_spec.is_some()
+    {
         let usage_dir = Some(run.join(PROXY_USAGE_DIRECTORY_NAME));
         let started_proxy = Proxy::start(
             &config,
             judge_proxy_spec,
-            package.manifest.judge.time_limit_seconds,
+            referee_proxy_spec,
             start_agent_proxies,
             usage_dir,
             authoritative_builtin,
@@ -929,24 +583,44 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         }
         (Some(_), Part::Next | Part::Drain { .. }) | (None, _) => None,
     };
+    let mut pending_waiting_caps: Vec<Option<(LegResetReason, Option<u64>)>> =
+        prior.as_ref().map_or_else(
+            || vec![None; agents.len()],
+            |p| p.pending_waiting_caps.clone(),
+        );
+    let mut task_changed_flags: Vec<bool> = vec![false; agents.len()];
     let mut notices: Vec<Option<String>> = Vec::new();
     if !is_drain {
         notices.reserve(agents.len());
-        for (agent, fresh, _) in &agents {
+        for (idx, (agent, fresh, _)) in agents.iter().enumerate() {
             let notice = if *fresh {
                 write_session_leg(&setup.run, agent.number, SessionLegMarker::Unseeded)?;
                 create_session_subdirs(&setup.run, agent.number)?;
-                setup.session_refresh_with_hints(agent.number, agent.leg.seeded_line.as_deref())?;
+                setup.session_refresh(
+                    agent.number,
+                    agent.leg.current,
+                    agent.leg.seeded_line.as_deref(),
+                )?;
                 None
             } else {
-                let changed = setup
-                    .session_refresh_with_hints(agent.number, agent.leg.seeded_line.as_deref())?;
+                let changed = setup.session_refresh(
+                    agent.number,
+                    agent.leg.current,
+                    agent.leg.seeded_line.as_deref(),
+                )?;
+                task_changed_flags[idx] = changed;
                 write_session_leg(
                     &setup.run,
                     agent.number,
                     SessionLegMarker::Leg(agent.leg.current),
                 )?;
-                if changed {
+                if pending_waiting_caps
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some()
+                {
+                    None
+                } else if changed {
                     Some(INBOX_CONTINUES_TASK_CHANGED.to_owned())
                 } else {
                     Some(INBOX_CONTINUES.to_owned())
@@ -955,7 +629,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             if setup.use_workspace_overlay {
                 prepare_agent_overlay_workdir(&setup.overlay_root, agent.number)?;
             }
-            let _ = setup.command(agent.number, None)?;
+            let _ = setup.command(agent.number, agent.leg.current, None)?;
             notices.push(notice);
         }
     }
@@ -1002,7 +676,6 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         is_drain,
         journal,
         agents: Vec::new(),
-        draining_referees: Vec::new(),
         quiesced_credentials: Vec::new(),
         results: Vec::new(),
         next_settled_seq,
@@ -1010,10 +683,14 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         submissions: STARTING_RECORD_NUMBER,
         pending: BTreeMap::new(),
         judging: Vec::new(),
-        in_flight_custom_referee: None,
-        last_custom_referee_swarm_tools: 0,
-        last_custom_referee_settled_results: 0,
+        in_flight_swarm_referee: None,
+        last_swarm_referee_at: Instant::now(),
+        last_swarm_referee_tool_calls: 0,
+        referee_disabled: false,
         referee_spent: prior_referee_spent,
+        unledgered_prior_referee_spent,
+        baton_move_generation: 0,
+        swarm_steering_generation: 0,
         spend_at_last_move: initial_spend_at_last_move,
         last_move_active_secs: initial_last_move_active_secs,
         prior_active_seconds,
@@ -1144,6 +821,8 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         supervisor.agents.push(agent);
         fresh_flags.push(fresh);
     }
+    let prior_swarm_tools = prior.as_ref().and_then(|p| p.last_swarm_referee_tool_calls);
+    let prior_swarm_elapsed_secs = prior.as_ref().map_or(0, |p| p.swarm_referee_elapsed_secs);
     if let Some(prior) = prior {
         supervisor.results = prior.results;
         supervisor.standing = match supervisor.setup.package.manifest.objective {
@@ -1163,15 +842,23 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         }
     }
     supervisor.sync_baton_disk()?;
-    supervisor.last_custom_referee_swarm_tools = supervisor.total_swarm_tool_calls();
-    supervisor.last_custom_referee_settled_results = supervisor.results.len();
+    let current_swarm_tools = supervisor.total_swarm_tool_calls();
+    supervisor.last_swarm_referee_tool_calls = match prior_swarm_tools {
+        None => 0,
+        Some(LEGACY_REFEREE_WATERMARK_SENTINEL) => current_swarm_tools,
+        Some(recorded) => recorded.min(current_swarm_tools),
+    };
+    supervisor.last_swarm_referee_at = Instant::now()
+        .checked_sub(Duration::from_secs(prior_swarm_elapsed_secs))
+        .unwrap_or_else(Instant::now);
     match part {
         Part::First | Part::Next => {
             for (index, fresh) in fresh_flags.into_iter().enumerate() {
                 if fresh {
                     supervisor.seed_leg_workspace(index)?;
-                    supervisor.setup.session_refresh_with_hints(
+                    supervisor.setup.session_refresh(
                         supervisor.agents[index].number,
+                        supervisor.agents[index].leg.current,
                         supervisor.agents[index].leg.seeded_line.as_deref(),
                     )?;
                     write_session_leg(
@@ -1186,7 +873,46 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                     {
                         return supervisor.finish(reason);
                     }
+                } else if let Some((reset_reason, valid_at_defer)) =
+                    pending_waiting_caps.get_mut(index).and_then(Option::take)
+                {
+                    let number = supervisor.agents[index].number;
+                    let current_leg = supervisor.agents[index].leg.current;
+                    let forgiven = !supervisor.has_unsettled_submission(number, current_leg)
+                        && should_forgive_deferred_referee_reset(
+                            &reset_reason,
+                            valid_at_defer,
+                            supervisor.leg_settled_valid_submissions(number, current_leg),
+                        );
+                    if forgiven {
+                        let text = if task_changed_flags[index] {
+                            INBOX_CONTINUES_TASK_CHANGED
+                        } else {
+                            INBOX_CONTINUES
+                        };
+                        inbox_deliver(&mut supervisor.agents[index], INBOX_PART_KIND, text)?;
+                        supervisor.sync_slot_leg_baton(index, true)?;
+                        supervisor.setup.session_refresh(
+                            number,
+                            current_leg,
+                            supervisor.agents[index].leg.seeded_line.as_deref(),
+                        )?;
+                        supervisor.agent_start(index)?;
+                    } else if let Some(reason) = supervisor.begin_or_defer_cap_reset_with_valid(
+                        index,
+                        reset_reason,
+                        None,
+                        valid_at_defer,
+                    )? {
+                        return supervisor.finish(reason);
+                    }
                 } else {
+                    supervisor.sync_slot_leg_baton(index, true)?;
+                    supervisor.setup.session_refresh(
+                        supervisor.agents[index].number,
+                        supervisor.agents[index].leg.current,
+                        supervisor.agents[index].leg.seeded_line.as_deref(),
+                    )?;
                     supervisor.agent_start(index)?;
                 }
             }

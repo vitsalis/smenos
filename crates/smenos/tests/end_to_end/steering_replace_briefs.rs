@@ -821,7 +821,7 @@ idle
         serde_json::from_str(&read(&swarm.work(1, "seen_cfg"))).expect("anthropic seen_cfg");
     assert_eq!(ant_cfg["provider"], json!("anthropic"));
     assert_eq!(ant_cfg["api_base"], json!("https://api.anthropic.com/v1"));
-    assert_eq!(ant_cfg["max_output_tokens"], json!(32768));
+    assert_eq!(ant_cfg["max_output_tokens"], json!(64000));
 
     let back_to_top = swarm
         .command("replace")

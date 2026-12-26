@@ -29,6 +29,7 @@ use std::time::Duration;
 
 pub const PROXY_SOCKET_INSIDE: &str = "/run/smenos-proxy.sock";
 pub const JUDGE_USAGE_SLOT_NAME: &str = "judge";
+pub const REFEREE_USAGE_SLOT_NAME: &str = "referee";
 const PROXY_DIR_PREFIX: &str = "smenos-proxy";
 const SOCKET_DIR_MODE: u32 = 0o700;
 const SOCKET_FILE_MODE: u32 = 0o600;
@@ -80,6 +81,9 @@ pub struct Proxy {
     judge_slot_sockets: Vec<PathBuf>,
     judge_slots: Vec<Arc<JudgeSlotState>>,
     shared_judge: Option<Arc<SharedJudgeState>>,
+    referee_slot_sockets: Vec<PathBuf>,
+    referee_slots: Vec<Arc<JudgeSlotState>>,
+    shared_referee: Option<Arc<SharedJudgeState>>,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -202,6 +206,9 @@ impl Proxy {
             judge_slot_sockets: Vec::new(),
             judge_slots: Vec::new(),
             shared_judge: None,
+            referee_slot_sockets: Vec::new(),
+            referee_slots: Vec::new(),
+            shared_referee: None,
             shutdown: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
         })
@@ -209,21 +216,23 @@ impl Proxy {
 
     pub fn start(
         config: &Config,
-        judge_model: Option<(&ModelSpec, u32, f64)>,
-        judge_time_limit_seconds: u64,
+        judge_model: Option<(&ModelSpec, u32, f64, u64)>,
+        referee_model: Option<(&ModelSpec, usize, f64, u64)>,
         include_agents: bool,
         usage_dir: Option<PathBuf>,
         authoritative_builtin: bool,
     ) -> Result<Self, String> {
         assert!(
-            include_agents || judge_model.is_some(),
-            "proxy is started only for agent proxies or judge_model"
+            include_agents || judge_model.is_some() || referee_model.is_some(),
+            "proxy is started only for agent proxies, judge_model or referee_model"
         );
         let mut proxy = Self::new_empty()?;
         if include_agents {
             proxy.init_agent_slots(config, usage_dir.as_deref(), authoritative_builtin)?;
         }
-        if let Some((spec, concurrency, judge_budget_dollars)) = judge_model {
+        if let Some((spec, concurrency, judge_budget_dollars, judge_time_limit_seconds)) =
+            judge_model
+        {
             proxy.init_judge_slots(
                 spec,
                 concurrency,
@@ -232,11 +241,62 @@ impl Proxy {
                 usage_dir.as_deref(),
             )?;
         }
+        if let Some((spec, slot_count, referee_budget_dollars, referee_time_limit_seconds)) =
+            referee_model
+        {
+            proxy.init_referee_slots(
+                spec,
+                slot_count,
+                referee_budget_dollars,
+                referee_time_limit_seconds,
+                usage_dir.as_deref(),
+            )?;
+        }
         assert!(
             !proxy.threads.is_empty(),
             "started proxy has at least one listener"
         );
         Ok(proxy)
+    }
+
+    fn init_referee_slots(
+        &mut self,
+        spec: &ModelSpec,
+        slot_count: usize,
+        referee_budget_dollars: f64,
+        referee_time_limit_seconds: u64,
+        usage_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        assert!(slot_count >= 1, "referee slot count must be at least 1");
+        let shared_ledger = SlotUsageLedger::load(
+            usage_dir,
+            REFEREE_USAGE_SLOT_NAME,
+            usage_dir.is_some(),
+            false,
+        )?;
+        let shared = Arc::new(SharedJudgeState::new_with_label(
+            shared_ledger,
+            spec.prices.clone(),
+            spec.model.clone(),
+            referee_budget_dollars.max(0.0),
+            "referee",
+        ));
+        self.referee_slot_sockets.reserve(slot_count);
+        self.referee_slots.reserve(slot_count);
+        for slot in 0..slot_count {
+            let referee_slot = Arc::new(JudgeSlotState::new(Arc::clone(&shared)));
+            let upstream = Arc::new(judge_slot_upstream(
+                spec,
+                referee_time_limit_seconds,
+                Arc::clone(&referee_slot),
+            )?);
+            let socket_path =
+                self.spawn_listener(&format!("referee-{slot}.sock"), Arc::clone(&upstream))?;
+            self.referee_slot_sockets.push(socket_path);
+            self.referee_slots.push(referee_slot);
+        }
+        self.shared_referee = Some(shared);
+        Ok(())
     }
 
     pub fn start_judge_only(
@@ -418,19 +478,28 @@ impl Proxy {
         self.judge_slot_sockets.get(slot).map(PathBuf::as_path)
     }
 
-    fn drain_judge_slot_backlog(&self, slot: usize) {
+    fn drain_socket_backlog(&self, socket_path: &Path) {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
-        let Some(socket_path) = self.judge_slot_sockets.get(slot) else {
-            return;
-        };
         let Ok(mut sentinel) = UnixStream::connect(socket_path) else {
             return;
         };
         let _ = sentinel.set_read_timeout(Some(DRAIN_SENTINEL_TIMEOUT));
         let mut buf = [0u8; 1];
         let _ = sentinel.read(&mut buf);
+    }
+
+    fn drain_judge_slot_backlog(&self, slot: usize) {
+        if let Some(socket_path) = self.judge_slot_sockets.get(slot) {
+            self.drain_socket_backlog(socket_path);
+        }
+    }
+
+    fn drain_referee_slot_backlog(&self, slot: usize) {
+        if let Some(socket_path) = self.referee_slot_sockets.get(slot) {
+            self.drain_socket_backlog(socket_path);
+        }
     }
 
     pub fn begin_judge_slot_invocation(&self, slot: usize) -> u64 {
@@ -509,6 +578,71 @@ impl Proxy {
             shared.set_budget_dollars(budget_dollars);
         }
     }
+
+    pub fn referee_slot_socket(&self, slot: usize) -> Option<&Path> {
+        self.referee_slot_sockets.get(slot).map(PathBuf::as_path)
+    }
+
+    pub fn begin_referee_slot_invocation(&self, slot: usize) -> u64 {
+        let Some(js) = self.referee_slots.get(slot) else {
+            return 0;
+        };
+        js.deactivate_active_invocation();
+        self.drain_referee_slot_backlog(slot);
+        js.begin_invocation()
+    }
+
+    pub fn referee_invocation_tokens(&self, slot: usize, invocation_id: u64) -> TokenCounts {
+        self.referee_slots
+            .get(slot)
+            .map_or_else(TokenCounts::default, |js| {
+                js.invocation_tokens(invocation_id)
+            })
+    }
+
+    pub fn referee_spent_dollars(&self) -> Result<Option<f64>, String> {
+        match &self.shared_referee {
+            Some(shared) => shared.spent_dollars().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn settle_referee_invocation(&self, slot: usize, invocation_id: u64) {
+        if let Some(js) = self.referee_slots.get(slot) {
+            js.settle_in_flight_for_invocation(invocation_id);
+            if js.end_invocation(invocation_id) {
+                self.drain_referee_slot_backlog(slot);
+            }
+        }
+    }
+
+    pub fn take_referee_invocation_quota_error(
+        &self,
+        slot: usize,
+        invocation_id: u64,
+    ) -> Option<String> {
+        self.referee_slots
+            .get(slot)
+            .and_then(|js| js.take_invocation_quota_error(invocation_id))
+    }
+
+    pub fn take_referee_invocation_metering_error(
+        &self,
+        slot: usize,
+        invocation_id: u64,
+    ) -> Option<String> {
+        self.referee_slots
+            .get(slot)
+            .and_then(|js| js.take_invocation_metering_error(invocation_id))
+    }
+
+    pub fn set_referee_budget_ceiling(&self, ceiling_dollars: f64) -> Result<(), String> {
+        if let Some(shared) = &self.shared_referee {
+            let _ = shared.spent_dollars()?;
+            shared.set_budget_dollars(ceiling_dollars.max(0.0));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Proxy {
@@ -518,7 +652,12 @@ impl Drop for Proxy {
             &self.directory,
             std::fs::Permissions::from_mode(SOCKET_DIR_MODE),
         );
-        for socket in self.sockets.iter().chain(self.judge_slot_sockets.iter()) {
+        for socket in self
+            .sockets
+            .iter()
+            .chain(self.judge_slot_sockets.iter())
+            .chain(self.referee_slot_sockets.iter())
+        {
             let _ =
                 std::fs::set_permissions(socket, std::fs::Permissions::from_mode(SOCKET_FILE_MODE));
             let _ = UnixStream::connect(socket);
@@ -1042,6 +1181,7 @@ fn handle_client(
             let body = match validate_and_normalize_judge_request_body(
                 target.provider,
                 js.shared.expected_model(),
+                js.shared.label(),
                 raw_body,
             ) {
                 Ok(normalized) => normalized,
@@ -1060,7 +1200,10 @@ fn handle_client(
                             &mut client,
                             "408 Request Timeout",
                             "retry",
-                            "timed out waiting for active judge slot request",
+                            &format!(
+                                "timed out waiting for active {} slot request",
+                                js.shared.label()
+                            ),
                         );
                     }
                 };
@@ -1072,16 +1215,19 @@ fn handle_client(
                     &mut client,
                     "500 Internal Server Error",
                     "fatal",
-                    "host proxy could not persist authoritative judge usage ledger",
+                    &format!(
+                        "host proxy could not persist authoritative {} usage ledger",
+                        js.shared.label()
+                    ),
                 );
             }
             if js.shared.is_budget_exceeded() {
-                return send_proxy_error(
-                    &mut client,
-                    "429 Too Many Requests",
-                    "fatal",
-                    "judge_budget_dollars exceeded",
-                );
+                let msg = if js.shared.label() == "referee" {
+                    "run budget_dollars exceeded"
+                } else {
+                    "judge_budget_dollars exceeded"
+                };
+                return send_proxy_error(&mut client, "429 Too Many Requests", "fatal", msg);
             }
             (body, Some(in_flight))
         }

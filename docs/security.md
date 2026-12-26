@@ -19,12 +19,12 @@ true`, only regular resolver files are mounted read-only.
 
 | Boundary | Worker Agent (`"sandbox": "bwrap"`) | Judge `command` (`"sandbox": "bwrap"`) | Custom Referee `command` (`"sandbox": "bwrap"`) |
 |---|---|---|---|
-| **Writable mounts (`rw`)** | `agents/<n>/` (with `<package>/workspace/` layered under `agents/<n>/work/` via automatic `bwrap --overlay` detection or regular-file copy fallback), `submit/<n>/`, private `/tmp` (`<run>/agent-tmp/<n>/`) | Private `/tmp` (use for scratch builds), private `HOME` | Private `/tmp`, private `HOME` |
-| **Read-only mounts (`ro`)** | System dirs, `bin/`, `smenos` binary, `<package>/public/` at `/package` (or empty `ro` tmpfs), `/baton` (`$SMENOS_BATON`, omitted for `"blind"` slots) | System dirs, `/package` (`manifest.json`, `.git`, and `referee/` masked), `/submission` (`$SMENOS_SUBMISSION`), immutable point-in-time baton snapshot at `/baton` (`$SMENOS_BATON`), stage runner | System dirs, `/package` (`public/` and `referee/` only), `/baton` (`$SMENOS_BATON`), stage runner |
-| **Hidden host paths** | `<package>/manifest.json`, `<package>/judge/`, `<package>/referee/`, `<package>/baseline/`, `<package>/.git/`, account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/proxy-usage/`, `<run>/submit-work/`, `<run>/results/`, sibling `agents/` & `submit/` dirs, host `$HOME` | `<package>/manifest.json`, `<package>/referee/`, `<package>/.git/`, account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, worker sessions, host `$HOME` | `<package>/manifest.json`, `<package>/judge/`, `<package>/baseline/`, `<package>/workspace/`, `<package>/.git/`, account `auth.json` files, `<run>/`, proxy sockets, host `$HOME` |
+| **Writable mounts (`rw`)** | `agents/<n>/` (with `<package>/workspace/` layered under `agents/<n>/work/` via automatic `bwrap --overlay` detection or regular-file copy fallback), `submit/<n>/`, private `/tmp` (`<run>/agent-tmp/<n>/`) | Private `/tmp` (use for scratch builds), private `HOME` | Private `/tmp`, private `HOME`, persistent `/referee-state` (`$SMENOS_REFEREE_STATE`: `referee-state/slot-<n>/` or `referee-state/swarm/`) |
+| **Read-only mounts (`ro`)** | System dirs, `bin/`, `smenos` binary, `<package>/public/` at `/package` (or empty `ro` tmpfs), `/baton` (`$SMENOS_BATON`: live baton for `"observe"`, leg-start snapshot for `"seed"`, `/baton/self_settled.json` only on `"blind"` `catalog` legs `>= 2`, omitted otherwise) | System dirs, `/package` (`manifest.json`, `.git`, and `referee/` masked), `/submission` (`$SMENOS_SUBMISSION`), immutable point-in-time baton snapshot at `/baton` (`$SMENOS_BATON`), stage runner | System dirs, `/package` (`public/` and `referee/` only), `/baton` (`$SMENOS_BATON`, omitted for `"blind"` `"slot"` scope), stage runner |
+| **Hidden host paths** | `<package>/manifest.json`, `<package>/judge/`, `<package>/referee/`, `<package>/baseline/`, `<package>/.git/`, account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, `<run>/journal.jsonl`, `<run>/proxy-usage/`, `<run>/submit-work/`, `<run>/results/`, `<run>/leg-archives/`, `<run>/referee-state/`, sibling `agents/` & `submit/` dirs, host `$HOME` | `<package>/manifest.json`, `<package>/referee/`, `<package>/.git/`, account `auth.json` files, `<run>/config.json`, `<run>/control.sock`, `<run>/referee-state/`, worker sessions, host `$HOME` | `<package>/manifest.json`, `<package>/judge/`, `<package>/baseline/`, `<package>/workspace/`, `<package>/.git/`, account `auth.json` files, `<run>/` (except own `referee-state/`), host `$HOME` |
 | **Network namespace** | `--unshare-net` by default; host network + regular `resolv.conf` files only if `allow_host_network: true` | Always `--unshare-net` | Always `--unshare-net` |
-| **Resource enforcement** | Optional `agent_memory_bytes` and `agent_cpus` (`CPUQuota`) via `systemd-run --user --scope` (`MemorySwapMax=0`, `TasksMax=4096`, `OOMPolicy=continue`) | Required `judge.memory_bytes` via `systemd-run --user --scope` (`MemorySwapMax=0`, `TasksMax=4096`, `OOMPolicy=kill`) and `judge.time_limit_seconds` | Optional `referee.memory_bytes` via `systemd-run --user --scope` and `referee.time_limit_seconds` |
-| **Model proxy socket** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account)` | Optional `/run/smenos-proxy.sock` (`$SMENOS_PROXY_SOCKET`, `ro`) when `config.json` sets `judge_model`, metered against `judge_budget_dollars` | None |
+| **Resource enforcement** | Optional `agent_memory_bytes` and `agent_cpus` (`CPUQuota`) via `systemd-run --user --scope` (`MemorySwapMax=0`, `TasksMax=4096`, `OOMPolicy=continue`) | Required `judge.memory_bytes` via `systemd-run --user --scope` (`MemorySwapMax=0`, `TasksMax=4096`, `OOMPolicy=kill`) and `judge.time_limit_seconds` | `referee.memory_bytes` (default `512 MiB`) via `systemd-run --user --scope` (`MemorySwapMax=0`, `TasksMax=4096`, `OOMPolicy=kill`) and `referee.time_limit_seconds` |
+| **Model proxy socket** | `/run/smenos-proxy.sock` (`ro`), pinned to that slot's `(provider, api_base, account)` | Optional `/run/smenos-proxy.sock` (`$SMENOS_PROXY_SOCKET`, `ro`) when `config.json` sets `judge_model`, metered against `judge_budget_dollars` | Optional `/run/smenos-proxy.sock` (`$SMENOS_PROXY_SOCKET`, `ro`) when `config.json` sets `referee_model`, metered against `budget_dollars` |
 
 ## Fail-Closed Package Mounts and Link Verification
 
@@ -42,10 +42,12 @@ passing `smenos check`, `smenos` verifies the package tree:
    `<package>/referee/` is recorded, and `smenos` refuses the package if any
    file in `public/`, `workspace/`, or `baseline/` shares an inode with
    `judge/` or `referee/`.
-3. **Blind-slot non-interference**: Slots resolved to `baton: "blind"` do not
-   mount `/baton`, omit baton hints from `task.md`, exclude their rejections
-   from `<baton>/rejected.json`, and redact global standings in `results` and
-   inbox notifications.
+3. **Blind-slot non-interference**: Slots resolved to `baton: "blind"`
+   (forbidden on `single-direction`) never mount peer baton entries or
+   `rejected.json` (mounting only their own prior-leg accepted
+   `{"key", "score"?}` list at `/baton/self_settled.json` on `catalog` legs
+   `>= 2`), exclude their rejections from `<baton>/rejected.json`, and redact
+   global standings in `results` and inbox notifications.
 
 ## Submission Spool and Untrusted Cleanup Hardening
 
@@ -76,14 +78,15 @@ with `0600` Unix domain listeners:
   concurrent connections at `64` per listener.
 - **Host token and budget enforcement**: The proxy injects credentials from
   `~/.config/smenos/accounts/<account>/auth.json` (`0600`) and meters SSE and
-  JSON token usage directly on the host into `<run>/proxy-usage/<n>.json` and
-  `<run>/proxy-usage/judge.json`. Judge proxy listeners additionally pin the
-  JSON request `"model"` to `judge_model`, reject `service_tier` / `background`
-  billing escalations, serialize in-flight requests per judge slot, and charge
+  JSON token usage directly on the host into `<run>/proxy-usage/<n>.json`,
+  `<run>/proxy-usage/judge.json`, and `<run>/proxy-usage/referee.json`. Judge
+  and referee proxy listeners additionally pin the JSON request `"model"` to
+  `judge_model` or `referee_model`, reject `service_tier` / `background`
+  billing escalations, serialize in-flight requests per slot, and charge
   conservative byte-based token estimates if a `2xx` stream closes without a
   provider usage block, so neither workers tampering with
-  `agents/<n>/journal.jsonl` nor judge scripts omitting spend can evade
-  `budget_dollars`, `leg_dollars`, or `judge_budget_dollars`.
+  `agents/<n>/journal.jsonl` nor judge or referee scripts omitting spend can
+  evade `budget_dollars`, `leg_dollars`, or `judge_budget_dollars`.
 
 ## Configuration Tradeoffs (`allow_host_network`, `sandbox: "none"`)
 
