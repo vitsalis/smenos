@@ -24,7 +24,9 @@ use crate::sandbox::{
     resolve_via_existing_ancestor,
 };
 use crate::spend::TokenCounts;
-use crate::status::{collapse_single_line, format_measure, format_sub_cent_dollars};
+use crate::status::{
+    collapse_single_line, format_measure, format_metrics_display, format_sub_cent_dollars,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -54,14 +56,6 @@ impl Drop for ScratchGuard {
     }
 }
 
-fn parse_provider_cli(raw: &str) -> Result<Provider, String> {
-    parse_provider_shorthand(raw).ok_or_else(|| {
-        format!(
-            "unknown provider {raw:?} in --model; expected openai, openai-responses, anthropic or openrouter"
-        )
-    })
-}
-
 fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
     let Some((provider_raw, rest)) = raw.split_once(':') else {
         return Err(format!(
@@ -73,7 +67,11 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
             "invalid --model value {raw:?}; use <provider>:<model>[:<account>]"
         ));
     }
-    let provider = parse_provider_cli(provider_raw)?;
+    let provider = parse_provider_shorthand(provider_raw).ok_or_else(|| {
+        format!(
+            "unknown provider {provider_raw:?} in --model; expected openai, openai-responses, anthropic or openrouter"
+        )
+    })?;
     let (model_str, account_opt) = match provider {
         Provider::OpenAiResponses | Provider::Anthropic => match rest.split_once(':') {
             Some((model_part, account_part)) => (model_part, Some(account_part)),
@@ -304,17 +302,16 @@ fn check_submission_filenames(
         validate_filename(name)?;
     }
     if matches!(objective, Objective::SingleDirection { .. }) {
-        if files.iter().any(|name| name == RECORD_FILE_NAME) {
-            return Err(format!(
-                "{} cannot contain {RECORD_FILE_NAME} on a single-direction package because {RECORD_FILE_NAME} is reserved for record metadata; rename that file",
-                dir.display()
-            ));
-        }
-        if files.iter().any(|name| name == REJECTED_FILE_NAME) {
-            return Err(format!(
-                "{} cannot contain {REJECTED_FILE_NAME} on a single-direction package because {REJECTED_FILE_NAME} is reserved for rejected metadata; rename that file",
-                dir.display()
-            ));
+        for (reserved, label) in [
+            (RECORD_FILE_NAME, "record"),
+            (REJECTED_FILE_NAME, "rejected"),
+        ] {
+            if files.iter().any(|name| name == reserved) {
+                return Err(format!(
+                    "{} cannot contain {reserved} on a single-direction package because {reserved} is reserved for {label} metadata; rename that file",
+                    dir.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -548,7 +545,7 @@ fn emit_test_judge_output(
         root.insert("status".to_owned(), json!(status));
         root.insert("judge".to_owned(), json!(status));
         root.insert("valid".to_owned(), json!(is_valid));
-        match outcome {
+        let feedback = match outcome {
             Outcome::Settled(Judgment::Valid {
                 score,
                 withdraws,
@@ -575,7 +572,7 @@ fn emit_test_judge_output(
                 root.insert("withdraws".to_owned(), json!(withdraws));
                 root.insert("spend_dollars".to_owned(), json!(spend_dollars));
                 root.insert("summary".to_owned(), json!(summary));
-                root.insert("feedback".to_owned(), json!(feedback));
+                feedback.as_str()
             }
             Outcome::Settled(Judgment::Invalid {
                 code,
@@ -586,7 +583,7 @@ fn emit_test_judge_output(
                 root.insert("code".to_owned(), json!(code));
                 root.insert("spend_dollars".to_owned(), json!(spend_dollars));
                 root.insert("summary".to_owned(), json!(summary));
-                root.insert("feedback".to_owned(), json!(feedback));
+                feedback.as_str()
             }
             Outcome::Settled(Judgment::JudgeFault {
                 fault,
@@ -595,15 +592,12 @@ fn emit_test_judge_output(
             }) => {
                 root.insert("fault".to_owned(), json!(fault.as_str()));
                 root.insert("spend_dollars".to_owned(), json!(spend_dollars));
-                root.insert("feedback".to_owned(), json!(feedback));
+                feedback.as_str()
             }
-            Outcome::Retry { feedback } => {
-                root.insert("feedback".to_owned(), json!(feedback));
-            }
-            Outcome::UsageLimit(message) => {
-                root.insert("feedback".to_owned(), json!(message));
-            }
-        }
+            Outcome::Retry { feedback } => feedback.as_str(),
+            Outcome::UsageLimit(message) => message.as_str(),
+        };
+        root.insert("feedback".to_owned(), json!(feedback));
         if let Some(tokens) = metered_tokens {
             root.insert("input_tokens".to_owned(), json!(tokens.input_tokens));
             root.insert(
@@ -624,7 +618,7 @@ fn emit_test_judge_output(
         println!("{rendered}");
         return;
     }
-    match outcome {
+    let (spend_dollars, summary, feedback) = match outcome {
         Outcome::Settled(Judgment::Valid {
             score,
             withdraws,
@@ -638,12 +632,7 @@ fn emit_test_judge_output(
                     println!("measure\t{}", format_measure(*measure));
                 }
                 Score::Metrics { metrics } => {
-                    let formatted = metrics
-                        .iter()
-                        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    println!("metrics\t{formatted}");
+                    println!("metrics\t{}", format_metrics_display(metrics));
                 }
                 Score::Finding { key, score } => {
                     println!("key\t{key}");
@@ -660,24 +649,7 @@ fn emit_test_judge_output(
                     .join(", ");
                 println!("withdraws\t{list}");
             }
-            if let Some(spend) = spend_dollars {
-                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
-            }
-            if let Some(tokens) = metered_tokens {
-                println!(
-                    "tokens\tin={} cached={} out={}",
-                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
-                );
-            }
-            if let Some(sum) = summary
-                && !sum.is_empty()
-            {
-                println!("summary\t{}", collapse_single_line(sum));
-            }
-            if !feedback.is_empty() {
-                println!("feedback:");
-                println!("{feedback}");
-            }
+            (*spend_dollars, summary.as_deref(), feedback.as_str())
         }
         Outcome::Settled(Judgment::Invalid {
             code,
@@ -689,24 +661,7 @@ fn emit_test_judge_output(
                 Some(c) => println!("judge\tinvalid ({c})"),
                 None => println!("judge\tinvalid"),
             }
-            if let Some(spend) = spend_dollars {
-                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
-            }
-            if let Some(tokens) = metered_tokens {
-                println!(
-                    "tokens\tin={} cached={} out={}",
-                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
-                );
-            }
-            if let Some(sum) = summary
-                && !sum.is_empty()
-            {
-                println!("summary\t{}", collapse_single_line(sum));
-            }
-            if !feedback.is_empty() {
-                println!("feedback:");
-                println!("{feedback}");
-            }
+            (*spend_dollars, summary.as_deref(), feedback.as_str())
         }
         Outcome::Settled(Judgment::JudgeFault {
             fault,
@@ -714,47 +669,41 @@ fn emit_test_judge_output(
             spend_dollars,
         }) => {
             println!("judge\tjudge_fault ({})", fault.as_str());
-            if let Some(spend) = spend_dollars {
-                println!("spend_dollars\t{}", format_sub_cent_dollars(*spend));
-            }
-            if let Some(tokens) = metered_tokens {
-                println!(
-                    "tokens\tin={} cached={} out={}",
-                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
-                );
-            }
-            if !feedback.is_empty() {
-                println!("feedback:");
-                println!("{feedback}");
-            }
+            (*spend_dollars, None, feedback.as_str())
         }
         Outcome::Retry { feedback } => {
             println!("judge\tretry");
-            if let Some(tokens) = metered_tokens {
-                println!(
-                    "tokens\tin={} cached={} out={}",
-                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
-                );
-            }
-            if !feedback.is_empty() {
-                println!("feedback:");
-                println!("{feedback}");
-            }
+            (None, None, feedback.as_str())
         }
         Outcome::UsageLimit(message) => {
             println!("judge\tusage_limit");
-            if let Some(tokens) = metered_tokens {
-                println!(
-                    "tokens\tin={} cached={} out={}",
-                    tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
-                );
-            }
-            if !message.is_empty() {
-                println!("feedback:");
-                println!("{message}");
-            }
+            (None, None, message.as_str())
         }
+    };
+    if let Some(spend) = spend_dollars {
+        println!("spend_dollars\t{}", format_sub_cent_dollars(spend));
     }
+    if let Some(tokens) = metered_tokens {
+        println!(
+            "tokens\tin={} cached={} out={}",
+            tokens.input_tokens, tokens.cached_input_tokens, tokens.output_tokens
+        );
+    }
+    if let Some(sum) = summary
+        && !sum.is_empty()
+    {
+        println!("summary\t{}", collapse_single_line(sum));
+    }
+    if !feedback.is_empty() {
+        println!("feedback:");
+        println!("{feedback}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedVerdict {
+    Valid,
+    Invalid,
 }
 
 pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, String> {
@@ -764,20 +713,6 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         closed.store(true, Ordering::Relaxed);
     });
-    test_judge_cli_with_interrupt(package_raw, arguments, &interrupted)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExpectedVerdict {
-    Valid,
-    Invalid,
-}
-
-fn test_judge_cli_with_interrupt(
-    package_raw: &str,
-    arguments: &[String],
-    interrupted: &AtomicBool,
-) -> Result<bool, String> {
     let package_path = resolve_cli_path(package_raw, "package directory")?;
     let mut submission_raw: Option<String> = None;
     let mut model_raw: Option<String> = None;
@@ -900,8 +835,6 @@ fn test_judge_cli_with_interrupt(
                     baseline_dir.display()
                 ));
             }
-            let _ = open_dir_nofollow(&baseline_dir)
-                .map_err(|error| format!("cannot use {}: {error}", baseline_dir.display()))?;
             (baseline_dir, true)
         }
     };
@@ -1031,7 +964,7 @@ fn test_judge_cli_with_interrupt(
                 &package,
                 &baton_dir,
                 &runtime,
-                interrupted,
+                &interrupted,
             )?
         };
         let (role_name, role_baton) = match resolved_role {
@@ -1066,7 +999,7 @@ fn test_judge_cli_with_interrupt(
         0,
         &runtime,
     )?
-    .wait_interruptible(&runtime, interrupted)?;
+    .wait_interruptible(&runtime, &interrupted)?;
     if let Outcome::Settled(judgment) = outcome {
         outcome = Outcome::Settled(settle_test_judgment(
             &prior_results,

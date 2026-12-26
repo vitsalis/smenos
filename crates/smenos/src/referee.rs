@@ -5,11 +5,9 @@ pub use custom::{
     RefereeAgentSnapshot, RefereeInput,
 };
 
-use crate::config::{
-    DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, Direction, Objective, Provider, duration_fits_instant,
-};
+use crate::config::{Direction, Objective, Provider, duration_fits_instant};
 use crate::fs_safe::open_regular_nofollow;
-use crate::results::{self, Judged, Score, Verdict};
+use crate::results::{self, Judged, Score};
 use crate::spend::TokenCounts;
 use agent::TraceTurn;
 use agent::auth::{AuthError, resolve_token};
@@ -19,7 +17,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,7 +30,7 @@ const MAX_RECENT_STEPS: usize = 18;
 const THOUGHT_SNIPPET_CHARS: usize = 240;
 const COMMAND_SNIPPET_CHARS: usize = 240;
 const OUTPUT_SNIPPET_CHARS: usize = 240;
-const NOTES_SNIPPET_CHARS: usize = 200;
+const FEEDBACK_SNIPPET_CHARS: usize = 200;
 const LEG_TRACE_READ_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const TRACE_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
 
@@ -148,7 +146,7 @@ fn looks_like_inline_latex_math(bytes: &[u8], dollar_start: usize, after_digits:
             if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'$') {
                 return false;
             }
-            return k == after_digits || (saw_math_op && k - dollar_start <= 64);
+            return saw_math_op && k - dollar_start <= 64;
         }
         k += 1;
     }
@@ -300,19 +298,10 @@ fn collect_input_tool_outputs(items: &[Value]) -> Vec<(String, String)> {
         {
             for block in blocks {
                 if block["type"] == "tool_result"
-                    && let Some(call_id) = block["tool_use_id"].as_str()
+                    && let (Some(call_id), Some(text)) =
+                        (block["tool_use_id"].as_str(), block["content"].as_str())
                 {
-                    let text = if let Some(s) = block["content"].as_str() {
-                        s.to_owned()
-                    } else if let Some(arr) = block["content"].as_array() {
-                        arr.iter()
-                            .filter_map(|part| part["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    } else {
-                        String::new()
-                    };
-                    outputs.push((call_id.to_owned(), text));
+                    outputs.push((call_id.to_owned(), text.to_owned()));
                 }
             }
         }
@@ -338,6 +327,17 @@ fn parse_bash_command_from_args(raw: &Value) -> String {
             .to_owned();
     }
     String::new()
+}
+
+fn push_tool_call(calls: &mut Vec<(String, String)>, id: &Value, name: &Value, args: &Value) {
+    let call_id = id.as_str().unwrap_or_default().to_owned();
+    let name = name.as_str().unwrap_or("bash");
+    let cmd = if name == "bash" {
+        parse_bash_command_from_args(args)
+    } else {
+        format!("{name} {args}")
+    };
+    calls.push((call_id, cmd));
 }
 
 fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(String, String)>) {
@@ -379,14 +379,12 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
                 continue;
             }
             Some("function_call") => {
-                let call_id = item["call_id"].as_str().unwrap_or_default().to_owned();
-                let name = item["name"].as_str().unwrap_or("bash");
-                let cmd = if name == "bash" {
-                    parse_bash_command_from_args(&item["arguments"])
-                } else {
-                    format!("{name} {}", item["arguments"])
-                };
-                calls.push((call_id, cmd));
+                push_tool_call(
+                    &mut calls,
+                    &item["call_id"],
+                    &item["name"],
+                    &item["arguments"],
+                );
                 continue;
             }
             _ => {}
@@ -429,14 +427,12 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
                             }
                         }
                         Some("tool_use") => {
-                            let call_id = block["id"].as_str().unwrap_or_default().to_owned();
-                            let name = block["name"].as_str().unwrap_or("bash");
-                            let cmd = if name == "bash" {
-                                parse_bash_command_from_args(&block["input"])
-                            } else {
-                                format!("{name} {}", block["input"])
-                            };
-                            calls.push((call_id, cmd));
+                            push_tool_call(
+                                &mut calls,
+                                &block["id"],
+                                &block["name"],
+                                &block["input"],
+                            );
                         }
                         _ => {}
                     }
@@ -448,14 +444,12 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
             }
             if let Some(tool_calls) = item["tool_calls"].as_array() {
                 for call in tool_calls {
-                    let call_id = call["id"].as_str().unwrap_or_default().to_owned();
-                    let name = call["function"]["name"].as_str().unwrap_or("bash");
-                    let cmd = if name == "bash" {
-                        parse_bash_command_from_args(&call["function"]["arguments"])
-                    } else {
-                        format!("{name} {}", call["function"]["arguments"])
-                    };
-                    calls.push((call_id, cmd));
+                    push_tool_call(
+                        &mut calls,
+                        &call["id"],
+                        &call["function"]["name"],
+                        &call["function"]["arguments"],
+                    );
                 }
             }
         }
@@ -697,55 +691,26 @@ fn compute_milestones(
 fn format_eval_line(result: &Judged, base_at: u64, milestone: Option<&str>) -> String {
     let mins = result.at.saturating_sub(base_at) / SECONDS_PER_MINUTE;
     let leg_num = result.leg_number().unwrap_or(result.number);
-    let tag = milestone.map_or(String::new(), |m| format!(" {m}"));
-    let detail = match &result.verdict {
-        Verdict::Valid {
-            score,
-            withdrawn_by,
-            feedback,
-            ..
-        } => {
-            let label = if withdrawn_by.is_some() {
-                "withdrawn"
-            } else {
-                "valid"
-            };
+    let label = result.verdict.label();
+    let feedback = clean_snippet(result.feedback(), FEEDBACK_SNIPPET_CHARS);
+    match result.score() {
+        Some(score) => {
             let score_str = match score {
                 Score::Measure { measure } => format!("measure={measure}"),
                 Score::Metrics { metrics } => results::format_metrics(metrics),
-                Score::Finding { key, score } => match score {
-                    Some(val) => format!("key={key} score={val}"),
-                    None => format!("key={key}"),
-                },
+                Score::Finding {
+                    key,
+                    score: Some(val),
+                } => format!("key={key} score={val}"),
+                Score::Finding { key, score: None } => format!("key={key}"),
             };
+            let tag = milestone.map_or(String::new(), |m| format!(" {m}"));
             format!(
-                "{label} ({score_str}){tag} feedback=\"{}\"",
-                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
+                "- @{mins}m submission #{leg_num}: {label} ({score_str}){tag} feedback=\"{feedback}\""
             )
         }
-        Verdict::Invalid { code, feedback, .. } => match code {
-            Some(c) => format!(
-                "invalid ({c}) feedback=\"{}\"",
-                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
-            ),
-            None => format!(
-                "invalid feedback=\"{}\"",
-                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
-            ),
-        },
-        Verdict::JudgeFault { fault, feedback } => format!(
-            "judge_fault ({}) feedback=\"{}\"",
-            fault.as_str(),
-            clean_snippet(feedback, NOTES_SNIPPET_CHARS)
-        ),
-        Verdict::Retracted { feedback, .. } => {
-            format!(
-                "retracted feedback=\"{}\"",
-                clean_snippet(feedback, NOTES_SNIPPET_CHARS)
-            )
-        }
-    };
-    format!("- @{mins}m submission #{leg_num}: {detail}")
+        None => format!("- @{mins}m submission #{leg_num}: {label} feedback=\"{feedback}\""),
+    }
 }
 
 fn format_step_line(index: usize, step: &DigestStep, base_at: u64) -> String {
@@ -797,14 +762,10 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
         .collect();
     leg_evals.sort_by_key(|r| r.number);
 
-    let base_at = steps
-        .first()
-        .map(|s| s.at)
+    let base_at = [steps.first().map(|s| s.at), leg_evals.first().map(|r| r.at)]
         .into_iter()
-        .chain(leg_evals.first().map(|r| r.at))
-        .chain(std::iter::once(leg_start_at))
-        .min()
-        .unwrap_or(leg_start_at);
+        .flatten()
+        .fold(leg_start_at, u64::min);
 
     let milestones = compute_milestones(source, agent, current_leg, is_blind, objective);
 
@@ -874,27 +835,22 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
 }
 
 fn referee_system_prompt(objective: &Objective) -> String {
+    let dir_word = |direction| match direction {
+        Direction::Higher => "higher",
+        Direction::Lower => "lower",
+    };
     let gate2 = match objective {
         Objective::SingleDirection { direction, .. } => {
-            let dir_word = match direction {
-                Direction::Higher => "higher",
-                Direction::Lower => "lower",
-            };
+            let word = dir_word(*direction);
             format!(
-                "Objective: single-direction optimization ({dir_word} measure is better).\n\
+                "Objective: single-direction optimization ({word} measure is better).\n\
                  Gate 2 (Locked in a Local Idea Basin / Diminishing-Returns Grind): The agent is micro-tuning constants, sweeping hyperparameters, micro-optimizing the same algorithmic structure with flat or tiny gains, or repeatedly failing to patch the same broken approach instead of testing a structurally distinct idea."
             )
         }
         Objective::ParetoFrontier { metrics, .. } => {
             let spec: Vec<String> = metrics
                 .iter()
-                .map(|(k, m)| {
-                    let dw = match m.direction {
-                        Direction::Higher => "higher",
-                        Direction::Lower => "lower",
-                    };
-                    format!("{k}:{dw}")
-                })
+                .map(|(k, m)| format!("{k}:{}", dir_word(m.direction)))
                 .collect();
             format!(
                 "Objective: pareto-frontier multi-metric optimization ({}).\n\
@@ -908,12 +864,9 @@ fn referee_system_prompt(objective: &Objective) -> String {
                 .to_owned()
         }
         Objective::Catalog { rank: Some(spec) } => {
-            let dir_word = match spec.direction {
-                Direction::Higher => "higher",
-                Direction::Lower => "lower",
-            };
+            let word = dir_word(spec.direction);
             format!(
-                "Objective: ranked catalog finding discovery (valid findings keyed by key; {dir_word} score supersedes).\n\
+                "Objective: ranked catalog finding discovery (valid findings keyed by key; {word} score supersedes).\n\
                  Gate 2 (Locked in a Local Idea Basin / Diminishing-Returns Grind): The agent is micro-tuning an existing key without meaningful score improvement, repeating already-rejected ideas, or circling without opening a distinct mechanism or finding."
             )
         }
@@ -1024,10 +977,7 @@ fn build_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
 
 fn cached_http_agent(global_timeout: Option<Duration>) -> ureq::Agent {
     let pool = HTTP_AGENTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match pool.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = pool.lock().unwrap_or_else(PoisonError::into_inner);
     guard
         .entry(global_timeout)
         .or_insert_with(|| build_http_agent(global_timeout))
@@ -1054,16 +1004,12 @@ pub fn call_model(
         },
     )?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
-    let max_output_tokens = match (endpoint.provider, endpoint.max_output_tokens) {
-        (Provider::Anthropic, None) => Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
-        (_, other) => other,
-    };
     let request = Request {
         provider: endpoint.provider,
         api_base: &endpoint.api_base,
         model: &endpoint.model,
         reasoning_effort: &endpoint.reasoning_effort,
-        max_output_tokens,
+        max_output_tokens: endpoint.max_output_tokens,
         timeout: global_timeout,
         system_prompt,
         items: &items,
@@ -1082,32 +1028,20 @@ pub fn call_model(
                     detail,
                     usage: None,
                 },
-                Failure::Retry(retry) => {
-                    let usage = retry
-                        .usage
-                        .map(TokenCounts::from)
-                        .filter(|counts| counts.validate("referee usage").is_ok());
-                    RefereeError::Transient {
-                        detail: retry.reason,
-                        usage,
-                    }
-                }
+                Failure::Retry(retry) => RefereeError::Transient {
+                    detail: retry.reason,
+                    usage: retry.usage.map(TokenCounts::from),
+                },
             }
         })?;
     let text = reply_text(endpoint.provider, &reply.items);
-    let counts = TokenCounts::from(reply.usage);
-    counts
-        .validate("referee usage")
-        .map_err(|detail| RefereeError::Transient {
-            detail,
-            usage: None,
-        })?;
-    Ok((text, counts))
+    Ok((text, TokenCounts::from(reply.usage)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::Verdict;
     use serde_json::json;
 
     #[test]

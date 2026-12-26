@@ -14,13 +14,14 @@ use crate::sandbox::{
     BATON_INSIDE, Bind, Bwrap, Confinement, PACKAGE_INSIDE, ResourceLimit, SUBMISSION_INSIDE,
     next_scope_unit_name, package_binds_for_judge, spawn_host_shell_command,
 };
+use crate::session_dir::HOME_DIRECTORY_NAME;
 use agent::kill_process_group as group_kill;
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,8 +35,7 @@ pub use verdict::{duplicate_finding_for_mode, withdraws_wrong};
 pub const POLL_PAUSE: Duration = Duration::from_millis(20);
 pub(super) const SUBMISSION_STAGE_NAME: &str = "submission";
 pub(super) const BATON_STAGE_NAME: &str = "baton";
-const TMP_DIRECTORY_NAME: &str = "tmp";
-const HOME_DIRECTORY_NAME: &str = "home";
+pub(crate) const TMP_DIRECTORY_NAME: &str = "tmp";
 const SANDBOX_SHELL: &str = "/bin/sh";
 const JUDGE_SCRIPT_NAME: &str = "judge.sh";
 const SANDBOX_STAGE_SCRIPT: &str = "/run/smenos-stage.sh";
@@ -167,34 +167,172 @@ pub struct JudgeRuntime<'a> {
     pub judge_memory: Option<&'a ResourceLimit>,
 }
 
-pub struct Judging {
-    objective: Objective,
-    scratch: PathBuf,
-    slot: usize,
-    invocation_id: u64,
+pub(crate) struct BwrapScriptSpec<'a> {
+    pub bwrap: &'a Bwrap,
+    pub script_path: PathBuf,
+    pub command: &'a str,
+    pub binds: Vec<Bind>,
+    pub tmp: &'a Path,
+    pub workdir: &'a Path,
+    pub env: &'a [(&'a str, &'a OsStr)],
+    pub memory: Option<&'a ResourceLimit>,
+    pub unit: &'a str,
+    pub label: &'a str,
+}
+
+pub(crate) fn spawn_bwrap_shell_script(mut spec: BwrapScriptSpec<'_>) -> Result<Child, String> {
+    let mut script = spec.command.to_owned();
+    if !script.ends_with('\n') {
+        script.push('\n');
+    }
+    file_write_atomic(&spec.script_path, script.as_bytes())?;
+    spec.binds.push(Bind::read_only_mapped(
+        spec.script_path,
+        PathBuf::from(SANDBOX_STAGE_SCRIPT),
+    ));
+    let mut command = spec.bwrap.command(
+        Confinement {
+            binds: spec.binds,
+            tmp: spec.tmp,
+            workdir: spec.workdir,
+            path_first: None,
+        },
+        spec.env,
+        spec.memory,
+        Some(spec.unit),
+        Path::new(SANDBOX_SHELL),
+        &[OsStr::new(SANDBOX_STAGE_SCRIPT)],
+    )?;
+    command
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot start {} with sh: {error}", spec.label))
+}
+
+pub(crate) struct PipedChild<T> {
     child: Child,
-    stdin_thread: Option<JoinHandle<()>>,
-    stdout_thread: Option<JoinHandle<Result<LastLine, String>>>,
-    stderr_thread: Option<JoinHandle<String>>,
+    pub(crate) scratch: PathBuf,
     unit: String,
     memory: Option<ResourceLimit>,
-    time_limit_seconds: u64,
-    deadline: Option<Instant>,
+    stdin_thread: Option<JoinHandle<()>>,
+    stdout_thread: Option<JoinHandle<Result<T, String>>>,
+    stderr_thread: Option<JoinHandle<String>>,
     reaped: bool,
-    proxy_ended: bool,
     cleaned: bool,
 }
 
-impl Drop for Judging {
-    fn drop(&mut self) {
-        if !self.reaped {
-            if let Some(mem) = &self.memory {
-                mem.kill_unit(&self.unit);
-            }
-            let _ = group_kill(self.child.id());
-            let _ = self.child.wait();
+pub(crate) struct PipedChildSpec<F> {
+    pub child: Child,
+    pub unit: String,
+    pub scratch: PathBuf,
+    pub memory: Option<ResourceLimit>,
+    pub stdin_payload: Vec<u8>,
+    pub label: &'static str,
+    pub stderr_max_bytes: usize,
+    pub stdout_reader: F,
+}
+
+impl<T: Send + 'static> PipedChild<T> {
+    pub(crate) fn start<F>(spec: PipedChildSpec<F>) -> Result<Self, String>
+    where
+        F: FnOnce(ChildStdout) -> Result<T, String> + Send + 'static,
+    {
+        let PipedChildSpec {
+            child,
+            unit,
+            scratch,
+            memory,
+            stdin_payload,
+            label,
+            stderr_max_bytes,
+            stdout_reader,
+        } = spec;
+        let mut proc = Self {
+            child,
+            scratch,
+            unit,
+            memory,
+            stdin_thread: None,
+            stdout_thread: None,
+            stderr_thread: None,
+            reaped: false,
+            cleaned: false,
+        };
+        let Some(mut stdin_pipe) = proc.child.stdin.take() else {
+            unreachable!("{label} stdin pipe was configured with Stdio::piped");
+        };
+        proc.stdin_thread = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = stdin_pipe.write_all(&stdin_payload);
+                })
+                .map_err(|error| format!("cannot start {label} stdin writer thread: {error}"))?,
+        );
+        let Some(stdout_pipe) = proc.child.stdout.take() else {
+            unreachable!("{label} stdout pipe was configured with Stdio::piped");
+        };
+        proc.stdout_thread = Some(
+            std::thread::Builder::new()
+                .spawn(move || stdout_reader(stdout_pipe))
+                .map_err(|error| format!("cannot start {label} stdout reader thread: {error}"))?,
+        );
+        let Some(stderr_pipe) = proc.child.stderr.take() else {
+            unreachable!("{label} stderr pipe was configured with Stdio::piped");
+        };
+        proc.stderr_thread = Some(
+            std::thread::Builder::new()
+                .spawn(move || drain_tail_note(stderr_pipe, stderr_max_bytes))
+                .map_err(|error| format!("cannot start {label} stderr reader thread: {error}"))?,
+        );
+        Ok(proc)
+    }
+}
+
+impl<T> PipedChild<T> {
+    pub(crate) fn is_reaped(&self) -> bool {
+        self.reaped
+    }
+
+    pub(crate) fn try_wait(&mut self, label: &str) -> Result<Option<ExitStatus>, String> {
+        let status = self
+            .child
+            .try_wait()
+            .map_err(|error| format!("cannot wait for {label}: {error}"))?;
+        if status.is_some() {
             self.reaped = true;
         }
+        Ok(status)
+    }
+
+    pub(crate) fn kill_unit(&self, override_memory: Option<&ResourceLimit>) {
+        if let Some(memory) = override_memory.or(self.memory.as_ref()) {
+            memory.kill_unit(&self.unit);
+        }
+    }
+
+    pub(crate) fn kill_and_wait(
+        &mut self,
+        override_memory: Option<&ResourceLimit>,
+        label: &str,
+    ) -> (Result<(), String>, Result<(), String>) {
+        if self.reaped {
+            return (Ok(()), Ok(()));
+        }
+        self.kill_unit(override_memory);
+        let kill_res = group_kill(self.child.id());
+        let wait_res = self
+            .child
+            .wait()
+            .map(|_| ())
+            .map_err(|error| format!("cannot wait for {label}: {error}"));
+        self.reaped = true;
+        (kill_res, wait_res)
+    }
+
+    pub(crate) fn join_all_threads(&mut self) {
         if let Some(handle) = self.stdin_thread.take() {
             let _ = handle.join();
         }
@@ -204,14 +342,57 @@ impl Drop for Judging {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
-        if !self.cleaned {
-            let _ = remove_dir_all_safe(&self.scratch);
+    }
+
+    pub(crate) fn join_pipes(&mut self, label: &str) -> (Result<T, String>, String) {
+        if let Some(handle) = self.stdin_thread.take() {
+            let _ = handle.join();
+        }
+        let Some(stdout_handle) = self.stdout_thread.take() else {
+            unreachable!("{label} stdout reader thread already joined");
+        };
+        let stdout_res = match stdout_handle.join() {
+            Ok(res) => res,
+            Err(_) => Err(format!("{label} stdout reader thread panicked")),
+        };
+        let stderr = match self.stderr_thread.take() {
+            Some(handle) => handle.join().unwrap_or_default(),
+            None => String::new(),
+        };
+        (stdout_res, stderr)
+    }
+
+    pub(crate) fn clean_scratch(&mut self) -> Result<(), String> {
+        if self.cleaned {
+            return Ok(());
+        }
+        let res = remove_dir_all_safe(&self.scratch);
+        if res.is_ok() {
             self.cleaned = true;
         }
+        res
     }
 }
 
-fn status_description(status: ExitStatus) -> String {
+impl<T> Drop for PipedChild<T> {
+    fn drop(&mut self) {
+        let _ = self.kill_and_wait(None, "child");
+        self.join_all_threads();
+        let _ = self.clean_scratch();
+    }
+}
+
+pub struct Judging {
+    objective: Objective,
+    slot: usize,
+    invocation_id: u64,
+    process: PipedChild<LastLine>,
+    time_limit_seconds: u64,
+    deadline: Instant,
+    proxy_ended: bool,
+}
+
+pub(crate) fn status_description(status: ExitStatus) -> String {
     match (status.code(), status.signal()) {
         (Some(code), _) => format!("exited with status {code}"),
         (None, Some(signal)) => format!("was ended by signal {signal}"),
@@ -219,7 +400,7 @@ fn status_description(status: ExitStatus) -> String {
     }
 }
 
-fn drain_tail_note<R: Read>(mut reader: R, max_bytes: usize) -> String {
+pub(crate) fn drain_tail_note<R: Read>(mut reader: R, max_bytes: usize) -> String {
     let mut ring: Vec<u8> = Vec::with_capacity(max_bytes.min(4096));
     let mut chunk = [0_u8; 4096];
     loop {
@@ -303,17 +484,7 @@ fn spawn_judge(spec: SpawnJudgeSpec<'_>) -> Result<Child, String> {
             let Some(bwrap) = spec.bwrap else {
                 unreachable!("bwrap was probed for sandboxed judge");
             };
-            let script_path = spec.scratch.join(JUDGE_SCRIPT_NAME);
-            let mut script = spec.command.to_owned();
-            if !script.ends_with('\n') {
-                script.push('\n');
-            }
-            file_write_atomic(&script_path, script.as_bytes())?;
             let mut binds = package_binds_for_judge(spec.package_directory)?;
-            binds.push(Bind::read_only_mapped(
-                script_path,
-                PathBuf::from(SANDBOX_STAGE_SCRIPT),
-            ));
             binds.push(Bind::read_only_mapped(
                 spec.submission_dir.to_path_buf(),
                 PathBuf::from(SUBMISSION_INSIDE),
@@ -343,26 +514,18 @@ fn spawn_judge(spec: SpawnJudgeSpec<'_>) -> Result<Child, String> {
                     ));
                 }
             }
-            let mut command = bwrap.command(
-                Confinement {
-                    binds,
-                    tmp: spec.tmp,
-                    workdir: Path::new(SUBMISSION_INSIDE),
-                    path_first: None,
-                },
-                &env,
-                spec.memory,
-                Some(spec.unit),
-                Path::new(SANDBOX_SHELL),
-                &[OsStr::new(SANDBOX_STAGE_SCRIPT)],
-            )?;
-            command
-                .process_group(0)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|error| format!("cannot start the judge with sh: {error}"))?
+            spawn_bwrap_shell_script(BwrapScriptSpec {
+                bwrap,
+                script_path: spec.scratch.join(JUDGE_SCRIPT_NAME),
+                command: spec.command,
+                binds,
+                tmp: spec.tmp,
+                workdir: Path::new(SUBMISSION_INSIDE),
+                env: &env,
+                memory: spec.memory,
+                unit: spec.unit,
+                label: "the judge",
+            })?
         }
     };
     Ok(child)
@@ -440,7 +603,7 @@ impl Judging {
             unreachable!("JudgeInput serializes to JSON");
         };
         stdin_payload.push(b'\n');
-        let mut child = match spawn_judge(SpawnJudgeSpec {
+        let child = match spawn_judge(SpawnJudgeSpec {
             command: &judge.command,
             unit: &unit,
             sandbox: judge.sandbox,
@@ -464,87 +627,39 @@ impl Judging {
                 return Err(error);
             }
         };
-        let deadline = Instant::now().checked_add(Duration::from_secs(judge.time_limit_seconds));
-        let abort_spawned = |child: &mut Child| {
-            if let Some(mem) = runtime.judge_memory {
-                mem.kill_unit(&unit);
-            }
-            let _ = group_kill(child.id());
-            let _ = child.wait();
-            if let Some(proxy) = runtime.proxy {
-                proxy.end_judge_slot_invocation(slot, invocation_id);
-            }
+        let Some(deadline) =
+            Instant::now().checked_add(Duration::from_secs(judge.time_limit_seconds))
+        else {
+            unreachable!("validated judge time_limit_seconds fits in Instant");
         };
-        let stdin_thread = match child.stdin.take() {
-            Some(mut stdin_pipe) => {
-                match std::thread::Builder::new().spawn(move || {
-                    let _ = stdin_pipe.write_all(&stdin_payload);
-                    let _ = stdin_pipe.flush();
-                }) {
-                    Ok(handle) => Some(handle),
-                    Err(error) => {
-                        abort_spawned(&mut child);
-                        return Err(format!("cannot start judge stdin writer thread: {error}"));
-                    }
-                }
-            }
-            None => None,
-        };
-        let Some(stdout_pipe) = child.stdout.take() else {
-            abort_spawned(&mut child);
-            if let Some(handle) = stdin_thread {
-                let _ = handle.join();
-            }
-            return Err("judge stdout pipe was not captured".to_owned());
-        };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            abort_spawned(&mut child);
-            if let Some(handle) = stdin_thread {
-                let _ = handle.join();
-            }
-            return Err("judge stderr pipe was not captured".to_owned());
-        };
-        let stdout_thread = match std::thread::Builder::new().spawn(move || {
-            read_last_nonempty_line_stream(stdout_pipe, JUDGE_VERDICT_LINE_BYTES_MAX)
+        let process = match PipedChild::start(PipedChildSpec {
+            child,
+            unit,
+            scratch: scratch.to_path_buf(),
+            memory: runtime.judge_memory.cloned(),
+            stdin_payload,
+            label: "judge",
+            stderr_max_bytes: TAIL_NOTE_BYTES_MAX,
+            stdout_reader: |stdout_pipe| {
+                read_last_nonempty_line_stream(stdout_pipe, JUDGE_VERDICT_LINE_BYTES_MAX)
+            },
         }) {
-            Ok(handle) => handle,
+            Ok(process) => process,
             Err(error) => {
-                abort_spawned(&mut child);
-                if let Some(handle) = stdin_thread {
-                    let _ = handle.join();
+                if let Some(proxy) = runtime.proxy {
+                    proxy.end_judge_slot_invocation(slot, invocation_id);
                 }
-                return Err(format!("cannot start judge stdout reader thread: {error}"));
-            }
-        };
-        let stderr_thread = match std::thread::Builder::new()
-            .spawn(move || drain_tail_note(stderr_pipe, TAIL_NOTE_BYTES_MAX))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                abort_spawned(&mut child);
-                if let Some(handle) = stdin_thread {
-                    let _ = handle.join();
-                }
-                let _ = stdout_thread.join();
-                return Err(format!("cannot start judge stderr reader thread: {error}"));
+                return Err(error);
             }
         };
         Ok(Self {
             objective: package.manifest.objective.clone(),
-            scratch: scratch.to_path_buf(),
             slot,
             invocation_id,
-            child,
-            stdin_thread,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
-            unit,
-            memory: runtime.judge_memory.cloned(),
+            process,
             time_limit_seconds: judge.time_limit_seconds,
             deadline,
-            reaped: false,
             proxy_ended: false,
-            cleaned: false,
         })
     }
 
@@ -556,86 +671,35 @@ impl Judging {
         self.invocation_id
     }
 
-    fn join_pipes(&mut self) -> Result<(LastLine, String), String> {
-        if let Some(handle) = self.stdin_thread.take() {
-            let _ = handle.join();
-        }
-        let last_line = match self.stdout_thread.take() {
-            Some(handle) => match handle.join() {
-                Ok(res) => res?,
-                Err(_) => return Err("judge stdout reader thread panicked".to_owned()),
-            },
-            None => LastLine::Empty,
-        };
-        let stderr = match self.stderr_thread.take() {
-            Some(handle) => handle.join().unwrap_or_default(),
-            None => String::new(),
-        };
-        Ok((last_line, stderr))
-    }
-
-    pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
-        let mut kill_res = Ok(());
-        let mut wait_res = Ok(());
-        if !self.reaped {
-            if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
-                memory.kill_unit(&self.unit);
-            }
-            kill_res = group_kill(self.child.id());
-            wait_res = self
-                .child
-                .wait()
-                .map(|_| ())
-                .map_err(|error| format!("cannot wait for the judge: {error}"));
-            self.reaped = true;
-        }
+    fn end_proxy(&mut self, runtime: &JudgeRuntime<'_>) {
         if !self.proxy_ended
             && let Some(proxy) = runtime.proxy
         {
             proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
             self.proxy_ended = true;
         }
-        if let Some(handle) = self.stdin_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stdout_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.stderr_thread.take() {
-            let _ = handle.join();
-        }
-        let clean_res = if self.cleaned {
-            Ok(())
-        } else {
-            let res = remove_dir_all_safe(&self.scratch);
-            if res.is_ok() {
-                self.cleaned = true;
-            }
-            res
-        };
+    }
+
+    pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
+        let (kill_res, wait_res) = self
+            .process
+            .kill_and_wait(runtime.judge_memory, "the judge");
+        self.end_proxy(runtime);
+        self.process.join_all_threads();
+        let clean_res = self.process.clean_scratch();
         kill_res?;
         wait_res?;
         clean_res
     }
 
     pub fn poll(&mut self, runtime: &JudgeRuntime<'_>) -> Result<Option<Outcome>, String> {
-        let waited = self
-            .child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for the judge: {error}"))?;
+        let waited = self.process.try_wait("the judge")?;
         let mut raw_outcome = match waited {
             Some(status) => {
-                self.reaped = true;
-                if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
-                    memory.kill_unit(&self.unit);
-                }
-                if !self.proxy_ended
-                    && let Some(proxy) = runtime.proxy
-                {
-                    proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
-                    self.proxy_ended = true;
-                }
-                let (last_line, stderr) = self.join_pipes()?;
+                self.process.kill_unit(runtime.judge_memory);
+                self.end_proxy(runtime);
+                let (stdout_res, stderr) = self.process.join_pipes("judge");
+                let last_line = stdout_res?;
                 if status.success() {
                     match last_line {
                         LastLine::Empty => stdout_outcome("", &self.objective),
@@ -670,25 +734,14 @@ impl Judging {
                     Outcome::Settled(judge_fault(FaultKind::JudgeError, message))
                 }
             }
-            None if self.deadline.is_none_or(|limit| Instant::now() < limit) => return Ok(None),
+            None if Instant::now() < self.deadline => return Ok(None),
             None => {
-                if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
-                    memory.kill_unit(&self.unit);
-                }
-                let _ = group_kill(self.child.id());
-                let wait_res = self
-                    .child
-                    .wait()
-                    .map_err(|error| format!("cannot wait for the judge: {error}"));
-                self.reaped = true;
-                if !self.proxy_ended
-                    && let Some(proxy) = runtime.proxy
-                {
-                    proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
-                    self.proxy_ended = true;
-                }
+                let (_, wait_res) = self
+                    .process
+                    .kill_and_wait(runtime.judge_memory, "the judge");
+                self.end_proxy(runtime);
                 wait_res?;
-                let _ = self.join_pipes();
+                self.process.join_all_threads();
                 Outcome::Settled(judge_fault(
                     FaultKind::JudgeTimeout,
                     format!(
@@ -702,11 +755,7 @@ impl Judging {
             proxy.take_judge_invocation_quota_error(self.slot, self.invocation_id)
         });
         if let Some(quota_msg) = quota_error {
-            let clean = remove_dir_all_safe(&self.scratch);
-            if clean.is_ok() {
-                self.cleaned = true;
-            }
-            clean?;
+            self.process.clean_scratch()?;
             return Ok(Some(Outcome::UsageLimit(quota_msg)));
         }
         let metering_error = runtime.proxy.and_then(|proxy| {
@@ -724,11 +773,7 @@ impl Judging {
         if let Outcome::Settled(judgment) = raw_outcome {
             raw_outcome = Outcome::Settled(judgment.with_spend_dollars(spend));
         }
-        let clean = remove_dir_all_safe(&self.scratch);
-        if clean.is_ok() {
-            self.cleaned = true;
-        }
-        clean?;
+        self.process.clean_scratch()?;
         Ok(Some(raw_outcome))
     }
 

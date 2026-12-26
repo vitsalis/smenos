@@ -1,6 +1,6 @@
 use super::{Judgment, Outcome};
 use crate::config::{BatonMode, Objective};
-use crate::results::{FaultKind, Score};
+use crate::results::{FaultKind, Score, canonical_zero};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
@@ -70,29 +70,20 @@ impl<'de> Deserialize<'de> for RawJudgeScore {
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 enum JudgeOutput {
     Valid {
-        #[serde(default)]
         key: Option<String>,
-        #[serde(default)]
         score: Option<RawJudgeScore>,
         #[serde(default)]
         withdraws: Vec<u64>,
-        #[serde(default)]
         feedback: Option<String>,
-        #[serde(default)]
         summary: Option<String>,
     },
     Invalid {
-        #[serde(default)]
         code: Option<String>,
-        #[serde(default)]
         feedback: Option<String>,
-        #[serde(default)]
         summary: Option<String>,
     },
     Retry {
-        #[serde(default)]
         feedback: Option<String>,
-        #[serde(default)]
         summary: Option<String>,
     },
 }
@@ -185,10 +176,6 @@ fn validate_optional_text(
     Ok(Some(text))
 }
 
-fn canonical_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
-}
-
 fn objective_example(objective: &Objective) -> &'static str {
     match objective {
         Objective::SingleDirection { .. } => LINE_EXAMPLE_SINGLE,
@@ -199,59 +186,43 @@ fn objective_example(objective: &Objective) -> &'static str {
 }
 
 pub(super) fn stdout_outcome(stdout: &str, objective: &Objective) -> Outcome {
+    parse_stdout_outcome(stdout, objective)
+        .unwrap_or_else(|err| Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)))
+}
+
+fn parse_stdout_outcome(stdout: &str, objective: &Objective) -> Result<Outcome, String> {
     let format = objective_example(objective);
     let Some(line) = stdout.lines().map(str::trim).rfind(|line| !line.is_empty()) else {
-        return Outcome::Settled(judge_fault(
-            FaultKind::InvalidOutput,
-            format!("the judge printed nothing; it must end with a JSON line such as {format}"),
+        return Err(format!(
+            "the judge printed nothing; it must end with a JSON line such as {format}"
         ));
     };
     let preview = preview_verdict_text(line);
-    let parsed: JudgeOutput = match serde_json::from_str(line) {
-        Ok(output) => output,
-        Err(error) => {
-            return Outcome::Settled(judge_fault(
-                FaultKind::InvalidOutput,
-                format!(
-                    "the judge's last line is not a valid JudgeOutput JSON line such as {format} ({error}): {preview}"
-                ),
-            ));
-        }
-    };
+    let parsed: JudgeOutput = serde_json::from_str(line).map_err(|error| {
+        format!(
+            "the judge's last line is not a valid JudgeOutput JSON line such as {format} ({error}): {preview}"
+        )
+    })?;
     match parsed {
         JudgeOutput::Retry { feedback, summary } => {
-            let feedback = match validate_optional_text("feedback", feedback, &preview) {
-                Ok(val) => val,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
-            let summary = match validate_optional_text("summary", summary, &preview) {
-                Ok(val) => val,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
+            let feedback = validate_optional_text("feedback", feedback, &preview)?;
+            let summary = validate_optional_text("summary", summary, &preview)?;
             let message = feedback
                 .filter(|text| !text.trim().is_empty())
                 .or_else(|| summary.filter(|text| !text.trim().is_empty()))
                 .unwrap_or_else(|| "the judge requested a retry".to_owned());
-            Outcome::Retry { feedback: message }
+            Ok(Outcome::Retry { feedback: message })
         }
         JudgeOutput::Invalid {
             code,
             feedback,
             summary,
         } => {
-            if let Some(ref code_str) = code
-                && let Err(err) = validate_token("code", code_str, &preview)
-            {
-                return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err));
+            if let Some(ref code_str) = code {
+                validate_token("code", code_str, &preview)?;
             }
-            let feedback = match validate_optional_text("feedback", feedback, &preview) {
-                Ok(val) => val,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
-            let summary = match validate_optional_text("summary", summary, &preview) {
-                Ok(val) => val,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
+            let feedback = validate_optional_text("feedback", feedback, &preview)?;
+            let summary = validate_optional_text("summary", summary, &preview)?;
             let resolved_feedback = match feedback {
                 Some(text) if !text.trim().is_empty() => text,
                 _ => match &code {
@@ -259,12 +230,12 @@ pub(super) fn stdout_outcome(stdout: &str, objective: &Objective) -> Outcome {
                     None => "the judge found the submission invalid".to_owned(),
                 },
             };
-            Outcome::Settled(Judgment::Invalid {
+            Ok(Outcome::Settled(Judgment::Invalid {
                 code,
                 feedback: resolved_feedback,
                 summary,
                 spend_dollars: None,
-            })
+            }))
         }
         JudgeOutput::Valid {
             key,
@@ -273,25 +244,17 @@ pub(super) fn stdout_outcome(stdout: &str, objective: &Objective) -> Outcome {
             feedback,
             summary,
         } => {
-            let feedback = match validate_optional_text("feedback", feedback, &preview) {
-                Ok(val) => val.unwrap_or_default(),
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
-            let summary = match validate_optional_text("summary", summary, &preview) {
-                Ok(val) => val,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
-            let validated_score = match validate_valid_score(objective, key, score, &preview) {
-                Ok(s) => s,
-                Err(err) => return Outcome::Settled(judge_fault(FaultKind::InvalidOutput, err)),
-            };
-            Outcome::Settled(Judgment::Valid {
+            let feedback =
+                validate_optional_text("feedback", feedback, &preview)?.unwrap_or_default();
+            let summary = validate_optional_text("summary", summary, &preview)?;
+            let validated_score = validate_valid_score(objective, key, score, &preview)?;
+            Ok(Outcome::Settled(Judgment::Valid {
                 score: validated_score,
                 withdraws,
                 feedback,
                 summary,
                 spend_dollars: None,
-            })
+            }))
         }
     }
 }
@@ -310,13 +273,16 @@ fn validate_valid_score(
                 ));
             }
             match score {
-                Some(RawJudgeScore::Scalar(measure)) if measure.is_finite() => Ok(Score::Measure {
-                    measure: canonical_zero(measure),
-                }),
+                Some(RawJudgeScore::Scalar(measure)) => {
+                    assert!(measure.is_finite(), "serde_json produces finite f64");
+                    Ok(Score::Measure {
+                        measure: canonical_zero(measure),
+                    })
+                }
                 Some(RawJudgeScore::Metrics(_)) => Err(format!(
                     "this package uses a scalar score, not a metrics map: {preview}"
                 )),
-                Some(RawJudgeScore::Scalar(_)) | None => Err(format!(
+                None => Err(format!(
                     "the judge said valid without a finite scalar score: {preview}"
                 )),
             }
@@ -372,18 +338,8 @@ fn validate_valid_score(
                 }
                 (true, true) => {}
             }
-            let non_finite: Vec<&str> = metrics
-                .iter()
-                .filter(|(_, value)| !value.is_finite())
-                .map(|(name, _)| name.as_str())
-                .collect();
-            if !non_finite.is_empty() {
-                return Err(format!(
-                    "the judge's score metrics had non-finite {}: {preview}",
-                    non_finite.join(", ")
-                ));
-            }
             for value in metrics.values_mut() {
+                assert!(value.is_finite(), "serde_json produces finite f64");
                 *value = canonical_zero(*value);
             }
             Ok(Score::Metrics { metrics })
@@ -406,14 +362,17 @@ fn validate_valid_score(
             };
             validate_token("key", &key, preview)?;
             match score {
-                Some(RawJudgeScore::Scalar(value)) if value.is_finite() => Ok(Score::Finding {
-                    key,
-                    score: Some(canonical_zero(value)),
-                }),
+                Some(RawJudgeScore::Scalar(value)) => {
+                    assert!(value.is_finite(), "serde_json produces finite f64");
+                    Ok(Score::Finding {
+                        key,
+                        score: Some(canonical_zero(value)),
+                    })
+                }
                 Some(RawJudgeScore::Metrics(_)) => Err(format!(
                     "this package uses ranked catalog scalar score, not a metrics map: {preview}"
                 )),
-                Some(RawJudgeScore::Scalar(_)) | None => Err(format!(
+                None => Err(format!(
                     "this package uses ranked catalog mode; the judge said valid without a finite scalar score: {preview}"
                 )),
             }

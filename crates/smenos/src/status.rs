@@ -69,7 +69,6 @@ enum AgentState {
     },
     PendingContinue {
         how: String,
-        output: OutputDisplay,
     },
     PendingRestart {
         how: String,
@@ -113,18 +112,18 @@ impl AgentRow {
     }
 }
 
-fn window_count(restart_ats: &VecDeque<u64>, at: u64, window_secs: f64) -> u64 {
+fn window_count(restart_ats: &VecDeque<u64>, at: u64) -> u64 {
     restart_ats
         .iter()
-        .filter(|&&restart_at| (at.saturating_sub(restart_at) as f64) < window_secs)
+        .filter(|&&restart_at| at.saturating_sub(restart_at) < RESTART_WINDOW.as_secs())
         .count() as u64
 }
 
-fn live_restart_suffix(window: u64, total: u64, restarts_max: u32) -> String {
+fn live_restart_suffix(window: u64, total: u64) -> String {
     if total > window {
-        format!(" ({window}/{restarts_max} restarts, {total} total)")
+        format!(" ({window}/{DEFAULT_RESTARTS_MAX} restarts, {total} total)")
     } else {
-        format!(" ({window}/{restarts_max} restarts)")
+        format!(" ({window}/{DEFAULT_RESTARTS_MAX} restarts)")
     }
 }
 
@@ -152,18 +151,19 @@ pub(crate) fn format_measure(value: f64) -> String {
     value.to_string()
 }
 
+pub(crate) fn format_metrics_display(metrics: &BTreeMap<String, f64>) -> String {
+    metrics
+        .iter()
+        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn format_sub_cent_dollars(amount: f64) -> String {
     if amount > 0.0 && amount < 0.01 {
         format!("${amount:.4}")
     } else {
         format!("${amount:.2}")
-    }
-}
-
-fn output_cell(line: Option<&str>) -> String {
-    match line {
-        Some(line) => serde_json::Value::from(collapse_single_line(line)).to_string(),
-        None => OUTPUT_EMPTY.to_owned(),
     }
 }
 
@@ -215,15 +215,18 @@ pub fn frontier_movement(
     (accumulated, last_move)
 }
 
+fn agent_slot_mut<T>(slots: &mut [T], agent: u32) -> Option<&mut T> {
+    agent
+        .checked_sub(1)
+        .and_then(|index| slots.get_mut(index as usize))
+}
+
 fn expected_agent_legs(agents: u32, events: &[JournalRecord]) -> Vec<u64> {
     let mut legs = vec![1_u64; agents as usize];
     for rec in events {
         match &rec.event {
             RunEvent::AgentReplaced { agent, leg, .. } | RunEvent::LegReset { agent, leg, .. } => {
-                if let Some(slot) = agent
-                    .checked_sub(1)
-                    .and_then(|index| legs.get_mut(index as usize))
-                {
+                if let Some(slot) = agent_slot_mut(&mut legs, *agent) {
                     *slot = *leg;
                 }
             }
@@ -298,10 +301,18 @@ fn has_unflushed_result_event(judged: &[Judged], events: &[JournalRecord]) -> bo
     judged.iter().any(|res| !seen.contains(&res.number))
 }
 
-fn consistent_snapshot(run: &Path, config_agents: u32) -> Result<StatusSnapshot, String> {
-    assert!(config_agents >= 1, "validated agents is at least one");
+fn read_consistent_snapshot(
+    run: &Path,
+    config_agents: Option<u32>,
+) -> Result<StatusSnapshot, String> {
     let journal_path = run.join(JOURNAL_FILE_NAME);
-    let max_attempts = (config_agents as usize).saturating_add(1).saturating_mul(8);
+    let max_attempts = match config_agents {
+        Some(agents) => {
+            assert!(agents >= 1, "validated agents is at least one");
+            (agents as usize).saturating_add(1).saturating_mul(8)
+        }
+        None => 32_usize,
+    };
     for attempt in 0..max_attempts {
         if attempt > 0 {
             std::thread::sleep(SNAPSHOT_RETRY_PAUSE);
@@ -317,35 +328,40 @@ fn consistent_snapshot(run: &Path, config_agents: u32) -> Result<StatusSnapshot,
                 supervisor_alive = true;
             }
         }
-        let _started_agents = validate_started_agents(&journal_path, &events, config_agents)?;
-        let expected_legs = expected_agent_legs(config_agents, &events);
-        let mut journals = Vec::with_capacity(config_agents as usize);
-        let mut journal_errors = Vec::with_capacity(config_agents as usize);
-        let mut leg_changed = false;
-        for (index, &expected_leg) in expected_legs.iter().enumerate() {
-            let number = index as u32 + 1;
-            let leg_before = read_session_leg(run, number)?;
-            let mut journal = AgentJournal::new(
-                run.join(AGENTS_DIRECTORY_NAME)
-                    .join(number.to_string())
-                    .join(AGENT_JOURNAL_FILE_NAME),
-            );
-            let slot_err =
-                if leg_before.is_none_or(|marker| marker == SessionLegMarker::Leg(expected_leg)) {
+        let mut journals = Vec::new();
+        let mut journal_errors = Vec::new();
+        if let Some(agents) = config_agents {
+            let _started_agents = validate_started_agents(&journal_path, &events, agents)?;
+            let expected_legs = expected_agent_legs(agents, &events);
+            journals.reserve(agents as usize);
+            journal_errors.reserve(agents as usize);
+            let mut leg_changed = false;
+            for (index, &expected_leg) in expected_legs.iter().enumerate() {
+                let number = index as u32 + 1;
+                let leg_before = read_session_leg(run, number)?;
+                let mut journal = AgentJournal::new(
+                    run.join(AGENTS_DIRECTORY_NAME)
+                        .join(number.to_string())
+                        .join(AGENT_JOURNAL_FILE_NAME),
+                );
+                let slot_err = if leg_before
+                    .is_none_or(|marker| marker == SessionLegMarker::Leg(expected_leg))
+                {
                     journal.read_for_status()?
                 } else {
                     None
                 };
-            let leg_after = read_session_leg(run, number)?;
-            if leg_after != leg_before {
-                leg_changed = true;
-                break;
+                let leg_after = read_session_leg(run, number)?;
+                if leg_after != leg_before {
+                    leg_changed = true;
+                    break;
+                }
+                journals.push(journal);
+                journal_errors.push(slot_err);
             }
-            journals.push(journal);
-            journal_errors.push(slot_err);
-        }
-        if leg_changed {
-            continue;
+            if leg_changed {
+                continue;
+            }
         }
         let mut judged = results::read_all(run)?;
         let (bytes_after, _) = read_events_streaming(run)?;
@@ -364,48 +380,26 @@ fn consistent_snapshot(run: &Path, config_agents: u32) -> Result<StatusSnapshot,
             journal_errors,
         });
     }
-    Err(format!(
-        "{} kept changing across {max_attempts} concurrent status reads; run `smenos status {}` again",
-        journal_path.display(),
-        run.display()
-    ))
+    if config_agents.is_some() {
+        Err(format!(
+            "{} kept changing across {max_attempts} concurrent status reads; run `smenos status {}` again",
+            journal_path.display(),
+            run.display()
+        ))
+    } else {
+        Err(format!(
+            "{} kept changing across {max_attempts} concurrent reads; run `smenos results {}` again",
+            journal_path.display(),
+            run.display()
+        ))
+    }
 }
 
 pub(crate) fn read_results_snapshot(
     run: &Path,
 ) -> Result<(Vec<JournalRecord>, bool, Vec<Judged>), String> {
-    let max_attempts = 32_usize;
-    for attempt in 0..max_attempts {
-        if attempt > 0 {
-            std::thread::sleep(SNAPSHOT_RETRY_PAUSE);
-        }
-        let (mut bytes_before, mut events) = read_events_streaming(run)?;
-        let mut _shared_lock = None;
-        let mut supervisor_alive = false;
-        if let Some((_, None)) = part_last(&events) {
-            if let Some(shared_lock) = try_shared_lock(run)? {
-                (bytes_before, events) = read_events_streaming(run)?;
-                _shared_lock = Some(shared_lock);
-            } else {
-                supervisor_alive = true;
-            }
-        }
-        let mut judged = results::read_all(run)?;
-        let (bytes_after, _) = read_events_streaming(run)?;
-        if bytes_after != bytes_before {
-            continue;
-        }
-        if supervisor_alive && has_unflushed_result_event(&judged, &events) {
-            continue;
-        }
-        results::hydrate_from_events(&mut judged, &events);
-        return Ok((events, supervisor_alive, judged));
-    }
-    Err(format!(
-        "{} kept changing across {max_attempts} concurrent reads; run `smenos results {}` again",
-        run.join(JOURNAL_FILE_NAME).display(),
-        run.display()
-    ))
+    let snapshot = read_consistent_snapshot(run, None)?;
+    Ok((snapshot.events, snapshot.supervisor_alive, snapshot.judged))
 }
 
 pub fn print_cli(run_raw: &str, arguments: &[String]) -> Result<(), String> {
@@ -436,7 +430,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         judged,
         journals,
         journal_errors,
-    } = consistent_snapshot(run, config.agents)?;
+    } = read_consistent_snapshot(run, Some(config.agents))?;
     let journal_path = run.join(JOURNAL_FILE_NAME);
     results::check_objective(&judged, objective)?;
     let Some(start_index) = events
@@ -529,7 +523,6 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             .rfind(|rec| !rec.event.is_offline_replace())
             .map_or(started_at, |rec| rec.at),
     };
-    let window_secs = RESTART_WINDOW.as_secs_f64();
     let mut rows: Vec<AgentRow> = (1..=config.agents)
         .map(|number| AgentRow::new(config.model_for_agent(number).to_owned()))
         .collect();
@@ -558,11 +551,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     }
                 }
                 for epoch in agent_epochs {
-                    if let Some(row) = epoch
-                        .agent
-                        .checked_sub(1)
-                        .and_then(|index| rows.get_mut(index as usize))
-                    {
+                    if let Some(row) = agent_slot_mut(&mut rows, epoch.agent) {
                         row.model.clone_from(&epoch.model);
                     }
                 }
@@ -575,10 +564,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 new_epoch,
                 ..
             } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.name.clone_from(name);
                     if let Some(epoch) = new_epoch {
                         row.model.clone_from(&epoch.model);
@@ -593,10 +579,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 }
             }
             RunEvent::LegReset { agent, leg, .. } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.leg = *leg;
                     row.leg_resets = row.leg_resets.saturating_add(1);
                     row.restarts = 0;
@@ -606,17 +589,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 }
             }
             RunEvent::AgentWaitingCap { agent, reason, .. } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
-                    let effective_reason = if reason.trim().is_empty() {
-                        "leg_cap".to_owned()
-                    } else {
-                        reason.clone()
-                    };
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.state = AgentState::WaitingCapReset {
-                        reason: effective_reason,
+                        reason: reason.clone(),
                     };
                 }
             }
@@ -625,19 +600,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 name,
                 model,
                 restarted,
-                agent_epoch,
                 ..
             } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.name.clone_from(name);
-                    if !model.is_empty() {
-                        row.model.clone_from(model);
-                    } else if let Some(epoch) = agent_epoch {
-                        row.model.clone_from(&epoch.model);
-                    }
+                    row.model.clone_from(model);
                     if *restarted {
                         row.restarts = 0;
                         row.restart_ats.clear();
@@ -645,20 +612,14 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 }
             }
             RunEvent::AgentStart { agent, .. } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.starts += 1;
                     row.last_start_at = Some(rec.at);
                     row.state = AgentState::Running;
                 }
             }
             RunEvent::AgentFinished { agent } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     row.state = AgentState::Terminal {
                         state: EXIT_FINISHED.to_owned(),
                         output: OutputDisplay::NotShown,
@@ -683,10 +644,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                         journal_path.display()
                     ));
                 }
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     let output = match output_last_line.as_deref() {
                         Some(line) => OutputDisplay::from_line(Some(line)),
                         None => match &row.state {
@@ -712,10 +670,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                 output_last_line,
                 ..
             } => {
-                if let Some(row) = agent
-                    .checked_sub(1)
-                    .and_then(|index| rows.get_mut(index as usize))
-                {
+                if let Some(row) = agent_slot_mut(&mut rows, *agent) {
                     if then == EXIT_RESTART {
                         row.restarts += 1;
                         row.restart_ats.push_back(rec.at);
@@ -740,12 +695,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                         ),
                     };
                     row.state = match then.as_str() {
-                        EXIT_CONTINUE => AgentState::PendingContinue { how, output },
+                        EXIT_CONTINUE => AgentState::PendingContinue { how },
                         EXIT_RESTART => AgentState::PendingRestart { how, output },
                         EXIT_ENDED => {
-                            let window = window_restarts.unwrap_or_else(|| {
-                                window_count(&row.restart_ats, rec.at, window_secs)
-                            });
+                            let window = window_restarts
+                                .unwrap_or_else(|| window_count(&row.restart_ats, rec.at));
                             let state = if row.restarts > window {
                                 format!(
                                     "ended: {how} after {window} restarts in window ({} total)",
@@ -801,10 +755,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             )?;
             if !judged_numbers.contains(&number) {
                 pending += 1;
-                if let Some(slot) = agent
-                    .checked_sub(1)
-                    .and_then(|idx| pending_by_agent.get_mut(idx as usize))
-                {
+                if let Some(slot) = agent_slot_mut(&mut pending_by_agent, agent) {
                     *slot += 1;
                 }
             }
@@ -894,12 +845,12 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             (AgentState::WaitingCapReset { .. } | AgentState::NotStarted, _) => {
                 ("stopped".to_owned(), &OutputDisplay::NotShown)
             }
-            (AgentState::PendingContinue { how, output }, true) => {
-                (format!("starting after {how}"), output)
+            (AgentState::PendingContinue { how }, true) => {
+                (format!("starting after {how}"), &OutputDisplay::NotShown)
             }
             (AgentState::PendingRestart { how, output }, true) => {
-                let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
-                let suffix = live_restart_suffix(window, row.restarts, DEFAULT_RESTARTS_MAX);
+                let window = window_count(&row.restart_ats, now.as_secs());
+                let suffix = live_restart_suffix(window, row.restarts);
                 (format!("starting after {how}{suffix}"), output)
             }
             (AgentState::PendingRestart { output, .. }, false) => ("stopped".to_owned(), output),
@@ -908,8 +859,8 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             }
             (AgentState::Running, true) => {
                 let state = if row.restarts > 0 {
-                    let window = window_count(&row.restart_ats, now.as_secs(), window_secs);
-                    let suffix = live_restart_suffix(window, row.restarts, DEFAULT_RESTARTS_MAX);
+                    let window = window_count(&row.restart_ats, now.as_secs());
+                    let suffix = live_restart_suffix(window, row.restarts);
                     format!("running{suffix}")
                 } else {
                     "running".to_owned()
@@ -970,10 +921,7 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             Some(err_disp) => err_disp,
             None => output_display,
         };
-        let own_pending = pending_by_agent
-            .get(number as usize - 1)
-            .copied()
-            .unwrap_or(0);
+        let own_pending = pending_by_agent[number as usize - 1];
         if json_mode {
             json_agents.push(json!({
                 "id": number,
@@ -1019,13 +967,9 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
             .map(|ends_at| ends_at.saturating_sub(started_at))
             .unwrap_or_else(|| (config.minutes * SECONDS_PER_MINUTE as f64).round() as u64)
     });
-    let remaining_seconds = (is_live && !started_drain).then(|| {
+    let remaining_seconds = part_limit_seconds.filter(|_| is_live).map(|limit| {
         effective_ends_at.map_or_else(
-            || {
-                part_limit_seconds
-                    .unwrap_or(0)
-                    .saturating_sub(part_elapsed_seconds)
-            },
+            || limit.saturating_sub(part_elapsed_seconds),
             |ends_at| ends_at.saturating_sub(until),
         )
     });
@@ -1161,39 +1105,27 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
         RunState::Ended {
             reason: reason @ (EXIT_USAGE_LIMIT | EXIT_JUDGE_USAGE_LIMIT),
             output_last_line,
-        } => format!("ended: {reason}\t{}", output_cell(output_last_line)),
+        } => format!(
+            "ended: {reason}\t{}",
+            OutputDisplay::from_line(output_last_line).human()
+        ),
         RunState::Ended { reason, .. } => format!("ended: {reason}"),
         RunState::Draining => "draining".to_owned(),
         RunState::Running => "running".to_owned(),
         RunState::Crashed => "crashed".to_owned(),
     };
     println!("run\t{state}");
-    if *started_drain {
-        if part_num > 1 {
-            println!(
-                "time\tpart {part_num} · {:.1} min (total {:.1} min)",
-                part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
-                active_secs as f64 / SECONDS_PER_MINUTE as f64,
-            );
-        } else {
-            println!(
-                "time\t{:.1} min",
-                part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
-            );
-        }
-    } else if part_num > 1 {
-        println!(
-            "time\tpart {part_num} · {:.1} / {:.1} min (total {:.1} min)",
-            part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
-            effective_minutes,
-            active_secs as f64 / SECONDS_PER_MINUTE as f64,
-        );
+    let part_mins = part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64;
+    let span = if *started_drain {
+        format!("{part_mins:.1} min")
     } else {
-        println!(
-            "time\t{:.1} / {:.1} min",
-            part_elapsed_seconds as f64 / SECONDS_PER_MINUTE as f64,
-            effective_minutes
-        );
+        format!("{part_mins:.1} / {effective_minutes:.1} min")
+    };
+    if part_num > 1 {
+        let total_mins = active_secs as f64 / SECONDS_PER_MINUTE as f64;
+        println!("time\tpart {part_num} · {span} (total {total_mins:.1} min)");
+    } else {
+        println!("time\t{span}");
     }
     println!("spend\t${spend_total:.2} / ${effective_budget:.2}");
     if config.judge_model.is_some() || judge_spend > 0.0 {
@@ -1275,12 +1207,17 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     match objective {
         Objective::SingleDirection { .. } => {
             let record = match global_frontier.first() {
-                Some(result) => format!(
-                    "result {}, agent {}, measure {}",
-                    result.number,
-                    author(result.agent()),
-                    result.measure().map_or("-".to_owned(), format_measure)
-                ),
+                Some(result) => {
+                    let Some(measure) = result.measure() else {
+                        unreachable!("a single-direction record has a measure");
+                    };
+                    format!(
+                        "result {}, agent {}, measure {}",
+                        result.number,
+                        author(result.agent()),
+                        format_measure(measure)
+                    )
+                }
                 None => "none".to_owned(),
             };
             println!("record\t{record}");
@@ -1293,15 +1230,11 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
                     let Some(metrics) = result.metrics() else {
                         unreachable!("a frontier result has metrics");
                     };
-                    let formatted = metrics
-                        .iter()
-                        .map(|(name, value)| format!("{name}={}", format_measure(*value)))
-                        .collect::<Vec<_>>()
-                        .join(" ");
                     println!(
-                        "frontier\tresult {}, agent {}, {formatted}",
+                        "frontier\tresult {}, agent {}, {}",
                         result.number,
                         author(result.agent()),
+                        format_metrics_display(metrics),
                     );
                 }
             }

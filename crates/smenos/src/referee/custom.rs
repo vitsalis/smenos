@@ -1,34 +1,31 @@
 use crate::config::{
     BATON_VARIABLE, BatonMode, PACKAGE_VARIABLE, REFEREE_DIRECTORY_NAME, RUN_VARIABLE, SandboxMode,
-    directory_create, file_write_atomic,
+    directory_create,
 };
 use crate::fs_safe::remove_dir_all_safe;
+use crate::judge::{
+    BwrapScriptSpec, PipedChild, PipedChildSpec, TMP_DIRECTORY_NAME, spawn_bwrap_shell_script,
+    status_description,
+};
 use crate::sandbox::{
-    BATON_INSIDE, Bind, Bwrap, Confinement, PACKAGE_INSIDE, ResourceLimit, next_scope_unit_name,
+    BATON_INSIDE, Bind, Bwrap, PACKAGE_INSIDE, ResourceLimit, next_scope_unit_name,
     package_binds_for_referee, spawn_host_shell_command,
 };
-use agent::kill_process_group;
+use crate::session_dir::HOME_DIRECTORY_NAME;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const CUSTOM_REFEREE_STDOUT_BYTES_MAX: usize = 1024 * 1024;
 const CUSTOM_REFEREE_STDERR_BYTES_MAX: usize = 4096;
-const TMP_DIRECTORY_NAME: &str = "tmp";
-const HOME_DIRECTORY_NAME: &str = "home";
 const REFEREE_SCRIPT_NAME: &str = "referee.sh";
-const SANDBOX_SHELL: &str = "/bin/sh";
-const SANDBOX_STAGE_SCRIPT: &str = "/run/smenos-stage.sh";
 
 static REFEREE_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RefereeAgentSnapshot {
     pub agent: u32,
     pub role: String,
@@ -49,7 +46,7 @@ pub struct RefereeAgentSnapshot {
     pub digest: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RefereeInput {
     pub elapsed_seconds: u64,
     pub remaining_seconds: u64,
@@ -64,7 +61,7 @@ pub struct RefereeInput {
     pub agents: Vec<RefereeAgentSnapshot>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RefereeAction {
     WarnAgent { agent: u32, message: String },
@@ -72,7 +69,7 @@ pub enum RefereeAction {
     StopRun { reason: String },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefereeOutput {
     #[serde(default)]
@@ -99,23 +96,8 @@ pub struct CustomRefereeStartSpec<'a> {
 }
 
 pub struct CustomRefereeRun {
-    child: Child,
-    reaped: bool,
-    unit: String,
-    scratch: PathBuf,
-    resource: Option<ResourceLimit>,
+    process: PipedChild<Vec<u8>>,
     deadline: Option<Instant>,
-    stdin_thread: Option<JoinHandle<()>>,
-    stdout_thread: Option<JoinHandle<Result<Vec<u8>, String>>>,
-    stderr_thread: Option<JoinHandle<String>>,
-}
-
-fn status_description(status: ExitStatus) -> String {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("exited with status {code}"),
-        (None, Some(signal)) => format!("was ended by signal {signal}"),
-        (None, None) => unreachable!("a process ends with a code or a signal"),
-    }
 }
 
 fn read_capped_stdout<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -127,46 +109,10 @@ fn read_capped_stdout<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8
         .read_to_end(&mut buf)
         .map_err(|error| format!("cannot read custom referee stdout: {error}"))?;
     if buf.len() > max_bytes {
-        let mut sink = [0_u8; 4096];
-        loop {
-            match reader.read(&mut sink) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        }
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
         return Err(format!("custom referee stdout exceeded {max_bytes} bytes"));
     }
     Ok(buf)
-}
-
-fn drain_tail_stderr<R: Read>(mut reader: R, max_bytes: usize) -> String {
-    let mut ring: Vec<u8> = Vec::with_capacity(max_bytes.min(4096));
-    let mut chunk = [0_u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if n >= max_bytes {
-                    ring.clear();
-                    ring.extend_from_slice(&chunk[n - max_bytes..n]);
-                } else {
-                    let total = ring.len() + n;
-                    if total > max_bytes {
-                        ring.drain(..(total - max_bytes));
-                    }
-                    ring.extend_from_slice(&chunk[..n]);
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&ring)
-        .replace('\0', " ")
-        .trim()
-        .to_owned()
 }
 
 pub fn parse_custom_referee_output(stdout_bytes: &[u8]) -> Result<RefereeOutput, String> {
@@ -179,14 +125,10 @@ pub fn parse_custom_referee_output(stdout_bytes: &[u8]) -> Result<RefereeOutput,
     let parsed: RefereeOutput = match serde_json::from_str(trimmed) {
         Ok(out) => out,
         Err(first_err) => {
-            let Some(last_line) = trimmed
-                .lines()
-                .map(str::trim)
-                .rfind(|line| !line.is_empty())
-            else {
+            let Some((_, last_line)) = trimmed.rsplit_once('\n') else {
                 return Err(format!("invalid custom referee JSON: {first_err}"));
             };
-            serde_json::from_str(last_line)
+            serde_json::from_str(last_line.trim())
                 .map_err(|_| format!("invalid custom referee JSON: {first_err}"))?
         }
     };
@@ -255,25 +197,12 @@ impl CustomRefereeRun {
         directory_create(&home)?;
         directory_create(spec.baton_directory)?;
 
-        let mut child = match spec.sandbox {
+        let child = match spec.sandbox {
             SandboxMode::Bwrap => {
                 let Some(bwrap) = spec.bwrap else {
-                    return Err(
-                        "custom referee sandbox is \"bwrap\" but bwrap was not initialized"
-                            .to_owned(),
-                    );
+                    unreachable!("bwrap was probed for sandboxed custom referee");
                 };
-                let script_path = scratch.join(REFEREE_SCRIPT_NAME);
-                let mut script = spec.command.to_owned();
-                if !script.ends_with('\n') {
-                    script.push('\n');
-                }
-                file_write_atomic(&script_path, script.as_bytes())?;
                 let mut binds = package_binds_for_referee(spec.package_directory)?;
-                binds.push(Bind::read_only_mapped(
-                    script_path,
-                    PathBuf::from(SANDBOX_STAGE_SCRIPT),
-                ));
                 binds.push(Bind::read_only_mapped(
                     spec.baton_directory.to_path_buf(),
                     PathBuf::from(BATON_INSIDE),
@@ -284,25 +213,18 @@ impl CustomRefereeRun {
                     (PACKAGE_VARIABLE, OsStr::new(PACKAGE_INSIDE)),
                     (BATON_VARIABLE, OsStr::new(BATON_INSIDE)),
                 ];
-                let mut cmd = bwrap.command(
-                    Confinement {
-                        binds,
-                        tmp: &tmp,
-                        workdir: Path::new(PACKAGE_INSIDE),
-                        path_first: None,
-                    },
-                    &env,
-                    spec.resource,
-                    Some(&unit),
-                    Path::new(SANDBOX_SHELL),
-                    &[OsStr::new(SANDBOX_STAGE_SCRIPT)],
-                )?;
-                cmd.process_group(0)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|error| format!("cannot start custom referee with sh: {error}"))?
+                spawn_bwrap_shell_script(BwrapScriptSpec {
+                    bwrap,
+                    script_path: scratch.join(REFEREE_SCRIPT_NAME),
+                    command: spec.command,
+                    binds,
+                    tmp: &tmp,
+                    workdir: Path::new(PACKAGE_INSIDE),
+                    env: &env,
+                    memory: spec.resource,
+                    unit: &unit,
+                    label: "custom referee",
+                })?
             }
             SandboxMode::None => {
                 let env: [(&str, &OsStr); 5] = [
@@ -322,154 +244,41 @@ impl CustomRefereeRun {
             }
         };
 
-        let abort_child = |child: &mut Child| {
-            if let Some(res) = spec.resource {
-                res.kill_unit(&unit);
-            }
-            let _ = kill_process_group(child.id());
-            let _ = child.wait();
-        };
-
-        let stdin_thread = match child.stdin.take() {
-            Some(mut stdin_pipe) => {
-                let handle = std::thread::Builder::new()
-                    .spawn(move || {
-                        let _ = stdin_pipe.write_all(&payload);
-                    })
-                    .map_err(|error| {
-                        abort_child(&mut child);
-                        format!("cannot start custom referee stdin thread: {error}")
-                    })?;
-                Some(handle)
-            }
-            None => None,
-        };
-        let Some(stdout_pipe) = child.stdout.take() else {
-            abort_child(&mut child);
-            if let Some(h) = stdin_thread {
-                let _ = h.join();
-            }
-            return Err("custom referee stdout pipe was not captured".to_owned());
-        };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            abort_child(&mut child);
-            if let Some(h) = stdin_thread {
-                let _ = h.join();
-            }
-            return Err("custom referee stderr pipe was not captured".to_owned());
-        };
-        let stdout_thread = match std::thread::Builder::new()
-            .spawn(move || read_capped_stdout(stdout_pipe, CUSTOM_REFEREE_STDOUT_BYTES_MAX))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                abort_child(&mut child);
-                if let Some(h) = stdin_thread {
-                    let _ = h.join();
-                }
-                return Err(format!(
-                    "cannot start custom referee stdout thread: {error}"
-                ));
-            }
-        };
-        let stderr_thread = match std::thread::Builder::new()
-            .spawn(move || drain_tail_stderr(stderr_pipe, CUSTOM_REFEREE_STDERR_BYTES_MAX))
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                abort_child(&mut child);
-                if let Some(h) = stdin_thread {
-                    let _ = h.join();
-                }
-                let _ = stdout_thread.join();
-                return Err(format!(
-                    "cannot start custom referee stderr thread: {error}"
-                ));
-            }
-        };
-        Ok(Self {
+        let process = PipedChild::start(PipedChildSpec {
             child,
-            reaped: false,
             unit,
             scratch,
-            resource: spec.resource.cloned(),
+            memory: spec.resource.cloned(),
+            stdin_payload: payload,
+            label: "custom referee",
+            stderr_max_bytes: CUSTOM_REFEREE_STDERR_BYTES_MAX,
+            stdout_reader: |stdout_pipe| {
+                read_capped_stdout(stdout_pipe, CUSTOM_REFEREE_STDOUT_BYTES_MAX)
+            },
+        })?;
+        Ok(Self {
+            process,
             deadline: Instant::now().checked_add(Duration::from_secs(spec.time_limit_seconds)),
-            stdin_thread,
-            stdout_thread: Some(stdout_thread),
-            stderr_thread: Some(stderr_thread),
         })
     }
 
-    fn join_threads(&mut self) -> (Result<Vec<u8>, String>, String) {
-        if let Some(handle) = self.stdin_thread.take() {
-            let _ = handle.join();
-        }
-        let stdout_res = match self.stdout_thread.take() {
-            Some(handle) => match handle.join() {
-                Ok(res) => res,
-                Err(_) => Err("custom referee stdout thread panicked".to_owned()),
-            },
-            None => Ok(Vec::new()),
-        };
-        let stderr_str = match self.stderr_thread.take() {
-            Some(handle) => handle.join().unwrap_or_default(),
-            None => String::new(),
-        };
-        (stdout_res, stderr_str)
-    }
-
-    fn kill_cleanup_result(
-        &mut self,
-        override_resource: Option<&ResourceLimit>,
-    ) -> Result<(), String> {
-        let mut wait_res = Ok(());
-        if !self.reaped {
-            if let Some(res) = override_resource.or(self.resource.as_ref()) {
-                res.kill_unit(&self.unit);
-            }
-            let _ = kill_process_group(self.child.id());
-            wait_res = self
-                .child
-                .wait()
-                .map(|_| ())
-                .map_err(|error| format!("cannot wait for custom referee: {error}"));
-            self.reaped = true;
-        }
-        let _ = self.join_threads();
-        let clean_res = remove_dir_all_safe(&self.scratch);
-        wait_res?;
-        clean_res
-    }
-
-    fn kill_cleanup(&mut self, override_resource: Option<&ResourceLimit>) {
-        let _ = self.kill_cleanup_result(override_resource);
-    }
-
     pub fn kill(&mut self, resource: Option<&ResourceLimit>) {
-        self.kill_cleanup(resource);
+        let _ = self.process.kill_and_wait(resource, "custom referee");
+        self.process.join_all_threads();
+        let _ = self.process.clean_scratch();
     }
 
     pub fn poll(
         &mut self,
         resource: Option<&ResourceLimit>,
     ) -> Result<Option<CustomRefereeOutcome>, String> {
-        if self.reaped {
-            return Ok(Some(CustomRefereeOutcome::Failed(
-                "custom referee already reaped".to_owned(),
-            )));
-        }
-        let waited = self
-            .child
-            .try_wait()
-            .map_err(|error| format!("cannot wait for custom referee: {error}"))?;
+        assert!(!self.process.is_reaped(), "custom referee already reaped");
+        let waited = self.process.try_wait("custom referee")?;
         match waited {
             Some(status) => {
-                self.reaped = true;
-                if let Some(res) = resource.or(self.resource.as_ref()) {
-                    res.kill_unit(&self.unit);
-                }
-                let (stdout_res, stderr) = self.join_threads();
-                remove_dir_all_safe(&self.scratch)?;
+                self.process.kill_unit(resource);
+                let (stdout_res, stderr) = self.process.join_pipes("custom referee");
+                self.process.clean_scratch()?;
                 if !status.success() {
                     let how = status_description(status);
                     let detail = if stderr.is_empty() {
@@ -486,22 +295,21 @@ impl CustomRefereeRun {
             }
             None if self.deadline.is_none_or(|limit| Instant::now() < limit) => Ok(None),
             None => {
-                self.kill_cleanup_result(resource)?;
+                let (_, wait_res) = self.process.kill_and_wait(resource, "custom referee");
+                self.process.join_all_threads();
+                let clean_res = self.process.clean_scratch();
+                wait_res?;
+                clean_res?;
                 Ok(Some(CustomRefereeOutcome::TimedOut))
             }
         }
     }
 }
 
-impl Drop for CustomRefereeRun {
-    fn drop(&mut self) {
-        self.kill_cleanup(None);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::file_write_atomic;
 
     fn sample_referee_input() -> RefereeInput {
         RefereeInput {
@@ -551,15 +359,15 @@ mod tests {
             Ok(r) => r,
             Err(err) => panic!("start fast custom referee: {err}"),
         };
-        let real_fast_scratch = std::mem::replace(&mut fast.scratch, PathBuf::from("/"));
+        let real_fast_scratch = std::mem::replace(&mut fast.process.scratch, PathBuf::from("/"));
         let fast_res = loop {
             match fast.poll(None) {
                 Ok(None) => std::thread::yield_now(),
                 other => break other,
             }
         };
-        fast.scratch = real_fast_scratch;
-        let _ = remove_dir_all_safe(&fast.scratch);
+        fast.process.scratch = real_fast_scratch;
+        let _ = remove_dir_all_safe(&fast.process.scratch);
         match fast_res {
             Err(err) => assert!(
                 err.contains("cannot remove root directory"),
@@ -583,11 +391,11 @@ mod tests {
             Err(err) => panic!("start slow custom referee: {err}"),
         };
         slow.deadline = Instant::now().checked_sub(Duration::from_secs(1));
-        let real_slow_scratch = std::mem::replace(&mut slow.scratch, PathBuf::from("/"));
+        let real_slow_scratch = std::mem::replace(&mut slow.process.scratch, PathBuf::from("/"));
         let timeout_res = slow.poll(None);
-        slow.scratch = real_slow_scratch;
+        slow.process.scratch = real_slow_scratch;
         let _ = file_write_atomic(&pkg.join("release"), b"");
-        let _ = remove_dir_all_safe(&slow.scratch);
+        let _ = remove_dir_all_safe(&slow.process.scratch);
         let _ = remove_dir_all_safe(&root);
         match timeout_res {
             Err(err) => assert!(
