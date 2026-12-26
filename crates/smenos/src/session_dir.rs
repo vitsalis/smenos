@@ -1,18 +1,19 @@
 use crate::config::{
     AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, BatonMode, CONFIG_FILE_NAME,
-    CONTROL_SOCKET_FILE_NAME, JOURNAL_FILE_NAME, Provider, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME,
-    REJECTED_FILE_NAME, SUBMIT_DIRECTORY_NAME, clean_absolute_path, directory_create, files_copy,
+    CONTROL_SOCKET_FILE_NAME, JOURNAL_FILE_NAME, PROXY_USAGE_DIRECTORY_NAME, Provider,
+    RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, REJECTED_FILE_NAME, SUBMIT_DIRECTORY_NAME,
+    clean_absolute_path, directory_create, files_copy,
 };
 use crate::events::{Journal, since_epoch};
 use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_not_directory_at, ensure_owner_rwx_io,
     is_atomic_write_temp_name, is_real_dir_nofollow, next_untrusted_cleanup_path,
     open_append_regular_in_dir_nofollow, open_dir_in_dir_nofollow_opt, open_dir_nofollow,
-    open_regular_in_dir_nofollow, proc_fd_child_path, read_dir_at, read_regular_at_capped,
-    read_regular_nofollow, read_regular_nofollow_optional, remove_agent_tmp_directory,
-    remove_dir_all_safe, remove_proxy_usage_file, remove_untrusted_dir,
-    sweep_agent_tmp_quarantines, sweep_quarantined_children, visit_regular_lines_streaming,
-    write_atomic_in_dir_nofollow,
+    open_regular_in_dir_nofollow, open_regular_in_dir_nofollow_opt, proc_fd_child_path,
+    read_dir_at, read_file_bounded, read_regular_at_capped, read_regular_nofollow,
+    read_regular_nofollow_optional, remove_agent_tmp_directory, remove_dir_all_safe,
+    remove_file_if_exists, remove_untrusted_dir, sweep_agent_tmp_quarantines,
+    sweep_quarantined_children, visit_regular_lines_streaming, write_atomic_in_dir_nofollow,
 };
 use crate::proxy::Proxy;
 use crate::spool;
@@ -83,13 +84,10 @@ pub(crate) fn session_entry_exists(run: &Path, agent: u32) -> Result<bool, Strin
     }
 }
 
-fn session_leg_path(run: &Path, agent: u32) -> PathBuf {
-    run.join(AGENTS_DIRECTORY_NAME)
-        .join(format!("{SESSION_LEG_FILE_PREFIX}{agent}"))
-}
-
 pub(crate) fn read_session_leg(run: &Path, agent: u32) -> Result<Option<SessionLegMarker>, String> {
-    let path = session_leg_path(run, agent);
+    let path = run
+        .join(AGENTS_DIRECTORY_NAME)
+        .join(format!("{SESSION_LEG_FILE_PREFIX}{agent}"));
     let Some(bytes) = read_regular_nofollow_optional(&path, MARKER_READ_BYTES_MAX)? else {
         return Ok(None);
     };
@@ -224,7 +222,10 @@ pub(crate) fn reset_agent_spool_directory(run: &Path, agent: u32) -> Result<(), 
 }
 
 pub(crate) fn retire_session_directory(run: &Path, agent: u32) -> Result<(), String> {
-    remove_proxy_usage_file(run, agent)?;
+    remove_file_if_exists(
+        &run.join(PROXY_USAGE_DIRECTORY_NAME)
+            .join(format!("{agent}.json")),
+    )?;
     remove_agent_tmp_directory(run, agent)?;
     let overlay_root = run.join(AGENT_OVERLAY_DIRECTORY_NAME);
     if is_real_dir_nofollow(&overlay_root)? {
@@ -251,11 +252,7 @@ pub(crate) fn retire_session_directory(run: &Path, agent: u32) -> Result<(), Str
         Err(error) => return Err(format!("cannot inspect {}: {error}", session.display())),
     };
     if !meta.file_type().is_dir() {
-        match std::fs::remove_file(&session) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(format!("cannot remove {}: {error}", session.display())),
-        }
+        return remove_file_if_exists(&session);
     }
     let quarantined = next_untrusted_cleanup_path(&agents_dir);
     let renamed = match std::fs::rename(&session, &quarantined) {
@@ -467,7 +464,7 @@ pub(crate) fn restore_session_files(
         return;
     };
     let Ok(config_bytes) = serde_json::to_vec(session_config) else {
-        return;
+        unreachable!("validated agent session config serializes to JSON");
     };
     let _ = write_atomic_in_dir_nofollow(&session_dir, &session, CONFIG_FILE_NAME, &config_bytes);
     let _ =
@@ -493,7 +490,7 @@ fn ensure_session_subdir_at(
         .ok_or_else(|| format!("cannot access {}: directory disappeared", display.display()))
 }
 
-pub(crate) fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), String> {
+fn open_and_prepare_session_dir(run: &Path, agent: u32) -> Result<(PathBuf, File), String> {
     let session = session_directory(run, agent);
     let session_dir = open_dir_nofollow(&session)?;
     for name in [
@@ -504,26 +501,19 @@ pub(crate) fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), S
         let dir = ensure_session_subdir_at(&session_dir, &session, name)?;
         let _ = read_dir_at(&dir, &session.join(name))?;
     }
+    Ok((session, session_dir))
+}
+
+pub(crate) fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), String> {
+    let _ = open_and_prepare_session_dir(run, agent)?;
     Ok(())
 }
 
 pub(crate) fn prepare_session_for_start(run: &Path, agent: u32) -> Result<(File, bool), String> {
-    let session = session_directory(run, agent);
-    let session_dir = open_dir_nofollow(&session)?;
-    for name in [
-        WORK_DIRECTORY_NAME,
-        INBOX_DIRECTORY_NAME,
-        HOME_DIRECTORY_NAME,
-    ] {
-        let dir = ensure_session_subdir_at(&session_dir, &session, name)?;
-        let _ = read_dir_at(&dir, &session.join(name))?;
-    }
-    let has_journal_entry = read_dir_at(&session_dir, &session)?
-        .filter_map(Result::ok)
-        .any(|entry| entry.file_name() == AGENT_JOURNAL_FILE_NAME);
-    if has_journal_entry {
-        let _ = open_regular_in_dir_nofollow(&session_dir, &session, AGENT_JOURNAL_FILE_NAME)?;
-    }
+    let (session, session_dir) = open_and_prepare_session_dir(run, agent)?;
+    let has_journal_entry =
+        open_regular_in_dir_nofollow_opt(&session_dir, &session, AGENT_JOURNAL_FILE_NAME)?
+            .is_some();
     let _ = open_append_regular_in_dir_nofollow(&session_dir, &session, OUTPUT_FILE_NAME)?;
     Ok((session_dir, has_journal_entry))
 }
@@ -565,9 +555,7 @@ pub(crate) fn read_existing_task_hints(
     if !matches!(baton_mode, BatonMode::Seed | BatonMode::Blind) {
         return Ok(LegTaskHints::default());
     }
-    let Ok(session_dir) = open_dir_nofollow(session) else {
-        return Ok(LegTaskHints::default());
-    };
+    let session_dir = open_dir_nofollow(session)?;
     let Some(bytes) = read_regular_at_capped(
         &session_dir,
         session,
@@ -675,22 +663,12 @@ pub(crate) fn session_provider(session: &Path) -> Result<Option<Provider>, Strin
     let Some((path, file, len)) = native_state.or(native_config) else {
         return Ok(None);
     };
-    if len > SESSION_META_READ_BYTES_MAX {
-        return Err(format!(
-            "{} exceeds the {SESSION_META_READ_BYTES_MAX}-byte limit ({len} bytes)",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(SESSION_META_READ_BYTES_MAX.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > SESSION_META_READ_BYTES_MAX {
-        return Err(format!(
-            "{} exceeds the {SESSION_META_READ_BYTES_MAX}-byte limit",
-            path.display()
-        ));
-    }
+    let bytes = read_file_bounded(
+        file,
+        len,
+        SESSION_META_READ_BYTES_MAX,
+        &path.display().to_string(),
+    )?;
     let parsed: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
     let Some(object) = parsed.as_object() else {
@@ -870,16 +848,8 @@ pub(crate) fn bind_control_listener(
         }
     }
     let bind_path = control_socket_access_path(run_dir, &path);
-    let listener = UnixListener::bind(&bind_path).map_err(|error| {
-        if error.kind() == ErrorKind::InvalidInput {
-            format!(
-                "cannot bind control socket {}: {error}; move the run directory to a shorter path",
-                path.display()
-            )
-        } else {
-            format!("cannot bind control socket {}: {error}", path.display())
-        }
-    })?;
+    let listener = UnixListener::bind(&bind_path)
+        .map_err(|error| format!("cannot bind control socket {}: {error}", path.display()))?;
     if let Err(error) = std::fs::set_permissions(&path, Permissions::from_mode(CONTROL_SOCKET_MODE))
     {
         let _ = std::fs::remove_file(&path);
@@ -1185,6 +1155,58 @@ mod tests {
             "prepare_session_for_start must not leak /proc/self/fd: {start_err}"
         );
         assert!(start_err.contains("not a regular file"), "{start_err}");
+
+        must(
+            std::fs::remove_file(session.join(AGENT_JOURNAL_FILE_NAME)),
+            "rm journal link",
+        );
+        let (_, has_journal) = must(prepare_session_for_start(&run, 1), "fresh session start");
+        assert!(!has_journal);
+
+        must(
+            symlink(
+                root.0.join("missing-target.jsonl"),
+                session.join(AGENT_JOURNAL_FILE_NAME),
+            ),
+            "dangling symlink journal",
+        );
+        let dangling_err = match prepare_session_for_start(&run, 1) {
+            Ok(_) => panic!("expected dangling symlink journal rejection"),
+            Err(error) => error,
+        };
+        assert!(
+            !dangling_err.contains("/proc/self/fd/"),
+            "dangling symlink must not leak /proc/self/fd: {dangling_err}"
+        );
+        assert!(
+            dangling_err.contains("not a regular file"),
+            "{dangling_err}"
+        );
+
+        must(
+            std::fs::remove_file(session.join(AGENT_JOURNAL_FILE_NAME)),
+            "rm dangling journal link",
+        );
+        must(
+            std::fs::create_dir(session.join(AGENT_JOURNAL_FILE_NAME)),
+            "mkdir journal dir",
+        );
+        let dir_err = match prepare_session_for_start(&run, 1) {
+            Ok(_) => panic!("expected directory journal rejection"),
+            Err(error) => error,
+        };
+        assert!(dir_err.contains("not a regular file"), "{dir_err}");
+
+        must(
+            std::fs::remove_dir(session.join(AGENT_JOURNAL_FILE_NAME)),
+            "rmdir journal dir",
+        );
+        must(
+            std::fs::write(session.join(AGENT_JOURNAL_FILE_NAME), b"{}\n"),
+            "write regular journal",
+        );
+        let (_, has_journal) = must(prepare_session_for_start(&run, 1), "existing session start");
+        assert!(has_journal);
     }
 
     #[test]
