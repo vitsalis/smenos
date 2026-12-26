@@ -1,8 +1,8 @@
 use super::{
     Failure, REJECTION_CODES, REJECTION_TYPES, Reply, ReplyEncoding, Request, Target, Usage,
     append_string_field, build_post, is_valid_json_object_str, parse_retry_after_seconds,
-    proxy_error_failure, proxy_error_kind, reply_encoding, reply_text, request_url, tool_calls,
-    transport_failure, usage_limit,
+    proxy_error_failure, proxy_error_kind, read_body_lossy, read_body_utf8, reply_encoding,
+    reply_text, request_url, tool_calls, transport_failure, usage_limit,
 };
 use crate::session::Provider;
 use serde_json::{Value, json};
@@ -308,13 +308,7 @@ fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure>
     let is_incomplete = incomplete.is_some();
     let items = if let Some(object) = choice["message"].as_object() {
         let mut assistant_map = object.clone();
-        if !assistant_map
-            .get("role")
-            .and_then(Value::as_str)
-            .is_some_and(|role| !role.is_empty())
-        {
-            assistant_map.insert("role".to_owned(), Value::String("assistant".to_owned()));
-        }
+        assistant_map.insert("role".to_owned(), Value::String("assistant".to_owned()));
         let mut kept_calls = Vec::new();
         match assistant_map.get("tool_calls") {
             None | Some(Value::Null) => {}
@@ -414,20 +408,21 @@ pub(super) fn call_openrouter(
     if status != 200 {
         let proxy_kind = proxy_error_kind(target, &response);
         let retry_after = parse_retry_after_seconds(&response);
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure(&format!("status {status}, body unread"), error))?;
+        let body = read_body_lossy(
+            response.into_body(),
+            &format!("status {status}, body unread"),
+        )?;
         if let Some(failure) =
             proxy_error_failure(proxy_kind.as_deref(), status, &body, retry_after)
         {
             return Err(failure);
         }
-        return Err(if status == 402 {
-            let answer = serde_json::from_str(&body).unwrap_or(Value::Null);
-            usage_limit(&body, &[&answer])
+        let parsed = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let is_usage_limit = status == 402
+            || parsed["error"]["code"].as_u64() == Some(402)
+            || parsed["error"]["code"].as_str() == Some("402");
+        return Err(if is_usage_limit {
+            usage_limit(&body, &[&parsed])
         } else if status == 400 || status == 413 || status == 422 {
             Failure::Rejected(format!("status {status}: {body}"))
         } else if status == 408 || status == 429 || status >= 500 {
@@ -437,12 +432,7 @@ pub(super) fn call_openrouter(
         });
     }
     if matches!(reply_encoding(&response)?, ReplyEncoding::Json) {
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure("the reply body broke", error))?;
+        let body = read_body_utf8(response.into_body(), "the reply body broke")?;
         return openrouter_json_reply(&body, started);
     }
     let mut state = OpenRouterStream::default();

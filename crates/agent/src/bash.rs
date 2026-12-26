@@ -50,26 +50,31 @@ pub fn run(
         .spawn()
         .map_err(|error| format!("cannot start bash in {}: {error}", workdir.display()))?;
     let group = child.id();
-    let deadline = started + timeout;
+    let deadline = started.checked_add(timeout);
     let mut poll = INITIAL_WAIT_POLL;
     let (status, killed) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (status, false),
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let first_group_kill = kill_process_group(group);
-                    let status = child
-                        .wait()
-                        .map_err(|error| format!("cannot wait for bash: {error}"))?;
-                    if first_group_kill.is_err() {
-                        kill_process_group(group)?;
+                let sleep_for = match deadline {
+                    Some(deadline) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let _ = child.kill();
+                            let first_group_kill = kill_process_group(group);
+                            let status = child
+                                .wait()
+                                .map_err(|error| format!("cannot wait for bash: {error}"))?;
+                            if first_group_kill.is_err() {
+                                kill_process_group(group)?;
+                            }
+                            break (status, true);
+                        }
+                        poll.min(deadline.saturating_duration_since(now))
                     }
-                    break (status, true);
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(poll.min(remaining));
+                    None => poll,
+                };
+                std::thread::sleep(sleep_for);
                 poll = (poll * 2).min(MAX_WAIT_POLL);
             }
             Err(error) => return Err(format!("cannot wait for bash: {error}")),

@@ -1,8 +1,8 @@
 use super::{
     Failure, REJECTION_CODES, REJECTION_TYPES, Reply, ReplyEncoding, Request, Target,
     USAGE_LIMIT_CODE, Usage, build_post, is_valid_json_object_str, parse_retry_after_seconds,
-    proxy_error_failure, proxy_error_kind, reply_encoding, reply_text, request_url, tool_calls,
-    transport_failure, usage_limit,
+    proxy_error_failure, proxy_error_kind, read_body_lossy, read_body_utf8, reply_encoding,
+    reply_text, request_url, tool_calls, transport_failure, usage_limit,
 };
 use crate::session::Provider;
 use serde_json::{Value, json};
@@ -185,6 +185,119 @@ fn openai_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> {
     })
 }
 
+#[derive(Default)]
+struct OpenAiStream {
+    items: Vec<Value>,
+    delta_text: String,
+    delta_refusal: String,
+}
+
+impl OpenAiStream {
+    fn push_event(
+        &mut self,
+        data: &str,
+        event: Value,
+        started: Instant,
+    ) -> Result<Option<Reply>, Failure> {
+        match event["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(delta) = event["delta"].as_str() {
+                    self.delta_text.push_str(delta);
+                }
+            }
+            Some("response.refusal.delta") => {
+                if let Some(delta) = event["delta"].as_str() {
+                    self.delta_refusal.push_str(delta);
+                }
+            }
+            Some("response.output_item.done") => {
+                let mut item = event["item"].clone();
+                if let Some(fields) = item.as_object_mut() {
+                    fields.remove("id");
+                }
+                self.items.push(item);
+            }
+            Some("response.completed") => {
+                let mut items = std::mem::take(&mut self.items);
+                if items.is_empty()
+                    && let Some(resp_items) = event["response"]["output"].as_array()
+                {
+                    for raw_item in resp_items {
+                        let mut item = raw_item.clone();
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("id");
+                        }
+                        items.push(item);
+                    }
+                }
+                if items.is_empty()
+                    && (!self.delta_text.is_empty() || !self.delta_refusal.is_empty())
+                {
+                    let mut parts = Vec::new();
+                    if !self.delta_text.is_empty() {
+                        parts.push(json!({ "type": "output_text", "text": self.delta_text }));
+                    }
+                    if !self.delta_refusal.is_empty() {
+                        parts.push(json!({ "type": "refusal", "refusal": self.delta_refusal }));
+                    }
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": parts,
+                    }));
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let parsed_usage = openai_usage(&event["response"]["usage"]);
+                openai_finish_items(
+                    &mut items,
+                    false,
+                    parsed_usage.as_ref().ok().copied(),
+                    elapsed,
+                )?;
+                return Ok(Some(Reply {
+                    items,
+                    usage: parsed_usage?,
+                    seconds: elapsed,
+                    incomplete: None,
+                }));
+            }
+            Some("response.incomplete") => {
+                let mut items = std::mem::take(&mut self.items);
+                if items.is_empty()
+                    && let Some(resp_items) = event["response"]["output"].as_array()
+                {
+                    for raw_item in resp_items {
+                        let mut item = raw_item.clone();
+                        if let Some(fields) = item.as_object_mut() {
+                            fields.remove("id");
+                        }
+                        items.push(item);
+                    }
+                }
+                let elapsed = started.elapsed().as_secs_f64();
+                let parsed_usage = openai_usage(&event["response"]["usage"]);
+                openai_finish_items(
+                    &mut items,
+                    true,
+                    parsed_usage.as_ref().ok().copied(),
+                    elapsed,
+                )?;
+                return Ok(Some(Reply {
+                    items,
+                    usage: parsed_usage?,
+                    seconds: elapsed,
+                    incomplete: Some(event["response"]["incomplete_details"].clone()),
+                }));
+            }
+            Some("response.failed" | "error") => {
+                return Err(openai_error_failure(data, &[&event, &event["response"]]));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
 pub(super) fn call_openai(
     http: &ureq::Agent,
     request: &Request<'_>,
@@ -208,25 +321,23 @@ pub(super) fn call_openai(
     if status != 200 {
         let proxy_kind = proxy_error_kind(target, &response);
         let retry_after = parse_retry_after_seconds(&response);
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure(&format!("status {status}, body unread"), error))?;
+        let body = read_body_lossy(
+            response.into_body(),
+            &format!("status {status}, body unread"),
+        )?;
         if let Some(failure) =
             proxy_error_failure(proxy_kind.as_deref(), status, &body, retry_after)
         {
             return Err(failure);
         }
         let parsed = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let is_usage_limit = if parsed.is_object() {
-            holder_has_usage_limit(&parsed)
-        } else {
-            body.contains(USAGE_LIMIT_CODE)
-        };
+        let is_usage_limit = status == 402
+            || (parsed.is_object()
+                && (holder_has_usage_limit(&parsed)
+                    || holder_has_usage_limit(&parsed["response"])))
+            || body.contains(USAGE_LIMIT_CODE);
         return Err(if is_usage_limit {
-            usage_limit(&body, &[&parsed])
+            usage_limit(&body, &[&parsed, &parsed["response"]])
         } else if status == 400 || status == 413 || status == 422 {
             Failure::Rejected(format!("status {status}: {body}"))
         } else if status == 408 || status == 429 || status >= 500 {
@@ -236,21 +347,17 @@ pub(super) fn call_openai(
         });
     }
     if matches!(reply_encoding(&response)?, ReplyEncoding::Json) {
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure("the reply body broke", error))?;
+        let body = read_body_utf8(response.into_body(), "the reply body broke")?;
         return openai_json_reply(&body, started);
     }
-    let mut items = Vec::new();
-    let mut delta_text = String::new();
-    let mut delta_refusal = String::new();
+    let mut state = OpenAiStream::default();
     let mut data = String::new();
     for line in BufReader::new(response.into_body().into_reader()).lines() {
         let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
         if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
             data.push_str(rest.trim_start());
             continue;
         }
@@ -259,98 +366,16 @@ pub(super) fn call_openai(
         }
         let event: Value = serde_json::from_str(&data)
             .map_err(|error| Failure::retry(format!("a stream event was not JSON: {error}")))?;
-        match event["type"].as_str() {
-            Some("response.output_text.delta") => {
-                if let Some(delta) = event["delta"].as_str() {
-                    delta_text.push_str(delta);
-                }
-            }
-            Some("response.refusal.delta") => {
-                if let Some(delta) = event["delta"].as_str() {
-                    delta_refusal.push_str(delta);
-                }
-            }
-            Some("response.output_item.done") => {
-                let mut item = event["item"].clone();
-                if let Some(fields) = item.as_object_mut() {
-                    fields.remove("id");
-                }
-                items.push(item);
-            }
-            Some("response.completed") => {
-                if items.is_empty()
-                    && let Some(resp_items) = event["response"]["output"].as_array()
-                {
-                    for raw_item in resp_items {
-                        let mut item = raw_item.clone();
-                        if let Some(fields) = item.as_object_mut() {
-                            fields.remove("id");
-                        }
-                        items.push(item);
-                    }
-                }
-                if items.is_empty() && (!delta_text.is_empty() || !delta_refusal.is_empty()) {
-                    let mut parts = Vec::new();
-                    if !delta_text.is_empty() {
-                        parts.push(json!({ "type": "output_text", "text": delta_text }));
-                    }
-                    if !delta_refusal.is_empty() {
-                        parts.push(json!({ "type": "refusal", "refusal": delta_refusal }));
-                    }
-                    items.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "content": parts,
-                    }));
-                }
-                let elapsed = started.elapsed().as_secs_f64();
-                let parsed_usage = openai_usage(&event["response"]["usage"]);
-                openai_finish_items(
-                    &mut items,
-                    false,
-                    parsed_usage.as_ref().ok().copied(),
-                    elapsed,
-                )?;
-                return Ok(Reply {
-                    items,
-                    usage: parsed_usage?,
-                    seconds: elapsed,
-                    incomplete: None,
-                });
-            }
-            Some("response.incomplete") => {
-                if items.is_empty()
-                    && let Some(resp_items) = event["response"]["output"].as_array()
-                {
-                    for raw_item in resp_items {
-                        let mut item = raw_item.clone();
-                        if let Some(fields) = item.as_object_mut() {
-                            fields.remove("id");
-                        }
-                        items.push(item);
-                    }
-                }
-                let elapsed = started.elapsed().as_secs_f64();
-                let parsed_usage = openai_usage(&event["response"]["usage"]);
-                openai_finish_items(
-                    &mut items,
-                    true,
-                    parsed_usage.as_ref().ok().copied(),
-                    elapsed,
-                )?;
-                return Ok(Reply {
-                    items,
-                    usage: parsed_usage?,
-                    seconds: elapsed,
-                    incomplete: Some(event["response"]["incomplete_details"].clone()),
-                });
-            }
-            Some("response.failed" | "error") => {
-                return Err(openai_error_failure(&data, &[&event, &event["response"]]));
-            }
-            _ => {}
+        if let Some(reply) = state.push_event(&data, event, started)? {
+            return Ok(reply);
         }
         data.clear();
+    }
+    if !data.is_empty()
+        && let Ok(event) = serde_json::from_str::<Value>(&data)
+        && let Some(reply) = state.push_event(&data, event, started)?
+    {
+        return Ok(reply);
     }
     Err(Failure::Connection(
         "the stream ended before response.completed".to_owned(),
