@@ -23,7 +23,6 @@ python3 -B eval/run_eval.py sync-back --env /var/tmp/my-eval-env
 | `skills/create-research-package/SKILL.md` | `.agents/skills/create-research-package/SKILL.md` | Package, judge, baton, and config authoring skill |
 | `docs/packages.md` | `docs/packages.md` | Package layout, judge proxy client, and contracts |
 | `docs/configuration.md` | `docs/configuration.md` | `config.json` schema and CLI subcommand reference |
-| `docs/security.md` | `docs/security.md` | Bubblewrap mounts and credential isolation rules |
 | `bin/smenos` | `target/release/smenos` | CLI, worker spool (`submit`, `results`), supervisor |
 
 When `--env` is omitted, `eval/run_eval.py run` snapshots the working tree and
