@@ -399,8 +399,12 @@ fn prior(run: &Path, config: &Config, package: &Package, is_drain: bool) -> Resu
                 spend_dollars,
                 ..
             } => {
+                let is_initial_baseline = !had_agent_move
+                    && record.is_none()
+                    && *number == STARTING_RECORD_NUMBER
+                    && agent.is_none();
                 record = Some(*number);
-                if *number > STARTING_RECORD_NUMBER || agent.is_some() {
+                if !is_initial_baseline {
                     had_agent_move = true;
                     spend_at_last_move = spend_dollars
                         .filter(|d| d.is_finite() && *d >= 0.0)
@@ -418,8 +422,11 @@ fn prior(run: &Path, config: &Config, package: &Package, is_drain: bool) -> Resu
                 numbers,
                 spend_dollars,
             } => {
+                let is_initial_baseline = !had_agent_move
+                    && frontier.is_empty()
+                    && numbers.as_slice() == [STARTING_RECORD_NUMBER];
                 frontier.clone_from(numbers);
-                if numbers.as_slice() != [STARTING_RECORD_NUMBER] {
+                if !is_initial_baseline {
                     had_agent_move = true;
                     spend_at_last_move = spend_dollars
                         .filter(|d| d.is_finite() && *d >= 0.0)
@@ -430,8 +437,11 @@ fn prior(run: &Path, config: &Config, package: &Package, is_drain: bool) -> Resu
                 numbers,
                 spend_dollars,
             } => {
+                let is_initial_baseline = !had_agent_move
+                    && catalog.is_empty()
+                    && numbers.as_slice() == [STARTING_RECORD_NUMBER];
                 catalog.clone_from(numbers);
-                if numbers.as_slice() != [STARTING_RECORD_NUMBER] {
+                if !is_initial_baseline {
                     had_agent_move = true;
                     spend_at_last_move = spend_dollars
                         .filter(|d| d.is_finite() && *d >= 0.0)
@@ -604,8 +614,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     };
     let effective_referee = config.effective_referee(&package).clone();
     let needs_agent_bwrap = !is_drain && config.sandbox == SandboxMode::Bwrap;
-    let needs_referee_bwrap =
-        !is_drain && (package.manifest.referee.needs_bwrap() || effective_referee.needs_bwrap());
+    let needs_referee_bwrap = !is_drain && effective_referee.needs_bwrap();
     let bwrap = if needs_agent_bwrap || package.manifest.judge.needs_bwrap() || needs_referee_bwrap
     {
         Some(Bwrap::find()?)
@@ -625,15 +634,14 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 run.display()
             ));
         }
-    }
-    let agent_bwrap = needs_agent_bwrap.then_some(bwrap.as_ref()).flatten();
-    if let Some(agent_bwrap) = agent_bwrap {
-        if agent_bwrap.overlaps_system(&package.directory) {
+        if bwrap.overlaps_system(&package.directory) {
             return Err(format!(
                 "package {} overlaps a system directory that bwrap mounts read-only, which would expose judge files at their host path; move the package directory outside system directories, or set sandbox to \"none\"",
                 package.directory.display()
             ));
         }
+    }
+    if needs_agent_bwrap {
         if let Some(AgentLaunch::Custom(program)) = &launch
             && program.starts_with(PACKAGE_INSIDE)
         {
@@ -754,10 +762,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         let (_, baton_mode, slot_leg_cap) =
             config.resolved_slot_role_and_baton(&package, number)?;
         let is_grown_slot = prior.as_ref().is_some_and(|prior| number > prior.agents);
-        if !is_drain && is_grown_slot {
-            retire_session_directory(&run, number)?;
-            reset_agent_spool_directory(&run, number)?;
-        }
         let current_leg = prior
             .as_ref()
             .and_then(|prior| prior.current_legs.get(idx).copied())
@@ -765,9 +769,23 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         let session_matches_leg =
             !is_grown_slot && session_matches_expected_leg(&run, number, current_leg)?;
         let session = session_directory(&run, number);
+        let fresh =
+            part == Part::First || is_grown_slot || !session_matches_leg || !session.is_dir();
         let mut journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-        if matches!(part, Part::Next | Part::Drain { .. }) && session_matches_leg {
-            journal.read()?;
+        if session_matches_leg {
+            match part {
+                Part::Next => {
+                    journal.read()?;
+                }
+                Part::Drain { .. } => {
+                    if let Some(warning) = journal.read_for_replace()? {
+                        eprintln!(
+                            "smenos: warning: agent {number} journal could not be fully read during drain ({warning}); spend recorded for this session may be incomplete"
+                        );
+                    }
+                }
+                Part::First => {}
+            }
         }
         let fallback_prices = config.prices_for_agent(number);
         let mut spend_state = agent_spend_state(&run, prior_events, number)?;
@@ -798,8 +816,6 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         };
         spend_state.apply_start_epoch(&epoch)?;
         agent_epochs.push(epoch);
-        let fresh =
-            part == Part::First || is_grown_slot || !session_matches_leg || !session.is_dir();
         let has_session = if is_drain { !fresh } else { true };
         let credential = (!is_drain).then(|| agent_credential(&config, number));
         let leg_submissions = prior
@@ -868,6 +884,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                     quiesced_idle: false,
                     in_flight_referee: None,
                     task_hints,
+                    pending_initial_notice: None,
                 },
                 prior_legs_tool_calls: 0,
                 referee_disabled: false,
@@ -892,9 +909,10 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
                 life: Life::Ended,
             },
             fresh,
+            session_matches_leg,
         ));
     }
-    if part == Part::Next && spent >= config.budget_dollars {
+    if part == Part::Next && reached_budget_cap(spent, config.budget_dollars) {
         return Err(format!(
             "the run has spent ${spent:.2} and budget_dollars is {}; raise budget_dollars in {} to continue",
             config.budget_dollars,
@@ -972,6 +990,19 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         (None, None) => None,
         _ => unreachable!("validated config has judge_model and judge_budget_dollars together"),
     };
+    if !is_drain && part != Part::First {
+        for (agent, _, session_matches_leg) in &agents {
+            if !*session_matches_leg {
+                retire_session_directory(&run, agent.number)?;
+                if prior
+                    .as_ref()
+                    .is_some_and(|prior| agent.number > prior.agents)
+                {
+                    reset_agent_spool_directory(&run, agent.number)?;
+                }
+            }
+        }
+    }
     let proxy = if start_agent_proxies || judge_proxy_spec.is_some() {
         let seed_tokens: Vec<TokenCounts> = agent_epochs.iter().map(|e| e.tokens).collect();
         let usage_dir = if !is_drain || judge_proxy_spec.is_some() {
@@ -1079,11 +1110,8 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
     let mut notices: Vec<Option<String>> = Vec::new();
     if !is_drain {
         notices.reserve(agents.len());
-        for (agent, fresh) in &agents {
+        for (agent, fresh, _) in &agents {
             let notice = if *fresh {
-                if part != Part::First {
-                    retire_session_directory(&setup.run, agent.number)?;
-                }
                 write_session_leg(&setup.run, agent.number, SessionLegMarker::Unseeded)?;
                 setup.session_create_dirs(agent.number)?;
                 if setup.config.sandbox == SandboxMode::Bwrap && setup.use_workspace_overlay {
@@ -1302,7 +1330,7 @@ pub fn run(run: &Path, part: Part) -> Result<(), String> {
         supervisor.result_add(STARTING_RECORD_NUMBER, None, None, files, judgment)?;
     }
     let mut fresh_flags = Vec::with_capacity(agents.len());
-    for (agent, fresh) in agents {
+    for (agent, fresh, _) in agents {
         supervisor.agents.push(agent);
         fresh_flags.push(fresh);
     }

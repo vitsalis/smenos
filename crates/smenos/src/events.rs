@@ -1,12 +1,12 @@
 use crate::config::{BatonMode, JOURNAL_FILE_NAME, Prices, SandboxMode};
-use crate::fs_safe::visit_regular_lines_streaming;
+use crate::fs_safe::{symlink_metadata_nofollow, visit_regular_lines_streaming};
 use crate::results::{Judged, SubmissionAuthor, Verdict};
 use crate::spend::AgentEpoch;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -456,14 +456,20 @@ impl Journal {
 
 pub fn read_events_streaming(run: &Path) -> Result<(u64, Vec<JournalRecord>), String> {
     let path = run.join(JOURNAL_FILE_NAME);
-    if !path.exists() {
-        return Err(format!(
-            "{} never ran; start it with `smenos run`",
-            run.display()
-        ));
-    }
+    let entry_is_symlink = match symlink_metadata_nofollow(&path) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(format!(
+                "{} never ran; start it with `smenos run`",
+                run.display()
+            ));
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect {}: {error}", path.display()));
+        }
+    };
     let mut parsed = Vec::new();
-    let (complete_bytes, _) = visit_regular_lines_streaming(&path, |_, line| {
+    let (complete_bytes, _) = match visit_regular_lines_streaming(&path, |_, line| {
         let record: JournalRecord = serde_json::from_str(line).map_err(|error| {
             format!(
                 "{} has a line that is not an event: {error}",
@@ -472,7 +478,23 @@ pub fn read_events_streaming(run: &Path) -> Result<(u64, Vec<JournalRecord>), St
         })?;
         parsed.push(record);
         Ok(())
-    })?;
+    }) {
+        Ok(result) => result,
+        Err(error) => {
+            if !entry_is_symlink
+                && matches!(
+                    symlink_metadata_nofollow(&path),
+                    Err(meta_err) if meta_err.kind() == ErrorKind::NotFound
+                )
+            {
+                return Err(format!(
+                    "{} never ran; start it with `smenos run`",
+                    run.display()
+                ));
+            }
+            return Err(error);
+        }
+    };
     Ok((complete_bytes, parsed))
 }
 
@@ -523,4 +545,64 @@ pub fn validate_submission_event(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_events_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smenos-events-test-{}-{tag}-{seq}",
+            std::process::id()
+        ));
+        let _ = crate::fs_safe::remove_dir_all_safe(&dir);
+        let Ok(()) = crate::config::directory_create(&dir) else {
+            panic!("create temp events dir");
+        };
+        dir
+    }
+
+    #[test]
+    fn read_events_streaming_surfaces_dangling_and_loop_symlinks_instead_of_never_ran() {
+        let missing_dir = temp_events_dir("missing");
+        let Err(missing_err) = read_events_streaming(&missing_dir) else {
+            panic!("missing journal must fail");
+        };
+        assert!(missing_err.contains("never ran"), "{missing_err}");
+        let _ = crate::fs_safe::remove_dir_all_safe(&missing_dir);
+
+        let dangling_dir = temp_events_dir("dangling");
+        let Ok(()) = std::os::unix::fs::symlink(
+            dangling_dir.join("does-not-exist"),
+            dangling_dir.join(JOURNAL_FILE_NAME),
+        ) else {
+            panic!("create dangling symlink");
+        };
+        let Err(dangling_err) = read_events_streaming(&dangling_dir) else {
+            panic!("dangling journal symlink must fail");
+        };
+        assert!(
+            !dangling_err.contains("never ran"),
+            "dangling symlink must not be masked as never ran: {dangling_err}"
+        );
+        let _ = crate::fs_safe::remove_dir_all_safe(&dangling_dir);
+
+        let loop_dir = temp_events_dir("loop");
+        let loop_path = loop_dir.join(JOURNAL_FILE_NAME);
+        let Ok(()) = std::os::unix::fs::symlink(&loop_path, &loop_path) else {
+            panic!("create symlink loop");
+        };
+        let Err(loop_err) = read_events_streaming(&loop_dir) else {
+            panic!("symlink loop journal must fail");
+        };
+        assert!(
+            !loop_err.contains("never ran"),
+            "symlink loop must not be masked as never ran: {loop_err}"
+        );
+        let _ = crate::fs_safe::remove_dir_all_safe(&loop_dir);
+    }
 }

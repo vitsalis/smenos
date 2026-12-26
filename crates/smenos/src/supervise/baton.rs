@@ -1,4 +1,4 @@
-use super::{Standing, Supervisor, WORK_DIRECTORY_NAME};
+use super::{STARTING_RECORD_NUMBER, Standing, Supervisor, WORK_DIRECTORY_NAME};
 use crate::config::{
     BatonMode, CATALOG_DIRECTORY_NAME, CATALOG_FILE_NAME, Direction, FRONTIER_DIRECTORY_NAME,
     FRONTIER_FILE_NAME, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, directory_create,
@@ -204,13 +204,14 @@ impl Supervisor {
     fn catalog_refresh(&mut self) -> Result<(), String> {
         let entries = results::frontier(&self.results, &self.setup.package.manifest.objective);
         let next_catalog: Vec<u64> = entries.iter().map(|result| result.number).collect();
-        let has_agent_move = entries.is_empty() || entries.iter().any(|r| r.agent().is_some());
         let Standing::Catalog(previous) = &mut self.standing else {
             unreachable!("objective matches standing");
         };
         if *previous == next_catalog {
             return Ok(());
         }
+        let is_initial_baseline =
+            previous.is_empty() && next_catalog.as_slice() == [STARTING_RECORD_NUMBER];
         *previous = next_catalog.clone();
         sync_catalog_baton(&self.setup.run, &entries)?;
         self.sync_rejected_json()?;
@@ -223,7 +224,7 @@ impl Supervisor {
             },
             at,
         )?;
-        if has_agent_move {
+        if !is_initial_baseline {
             self.on_baton_moved(at, spend);
         }
         Ok(())
@@ -232,13 +233,14 @@ impl Supervisor {
     fn frontier_refresh(&mut self) -> Result<(), String> {
         let entries = results::frontier(&self.results, &self.setup.package.manifest.objective);
         let next_frontier: Vec<u64> = entries.iter().map(|result| result.number).collect();
-        let has_agent_move = entries.is_empty() || entries.iter().any(|r| r.agent().is_some());
         let Standing::ParetoFrontier(previous) = &mut self.standing else {
             unreachable!("objective matches standing");
         };
         if *previous == next_frontier {
             return Ok(());
         }
+        let is_initial_baseline =
+            previous.is_empty() && next_frontier.as_slice() == [STARTING_RECORD_NUMBER];
         *previous = next_frontier.clone();
         sync_frontier_baton(&self.setup.run, &entries)?;
         self.sync_rejected_json()?;
@@ -251,7 +253,7 @@ impl Supervisor {
             },
             at,
         )?;
-        if has_agent_move {
+        if !is_initial_baseline {
             self.on_baton_moved(at, spend);
         }
         Ok(())
@@ -287,6 +289,8 @@ impl Supervisor {
         let Some(measure) = best.measure() else {
             unreachable!("the record is valid");
         };
+        let is_initial_baseline =
+            current.is_none() && best.number == STARTING_RECORD_NUMBER && best.agent().is_none();
         self.standing = Standing::SingleDirection(Some(best.number));
         self.journal.event_at(
             &RunEvent::Record {
@@ -297,7 +301,7 @@ impl Supervisor {
             },
             at,
         )?;
-        if best.agent().is_some() {
+        if !is_initial_baseline {
             self.on_baton_moved(at, spend);
         }
         Ok(())
@@ -386,19 +390,10 @@ impl Supervisor {
                         unreachable!("valid frontier result {} has metrics", chosen.number);
                     };
                     let formatted = results::format_metrics(metrics);
-                    let names: Vec<String> = chosen
-                        .files
-                        .iter()
-                        .filter(|name| {
-                            name.as_str() != FRONTIER_FILE_NAME
-                                && name.as_str() != REJECTED_FILE_NAME
-                        })
-                        .cloned()
-                        .collect();
-                    if !names.is_empty() {
+                    if !chosen.files.is_empty() {
                         files_copy(
                             &files_directory(&self.setup.run, chosen.agent(), chosen.number),
-                            &names,
+                            &chosen.files,
                             &work_dir,
                         )?;
                         self.agents[index].leg.task_hints.seeded_line = Some(format!(

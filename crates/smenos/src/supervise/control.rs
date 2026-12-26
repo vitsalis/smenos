@@ -8,6 +8,7 @@ use crate::config::{
     CONFIG_FILE_NAME, Config, JOURNAL_FILE_NAME, Prices, Provider, resolve_cli_path,
 };
 use crate::events::{RunEvent, events, part_last, since_epoch};
+use crate::judge::POLL_PAUSE;
 use crate::session_dir::{
     SessionLegMarker, begin_disk_leg_retirement, bind_control_listener, connect_control_stream,
     finish_disk_leg_retirement, open_journal_append, open_run_dir_for_lock, read_session_leg,
@@ -269,6 +270,10 @@ pub(super) fn validate_add_minutes(minutes: f64) -> Result<Duration, String> {
     Ok(duration)
 }
 
+fn should_reject_non_stop_request(phase: Phase, interrupted: bool) -> bool {
+    phase == Phase::Ending || interrupted
+}
+
 impl Supervisor {
     fn control_handle(&mut self, mut stream: UnixStream) -> Result<(), String> {
         let _ = stream.set_nonblocking(false);
@@ -316,9 +321,7 @@ impl Supervisor {
             control_write_reply(&mut stream, &reply);
             return Ok(());
         }
-        if self.phase == Phase::Ending
-            || (self.phase == Phase::Running && self.interrupted.load(Ordering::Relaxed))
-        {
+        if should_reject_non_stop_request(self.phase, self.interrupted.load(Ordering::Relaxed)) {
             control_write_reply(
                 &mut stream,
                 &ControlReply::Error {
@@ -968,7 +971,11 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
             .unwrap_or(&config.groups[0].slot.model)
     };
     let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
-    agent_journal.read_for_replace()?;
+    if let Some(warning) = agent_journal.read_for_replace()? {
+        eprintln!(
+            "smenos: warning: agent {number} journal could not be fully read before replace ({warning}); spend recorded for this session may be incomplete"
+        );
+    }
     let tokens = agent_journal.tokens();
     let spend_state = agent_spend_state(run, &records, number)?;
     let session_dollars = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
@@ -1035,46 +1042,80 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                 account: flags.account,
                 message: flags.message,
             };
-            match control_send_raw(&run, &request) {
-                Ok(ControlReply::AgentReplaced {
-                    agent,
-                    name,
-                    provider,
-                    model,
-                    prices,
-                }) => {
-                    drop(lock_file);
-                    let name_label = name.as_deref().unwrap_or("-");
-                    let price_note = if model_without_prices {
-                        format!(
-                            "; kept prices ({},{},{}) - pass --prices to reprice",
-                            prices.input, prices.cached_input, prices.output
-                        )
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "smenos: replaced agent {agent} live (name {name_label}, provider {}, model {model}{price_note})",
-                        provider.as_str()
-                    );
-                    Ok(())
+            let deadline = Instant::now() + CONTROL_SERVER_IO_TIMEOUT;
+            loop {
+                match control_send_raw(&run, &request) {
+                    Ok(ControlReply::AgentReplaced {
+                        agent,
+                        name,
+                        provider,
+                        model,
+                        prices,
+                    }) => {
+                        drop(lock_file);
+                        let name_label = name.as_deref().unwrap_or("-");
+                        let price_note = if model_without_prices {
+                            format!(
+                                "; kept prices ({},{},{}) - pass --prices to reprice",
+                                prices.input, prices.cached_input, prices.output
+                            )
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "smenos: replaced agent {agent} live (name {name_label}, provider {}, model {model}{price_note})",
+                            provider.as_str()
+                        );
+                        return Ok(());
+                    }
+                    Ok(ControlReply::Error { error }) => return Err(error),
+                    Ok(_) => return Err("unexpected control reply from supervisor".to_owned()),
+                    Err(ControlSendError::Failed(error)) => return Err(error),
+                    Err(ControlSendError::Inactive) => match lock_file.try_lock() {
+                        Ok(()) => {
+                            if is_offline_eligible {
+                                return replace_offline(&run, number, lock_file);
+                            }
+                            return Err(format!(
+                                "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
+                                run.join(CONFIG_FILE_NAME).display(),
+                                run.display()
+                            ));
+                        }
+                        Err(TryLockError::WouldBlock) => {
+                            if Instant::now() >= deadline {
+                                return Err(format!(
+                                    "run {} is locked by an active process whose control socket is not ready; wait a moment and retry `smenos replace`",
+                                    run.display()
+                                ));
+                            }
+                            std::thread::sleep(POLL_PAUSE);
+                        }
+                        Err(TryLockError::Error(error)) => {
+                            return Err(format!("cannot lock {}: {error}", run.display()));
+                        }
+                    },
                 }
-                Ok(ControlReply::Error { error }) => Err(error),
-                Ok(_) => Err("unexpected control reply from supervisor".to_owned()),
-                Err(ControlSendError::Inactive) if is_offline_eligible => {
-                    lock_file
-                        .lock()
-                        .map_err(|error| format!("cannot lock {}: {error}", run.display()))?;
-                    replace_offline(&run, number, lock_file)
-                }
-                Err(ControlSendError::Inactive) => Err(format!(
-                    "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
-                    run.join(CONFIG_FILE_NAME).display(),
-                    run.display()
-                )),
-                Err(ControlSendError::Failed(error)) => Err(error),
             }
         }
         Err(TryLockError::Error(error)) => Err(format!("cannot lock {}: {error}", run.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_stop_control_requests_rejected_when_draining_and_interrupted() {
+        assert!(!should_reject_non_stop_request(Phase::Running, false));
+        assert!(should_reject_non_stop_request(Phase::Running, true));
+        assert!(!should_reject_non_stop_request(
+            Phase::DrainingJudges,
+            false
+        ));
+        assert!(should_reject_non_stop_request(Phase::DrainingJudges, true));
+        assert!(should_reject_non_stop_request(Phase::Ending, false));
+        assert!(should_reject_non_stop_request(Phase::Ending, true));
     }
 }

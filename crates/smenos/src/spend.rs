@@ -53,7 +53,9 @@ pub struct ProxyUsageSnapshot {
 impl ProxyUsageSnapshot {
     pub fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
         validate_epoch_prices(current_prices, "judge_model prices")?;
-        let unpriced = self.tokens.saturating_delta_from(self.priced_tokens);
+        let unpriced = self
+            .tokens
+            .checked_delta_from(self.priced_tokens, "proxy usage snapshot")?;
         let unpriced_dollars = unpriced.dollars(current_prices)?;
         add_finite_dollars(self.settled_dollars, unpriced_dollars, "judge spend")
     }
@@ -104,6 +106,46 @@ impl TokenCounts {
             cache_write_input_tokens: cache_write,
             output_tokens: output,
         }
+    }
+
+    pub fn checked_delta_from(
+        self,
+        baseline: TokenCounts,
+        context: &str,
+    ) -> Result<TokenCounts, String> {
+        self.validate(context)?;
+        baseline.validate(&format!("{context} priced_tokens"))?;
+        let (Some(input), Some(cached), Some(cache_write), Some(output)) = (
+            self.input_tokens.checked_sub(baseline.input_tokens),
+            self.cached_input_tokens
+                .checked_sub(baseline.cached_input_tokens),
+            self.cache_write_input_tokens
+                .checked_sub(baseline.cache_write_input_tokens),
+            self.output_tokens.checked_sub(baseline.output_tokens),
+        ) else {
+            return Err(format!(
+                "{context} has priced_tokens exceeding cumulative token counts"
+            ));
+        };
+        if cached
+            .checked_add(cache_write)
+            .is_none_or(|sum| sum > input)
+        {
+            return Err(format!(
+                "{context} has unpriced token delta with cached_input_tokens ({cached}) + cache_write_input_tokens ({cache_write}) above input_tokens ({input})"
+            ));
+        }
+        let delta = TokenCounts {
+            input_tokens: input,
+            cached_input_tokens: cached,
+            cache_write_input_tokens: cache_write,
+            output_tokens: output,
+        };
+        assert!(
+            delta.cached_input_tokens + delta.cache_write_input_tokens <= delta.input_tokens,
+            "validated token delta has cached_input_tokens + cache_write_input_tokens <= input_tokens"
+        );
+        Ok(delta)
     }
 
     pub fn delta_from(self, baseline: TokenCounts, agent: u32) -> Result<TokenCounts, String> {
@@ -559,17 +601,9 @@ pub(crate) fn read_proxy_usage_snapshot(path: &Path) -> Result<Option<ProxyUsage
             snapshot.settled_dollars
         ));
     }
-    if snapshot.priced_tokens.input_tokens > snapshot.tokens.input_tokens
-        || snapshot.priced_tokens.cached_input_tokens > snapshot.tokens.cached_input_tokens
-        || snapshot.priced_tokens.cache_write_input_tokens
-            > snapshot.tokens.cache_write_input_tokens
-        || snapshot.priced_tokens.output_tokens > snapshot.tokens.output_tokens
-    {
-        return Err(format!(
-            "{} has priced_tokens exceeding cumulative token counts",
-            path.display()
-        ));
-    }
+    let _ = snapshot
+        .tokens
+        .checked_delta_from(snapshot.priced_tokens, &context)?;
     Ok(Some(snapshot))
 }
 
@@ -579,11 +613,9 @@ pub struct AgentJournal {
     offset: u64,
     min_end_offset: u64,
     oversized_line_start: Option<u64>,
-    input_tokens: u64,
-    cached_input_tokens: u64,
-    cache_write_input_tokens: u64,
-    output_tokens: u64,
-    peak_context_tokens: u64,
+    journal_tokens: TokenCounts,
+    journal_peak_context_tokens: u64,
+    proxy_snapshot: Option<ProxyUsageSnapshot>,
     pub last_at: Option<u64>,
     pub tool_calls: u64,
     pub last_event: Option<String>,
@@ -600,11 +632,9 @@ impl AgentJournal {
             offset: 0,
             min_end_offset: 0,
             oversized_line_start: None,
-            input_tokens: 0,
-            cached_input_tokens: 0,
-            cache_write_input_tokens: 0,
-            output_tokens: 0,
-            peak_context_tokens: 0,
+            journal_tokens: TokenCounts::default(),
+            journal_peak_context_tokens: 0,
+            proxy_snapshot: None,
             last_at: None,
             tool_calls: 0,
             last_event: None,
@@ -613,30 +643,30 @@ impl AgentJournal {
         }
     }
 
-    fn sync_proxy_usage(&mut self) -> Result<(), String> {
+    fn sync_proxy_usage(&mut self) -> Result<bool, String> {
         let Some(path) = self.proxy_usage_path.as_deref() else {
-            return Ok(());
+            return Ok(false);
         };
-        if let Some(snapshot) = read_proxy_usage_snapshot(path)? {
-            self.input_tokens = snapshot.tokens.input_tokens;
-            self.cached_input_tokens = snapshot.tokens.cached_input_tokens;
-            self.cache_write_input_tokens = snapshot.tokens.cache_write_input_tokens;
-            self.output_tokens = snapshot.tokens.output_tokens;
-            self.peak_context_tokens = snapshot.peak_context_tokens;
+        match read_proxy_usage_snapshot(path)? {
+            Some(snapshot) => {
+                self.proxy_snapshot = Some(snapshot);
+                Ok(true)
+            }
+            None => Ok(self.proxy_snapshot.is_some()),
         }
-        Ok(())
     }
 
     pub fn peak_context_tokens(&self) -> u64 {
-        self.peak_context_tokens
+        match self.proxy_snapshot {
+            Some(snapshot) => snapshot.peak_context_tokens,
+            None => self.journal_peak_context_tokens,
+        }
     }
 
     pub fn tokens(&self) -> TokenCounts {
-        TokenCounts {
-            input_tokens: self.input_tokens,
-            cached_input_tokens: self.cached_input_tokens,
-            cache_write_input_tokens: self.cache_write_input_tokens,
-            output_tokens: self.output_tokens,
+        match self.proxy_snapshot {
+            Some(snapshot) => snapshot.tokens,
+            None => self.journal_tokens,
         }
     }
 
@@ -661,14 +691,21 @@ impl AgentJournal {
         self.last_end_reason == Some(EndReason::Failed) && self.last_end_fatal
     }
 
-    pub fn read_for_replace(&mut self) -> Result<(), String> {
-        self.sync_proxy_usage()?;
-        let _ = self.read_journal_only();
-        Ok(())
+    pub fn read_for_replace(&mut self) -> Result<Option<String>, String> {
+        if self.sync_proxy_usage()? {
+            return Ok(None);
+        }
+        match self.read_journal_only() {
+            Ok(_) => Ok(None),
+            Err(error) => {
+                self.clear_last_end();
+                Ok(Some(error))
+            }
+        }
     }
 
     pub fn read_for_status(&mut self) -> Result<Option<String>, String> {
-        self.sync_proxy_usage()?;
+        let _ = self.sync_proxy_usage()?;
         match self.read_journal_only() {
             Ok(_) => Ok(None),
             Err(error) => {
@@ -679,7 +716,7 @@ impl AgentJournal {
     }
 
     pub fn read(&mut self) -> Result<Vec<String>, String> {
-        self.sync_proxy_usage()?;
+        let _ = self.sync_proxy_usage()?;
         self.read_journal_only()
     }
 
@@ -698,9 +735,24 @@ impl AgentJournal {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut line_start = self.offset;
         let mut bytes_scanned: u64 = 0;
+        let mut limit_reached = false;
         let mut chunk = [0_u8; 65_536];
         loop {
             if bytes_scanned >= AGENT_JOURNAL_READ_BYTES_MAX {
+                let mut probe = [0_u8; 1];
+                loop {
+                    match file.read(&mut probe) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            limit_reached = true;
+                            break;
+                        }
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            return Err(format!("cannot read {}: {error}", self.path.display()));
+                        }
+                    }
+                }
                 break;
             }
             let max_chunk = usize::try_from(
@@ -788,10 +840,16 @@ impl AgentJournal {
                 }
             }
         }
-        if !line_buf.is_empty() || self.oversized_line_start.is_some() {
+        if !line_buf.is_empty() || self.oversized_line_start.is_some() || limit_reached {
             self.clear_last_end();
         }
-        self.sync_proxy_usage()?;
+        if limit_reached {
+            return Err(format!(
+                "{} exceeded the {AGENT_JOURNAL_READ_BYTES_MAX}-byte read limit; unread events remain past byte {}",
+                self.path.display(),
+                self.offset
+            ));
+        }
         Ok(rejected)
     }
 
@@ -837,10 +895,12 @@ impl AgentJournal {
                     Some(next_cache_write),
                     Some(next_output),
                 ) = (
-                    self.input_tokens.checked_add(input),
-                    self.cached_input_tokens.checked_add(cached),
-                    self.cache_write_input_tokens.checked_add(cache_write),
-                    self.output_tokens.checked_add(output),
+                    self.journal_tokens.input_tokens.checked_add(input),
+                    self.journal_tokens.cached_input_tokens.checked_add(cached),
+                    self.journal_tokens
+                        .cache_write_input_tokens
+                        .checked_add(cache_write),
+                    self.journal_tokens.output_tokens.checked_add(output),
                 )
                 else {
                     return Err("a model event overflows token counts".to_owned());
@@ -849,12 +909,13 @@ impl AgentJournal {
                     next_cached + next_cache_write <= next_input,
                     "checked model token totals preserve cached + cache_write <= input_tokens"
                 );
-                self.input_tokens = next_input;
-                self.cached_input_tokens = next_cached;
-                self.cache_write_input_tokens = next_cache_write;
-                self.output_tokens = next_output;
+                self.journal_tokens.input_tokens = next_input;
+                self.journal_tokens.cached_input_tokens = next_cached;
+                self.journal_tokens.cache_write_input_tokens = next_cache_write;
+                self.journal_tokens.output_tokens = next_output;
                 let context_tokens = input.saturating_add(output);
-                self.peak_context_tokens = self.peak_context_tokens.max(context_tokens);
+                self.journal_peak_context_tokens =
+                    self.journal_peak_context_tokens.max(context_tokens);
                 self.clear_last_end();
             }
             JournalEvent::Tool { .. } => {
@@ -930,5 +991,206 @@ mod tests {
             panic!("part2 after new tokens");
         };
         assert!((part2_after_new - 6.0).abs() < 1e-12);
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "smenos-spend-test-{}-{tag}-{seq}",
+            std::process::id()
+        ));
+        let _ = crate::fs_safe::remove_dir_all_safe(&dir);
+        let Ok(()) = crate::config::directory_create(&dir) else {
+            panic!("create temp dir");
+        };
+        dir
+    }
+
+    #[test]
+    fn proxy_usage_snapshot_rejects_decreasing_uncached_input_delta() {
+        let dir = temp_test_dir("uncached-delta");
+        let path = dir.join(JUDGE_USAGE_FILE_NAME);
+        let snapshot = ProxyUsageSnapshot {
+            tokens: TokenCounts {
+                input_tokens: 1000,
+                cached_input_tokens: 900,
+                cache_write_input_tokens: 0,
+                output_tokens: 100,
+            },
+            peak_context_tokens: 1100,
+            settled_dollars: 0.1,
+            priced_tokens: TokenCounts {
+                input_tokens: 950,
+                cached_input_tokens: 800,
+                cache_write_input_tokens: 0,
+                output_tokens: 100,
+            },
+        };
+        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+            panic!("serialize snapshot");
+        };
+        let Ok(()) = crate::fs_safe::file_write_atomic(&path, &bytes) else {
+            panic!("write snapshot");
+        };
+        let read_res = read_proxy_usage_snapshot(&path);
+        assert!(
+            read_res.is_err(),
+            "expected read_proxy_usage_snapshot to reject decreasing uncached input delta"
+        );
+        let prices = Prices {
+            input: 2.0,
+            cached_input: 0.2,
+            cache_write: None,
+            output: 4.0,
+        };
+        let spend_res = snapshot.spent_dollars(&prices);
+        assert!(
+            spend_res.is_err(),
+            "expected spent_dollars to reject invalid unpriced delta instead of clamping"
+        );
+        let _ = crate::fs_safe::remove_dir_all_safe(&dir);
+    }
+
+    #[test]
+    fn agent_journal_read_keeps_proxy_tokens_authoritative_and_isolated() {
+        let dir = temp_test_dir("proxy-isolated");
+        let proxy_dir = dir.join(PROXY_USAGE_DIRECTORY_NAME);
+        let agent_dir = dir.join(AGENTS_DIRECTORY_NAME).join("1");
+        let Ok(()) = crate::config::directory_create(&proxy_dir) else {
+            panic!("create proxy dir");
+        };
+        let Ok(()) = crate::config::directory_create(&agent_dir) else {
+            panic!("create agent dir");
+        };
+        let proxy_snap = ProxyUsageSnapshot {
+            tokens: TokenCounts {
+                input_tokens: u64::MAX - 10,
+                cached_input_tokens: 0,
+                cache_write_input_tokens: 0,
+                output_tokens: 5,
+            },
+            peak_context_tokens: 999,
+            settled_dollars: 0.0,
+            priced_tokens: TokenCounts::default(),
+        };
+        let Ok(proxy_bytes) = serde_json::to_vec(&proxy_snap) else {
+            panic!("serialize proxy snap");
+        };
+        let Ok(()) = crate::fs_safe::file_write_atomic(&proxy_dir.join("1.json"), &proxy_bytes)
+        else {
+            panic!("write proxy snap");
+        };
+        let journal_path = agent_dir.join(AGENT_JOURNAL_FILE_NAME);
+        let model_line = b"{\"event\":\"model\",\"at\":1,\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":20}\n";
+        let Ok(()) = crate::fs_safe::file_write_atomic(&journal_path, model_line) else {
+            panic!("write journal");
+        };
+
+        let mut journal = AgentJournal::new(journal_path);
+        let Ok(rejected) = journal.read() else {
+            panic!("journal read should succeed");
+        };
+        assert!(
+            rejected.is_empty(),
+            "proxy tokens must not combine with journal tokens to overflow: {rejected:?}"
+        );
+        assert_eq!(journal.tokens(), proxy_snap.tokens);
+        assert_eq!(journal.peak_context_tokens(), 999);
+
+        let mut for_replace = AgentJournal::new(agent_dir.join(AGENT_JOURNAL_FILE_NAME));
+        let Ok(replace_warn) = for_replace.read_for_replace() else {
+            panic!("read_for_replace should succeed with proxy snapshot");
+        };
+        assert!(replace_warn.is_none());
+        assert_eq!(for_replace.tokens(), proxy_snap.tokens);
+        assert_eq!(
+            for_replace.tool_calls, 0,
+            "read_for_replace must skip journal scan when proxy snapshot exists"
+        );
+        let _ = crate::fs_safe::remove_dir_all_safe(&dir);
+    }
+
+    #[test]
+    fn agent_journal_read_surfaces_read_limit_and_resumes_incrementally() {
+        let dir = temp_test_dir("read-limit");
+        let agent_dir = dir.join(AGENTS_DIRECTORY_NAME).join("1");
+        let Ok(()) = crate::config::directory_create(&agent_dir) else {
+            panic!("create agent dir");
+        };
+        let journal_path = agent_dir.join(AGENT_JOURNAL_FILE_NAME);
+        let tool_line = b"{\"event\":\"tool\",\"at\":1,\"command\":\"true\",\"exit\":0,\"killed\":false,\"seconds\":0}\n";
+        let repeat = (AGENT_JOURNAL_READ_BYTES_MAX as usize / tool_line.len()) + 2;
+        let mut payload = Vec::with_capacity(repeat * tool_line.len() + 128);
+        for _ in 0..repeat {
+            payload.extend_from_slice(tool_line);
+        }
+        payload.extend_from_slice(
+            b"{\"event\":\"end\",\"at\":2,\"reason\":\"rejected\",\"error\":\"late\"}\n",
+        );
+        let Ok(()) = crate::fs_safe::file_write_atomic(&journal_path, &payload) else {
+            panic!("write oversized journal");
+        };
+
+        let mut incremental = AgentJournal::new(journal_path.clone());
+        let first = incremental.read();
+        let Err(limit_err) = first else {
+            panic!("expected read() to surface 16 MiB limit error");
+        };
+        assert!(
+            limit_err.contains(&AGENT_JOURNAL_READ_BYTES_MAX.to_string()),
+            "{limit_err}"
+        );
+        assert!(!incremental.ended_rejected());
+
+        let Ok(second_rejected) = incremental.read() else {
+            panic!("second incremental read should drain remainder");
+        };
+        assert!(second_rejected.is_empty());
+        assert_eq!(incremental.tool_calls, repeat as u64);
+        assert!(incremental.ended_rejected());
+
+        let mut for_status = AgentJournal::new(journal_path.clone());
+        let Ok(status_err) = for_status.read_for_status() else {
+            panic!("read_for_status should return Ok(Some(err))");
+        };
+        assert!(
+            status_err
+                .as_deref()
+                .is_some_and(|msg| msg.contains(&AGENT_JOURNAL_READ_BYTES_MAX.to_string())),
+            "expected status error on read limit, got {status_err:?}"
+        );
+
+        let mut for_replace = AgentJournal::new(journal_path);
+        let Ok(replace_warn) = for_replace.read_for_replace() else {
+            panic!("read_for_replace should return Ok(Some(warn))");
+        };
+        assert!(
+            replace_warn
+                .as_deref()
+                .is_some_and(|msg| msg.contains(&AGENT_JOURNAL_READ_BYTES_MAX.to_string())),
+            "expected replace warning on read limit without proxy usage, got {replace_warn:?}"
+        );
+
+        let exact_path = agent_dir.join("exact.jsonl");
+        let unit = b"{\"event\":\"tool\",\"at\":1,\"command\":\"123456789012345678901234567\"}\n";
+        assert_eq!(unit.len(), 64);
+        let exact_repeat = AGENT_JOURNAL_READ_BYTES_MAX as usize / unit.len();
+        let mut exact_payload = Vec::with_capacity(AGENT_JOURNAL_READ_BYTES_MAX as usize);
+        for _ in 0..exact_repeat {
+            exact_payload.extend_from_slice(unit);
+        }
+        assert_eq!(exact_payload.len() as u64, AGENT_JOURNAL_READ_BYTES_MAX);
+        let Ok(()) = crate::fs_safe::file_write_atomic(&exact_path, &exact_payload) else {
+            panic!("write exact-limit journal");
+        };
+        let mut exact_journal = AgentJournal::new(exact_path);
+        let Ok(exact_rejected) = exact_journal.read() else {
+            panic!("exact 16 MiB file must not trigger false read limit error");
+        };
+        assert!(exact_rejected.is_empty());
+        assert_eq!(exact_journal.tool_calls, exact_repeat as u64);
+
+        let _ = crate::fs_safe::remove_dir_all_safe(&dir);
     }
 }

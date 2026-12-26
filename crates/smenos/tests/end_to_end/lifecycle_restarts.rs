@@ -694,3 +694,256 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
         "{ended_status}"
     );
 }
+
+#[test]
+fn waiting_restart_retries_failed_leg_session_preparation_instead_of_running_without_session() {
+    let swarm = Swarm::new(&[r#"
+if [ -e "$ROOT/leg2-phase" ]; then
+    [ -f "$session/task.md" ] && echo present > "$ROOT/leg2-has-task"
+    [ -f answer ] && cp answer "$ROOT/leg2-seeded-answer"
+    cat "$session"/inbox/*-modified.md > "$ROOT/leg2-replace-msg" 2>/dev/null || true
+    printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
+    echo 12 > answer
+    n=$(submit answer)
+    await judged "$n"
+    ls "$session"/inbox/*-result-1.md > "$ROOT/leg2-got-inbox" 2>/dev/null || true
+    touch "$ROOT/leg2-done"
+    printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
+    exit 1
+fi
+touch "$ROOT/leg1-ready"
+idle
+"#])
+    .allow_restarts()
+    .starting_record("50\n")
+    .with_continue_wait(Some(1))
+    .with("minutes", json!(5.0))
+    .with("context_window_tokens", json!(10_000_000))
+    .with(
+        "prices",
+        json!({ "input": 1.0, "cached_input": 0.5, "output": 2.0 }),
+    );
+
+    let child = swarm.spawn();
+    wait_for("leg 1 ready and control socket bound", || {
+        swarm.root.join("leg1-ready").exists() && swarm.run.join("control.sock").exists()
+    });
+
+    let baseline_answer = swarm.run.join("results/package/0/answer");
+    std::fs::set_permissions(&baseline_answer, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod baseline unreadable");
+    std::fs::write(swarm.root.join("leg2-phase"), "").expect("mark leg2 phase");
+
+    let rep_out = swarm
+        .command("replace")
+        .args(["1", "--message", "carry-over-replace-msg"])
+        .output()
+        .expect("live replace during unreadable seed");
+    assert!(
+        rep_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+
+    wait_for("session_fault emitted after seed failure", || {
+        swarm.events_named("agent_exit").iter().any(|ev| {
+            ev["agent"] == 1 && ev["reason"] == "session_fault" && ev["then"] == "restart"
+        })
+    });
+    assert!(
+        !swarm.root.join("leg2-done").exists(),
+        "agent must not start without an initialized session while seed is unreadable"
+    );
+
+    std::fs::set_permissions(&baseline_answer, std::fs::Permissions::from_mode(0o644))
+        .expect("restore baseline permissions");
+
+    wait_for(
+        "leg 2 retried preparation, seeded, ran, metered spend, and received verdict",
+        || swarm.root.join("leg2-done").exists(),
+    );
+    let output = finished(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        swarm.root.join("leg2-has-task").exists(),
+        "leg 2 must have task.md written by retried prepare_fresh_leg_session"
+    );
+    assert_eq!(read(&swarm.root.join("leg2-seeded-answer")), "50\n");
+    assert_eq!(
+        read(&swarm.root.join("leg2-replace-msg")),
+        "carry-over-replace-msg\n"
+    );
+    assert!(
+        !read(&swarm.root.join("leg2-got-inbox")).trim().is_empty(),
+        "leg 2 must receive inbox verdict (requires has_session == true)"
+    );
+    assert_eq!(read(&swarm.run.join("agents/.leg-1")), "2\n");
+    let end_spend = swarm.end()["spend_dollars"].as_f64().unwrap_or(0.0);
+    assert!(
+        (end_spend - 1.0).abs() < 1e-6,
+        "leg 2 spend must be tracked (requires has_session == true), got {end_spend}"
+    );
+}
+
+#[test]
+fn deliver_to_agent_if_leg_does_not_fault_waiting_cap_reset_and_preserves_referee_reset() {
+    let ref_script = r#"#!/bin/sh
+if [ ! -e "$SMENOS_RUN/ref_fired" ]; then
+    touch "$SMENOS_RUN/ref_fired"
+    printf '{"actions":[{"kind":"reset_leg","agent":1,"reason":"pivot from tampered session"}]}\n'
+else
+    printf '{"actions":[]}\n'
+fi
+"#;
+    let swarm = Swarm::new(&[r#"
+if [ -e "$ROOT/in-leg2" ]; then
+    touch "$ROOT/leg2-started"
+    exit 1
+fi
+echo 'hold g1 10' > answer
+submit answer >/dev/null || exit 2
+await test -e "$PACKAGE/started-g1"
+chmod 0500 "$session/inbox"
+i=1
+while [ "$i" -le 25 ]; do
+    printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+    i=$((i + 1))
+done
+touch "$ROOT/in-leg2"
+idle
+"#])
+    .allow_restarts()
+    .with_continue_wait(Some(1))
+    .with("minutes", json!(5.0));
+
+    let ref_dir = swarm.package.join("referee");
+    std::fs::create_dir_all(&ref_dir).expect("create referee dir");
+    let ref_path = ref_dir.join("run.sh");
+    std::fs::write(&ref_path, ref_script).expect("write referee script");
+    std::fs::set_permissions(&ref_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod referee");
+
+    let swarm = swarm.manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": JUDGE,
+            "concurrency": 1,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": 67108864,
+        },
+        "referee": {
+            "command": "referee/run.sh",
+            "sandbox": "none",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+    }));
+
+    let child = swarm.spawn();
+    wait_for("agent 1 waiting for cap reset from custom referee", || {
+        swarm
+            .events_named("agent_waiting_cap")
+            .iter()
+            .any(|ev| ev["agent"] == 1 && ev["leg"] == 1 && ev["reason"] == "referee")
+    });
+
+    std::fs::write(swarm.package.join("open-g1"), "").expect("release gated judge");
+    wait_for("leg 2 started after deferred referee reset", || {
+        swarm.root.join("leg2-started").exists()
+    });
+    let output = finished(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        swarm.events_named("leg_reset").iter().any(|ev| {
+            ev["agent"] == 1 && ev["from_leg"] == 1 && ev["leg"] == 2 && ev["reason"] == "referee"
+        }),
+        "expected deferred referee leg_reset to survive tampered inbox: {:?}",
+        swarm.events()
+    );
+    assert!(
+        swarm
+            .events_named("agent_exit")
+            .iter()
+            .all(|ev| ev.get("reason").and_then(Value::as_str) != Some("session_fault")),
+        "WaitingCapReset must not be faulted by verdict delivery: {:?}",
+        swarm.events_named("agent_exit")
+    );
+}
+
+#[test]
+fn wrap_up_warning_delivery_does_not_falsely_quiesce_or_stall_run() {
+    let swarm = Swarm::new(&[r#"
+n=0
+[ -f "$session/home/n" ] && n=$(cat "$session/home/n")
+n=$((n + 1))
+echo "$n" > "$session/home/n"
+case "$n" in
+1)
+    printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+    exit 0
+    ;;
+2)
+    printf '{"event":"model","at":1001,"input_tokens":86000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+    exit 0
+    ;;
+3)
+    ls "$session"/inbox/*-wrap-up-context.md > "$ROOT/saw-wrap-up"
+    exit 1
+    ;;
+*)
+    exit 1
+    ;;
+esac
+"#])
+    .with("minutes", json!(5.0))
+    .with("context_window_tokens", json!(100_000));
+
+    swarm.ended("agents_ended");
+    assert!(
+        !read(&swarm.root.join("saw-wrap-up")).trim().is_empty(),
+        "agent must run turn 3 and see wrap-up warning instead of stalling on turn 2"
+    );
+
+    let fault_swarm = Swarm::new(&[r#"
+n=0
+[ -f "$session/home/n" ] && n=$(cat "$session/home/n")
+n=$((n + 1))
+echo "$n" > "$session/home/n"
+case "$n" in
+1)
+    printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+    chmod 0500 "$session/inbox"
+    exit 1
+    ;;
+2)
+    printf '{"event":"model","at":1001,"input_tokens":86000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+    exit 0
+    ;;
+*)
+    exit 1
+    ;;
+esac
+"#])
+    .allow_restarts()
+    .with("minutes", json!(5.0))
+    .with("context_window_tokens", json!(100_000));
+
+    fault_swarm.ended("agents_ended");
+    assert!(
+        fault_swarm
+            .events_named("agent_exit")
+            .iter()
+            .any(|ev| ev.get("reason").and_then(Value::as_str) == Some("session_fault")),
+        "expected session_fault from unwritable inbox rather than Stalled: {:?}",
+        fault_swarm.events()
+    );
+}

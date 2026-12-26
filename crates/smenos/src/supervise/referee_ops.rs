@@ -61,33 +61,35 @@ impl Supervisor {
         }
     }
 
-    pub(super) fn poll_draining_referees(&mut self) -> Result<(), String> {
+    pub(super) fn poll_draining_referees(&mut self) -> Result<bool, String> {
         let draining = std::mem::take(&mut self.draining_referees);
+        let mut finished_any = false;
         for item in draining {
             if !item.handle.is_finished() {
                 self.draining_referees.push(item);
                 continue;
             }
+            finished_any = true;
             let outcome = item
                 .handle
                 .join()
                 .map_err(|_| format!("referee worker thread panicked for agent {}", item.agent))?;
             self.record_cancelled_referee_outcome(item.agent, item.leg, &item.prices, outcome)?;
         }
-        Ok(())
+        Ok(finished_any)
     }
 
     pub(super) fn drain_referees_bounded_on_shutdown(
         &mut self,
         skip_grace: bool,
     ) -> Result<bool, String> {
-        self.poll_draining_referees()?;
+        let _ = self.poll_draining_referees()?;
         let mut interrupted_during_grace = false;
         if !self.draining_referees.is_empty() && !skip_grace {
             let grace_deadline = Instant::now() + REFEREE_SHUTDOWN_GRACE;
             while !self.draining_referees.is_empty() && Instant::now() < grace_deadline {
                 self.control_poll()?;
-                self.poll_draining_referees()?;
+                let _ = self.poll_draining_referees()?;
                 if self.draining_referees.is_empty() {
                     break;
                 }
@@ -398,10 +400,11 @@ impl Supervisor {
         Ok(None)
     }
 
-    pub(super) fn maybe_deliver_wrap_up_warnings(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn maybe_deliver_wrap_up_warnings(&mut self, index: usize) -> Result<bool, String> {
         if !self.agents[index].has_session || !self.agents[index].is_active() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut delivered = false;
         let number = self.agents[index].number;
         let window = self.setup.config.context_window_for_agent(number);
         let ctx_threshold = (WRAP_UP_FRACTION * window as f64) as u64;
@@ -419,8 +422,9 @@ impl Supervisor {
                 INBOX_WRAP_UP_CONTEXT,
             ) {
                 self.handle_agent_session_fault(index, error)?;
-                return Ok(());
+                return Ok(false);
             }
+            delivered = true;
         }
         if !self.agents[index].leg.warned_budget_wrap_up
             && let Some(leg_cap) = self.slot_leg_dollars(number)
@@ -442,10 +446,12 @@ impl Supervisor {
                     INBOX_WRAP_UP_BUDGET,
                 ) {
                     self.handle_agent_session_fault(index, error)?;
+                    return Ok(false);
                 }
+                delivered = true;
             }
         }
-        Ok(())
+        Ok(delivered)
     }
 
     pub(super) fn begin_or_defer_cap_reset(
@@ -484,7 +490,7 @@ impl Supervisor {
         };
         self.agent_journal_read(index)?;
         self.spool_accept()?;
-        if self.spend()? >= self.budget_dollars {
+        if self.budget_cap_reached()? {
             self.agents[index].life = Life::WaitingCapReset {
                 reason,
                 notice: merged_notice,
@@ -592,17 +598,13 @@ impl Supervisor {
         self.seed_leg_workspace(index)?;
         self.setup
             .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)?;
+        if let Some(notice) = self.agents[index].leg.pending_initial_notice.as_deref() {
+            inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
+        }
         write_session_leg(&self.setup.run, agent, SessionLegMarker::Leg(leg))?;
+        self.agents[index].leg.pending_initial_notice = None;
         self.agents[index].has_session = true;
         Ok(())
-    }
-
-    pub(super) fn reset_agent_leg(
-        &mut self,
-        index: usize,
-        reason: LegResetReason,
-    ) -> Result<(), String> {
-        self.reset_agent_leg_with_notice(index, reason, None)
     }
 
     pub(super) fn reset_agent_leg_with_notice(
@@ -647,15 +649,9 @@ impl Supervisor {
             trace_offset: snapshot.trace_offset,
         })?;
         self.complete_live_leg_retirement(index, &snapshot, &new_epoch)?;
+        self.agents[index].leg.pending_initial_notice = initial_modify_notice.map(str::to_owned);
 
-        let post_commit = (|| -> Result<(), String> {
-            self.prepare_fresh_leg_session(index, snapshot.new_leg)?;
-            if let Some(notice) = initial_modify_notice {
-                inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
-            }
-            Ok(())
-        })();
-        match post_commit {
+        match self.prepare_fresh_leg_session(index, snapshot.new_leg) {
             Ok(()) => self.agent_start(index),
             Err(error) => self.handle_agent_session_fault(index, error),
         }
@@ -806,6 +802,10 @@ impl Supervisor {
                             }
                         }
                     }
+                    let stop_run_reason = valid_actions.iter().find_map(|action| match action {
+                        RefereeAction::StopRun { reason } => Some(reason.clone()),
+                        _ => None,
+                    });
                     self.journal.event(&RunEvent::RefereeCheck {
                         agent: None,
                         leg: None,
@@ -816,9 +816,9 @@ impl Supervisor {
                         stale_discarded,
                         actions_count: Some(total_actions),
                         verdict: None,
-                        decision: None,
+                        decision: stop_run_reason.as_ref().map(|_| "stop_run".to_owned()),
                         plateau_score: None,
-                        diagnosis: None,
+                        diagnosis: stop_run_reason.filter(|reason| !reason.is_empty()),
                         error: None,
                         input_tokens: 0,
                         cached_input_tokens: 0,
@@ -835,6 +835,10 @@ impl Supervisor {
                                     .map(|i| i as usize)
                                     .filter(|&i| i < self.agents.len())
                                     && self.agents[idx].is_active()
+                                    && !matches!(
+                                        self.agents[idx].life,
+                                        Life::WaitingCapReset { .. }
+                                    )
                                     && Some(self.agents[idx].leg.current) == expected_leg
                                 {
                                     let mut formatted = message;
@@ -958,8 +962,7 @@ impl Supervisor {
     }
 
     pub(super) fn referee_poll(&mut self) -> Result<Option<Reason>, String> {
-        self.poll_draining_referees()?;
-        if !self.draining_referees.is_empty() && self.spend()? >= self.budget_dollars {
+        if self.poll_draining_referees()? && self.budget_cap_reached()? {
             return Ok(Some(Reason::Budget));
         }
         let effective_referee = self.setup.effective_referee.clone();
@@ -1014,7 +1017,7 @@ impl Supervisor {
                             output_tokens: verdict.usage.output_tokens,
                             referee_spend_dollars: call_dollars,
                         })?;
-                        if self.spend()? >= self.budget_dollars {
+                        if self.budget_cap_reached()? {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
@@ -1028,13 +1031,16 @@ impl Supervisor {
                             && verdict.decision == RefereeDecision::Reset
                             && verdict.plateau_score >= RELAY_PLATEAU_THRESHOLD
                         {
-                            self.reset_agent_leg(
+                            if let Some(stop_reason) = self.begin_or_defer_cap_reset(
                                 index,
                                 LegResetReason::Referee {
                                     plateau_score: Some(verdict.plateau_score),
                                     diagnosis: verdict.diagnosis,
                                 },
-                            )?;
+                                None,
+                            )? {
+                                return Ok(Some(stop_reason));
+                            }
                             continue;
                         }
                     }
@@ -1073,7 +1079,7 @@ impl Supervisor {
                             output_tokens: tokens.output_tokens,
                             referee_spend_dollars: call_dollars,
                         })?;
-                        if self.spend()? >= self.budget_dollars {
+                        if self.budget_cap_reached()? {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
@@ -1113,7 +1119,7 @@ impl Supervisor {
                             output_tokens: tokens.output_tokens,
                             referee_spend_dollars: call_dollars,
                         })?;
-                        if self.spend()? >= self.budget_dollars {
+                        if self.budget_cap_reached()? {
                             return Ok(Some(Reason::Budget));
                         }
                         if Instant::now() >= self.deadline {
@@ -1138,7 +1144,7 @@ impl Supervisor {
                 let number = self.agents[index].number;
                 let current_leg = self.agents[index].leg.current;
                 if !self.has_unsettled_submission(number, current_leg) {
-                    if self.spend()? >= self.budget_dollars {
+                    if self.budget_cap_reached()? {
                         return Ok(Some(Reason::Budget));
                     }
                     if Instant::now() >= self.deadline {
@@ -1155,7 +1161,7 @@ impl Supervisor {
             }
 
             if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
-                if self.spend()? >= self.budget_dollars {
+                if self.budget_cap_reached()? {
                     return Ok(Some(Reason::Budget));
                 }
                 if Instant::now() >= self.deadline {
@@ -1167,7 +1173,7 @@ impl Supervisor {
                 continue;
             }
 
-            self.maybe_deliver_wrap_up_warnings(index)?;
+            let _ = self.maybe_deliver_wrap_up_warnings(index)?;
 
             if let RefereeSpec::Plateau { check_every_turns } = effective_referee
                 && self.can_trigger_plateau_referee(index, check_every_turns)
