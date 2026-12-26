@@ -1,4 +1,4 @@
-use super::{AGENT_JOURNAL_FILE_NAME, Phase, SECONDS_PER_MINUTE, Supervisor};
+use super::{Phase, SECONDS_PER_MINUTE, Supervisor};
 use crate::auth::validate_account_name;
 use crate::cli::{
     DRAIN_USAGE, EXTEND_USAGE, MODIFY_USAGE, REPLACE_USAGE, STOP_USAGE, parse_positive_f64,
@@ -8,12 +8,12 @@ use crate::config::{
     CONFIG_FILE_NAME, Config, JOURNAL_FILE_NAME, Prices, Provider, resolve_cli_path,
 };
 use crate::events::{RunEvent, events, part_last, since_epoch};
+use crate::fs_safe::remove_file_if_exists;
 use crate::judge::POLL_PAUSE;
 use crate::session_dir::{
     SessionLegMarker, begin_disk_leg_retirement, bind_control_listener, connect_control_stream,
     finish_disk_leg_retirement, open_journal_append, open_run_dir_for_lock, read_session_leg,
-    remove_control_socket_file, reset_agent_spool_directory, session_directory,
-    session_entry_exists, sweep_run_quarantines,
+    reset_agent_spool_directory, session_directory, session_entry_exists, sweep_run_quarantines,
 };
 use crate::spend::{AgentJournal, agent_spend_state};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ const CONTROL_SERVER_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const CONTROL_CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_REQUEST_BYTES_MAX: usize = 65536;
 const CONTROL_RESPONSE_BYTES_MAX: usize = 16384;
+const BRIEF_CONFLICT_ERROR: &str = "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it";
 
 pub(super) enum BriefUpdate {
     Set(PathBuf),
@@ -39,10 +40,7 @@ pub(super) enum BriefUpdate {
 impl BriefUpdate {
     fn from_wire(brief: Option<PathBuf>, no_brief: bool) -> Result<Option<Self>, String> {
         match (brief, no_brief) {
-            (Some(_), true) => Err(
-                "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
-                    .to_owned(),
-            ),
+            (Some(_), true) => Err(BRIEF_CONFLICT_ERROR.to_owned()),
             (Some(path), false) => Ok(Some(Self::Set(path))),
             (None, true) => Ok(Some(Self::Clear)),
             (None, false) => Ok(None),
@@ -148,7 +146,6 @@ pub(super) enum ControlRequest {
 pub(super) enum ControlReply {
     Stopped,
     Ok {
-        ends_at: u64,
         remaining_minutes: f64,
         part_minutes: f64,
         budget_dollars: f64,
@@ -189,7 +186,7 @@ impl ControlSocket {
 
 impl Drop for ControlSocket {
     fn drop(&mut self) {
-        remove_control_socket_file(&self.path);
+        let _ = remove_file_if_exists(&self.path);
     }
 }
 
@@ -541,10 +538,7 @@ fn parse_agent_update_flags(
                         return Err("--brief was given more than once".to_owned());
                     }
                     Some(BriefUpdate::Clear) => {
-                        return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
-                                .to_owned(),
-                        );
+                        return Err(BRIEF_CONFLICT_ERROR.to_owned());
                     }
                     None => {
                         brief = Some(BriefUpdate::Set(parse_brief_cli_path(raw)?));
@@ -560,10 +554,7 @@ fn parse_agent_update_flags(
                         return Err("--no-brief was given more than once".to_owned());
                     }
                     Some(BriefUpdate::Set(_)) => {
-                        return Err(
-                            "cannot combine --brief and --no-brief; pass --brief <file> to set a brief or --no-brief to clear it"
-                                .to_owned(),
-                        );
+                        return Err(BRIEF_CONFLICT_ERROR.to_owned());
                     }
                     None => {
                         brief = Some(BriefUpdate::Clear);
@@ -650,11 +641,15 @@ pub(crate) fn canonicalize_run_cli(run_raw: &str) -> Result<PathBuf, String> {
     })
 }
 
-pub(super) fn canonicalize_run_arg(run: &Path) -> Result<PathBuf, String> {
-    let raw = run
-        .to_str()
-        .ok_or_else(|| format!("run directory {} is not valid UTF-8", run.display()))?;
-    canonicalize_run_cli(raw)
+fn kept_prices_note(model_without_prices: bool, prices: &Prices) -> String {
+    if model_without_prices {
+        format!(
+            "; kept prices ({},{},{}) - pass --prices to reprice",
+            prices.input, prices.cached_input, prices.output
+        )
+    } else {
+        String::new()
+    }
 }
 
 fn not_active_error(run: &Path) -> String {
@@ -712,11 +707,6 @@ fn control_send_raw(
         Err(error) => return Err(ControlSendError::Failed(error)),
     };
     stream
-        .set_read_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
-        .map_err(|error| {
-            ControlSendError::Failed(format!("cannot set control read timeout: {error}"))
-        })?;
-    stream
         .set_write_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
         .map_err(|error| {
             ControlSendError::Failed(format!("cannot set control write timeout: {error}"))
@@ -762,7 +752,7 @@ pub fn stop(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     }
 }
 
-pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
+pub fn extend(run_raw: &str, arguments: &[String]) -> Result<(), String> {
     let mut add_minutes: Option<f64> = None;
     let mut budget_dollars: Option<f64> = None;
     let mut judge_budget_dollars: Option<f64> = None;
@@ -835,7 +825,7 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
             "give at least one of --add-minutes <minutes>, --budget-dollars <dollars>, --judge-budget-dollars <dollars>, --leg-dollars <dollars> or --stall-dollars <dollars>; use `{EXTEND_USAGE}`"
         ));
     }
-    let run = canonicalize_run_arg(run)?;
+    let run = canonicalize_run_cli(run_raw)?;
     let request = ControlRequest::Extend {
         add_minutes,
         budget_dollars,
@@ -845,7 +835,6 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
     };
     match control_send(&run, &request)? {
         ControlReply::Ok {
-            ends_at: _,
             remaining_minutes,
             part_minutes,
             budget_dollars,
@@ -866,7 +855,7 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
     }
 }
 
-pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
+pub fn modify(run_raw: &str, agent: &str, arguments: &[String]) -> Result<(), String> {
     let number = parse_agent_number(agent)?;
     let flags = parse_agent_update_flags(arguments, true, false, MODIFY_USAGE)?;
     if flags.is_empty() {
@@ -875,7 +864,7 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
         ));
     }
     let model_without_prices = flags.model.is_some() && flags.prices.is_none();
-    let run = canonicalize_run_arg(run)?;
+    let run = canonicalize_run_cli(run_raw)?;
     let (brief, no_brief) = BriefUpdate::into_wire(flags.brief);
     let request = ControlRequest::Modify {
         agent: number,
@@ -903,14 +892,7 @@ pub fn modify(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Strin
             } else {
                 "updated in place"
             };
-            let price_note = if model_without_prices {
-                format!(
-                    "; kept prices ({},{},{}) - pass --prices to reprice",
-                    prices.input, prices.cached_input, prices.output
-                )
-            } else {
-                String::new()
-            };
+            let price_note = kept_prices_note(model_without_prices, &prices);
             println!(
                 "smenos: agent {agent} {action} (name {name_label}, model {model}, task_changed {task_changed}{price_note})"
             );
@@ -934,12 +916,8 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
             _ => false,
         })
         .count() as u64;
-    let Some(old_leg) = prior_replaces.checked_add(1) else {
-        return Err("agent leg counter reached maximum value".to_owned());
-    };
-    let Some(new_leg) = old_leg.checked_add(1) else {
-        return Err("agent leg counter reached maximum value".to_owned());
-    };
+    let old_leg = prior_replaces + 1;
+    let new_leg = old_leg + 1;
     sweep_run_quarantines(run)?;
     if let Some(marker) = read_session_leg(run, number)?
         && marker != SessionLegMarker::Leg(old_leg)
@@ -970,7 +948,7 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
             .as_deref()
             .unwrap_or(&config.groups[0].slot.model)
     };
-    let mut agent_journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
+    let mut agent_journal = AgentJournal::new(run, number);
     if let Some(warning) = agent_journal.read_for_replace()? {
         eprintln!(
             "smenos: warning: agent {number} journal could not be fully read before replace ({warning}); spend recorded for this session may be incomplete"
@@ -1010,19 +988,22 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
     Ok(())
 }
 
-pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), String> {
+pub fn replace(run_raw: &str, agent: &str, arguments: &[String]) -> Result<(), String> {
     let number = parse_agent_number(agent)?;
     let flags = parse_agent_update_flags(arguments, false, true, REPLACE_USAGE)?;
-    let run = canonicalize_run_arg(run)?;
+    let run = canonicalize_run_cli(run_raw)?;
+    let live_only_error = || {
+        format!(
+            "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
+            run.join(CONFIG_FILE_NAME).display(),
+            run.display()
+        )
+    };
     let lock_file = open_run_dir_for_lock(&run)?;
     match lock_file.try_lock() {
         Ok(()) => {
             if !flags.is_empty() {
-                return Err(format!(
-                    "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
-                    run.join(CONFIG_FILE_NAME).display(),
-                    run.display()
-                ));
+                return Err(live_only_error());
             }
             replace_offline(&run, number, lock_file)
         }
@@ -1054,14 +1035,7 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                     }) => {
                         drop(lock_file);
                         let name_label = name.as_deref().unwrap_or("-");
-                        let price_note = if model_without_prices {
-                            format!(
-                                "; kept prices ({},{},{}) - pass --prices to reprice",
-                                prices.input, prices.cached_input, prices.output
-                            )
-                        } else {
-                            String::new()
-                        };
+                        let price_note = kept_prices_note(model_without_prices, &prices);
                         println!(
                             "smenos: replaced agent {agent} live (name {name_label}, provider {}, model {model}{price_note})",
                             provider.as_str()
@@ -1076,11 +1050,7 @@ pub fn replace(run: &Path, agent: &str, arguments: &[String]) -> Result<(), Stri
                             if is_offline_eligible {
                                 return replace_offline(&run, number, lock_file);
                             }
-                            return Err(format!(
-                                "live replace options require a running swarm; edit {}, run `smenos replace {} {number}` without options, and run `smenos continue`",
-                                run.join(CONFIG_FILE_NAME).display(),
-                                run.display()
-                            ));
+                            return Err(live_only_error());
                         }
                         Err(TryLockError::WouldBlock) => {
                             if Instant::now() >= deadline {

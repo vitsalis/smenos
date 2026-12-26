@@ -211,7 +211,10 @@ fn parse_stdout_outcome(stdout: &str, objective: &Objective) -> Result<Outcome, 
                 .filter(|text| !text.trim().is_empty())
                 .or_else(|| summary.filter(|text| !text.trim().is_empty()))
                 .unwrap_or_else(|| "the judge requested a retry".to_owned());
-            Ok(Outcome::Retry { feedback: message })
+            Ok(Outcome::Retry {
+                feedback: message,
+                spend_dollars: None,
+            })
         }
         JudgeOutput::Invalid {
             code,

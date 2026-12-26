@@ -252,19 +252,19 @@ fn dispatch(invoked: &str, rest: &[String]) -> Result<Result<(), String>, ExitCo
             Ok(supervise::stop(directory, flags))
         }
         (_, [command, part, directory]) if command == SUPERVISE_COMMAND && part == RUN_COMMAND => {
-            Ok(supervise::run(Path::new(directory), Part::First))
+            Ok(supervise::run(directory, Part::First))
         }
         (_, [command, part, directory])
             if command == SUPERVISE_COMMAND && part == CONTINUE_COMMAND =>
         {
-            Ok(supervise::run(Path::new(directory), Part::Next))
+            Ok(supervise::run(directory, Part::Next))
         }
         (_, [command, part, directory, arguments @ ..])
             if command == SUPERVISE_COMMAND && part == DRAIN_COMMAND =>
         {
             Ok(
                 supervise::parse_drain_args(arguments).and_then(|max_submissions| {
-                    supervise::run(Path::new(directory), Part::Drain { max_submissions })
+                    supervise::run(directory, Part::Drain { max_submissions })
                 }),
             )
         }
@@ -296,7 +296,7 @@ fn dispatch(invoked: &str, rest: &[String]) -> Result<Result<(), String>, ExitCo
                 true,
                 REPLACE_USAGE,
             )?;
-            Ok(supervise::replace(Path::new(directory), agent, flags))
+            Ok(supervise::replace(directory, agent, flags))
         }
         (_, [command, arguments @ ..]) if command == MODIFY_COMMAND => {
             let ([directory, agent], flags) = parse_positionals(
@@ -313,7 +313,7 @@ fn dispatch(invoked: &str, rest: &[String]) -> Result<Result<(), String>, ExitCo
                 true,
                 MODIFY_USAGE,
             )?;
-            Ok(supervise::modify(Path::new(directory), agent, flags))
+            Ok(supervise::modify(directory, agent, flags))
         }
         (_, [command, arguments @ ..]) if command == EXTEND_COMMAND => {
             let ([directory], flags) = parse_positionals(
@@ -329,7 +329,7 @@ fn dispatch(invoked: &str, rest: &[String]) -> Result<Result<(), String>, ExitCo
                 true,
                 EXTEND_USAGE,
             )?;
-            Ok(supervise::extend(Path::new(directory), flags))
+            Ok(supervise::extend(directory, flags))
         }
         (_, [command, arguments @ ..]) if command == STATUS_COMMAND => {
             let (directory, flags) =

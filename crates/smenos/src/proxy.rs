@@ -2,11 +2,12 @@ mod judge_guard;
 mod metering;
 
 use crate::config::{
-    Config, DEFAULT_MODEL_CALL_SECONDS_MAX, ModelSpec, NativeRunner, Provider,
-    duration_fits_instant,
+    AgentSlot, Config, DEFAULT_MODEL_CALL_SECONDS_MAX, ModelSpec, Provider, duration_fits_instant,
 };
 use crate::spend::TokenCounts;
-use agent::auth::{AuthError, classify_transport_error, resolve_token_for_proxy};
+use agent::auth::{
+    AuthError, classify_transport_error, resolve_token_for_proxy, validate_base_url,
+};
 use judge_guard::{
     BodyReadError, DeadlineReader, FinalizeJudgeRequest, ForwardHeaders, HEADER_END,
     InFlightAcquireError, JudgeSlotState, SharedJudgeState, find_header_end, is_valid_header_name,
@@ -41,7 +42,6 @@ const POST_DISCONNECT_DRAIN_BYTES_MAX: u64 = 32 * 1024 * 1024;
 const ERROR_INSPECT_BYTES_MAX: usize = 64 * 1024;
 const MAX_CONNECTIONS_PER_AGENT: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-pub use agent::auth::validate_base_url;
 
 static PROXY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -143,15 +143,8 @@ fn build_http_pool(timeout: Duration) -> ureq::Agent {
     )
 }
 
-fn agent_upstream(
-    native: &NativeRunner<'_>,
-    ledger: SlotUsageLedger,
-) -> Result<AgentUpstream, String> {
-    let target = build_upstream_target(
-        native.provider,
-        native.api_base,
-        native.auth_file.to_path_buf(),
-    )?;
+fn agent_upstream(slot: &AgentSlot, ledger: SlotUsageLedger) -> Result<AgentUpstream, String> {
+    let target = build_upstream_target(slot.provider, &slot.api_base, slot.auth_file.clone())?;
     let timeout = Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX);
     Ok(AgentUpstream {
         target: RwLock::new(target),
@@ -221,7 +214,6 @@ impl Proxy {
         include_agents: bool,
         usage_dir: Option<PathBuf>,
         authoritative_builtin: bool,
-        seed_tokens: &[TokenCounts],
     ) -> Result<Self, String> {
         assert!(
             include_agents || judge_model.is_some(),
@@ -229,12 +221,7 @@ impl Proxy {
         );
         let mut proxy = Self::new_empty()?;
         if include_agents {
-            proxy.init_agent_slots(
-                config,
-                usage_dir.as_deref(),
-                authoritative_builtin,
-                seed_tokens,
-            )?;
+            proxy.init_agent_slots(config, usage_dir.as_deref(), authoritative_builtin)?;
         }
         if let Some((spec, concurrency, judge_budget_dollars)) = judge_model {
             proxy.init_judge_slots(
@@ -286,13 +273,8 @@ impl Proxy {
             judge_budget_dollars > 0.0,
             "judge_budget_dollars must be positive"
         );
-        let shared_ledger = SlotUsageLedger::load(
-            usage_dir,
-            JUDGE_USAGE_SLOT_NAME,
-            usage_dir.is_some(),
-            false,
-            TokenCounts::default(),
-        )?;
+        let shared_ledger =
+            SlotUsageLedger::load(usage_dir, JUDGE_USAGE_SLOT_NAME, usage_dir.is_some(), false)?;
         let shared = Arc::new(SharedJudgeState::new(
             shared_ledger,
             spec.prices.clone(),
@@ -322,26 +304,20 @@ impl Proxy {
         config: &Config,
         usage_dir: Option<&Path>,
         authoritative_builtin: bool,
-        seed_tokens: &[TokenCounts],
     ) -> Result<(), String> {
         let count = config.agents as usize;
         self.sockets.reserve(count);
         self.agent_upstreams.reserve(count);
         for agent in 1..=config.agents {
-            let native = config.runner_for_agent(agent);
-            let seed = seed_tokens
-                .get(agent as usize - 1)
-                .copied()
-                .unwrap_or_default();
+            let slot = config.slot(agent);
             let slot_name = agent.to_string();
             let ledger = SlotUsageLedger::load(
                 usage_dir,
                 &slot_name,
                 authoritative_builtin,
                 authoritative_builtin,
-                seed,
             )?;
-            let upstream = Arc::new(agent_upstream(&native, ledger)?);
+            let upstream = Arc::new(agent_upstream(slot, ledger)?);
             let socket_path =
                 self.spawn_listener(&format!("{agent}.sock"), Arc::clone(&upstream))?;
             self.sockets.push(socket_path);
@@ -1130,16 +1106,11 @@ fn handle_client(
         }
     };
     let _ = client.set_read_timeout(None);
-    let token = match resolve_token_for_proxy(
-        &upstream.http,
-        target.provider,
-        None,
-        &target.auth_file,
-        None,
-    ) {
-        Ok(token) => token,
-        Err(error) => return send_auth_error(&mut client, error),
-    };
+    let token =
+        match resolve_token_for_proxy(&upstream.http, target.provider, &target.auth_file, None) {
+            Ok(token) => token,
+            Err(error) => return send_auth_error(&mut client, error),
+        };
     if let UpstreamRole::Judge(js) = &upstream.role
         && !judge_request_live(&mut client, js, judge_invocation_id, shutdown)
     {

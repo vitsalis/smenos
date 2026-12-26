@@ -6,10 +6,9 @@ mod referee_ops;
 mod start;
 mod steering_ops;
 
-use crate::auth::accounts_root;
 use crate::config::{
-    BatonMode, Config, DEFAULT_CONTINUE_WAIT_SECONDS, NativeRunner, Objective, Package, Provider,
-    RefereeSpec, TEST_AGENT_PROGRAM_VARIABLE, TEST_CONTINUE_WAIT_SECONDS_VARIABLE,
+    BatonMode, Config, DEFAULT_CONTINUE_WAIT_SECONDS, Objective, Package, Provider, RefereeSpec,
+    TEST_AGENT_PROGRAM_VARIABLE, TEST_CONTINUE_WAIT_SECONDS_VARIABLE,
 };
 use crate::events::{
     EXIT_JUDGE_BUDGET, EXIT_JUDGE_USAGE_LIMIT, EXIT_STALLED, EXIT_USAGE_LIMIT, Journal, RunEvent,
@@ -19,11 +18,10 @@ use crate::judge::{JudgeRuntime, POLL_PAUSE};
 use crate::proxy::Proxy;
 use crate::results::Judged;
 use crate::sandbox::{Bwrap, ResourceLimit};
-pub use crate::session_dir::{AGENT_JOURNAL_FILE_NAME, WORK_DIRECTORY_NAME};
-use crate::session_dir::{
-    BATON_STAGING_NAME, LegTaskHints, read_output_last_line, resolve_auth_file_identity,
+use crate::session_dir::{BATON_STAGING_NAME, resolve_auth_file_identity};
+use crate::spend::{
+    AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars, budget_cap_reached,
 };
-use crate::spend::{AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars};
 use crate::spool;
 use control::ControlSocket;
 pub(crate) use control::canonicalize_run_cli;
@@ -190,10 +188,10 @@ struct CredentialIdentity {
 }
 
 fn agent_credential(config: &Config, agent: u32) -> CredentialIdentity {
-    let native = config.runner_for_agent(agent);
+    let slot = config.slot(agent);
     CredentialIdentity {
-        provider: native.provider,
-        auth_file: resolve_auth_file_identity(native.auth_file),
+        provider: slot.provider,
+        auth_file: resolve_auth_file_identity(&slot.auth_file),
     }
 }
 
@@ -211,12 +209,7 @@ struct Running {
     output_start: u64,
     started_at: Instant,
     start_tool_calls: u64,
-}
-
-impl Running {
-    fn output_last_line(&mut self) -> std::io::Result<Option<String>> {
-        read_output_last_line(&mut self.output, self.output_start)
-    }
+    wrap_up_delivered: bool,
 }
 
 struct LegState {
@@ -225,13 +218,12 @@ struct LegState {
     submissions: u64,
     trace_start_offset: u64,
     start_at: u64,
-    last_observed_tool_calls: u64,
     last_referee_tool_calls: u64,
     warned_context_wrap_up: bool,
     warned_budget_wrap_up: bool,
     quiesced_idle: bool,
     in_flight_referee: Option<InFlightReferee>,
-    task_hints: LegTaskHints,
+    seeded_line: Option<String>,
     pending_initial_notice: Option<String>,
 }
 
@@ -243,13 +235,12 @@ impl LegState {
             submissions: 0,
             trace_start_offset,
             start_at,
-            last_observed_tool_calls: 0,
             last_referee_tool_calls: 0,
             warned_context_wrap_up: false,
             warned_budget_wrap_up: false,
             quiesced_idle: false,
             in_flight_referee: None,
-            task_hints: LegTaskHints::default(),
+            seeded_line: None,
             pending_initial_notice: None,
         }
     }
@@ -315,10 +306,6 @@ struct Setup {
 }
 
 impl Setup {
-    fn default_accounts_dir() -> Option<PathBuf> {
-        accounts_root().ok()
-    }
-
     fn launch_program(&self) -> Option<&Path> {
         match &self.launch {
             Some(AgentLaunch::BuiltIn) => Some(&self.executable),
@@ -337,10 +324,6 @@ impl Setup {
             .as_ref()
             .and_then(|path| self.brief_texts.get(path))
             .map(String::as_str)
-    }
-
-    fn runner(&self, agent: u32) -> NativeRunner<'_> {
-        self.config.runner_for_agent(agent)
     }
 
     fn slot_role_baton_leg(&self, agent: u32) -> Result<(&str, BatonMode, Option<f64>), String> {
@@ -385,7 +368,6 @@ struct Supervisor {
     submissions: u64,
     pending: BTreeMap<u64, QueuedSubmission>,
     judging: Vec<InFlightJudging>,
-    usage_limited: Vec<(u64, u32, u64, u64)>,
     in_flight_custom_referee: Option<InFlightCustomReferee>,
     last_custom_referee_swarm_tools: u64,
     last_custom_referee_settled_results: usize,
@@ -402,6 +384,16 @@ struct Supervisor {
     interrupted: Arc<AtomicBool>,
     control: Option<ControlSocket>,
     _lock: File,
+}
+
+pub(crate) fn spawn_interrupt_watcher() -> Arc<AtomicBool> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let closed = Arc::clone(&interrupted);
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        closed.store(true, Ordering::Relaxed);
+    });
+    interrupted
 }
 
 impl Supervisor {
@@ -425,27 +417,18 @@ impl Supervisor {
         Ok(current)
     }
 
-    fn spawn_interrupt_watcher() -> Arc<AtomicBool> {
-        let interrupted = Arc::new(AtomicBool::new(false));
-        let closed = Arc::clone(&interrupted);
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-            closed.store(true, Ordering::Relaxed);
-        });
-        interrupted
-    }
-
     fn slot_baton_mode(&self, agent: u32) -> BatonMode {
-        self.setup
-            .slot_role_baton_leg(agent)
-            .map_or(BatonMode::Observe, |(_, baton, _)| baton)
+        let Ok((_, baton, _)) = self.setup.slot_role_baton_leg(agent) else {
+            unreachable!("validated slot role/baton/leg");
+        };
+        baton
     }
 
     fn slot_leg_dollars(&self, agent: u32) -> Option<f64> {
-        self.setup
-            .slot_role_baton_leg(agent)
-            .ok()
-            .and_then(|(_, _, leg)| leg)
+        let Ok((_, _, leg)) = self.setup.slot_role_baton_leg(agent) else {
+            unreachable!("validated slot role/baton/leg");
+        };
+        leg
     }
 
     fn total_swarm_tool_calls(&self) -> u64 {
@@ -479,16 +462,14 @@ impl Supervisor {
         let Some(proxy) = &self.setup.proxy else {
             return Ok(false);
         };
-        let (Some(_jmodel), Some(jbudget)) =
-            (&self.setup.config.judge_model, self.judge_budget_dollars)
-        else {
+        if self.setup.config.judge_model.is_none() {
+            return Ok(false);
+        }
+        let Some(jbudget) = self.judge_budget_dollars else {
             return Ok(false);
         };
-        if proxy.judge_budget_exceeded() {
-            return Ok(true);
-        }
         let spent = proxy.judge_spent_dollars()?;
-        Ok(reached_budget_cap(spent, jbudget))
+        Ok(proxy.judge_budget_exceeded() || budget_cap_reached(spent, jbudget))
     }
 
     fn spend(&mut self) -> Result<f64, String> {
@@ -508,7 +489,7 @@ impl Supervisor {
 
     pub(super) fn budget_cap_reached(&mut self) -> Result<bool, String> {
         let spent = self.spend()?;
-        Ok(reached_budget_cap(spent, self.budget_dollars))
+        Ok(budget_cap_reached(spent, self.budget_dollars))
     }
 
     fn supervise(&mut self) -> Result<Reason, String> {
@@ -542,7 +523,7 @@ impl Supervisor {
             {
                 let latest_spend = self.spend()?;
                 let since_move = (latest_spend - self.spend_at_last_move).max(0.0);
-                if reached_budget_cap(since_move, stall_cap) {
+                if budget_cap_reached(since_move, stall_cap) {
                     return Ok(Reason::Stalled);
                 }
             }
@@ -737,16 +718,4 @@ impl Drop for Supervisor {
         let _ = self.agents_end();
         let _ = self.judging_end();
     }
-}
-
-fn reached_budget_cap(leg_dollars: f64, leg_budget_dollars: f64) -> bool {
-    if !leg_dollars.is_finite()
-        || !leg_budget_dollars.is_finite()
-        || leg_budget_dollars <= 0.0
-        || leg_dollars < 0.0
-    {
-        return false;
-    }
-    let tolerance = leg_budget_dollars.max(leg_dollars) * (16.0 * f64::EPSILON);
-    leg_dollars + tolerance >= leg_budget_dollars
 }

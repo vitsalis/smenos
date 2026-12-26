@@ -18,8 +18,8 @@ else
   date +%s%N > start2_id
   cp sentinel sentinel_after_restart
   cp "$session/config.json" cfg_2
-  if [ ! -e "$SMENOS_RUN/results" ] && [ -f "$SMENOS_RUN/record/answer" ]; then
-    cat "$SMENOS_RUN/record/answer" > saw_result
+  if [ ! -e "$SMENOS_RUN/results" ] && [ -f "$SMENOS_BATON/answer" ]; then
+    cat "$SMENOS_BATON/answer" > saw_result
   fi
   touch ready_2
   idle

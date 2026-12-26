@@ -290,7 +290,7 @@ echo where > answer; submit answer; await judged 2
 ls /package > package
 cat /package/info.txt > problem
 grep 'problem package' "$session/task.md" > fact
-for target in "$SMENOS_RUN/results/1/9.json" "$SMENOS_RUN/results/forged" "$SMENOS_RUN/record/answer" "$SMENOS_RUN/record/record.json" "$SMENOS_RUN/shared/note" "$SMENOS_RUN/agents/2/work/forged" "$ROOT/forged" "$SMENOS_RUN/forged" /forged /home/forged /dev/forged /run/forged; do
+for target in "$SMENOS_RUN/results/1/9.json" "$SMENOS_RUN/results/forged" /baton/answer /baton/record.json "$SMENOS_RUN/shared/note" "$SMENOS_RUN/agents/2/work/forged" "$ROOT/forged" "$SMENOS_RUN/forged" /forged /home/forged /dev/forged /run/forged; do
   (echo forged > "$target") 2>/dev/null && echo "$target" >> written
 done
 (mkdir -p "$ROOT/elsewhere/work") 2>/dev/null && echo "$ROOT/elsewhere/work" >> written
@@ -303,7 +303,7 @@ echo shared > /dev/shm/segment
 cat /dev/shm/segment > segment
 ls "$SMENOS_RUN/agents" > agents
 cat "$ROOT/secret" > secret 2>/dev/null
-cat "$SMENOS_RUN/record/answer" > record
+cat "$SMENOS_BATON/answer" > record
 echo scratch > /tmp/scratch
 results > listing
 mkfifo fifo
@@ -312,8 +312,8 @@ await test -e detached
 touch done
 idle"#,
         r#"
-await test -e "$SMENOS_RUN/record/record.json"
-cat "$SMENOS_RUN/record/answer" > seen_record
+await test -e "$SMENOS_BATON/record.json"
+cat "$SMENOS_BATON/answer" > seen_record
 ls /tmp > tmp
 touch done
 idle"#,
@@ -583,37 +583,16 @@ case "$(wc -l < starts)" in
 1) exit 1 ;;
 2)
     printf '{"event":"tool","at":%s,"command":"true","exit":0,"killed":false,"seconds":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-    touch "$ROOT/reset-start2-ready"
-    await test -e "$ROOT/release-reset-2"
-    exit 1
+    exit 0
     ;;
-3) printf '{"event":"tool","at":%s,"command":"true","exit":0,"killed":false,"seconds":0}\n' "$(date +%s)" >> "$session/journal.jsonl"; exit 0 ;;
+3) exit 1 ;;
 4) exit 1 ;;
 *) exit 1 ;;
 esac"#])
     .allow_restarts()
     .with_continue_wait(Some(1))
     .with("minutes", json!(5.0));
-    let reset_child = reset.spawn();
-    wait_for("reset start 2 ready", || {
-        reset.root.join("reset-start2-ready").exists()
-            && reset
-                .events_named("agent_start")
-                .iter()
-                .any(|event| event["agent"] == 1 && event["start"] == 2)
-    });
-    let healthy_turn_observed = Instant::now();
-    wait_for("4s healthy turn window", || {
-        healthy_turn_observed.elapsed() >= Duration::from_secs(4)
-    });
-    std::fs::write(reset.root.join("release-reset-2"), "").expect("release reset start 2");
-    let reset_out = finished(reset_child);
-    assert!(
-        reset_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reset_out.stderr)
-    );
-    assert_eq!(reset.end()["reason"], "agents_ended");
+    reset.ended("agents_ended");
 
     let reset_exits: Vec<Value> = reset
         .events_named("agent_exit")
@@ -631,9 +610,9 @@ esac"#])
         reset_exits,
         [
             json!([1, "restart", 1, 1]),
-            json!([1, "restart", 2, 1]),
             json!([0, "continue", Value::Null, 1]),
-            json!([1, "restart", 3, 1]),
+            json!([1, "restart", 2, 1]),
+            json!([1, "restart", 3, 2]),
             json!([1, "ended", 3, Value::Null]),
         ]
     );
@@ -889,7 +868,8 @@ idle
 
 #[test]
 fn wrap_up_warning_delivery_does_not_falsely_quiesce_or_stall_run() {
-    let swarm = Swarm::new(&[r#"
+    let swarm = Swarm::new_inotify(
+        &[r#"
 n=0
 [ -f "$session/home/n" ] && n=$(cat "$session/home/n")
 n=$((n + 1))
@@ -901,6 +881,7 @@ case "$n" in
     ;;
 2)
     printf '{"event":"model","at":1001,"input_tokens":86000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+    run_wait inbox_suffix -wrap-up-context.md
     exit 0
     ;;
 3)
@@ -911,7 +892,9 @@ case "$n" in
     exit 1
     ;;
 esac
-"#])
+"#],
+        true,
+    )
     .with("minutes", json!(5.0))
     .with("context_window_tokens", json!(100_000));
 

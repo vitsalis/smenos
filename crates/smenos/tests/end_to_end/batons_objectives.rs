@@ -73,11 +73,11 @@ cat "$session"/inbox/*-withdrawn-1.md > withdrawn_notice
 exit 1
 "#,
         r#"
-r1_valid() { test -f "$SMENOS_RUN/record/record.json"; }
+r1_valid() { test -f "$SMENOS_BATON/record.json"; }
 await r1_valid
 test ! -e "$SMENOS_RUN/results" || exit 4
-grep -q 'flawed-reduction' "$SMENOS_RUN/record/submission.txt" || exit 3
-target=$(python3 -c 'import json, os; print(json.load(open(os.environ["SMENOS_RUN"] + "/record/record.json"))["id"])')
+grep -q 'flawed-reduction' "$SMENOS_BATON/submission.txt" || exit 3
+target=$(python3 -c 'import json, os; print(json.load(open(os.environ["SMENOS_BATON"] + "/record.json"))["id"])')
 printf 'challenge\n%s\ncounterexample:x=0\n' "$target" > submission.txt
 c=$(submit submission.txt)
 await judged "$c"

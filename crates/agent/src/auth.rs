@@ -519,7 +519,6 @@ fn fresh(login: &OpenAiLogin) -> bool {
 fn resolve_token_inner(
     http: &ureq::Agent,
     provider: Provider,
-    auth_base: Option<&str>,
     auth_file: &Path,
     timeout: Option<Duration>,
     expose_path: bool,
@@ -557,7 +556,6 @@ fn resolve_token_inner(
         .map(str::to_owned);
     let resolved_auth_base = file_auth_base
         .as_deref()
-        .or(auth_base)
         .unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
     validate_base_url(resolved_auth_base)
         .map_err(|error| AuthError::Fatal(format!("invalid auth_base URL: {error}")))?;
@@ -593,21 +591,19 @@ fn resolve_token_inner(
 pub fn resolve_token(
     http: &ureq::Agent,
     provider: Provider,
-    auth_base: Option<&str>,
     auth_file: &Path,
     timeout: Option<Duration>,
 ) -> Result<String, AuthError> {
-    resolve_token_inner(http, provider, auth_base, auth_file, timeout, true)
+    resolve_token_inner(http, provider, auth_file, timeout, true)
 }
 
 pub fn resolve_token_for_proxy(
     http: &ureq::Agent,
     provider: Provider,
-    auth_base: Option<&str>,
     auth_file: &Path,
     timeout: Option<Duration>,
 ) -> Result<String, AuthError> {
-    resolve_token_inner(http, provider, auth_base, auth_file, timeout, false)
+    resolve_token_inner(http, provider, auth_file, timeout, false)
 }
 
 fn refresh_openai(

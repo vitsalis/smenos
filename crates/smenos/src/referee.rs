@@ -991,18 +991,21 @@ pub fn call_model(
 ) -> Result<(String, TokenCounts), RefereeError> {
     let global_timeout = duration_fits_instant(endpoint.timeout).then_some(endpoint.timeout);
     let http = cached_http_agent(global_timeout);
-    let token = resolve_token(&http, endpoint.provider, None, &endpoint.auth_file, None).map_err(
-        |error| match error {
-            AuthError::Connection(detail) | AuthError::Retry(detail) => RefereeError::Transient {
-                detail,
-                usage: None,
-            },
-            AuthError::Fatal(detail) => RefereeError::Fatal {
-                detail,
-                usage: None,
-            },
-        },
-    )?;
+    let token =
+        resolve_token(&http, endpoint.provider, &endpoint.auth_file, None).map_err(|error| {
+            match error {
+                AuthError::Connection(detail) | AuthError::Retry(detail) => {
+                    RefereeError::Transient {
+                        detail,
+                        usage: None,
+                    }
+                }
+                AuthError::Fatal(detail) => RefereeError::Fatal {
+                    detail,
+                    usage: None,
+                },
+            }
+        })?;
     let items = [agent::user_message(endpoint.provider, user_prompt)];
     let request = Request {
         provider: endpoint.provider,

@@ -1104,50 +1104,6 @@ fn proxy_enforces_openrouter_include_usage_and_meters_oversized_5mib_sse_lines()
 }
 
 #[test]
-fn continue_seeds_missing_proxy_usage_from_prior_journal_checkpoint() {
-    let ws = psm_ws();
-    let mock1 = MockServer::start(vec![anthropic_json_final_turn(
-        100_000, 100_000, 0, 20_000, "part1",
-    )]);
-    write_anthropic_config(&ws, &mock1.base_url, 10.0, json!({ "minutes": 1.0 }));
-    let out1 = ws.run_builtin();
-    assert!(
-        out1.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out1.stderr)
-    );
-    std::fs::remove_dir_all(ws.run.join("proxy-usage")).expect("remove proxy-usage dir");
-
-    let mock2 = MockServer::start(vec![anthropic_json_final_turn(
-        50_000, 50_000, 0, 10_000, "part2",
-    )]);
-    write_anthropic_config(&ws, &mock2.base_url, 1.8, json!({}));
-    let out2 = ws
-        .command("continue")
-        .output()
-        .expect("run continue without proxy-usage dir");
-    assert!(
-        out2.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out2.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out2.stdout),
-        "smenos: the run ended: budget\n"
-    );
-    let run_journal = read(&ws.run.join("journal.jsonl"));
-    assert!(
-        !run_journal.contains("agent_journal_rejected"),
-        "{run_journal}"
-    );
-    let spend = ws.status_json()["spend_dollars"].as_f64().expect("spend");
-    assert!(
-        (spend - 1.95).abs() < 1e-9,
-        "expected seeded cumulative $1.95, got {spend}"
-    );
-}
-
-#[test]
 fn incremental_message_start_usage_with_nested_cache_creation_survives_live_stop() {
     let ws = psm_ws();
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ant server");

@@ -134,7 +134,7 @@ submit answer > /dev/null
 take_inbox result-1 verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s4-done
-cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s4.json
+cp "$SMENOS_BATON/frontier.json" frontier_after_s4.json
 printf '%s\n' '{"status":"valid","score":{"work":85.25,"gap":8.5,"ct_excess":0},"feedback":"s5"}' > answer
 submit answer > /dev/null
 take_inbox result-2 verdict5
@@ -149,7 +149,7 @@ touch $ROOT/one-done
 exit 1"#,
         r#"
 await test -e $ROOT/s1-done
-cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s1.json
+cp "$SMENOS_BATON/frontier.json" frontier_after_s1.json
 printf '%s\n' '{"status":"valid","score":{"work":95,"gap":4,"ct_excess":2},"feedback":"s2"}' > answer
 submit answer > /dev/null
 take_inbox result-1 verdict2
@@ -161,7 +161,7 @@ submit answer > /dev/null
 take_inbox result-3 verdict4
 touch $ROOT/s4-done
 await test -e $ROOT/one-done
-cp "$SMENOS_RUN/frontier/frontier.json" frontier_final.json
+cp "$SMENOS_BATON/frontier.json" frontier_final.json
 exit 1"#,
     ])
     .judge_metrics(json!({
@@ -405,15 +405,15 @@ exit 1"#,
 
     let folder = Swarm::new(&[r#"
 ls "$SMENOS_RUN" > seen
+echo "$SMENOS_BATON" > seen_baton
+test -d "$SMENOS_BATON" || exit 2
 exit 1"#])
     .judge_metrics(json!({ "a": "lower" }))
     .with("sandbox", json!("bwrap"));
     folder.ended_failed("agents_ended");
     assert!(!folder.run.join("record").exists());
-    assert_eq!(
-        read(&folder.work(1, "seen")),
-        "agents\nbin\nfrontier\nsubmit\n"
-    );
+    assert_eq!(read(&folder.work(1, "seen")), "agents\nbin\nsubmit\n");
+    assert_eq!(read(&folder.work(1, "seen_baton")), "/baton\n");
 }
 
 #[test]
@@ -435,8 +435,8 @@ case "$(wc -l < starts)" in
     ;;
 3)
     await test -e $ROOT/p3-go
-    cp "$SMENOS_RUN/frontier/frontier.json" one_mid_frontier.json
-    ls "$SMENOS_RUN/frontier" | sort > one_mid_entries
+    cp "$SMENOS_BATON/frontier.json" one_mid_frontier.json
+    ls "$SMENOS_BATON" | sort > one_mid_entries
     printf '%s\n' '{"status":"valid","score":{"a":3,"b":4},"feedback":"s6"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-s6
@@ -460,8 +460,8 @@ case "$(wc -l < starts)" in
     n=$(submit answer); await judged "$n"
     touch $ROOT/p3-after-w1
     await test -e $ROOT/p3-s6
-    cp "$SMENOS_RUN/frontier/frontier.json" two_final_frontier.json
-    ls "$SMENOS_RUN/frontier" | sort > two_final_entries
+    cp "$SMENOS_BATON/frontier.json" two_final_frontier.json
+    ls "$SMENOS_BATON" | sort > two_final_entries
     ;;
 esac
 exit 1"#,
@@ -605,7 +605,7 @@ submit answer > /dev/null
 take_inbox result-1 verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s3-done
-cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_2.json
+cp "$SMENOS_BATON/catalog.json" catalog_after_2.json
 printf '%s\n' '{"status":"valid","key":"auth/jwt-none","withdraws":[1],"feedback":"unauth poc"}' > answer
 submit answer > /dev/null
 await has_inbox result-2
@@ -623,7 +623,7 @@ touch $ROOT/one-done
 exit 1"#,
         r#"
 await test -e $ROOT/s1-done
-cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_1.json
+cp "$SMENOS_BATON/catalog.json" catalog_after_1.json
 printf '%s\n' '{"status":"valid","key":"parser/oom","feedback":"parser poc"}' > answer
 submit answer > /dev/null
 await has_inbox result-1
@@ -637,7 +637,7 @@ submit answer > /dev/null
 await has_inbox result-3
 touch $ROOT/s5-done
 await test -e $ROOT/one-done
-cp "$SMENOS_RUN/catalog/catalog.json" catalog_final.json
+cp "$SMENOS_BATON/catalog.json" catalog_final.json
 results > listing_two
 exit 1"#,
     ])

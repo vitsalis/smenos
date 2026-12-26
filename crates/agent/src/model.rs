@@ -2,6 +2,8 @@ mod anthropic;
 mod openai;
 mod openrouter;
 
+pub use anthropic::AnthropicUsage;
+
 use crate::auth::{AuthError, classify_transport_error};
 use crate::session::{Config, Provider, Session};
 use serde::{Deserialize, Serialize};

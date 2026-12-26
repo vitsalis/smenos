@@ -42,8 +42,7 @@ pub struct RefereeAgentSnapshot {
     pub peak_context_tokens: u64,
     pub context_window_tokens: u64,
     pub total_dollars: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
+    pub digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -262,21 +261,18 @@ impl CustomRefereeRun {
         })
     }
 
-    pub fn kill(&mut self, resource: Option<&ResourceLimit>) {
-        let _ = self.process.kill_and_wait(resource, "custom referee");
+    pub fn kill(&mut self) {
+        let _ = self.process.kill_and_wait("custom referee");
         self.process.join_all_threads();
         let _ = self.process.clean_scratch();
     }
 
-    pub fn poll(
-        &mut self,
-        resource: Option<&ResourceLimit>,
-    ) -> Result<Option<CustomRefereeOutcome>, String> {
+    pub fn poll(&mut self) -> Result<Option<CustomRefereeOutcome>, String> {
         assert!(!self.process.is_reaped(), "custom referee already reaped");
         let waited = self.process.try_wait("custom referee")?;
         match waited {
             Some(status) => {
-                self.process.kill_unit(resource);
+                self.process.kill_unit();
                 let (stdout_res, stderr) = self.process.join_pipes("custom referee");
                 self.process.clean_scratch()?;
                 if !status.success() {
@@ -295,7 +291,7 @@ impl CustomRefereeRun {
             }
             None if self.deadline.is_none_or(|limit| Instant::now() < limit) => Ok(None),
             None => {
-                let (_, wait_res) = self.process.kill_and_wait(resource, "custom referee");
+                let (_, wait_res) = self.process.kill_and_wait("custom referee");
                 self.process.join_all_threads();
                 let clean_res = self.process.clean_scratch();
                 wait_res?;
@@ -309,7 +305,7 @@ impl CustomRefereeRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::file_write_atomic;
+    use crate::fs_safe::file_write_atomic;
 
     fn sample_referee_input() -> RefereeInput {
         RefereeInput {
@@ -361,7 +357,7 @@ mod tests {
         };
         let real_fast_scratch = std::mem::replace(&mut fast.process.scratch, PathBuf::from("/"));
         let fast_res = loop {
-            match fast.poll(None) {
+            match fast.poll() {
                 Ok(None) => std::thread::yield_now(),
                 other => break other,
             }
@@ -392,7 +388,7 @@ mod tests {
         };
         slow.deadline = Instant::now().checked_sub(Duration::from_secs(1));
         let real_slow_scratch = std::mem::replace(&mut slow.process.scratch, PathBuf::from("/"));
-        let timeout_res = slow.poll(None);
+        let timeout_res = slow.poll();
         slow.process.scratch = real_slow_scratch;
         let _ = file_write_atomic(&pkg.join("release"), b"");
         let _ = remove_dir_all_safe(&slow.process.scratch);
@@ -444,7 +440,7 @@ printf '{"actions":[]}\n'
             Err(err) => panic!("start custom referee: {err}"),
         };
         let outcome = loop {
-            match run.poll(None) {
+            match run.poll() {
                 Ok(Some(out)) => break out,
                 Ok(None) => std::thread::yield_now(),
                 Err(err) => panic!("poll custom referee: {err}"),

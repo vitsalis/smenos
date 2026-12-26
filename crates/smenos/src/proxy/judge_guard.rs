@@ -3,7 +3,7 @@ use super::metering::{
 };
 use super::{MAX_HEADER_BYTES, SHUTDOWN_POLL_SLICE, lock_or_recover, recover_poison};
 use crate::config::{Prices, Provider};
-use crate::spend::TokenCounts;
+use crate::spend::{TokenCounts, budget_cap_reached};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -22,18 +22,6 @@ const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const PROXY_ERROR_HEADER: &str = "X-Smenos-Proxy-Error";
 const JUDGE_PERSIST_METERING_ERROR: &str = "failed to persist authoritative judge usage ledger";
 pub(super) const HEADER_END: &[u8] = b"\r\n\r\n";
-
-fn budget_cap_reached(spent: f64, budget_dollars: f64) -> bool {
-    assert!(
-        budget_dollars.is_finite() && budget_dollars > 0.0,
-        "judge_budget_dollars must be finite and positive"
-    );
-    if !spent.is_finite() || spent < 0.0 {
-        return true;
-    }
-    let tolerance = budget_dollars.max(spent) * (16.0 * f64::EPSILON);
-    spent + tolerance >= budget_dollars
-}
 
 pub(super) struct SharedJudgeState {
     ledger: SlotUsageLedger,
@@ -968,8 +956,7 @@ mod tests {
     use super::*;
 
     fn test_shared_state(budget_dollars: f64) -> Arc<SharedJudgeState> {
-        let Ok(ledger) = SlotUsageLedger::load(None, "judge", false, false, TokenCounts::default())
-        else {
+        let Ok(ledger) = SlotUsageLedger::load(None, "judge", false, false) else {
             panic!("in-memory ledger");
         };
         let prices = Prices {
@@ -1212,13 +1199,7 @@ mod tests {
         let _ = crate::fs_safe::remove_dir_all_safe(&root);
         let _cleanup = TempDir(root.clone());
         let usage_dir = root.join("proxy-usage");
-        let Ok(ledger) = SlotUsageLedger::load(
-            Some(&usage_dir),
-            "judge",
-            true,
-            false,
-            TokenCounts::default(),
-        ) else {
+        let Ok(ledger) = SlotUsageLedger::load(Some(&usage_dir), "judge", true, false) else {
             panic!("load judge ledger");
         };
         let prices = Prices {

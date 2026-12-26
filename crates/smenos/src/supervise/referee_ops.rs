@@ -2,14 +2,12 @@ use super::{
     CredentialIdentity, INBOX_MODIFY_KIND, INBOX_REFEREE_WARN_KIND, INBOX_WRAP_UP_BUDGET,
     INBOX_WRAP_UP_BUDGET_KIND, INBOX_WRAP_UP_CONTEXT, INBOX_WRAP_UP_CONTEXT_KIND, LegResetReason,
     Life, Phase, Reason, Standing, Supervisor,
-    lifecycle::{inbox_deliver, inbox_put_to, stop_running_agent},
-    reached_budget_cap, resolve_auth_file_identity, shares_credential,
+    lifecycle::{inbox_deliver, stop_running_agent},
+    resolve_auth_file_identity, shares_credential,
 };
-use crate::auth::default_account_for_provider;
 use crate::config::{
     BatonMode, DEFAULT_CHECK_EVERY_TURNS, DEFAULT_MODEL_CALL_SECONDS_MAX, Prices,
-    RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RefereeSpec, SandboxMode,
-    WRAP_UP_FRACTION,
+    RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RefereeSpec, WRAP_UP_FRACTION,
 };
 use crate::events::{RunEvent, since_epoch};
 use crate::fs_safe::prepare_agent_overlay_workdir;
@@ -19,8 +17,11 @@ use crate::referee::{
     ModelEndpoint, RefereeAction, RefereeAgentSnapshot, RefereeDecision, RefereeError,
     RefereeInput, RefereeVerdict,
 };
-use crate::session_dir::{SessionLegMarker, TRACES_DIRECTORY_NAME, write_session_leg};
-use crate::spend::{AgentEpoch, TokenCounts, add_finite_dollars};
+use crate::session_dir::{
+    SessionLegMarker, TRACES_DIRECTORY_NAME, create_session_subdirs, inbox_put_to_session,
+    write_session_leg,
+};
+use crate::spend::{AgentEpoch, TokenCounts, add_finite_dollars, budget_cap_reached};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -49,7 +50,71 @@ pub(super) struct DrainingReferee {
     pub(super) handle: JoinHandle<Result<RefereeVerdict, RefereeError>>,
 }
 
+#[derive(Default)]
+struct RefereeCheckEvent {
+    agent: Option<u32>,
+    leg: Option<u64>,
+    tool_calls: Option<u64>,
+    trigger: &'static str,
+    status: &'static str,
+    cancelled: bool,
+    stale_discarded: bool,
+    actions_count: Option<usize>,
+    verdict: Option<&'static str>,
+    decision: Option<&'static str>,
+    plateau_score: Option<u8>,
+    diagnosis: Option<String>,
+    error: Option<String>,
+    tokens: TokenCounts,
+    spend_dollars: f64,
+}
+
+pub(super) fn normalize_notice(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+pub(super) fn merge_notices(existing: Option<String>, next: Option<String>) -> Option<String> {
+    match (existing, next) {
+        (Some(mut prev), Some(next)) => {
+            if !prev.ends_with('\n') {
+                prev.push('\n');
+            }
+            prev.push_str(&next);
+            Some(prev)
+        }
+        (Some(prev), None) => Some(prev),
+        (None, Some(next)) => Some(next),
+        (None, None) => None,
+    }
+}
+
 impl Supervisor {
+    fn emit_referee_check(&mut self, check: RefereeCheckEvent) -> Result<(), String> {
+        self.journal.event(&RunEvent::RefereeCheck {
+            agent: check.agent,
+            leg: check.leg,
+            tool_calls: check.tool_calls,
+            trigger: check.trigger.to_owned(),
+            status: check.status.to_owned(),
+            cancelled: check.cancelled,
+            stale_discarded: check.stale_discarded,
+            actions_count: check.actions_count,
+            verdict: check.verdict.map(str::to_owned),
+            decision: check.decision.map(str::to_owned),
+            plateau_score: check.plateau_score,
+            diagnosis: check.diagnosis,
+            error: check.error,
+            input_tokens: check.tokens.input_tokens,
+            cached_input_tokens: check.tokens.cached_input_tokens,
+            cache_write_input_tokens: check.tokens.cache_write_input_tokens,
+            output_tokens: check.tokens.output_tokens,
+            referee_spend_dollars: check.spend_dollars,
+        })
+    }
+
     pub(super) fn cancel_in_flight_referee(&mut self, index: usize) {
         if let Some(inflight) = self.agents[index].leg.in_flight_referee.take() {
             self.draining_referees.push(DrainingReferee {
@@ -101,36 +166,19 @@ impl Supervisor {
                 std::thread::sleep(POLL_PAUSE);
             }
         }
+        let _ = self.poll_draining_referees()?;
         let leftover = std::mem::take(&mut self.draining_referees);
         for item in leftover {
-            if item.handle.is_finished() {
-                let outcome = item.handle.join().map_err(|_| {
-                    format!("referee worker thread panicked for agent {}", item.agent)
-                })?;
-                self.record_cancelled_referee_outcome(item.agent, item.leg, &item.prices, outcome)?;
-            } else {
-                drop(item.handle);
-                self.journal.event(&RunEvent::RefereeCheck {
-                    agent: Some(item.agent),
-                    leg: Some(item.leg),
-                    tool_calls: None,
-                    trigger: "plateau".to_owned(),
-                    status: "cancelled".to_owned(),
-                    cancelled: true,
-                    stale_discarded: false,
-                    actions_count: None,
-                    verdict: Some("cancelled".to_owned()),
-                    decision: None,
-                    plateau_score: None,
-                    diagnosis: None,
-                    error: None,
-                    input_tokens: 0,
-                    cached_input_tokens: 0,
-                    cache_write_input_tokens: 0,
-                    output_tokens: 0,
-                    referee_spend_dollars: 0.0,
-                })?;
-            }
+            drop(item.handle);
+            self.emit_referee_check(RefereeCheckEvent {
+                agent: Some(item.agent),
+                leg: Some(item.leg),
+                trigger: "plateau",
+                status: "cancelled",
+                cancelled: true,
+                verdict: Some("cancelled"),
+                ..RefereeCheckEvent::default()
+            })?;
         }
         Ok(interrupted_during_grace)
     }
@@ -144,97 +192,52 @@ impl Supervisor {
     ) -> Result<(), String> {
         match outcome {
             Ok(verdict) => {
-                let call_dollars =
+                let spend_dollars =
                     self.record_referee_tokens_with_prices(agent, prices, verdict.usage)?;
-                self.journal.event(&RunEvent::RefereeCheck {
+                self.emit_referee_check(RefereeCheckEvent {
                     agent: Some(agent),
                     leg: Some(leg),
-                    tool_calls: None,
-                    trigger: "plateau".to_owned(),
-                    status: "ok".to_owned(),
+                    trigger: "plateau",
+                    status: "ok",
                     cancelled: true,
-                    stale_discarded: false,
-                    actions_count: None,
-                    verdict: None,
-                    decision: Some(verdict.decision.as_str().to_owned()),
+                    decision: Some(verdict.decision.as_str()),
                     plateau_score: Some(verdict.plateau_score),
                     diagnosis: Some(verdict.diagnosis),
-                    error: None,
-                    input_tokens: verdict.usage.input_tokens,
-                    cached_input_tokens: verdict.usage.cached_input_tokens,
-                    cache_write_input_tokens: verdict.usage.cache_write_input_tokens,
-                    output_tokens: verdict.usage.output_tokens,
-                    referee_spend_dollars: call_dollars,
+                    tokens: verdict.usage,
+                    spend_dollars,
+                    ..RefereeCheckEvent::default()
                 })?;
             }
-            Err(RefereeError::Transient { detail, usage }) => {
+            Err(ref_err @ (RefereeError::Transient { .. } | RefereeError::Fatal { .. })) => {
+                let (status, detail, usage) = match ref_err {
+                    RefereeError::Transient { detail, usage } => ("transient_error", detail, usage),
+                    RefereeError::Fatal { detail, usage } => ("fatal_error", detail, usage),
+                    RefereeError::UsageLimit(_) => unreachable!("matched Transient or Fatal"),
+                };
                 let tokens = usage.unwrap_or_default();
-                let call_dollars = self.record_referee_tokens_with_prices(agent, prices, tokens)?;
-                self.journal.event(&RunEvent::RefereeCheck {
+                let spend_dollars =
+                    self.record_referee_tokens_with_prices(agent, prices, tokens)?;
+                self.emit_referee_check(RefereeCheckEvent {
                     agent: Some(agent),
                     leg: Some(leg),
-                    tool_calls: None,
-                    trigger: "plateau".to_owned(),
-                    status: "transient_error".to_owned(),
+                    trigger: "plateau",
+                    status,
                     cancelled: true,
-                    stale_discarded: false,
-                    actions_count: None,
-                    verdict: None,
-                    decision: None,
-                    plateau_score: None,
-                    diagnosis: None,
                     error: Some(detail),
-                    input_tokens: tokens.input_tokens,
-                    cached_input_tokens: tokens.cached_input_tokens,
-                    cache_write_input_tokens: tokens.cache_write_input_tokens,
-                    output_tokens: tokens.output_tokens,
-                    referee_spend_dollars: call_dollars,
-                })?;
-            }
-            Err(RefereeError::Fatal { detail, usage }) => {
-                let tokens = usage.unwrap_or_default();
-                let call_dollars = self.record_referee_tokens_with_prices(agent, prices, tokens)?;
-                self.journal.event(&RunEvent::RefereeCheck {
-                    agent: Some(agent),
-                    leg: Some(leg),
-                    tool_calls: None,
-                    trigger: "plateau".to_owned(),
-                    status: "fatal_error".to_owned(),
-                    cancelled: true,
-                    stale_discarded: false,
-                    actions_count: None,
-                    verdict: None,
-                    decision: None,
-                    plateau_score: None,
-                    diagnosis: None,
-                    error: Some(detail),
-                    input_tokens: tokens.input_tokens,
-                    cached_input_tokens: tokens.cached_input_tokens,
-                    cache_write_input_tokens: tokens.cache_write_input_tokens,
-                    output_tokens: tokens.output_tokens,
-                    referee_spend_dollars: call_dollars,
+                    tokens,
+                    spend_dollars,
+                    ..RefereeCheckEvent::default()
                 })?;
             }
             Err(RefereeError::UsageLimit(detail)) => {
-                self.journal.event(&RunEvent::RefereeCheck {
+                self.emit_referee_check(RefereeCheckEvent {
                     agent: Some(agent),
                     leg: Some(leg),
-                    tool_calls: None,
-                    trigger: "plateau".to_owned(),
-                    status: "usage_limit".to_owned(),
+                    trigger: "plateau",
+                    status: "usage_limit",
                     cancelled: true,
-                    stale_discarded: false,
-                    actions_count: None,
-                    verdict: None,
-                    decision: None,
-                    plateau_score: None,
-                    diagnosis: None,
                     error: Some(detail),
-                    input_tokens: 0,
-                    cached_input_tokens: 0,
-                    cache_write_input_tokens: 0,
-                    output_tokens: 0,
-                    referee_spend_dollars: 0.0,
+                    ..RefereeCheckEvent::default()
                 })?;
             }
         }
@@ -261,32 +264,21 @@ impl Supervisor {
             };
             return (endpoint, spec.prices.clone(), credential);
         }
-        let slot_agent = self
-            .agents
-            .iter()
-            .find(|agent| agent.is_active())
-            .map_or(1, |agent| agent.number);
-        let native = self.setup.runner(slot_agent);
-        let credential = self
-            .agents
-            .get(slot_agent as usize - 1)
-            .and_then(|agent| agent.credential.clone())
-            .unwrap_or_else(|| CredentialIdentity {
-                provider: native.provider,
-                auth_file: resolve_auth_file_identity(native.auth_file),
-            });
-        let top_provider = self.setup.config.provider.unwrap_or_default();
-        let top_account = self
-            .setup
-            .config
-            .account
-            .as_deref()
-            .unwrap_or_else(|| default_account_for_provider(top_provider));
+        let Some(active) = self.agents.iter().find(|agent| agent.is_active()) else {
+            unreachable!("plateau referee is triggered only for an active agent");
+        };
+        let Some(credential) = active.credential.clone() else {
+            unreachable!("live supervisor agent has a credential");
+        };
+        let slot_agent = active.number;
+        let slot = self.setup.config.slot(slot_agent);
+        let top_provider = self.setup.config.top_provider();
+        let top_account = self.setup.config.top_account();
         if let (Some(top_model), Some(top_prices)) =
             (&self.setup.config.model, &self.setup.config.prices)
-            && native.provider == top_provider
-            && native.api_base == self.setup.config.api_base
-            && native.account == top_account
+            && slot.provider == top_provider
+            && slot.api_base == self.setup.config.api_base
+            && slot.account == top_account
         {
             let trimmed = self.setup.config.reasoning_effort.trim();
             let effort = if trimmed.eq_ignore_ascii_case("none")
@@ -303,30 +295,30 @@ impl Supervisor {
                 model: top_model.clone(),
                 reasoning_effort: effort.to_owned(),
                 api_base: self.setup.config.api_base.clone(),
-                auth_file: native.auth_file.to_path_buf(),
+                auth_file: slot.auth_file.clone(),
                 max_output_tokens: self.setup.config.max_output_tokens,
                 timeout: Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX),
             };
             let resolved_prices = top_prices.resolved_for_provider(top_provider);
             return (endpoint, resolved_prices, credential);
         }
-        let trimmed = native.reasoning_effort.trim();
+        let trimmed = slot.reasoning_effort.trim();
         let effort = if trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("off")
             || trimmed.eq_ignore_ascii_case("low")
             || trimmed.eq_ignore_ascii_case("medium")
         {
-            native.reasoning_effort
+            slot.reasoning_effort.as_str()
         } else {
             RELAY_REFEREE_REASONING_EFFORT
         };
         let endpoint = ModelEndpoint {
-            provider: native.provider,
-            model: native.model.to_owned(),
+            provider: slot.provider,
+            model: slot.model.clone(),
             reasoning_effort: effort.to_owned(),
-            api_base: native.api_base.to_owned(),
-            auth_file: native.auth_file.to_path_buf(),
-            max_output_tokens: native.max_output_tokens,
+            api_base: slot.api_base.clone(),
+            auth_file: slot.auth_file.clone(),
+            max_output_tokens: slot.max_output_tokens,
             timeout: Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX),
         };
         let prices = self.setup.config.prices_for_agent(slot_agent).clone();
@@ -351,17 +343,10 @@ impl Supervisor {
         referee_credential: &CredentialIdentity,
         message: String,
     ) -> Result<Option<Reason>, String> {
-        let matching_active: Vec<usize> = self
-            .agents
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, agent)| {
-                (agent.is_active()
-                    && shares_credential(Some(referee_credential), agent.credential.as_ref()))
-                .then_some(idx)
-            })
-            .collect();
-        if let Some(&first_match) = matching_active.first() {
+        if let Some(first_match) = self.agents.iter().position(|agent| {
+            agent.is_active()
+                && shares_credential(Some(referee_credential), agent.credential.as_ref())
+        }) {
             return self.handle_usage_limit(first_match, Some(message));
         }
         if self.setup.config.referee_model.is_none()
@@ -389,7 +374,7 @@ impl Supervisor {
             let leg_dollars = self.agents[index]
                 .spend_state
                 .current_session_dollars(tokens, prices, number)?;
-            if reached_budget_cap(leg_dollars, leg_budget_dollars) {
+            if budget_cap_reached(leg_dollars, leg_budget_dollars) {
                 return Ok(Some(LegResetReason::LegBudget));
             }
         }
@@ -435,8 +420,8 @@ impl Supervisor {
                 .spend_state
                 .current_session_dollars(tokens, prices, number)?;
             let budget_threshold = WRAP_UP_FRACTION * leg_cap;
-            if reached_budget_cap(leg_spend, budget_threshold)
-                && !reached_budget_cap(leg_spend, leg_cap)
+            if budget_cap_reached(leg_spend, budget_threshold)
+                && !budget_cap_reached(leg_spend, leg_cap)
             {
                 self.agents[index].leg.warned_budget_wrap_up = true;
                 self.cancel_in_flight_referee(index);
@@ -449,6 +434,12 @@ impl Supervisor {
                     return Ok(false);
                 }
                 delivered = true;
+            }
+        }
+        if delivered {
+            self.agents[index].leg.quiesced_idle = false;
+            if let Life::Running(running) = &mut self.agents[index].life {
+                running.wrap_up_delivered = true;
             }
         }
         Ok(delivered)
@@ -476,18 +467,7 @@ impl Supervisor {
             }
             _ => None,
         };
-        let merged_notice = match (existing_notice, initial_modify_notice) {
-            (Some(mut prev), Some(next)) => {
-                if !prev.ends_with('\n') {
-                    prev.push('\n');
-                }
-                prev.push_str(&next);
-                Some(prev)
-            }
-            (Some(prev), None) => Some(prev),
-            (None, Some(next)) => Some(next),
-            (None, None) => None,
-        };
+        let merged_notice = merge_notices(existing_notice, initial_modify_notice);
         self.agent_journal_read(index)?;
         self.spool_accept()?;
         if self.budget_cap_reached()? {
@@ -591,15 +571,15 @@ impl Supervisor {
         leg: u64,
     ) -> Result<(), String> {
         let agent = self.agents[index].number;
-        self.setup.session_create_dirs(agent)?;
-        if self.setup.config.sandbox == SandboxMode::Bwrap && self.setup.use_workspace_overlay {
-            let _ = prepare_agent_overlay_workdir(&self.setup.overlay_root, agent)?;
+        create_session_subdirs(&self.setup.run, agent)?;
+        if self.setup.use_workspace_overlay {
+            prepare_agent_overlay_workdir(&self.setup.overlay_root, agent)?;
         }
         self.seed_leg_workspace(index)?;
         self.setup
-            .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)?;
+            .session_refresh_with_hints(agent, self.agents[index].leg.seeded_line.as_deref())?;
         if let Some(notice) = self.agents[index].leg.pending_initial_notice.as_deref() {
-            inbox_put_to(&self.agents[index], INBOX_MODIFY_KIND, notice)?;
+            inbox_put_to_session(&self.agents[index].session, INBOX_MODIFY_KIND, notice)?;
         }
         write_session_leg(&self.setup.run, agent, SessionLegMarker::Leg(leg))?;
         self.agents[index].leg.pending_initial_notice = None;
@@ -728,7 +708,7 @@ impl Supervisor {
                 peak_context_tokens: self.agents[index].journal.peak_context_tokens(),
                 context_window_tokens: self.setup.config.context_window_for_agent(number),
                 total_dollars,
-                digest: Some(digest),
+                digest,
             });
         }
         Ok(RefereeInput {
@@ -746,14 +726,9 @@ impl Supervisor {
         })
     }
 
-    fn poll_custom_referee(
-        &mut self,
-        command: &str,
-        sandbox: SandboxMode,
-        time_limit_seconds: u64,
-    ) -> Result<Option<Reason>, String> {
+    fn poll_custom_referee(&mut self) -> Result<Option<Reason>, String> {
         if let Some(mut active) = self.in_flight_custom_referee.take() {
-            match active.run.poll(self.setup.referee_memory.as_ref())? {
+            match active.run.poll()? {
                 None => {
                     self.in_flight_custom_referee = Some(active);
                     return Ok(None);
@@ -806,45 +781,26 @@ impl Supervisor {
                         RefereeAction::StopRun { reason } => Some(reason.clone()),
                         _ => None,
                     });
-                    self.journal.event(&RunEvent::RefereeCheck {
-                        agent: None,
-                        leg: None,
-                        tool_calls: None,
-                        trigger: "command".to_owned(),
-                        status: "ok".to_owned(),
-                        cancelled: false,
+                    self.emit_referee_check(RefereeCheckEvent {
+                        trigger: "command",
+                        status: "ok",
                         stale_discarded,
                         actions_count: Some(total_actions),
-                        verdict: None,
-                        decision: stop_run_reason.as_ref().map(|_| "stop_run".to_owned()),
-                        plateau_score: None,
+                        decision: stop_run_reason.as_ref().map(|_| "stop_run"),
                         diagnosis: stop_run_reason.filter(|reason| !reason.is_empty()),
-                        error: None,
-                        input_tokens: 0,
-                        cached_input_tokens: 0,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 0,
-                        referee_spend_dollars: 0.0,
+                        ..RefereeCheckEvent::default()
                     })?;
                     for action in valid_actions {
                         match action {
                             RefereeAction::WarnAgent { agent, message } => {
-                                let expected_leg = active.trigger_legs.get(&agent).copied();
-                                if let Some(idx) = agent
-                                    .checked_sub(1)
-                                    .map(|i| i as usize)
-                                    .filter(|&i| i < self.agents.len())
-                                    && self.agents[idx].is_active()
+                                let idx = agent as usize - 1;
+                                if self.agents[idx].is_active()
                                     && !matches!(
                                         self.agents[idx].life,
                                         Life::WaitingCapReset { .. }
                                     )
-                                    && Some(self.agents[idx].leg.current) == expected_leg
                                 {
-                                    let mut formatted = message;
-                                    if !formatted.ends_with('\n') {
-                                        formatted.push('\n');
-                                    }
+                                    let formatted = normalize_notice(message);
                                     if let Err(error) = inbox_deliver(
                                         &mut self.agents[idx],
                                         INBOX_REFEREE_WARN_KIND,
@@ -855,13 +811,8 @@ impl Supervisor {
                                 }
                             }
                             RefereeAction::ResetLeg { agent, reason } => {
-                                let expected_leg = active.trigger_legs.get(&agent).copied();
-                                if let Some(idx) = agent
-                                    .checked_sub(1)
-                                    .map(|i| i as usize)
-                                    .filter(|&i| i < self.agents.len())
-                                    && self.agents[idx].is_active()
-                                    && Some(self.agents[idx].leg.current) == expected_leg
+                                let idx = agent as usize - 1;
+                                if self.agents[idx].is_active()
                                     && let Some(stop_reason) = self.begin_or_defer_cap_reset(
                                         idx,
                                         LegResetReason::Referee {
@@ -881,47 +832,18 @@ impl Supervisor {
                     }
                 }
                 Some(CustomRefereeOutcome::TimedOut) => {
-                    self.journal.event(&RunEvent::RefereeCheck {
-                        agent: None,
-                        leg: None,
-                        tool_calls: None,
-                        trigger: "command".to_owned(),
-                        status: "timeout".to_owned(),
-                        cancelled: false,
-                        stale_discarded: false,
-                        actions_count: None,
-                        verdict: None,
-                        decision: None,
-                        plateau_score: None,
-                        diagnosis: None,
-                        error: None,
-                        input_tokens: 0,
-                        cached_input_tokens: 0,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 0,
-                        referee_spend_dollars: 0.0,
+                    self.emit_referee_check(RefereeCheckEvent {
+                        trigger: "command",
+                        status: "timeout",
+                        ..RefereeCheckEvent::default()
                     })?;
                 }
                 Some(CustomRefereeOutcome::Failed(error)) => {
-                    self.journal.event(&RunEvent::RefereeCheck {
-                        agent: None,
-                        leg: None,
-                        tool_calls: None,
-                        trigger: "command".to_owned(),
-                        status: "error".to_owned(),
-                        cancelled: false,
-                        stale_discarded: false,
-                        actions_count: None,
-                        verdict: None,
-                        decision: None,
-                        plateau_score: None,
-                        diagnosis: None,
+                    self.emit_referee_check(RefereeCheckEvent {
+                        trigger: "command",
+                        status: "error",
                         error: Some(error),
-                        input_tokens: 0,
-                        cached_input_tokens: 0,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 0,
-                        referee_spend_dollars: 0.0,
+                        ..RefereeCheckEvent::default()
                     })?;
                 }
             }
@@ -940,15 +862,24 @@ impl Supervisor {
                 .map(|agent| (agent.number, agent.leg.current))
                 .collect();
             let baton_directory = self.setup.baton_directory();
-            let started = CustomRefereeRun::start(CustomRefereeStartSpec {
+            let RefereeSpec::Command {
                 command,
                 sandbox,
+                time_limit_seconds,
+                ..
+            } = &self.setup.effective_referee
+            else {
+                unreachable!("poll_custom_referee called only for command referee");
+            };
+            let started = CustomRefereeRun::start(CustomRefereeStartSpec {
+                command,
+                sandbox: *sandbox,
                 bwrap: self.setup.bwrap.as_ref(),
                 package_directory: &self.setup.package.directory,
                 run_directory: &self.setup.run,
                 baton_directory: &baton_directory,
                 input: &input,
-                time_limit_seconds,
+                time_limit_seconds: *time_limit_seconds,
                 resource: self.setup.referee_memory.as_ref(),
             })?;
             self.last_custom_referee_swarm_tools = current_swarm_tools;
@@ -965,7 +896,10 @@ impl Supervisor {
         if self.poll_draining_referees()? && self.budget_cap_reached()? {
             return Ok(Some(Reason::Budget));
         }
-        let effective_referee = self.setup.effective_referee.clone();
+        let plateau_check_every = match self.setup.effective_referee {
+            RefereeSpec::Plateau { check_every_turns } => Some(check_every_turns),
+            _ => None,
+        };
         for index in 0..self.agents.len() {
             let finished_ref = self.agents[index]
                 .leg
@@ -985,7 +919,7 @@ impl Supervisor {
                 self.spool_accept()?;
                 match outcome {
                     Ok(verdict) => {
-                        let call_dollars = self.record_referee_tokens_with_prices(
+                        let spend_dollars = self.record_referee_tokens_with_prices(
                             number,
                             &inflight.prices,
                             verdict.usage,
@@ -997,25 +931,19 @@ impl Supervisor {
                             || self.has_unsettled_submission(number, inflight.leg)
                             || self.agents[index].leg.submissions
                                 > inflight.leg_submissions_at_trigger;
-                        self.journal.event(&RunEvent::RefereeCheck {
+                        self.emit_referee_check(RefereeCheckEvent {
                             agent: Some(number),
                             leg: Some(inflight.leg),
                             tool_calls: Some(inflight.tool_calls_at_trigger),
-                            trigger: "plateau".to_owned(),
-                            status: "ok".to_owned(),
-                            cancelled: false,
+                            trigger: "plateau",
+                            status: "ok",
                             stale_discarded: stale && verdict.decision == RefereeDecision::Reset,
-                            actions_count: None,
-                            verdict: None,
-                            decision: Some(verdict.decision.as_str().to_owned()),
+                            decision: Some(verdict.decision.as_str()),
                             plateau_score: Some(verdict.plateau_score),
                             diagnosis: Some(verdict.diagnosis.clone()),
-                            error: None,
-                            input_tokens: verdict.usage.input_tokens,
-                            cached_input_tokens: verdict.usage.cached_input_tokens,
-                            cache_write_input_tokens: verdict.usage.cache_write_input_tokens,
-                            output_tokens: verdict.usage.output_tokens,
-                            referee_spend_dollars: call_dollars,
+                            tokens: verdict.usage,
+                            spend_dollars,
+                            ..RefereeCheckEvent::default()
                         })?;
                         if self.budget_cap_reached()? {
                             return Ok(Some(Reason::Budget));
@@ -1052,32 +980,36 @@ impl Supervisor {
                         }
                         continue;
                     }
-                    Err(RefereeError::Transient { detail, usage }) => {
+                    Err(
+                        ref_err @ (RefereeError::Transient { .. } | RefereeError::Fatal { .. }),
+                    ) => {
+                        let (is_fatal, status, detail, usage) = match ref_err {
+                            RefereeError::Transient { detail, usage } => {
+                                (false, "transient_error", detail, usage)
+                            }
+                            RefereeError::Fatal { detail, usage } => {
+                                (true, "fatal_error", detail, usage)
+                            }
+                            RefereeError::UsageLimit(_) => {
+                                unreachable!("matched Transient or Fatal")
+                            }
+                        };
                         let tokens = usage.unwrap_or_default();
-                        let call_dollars = self.record_referee_tokens_with_prices(
+                        let spend_dollars = self.record_referee_tokens_with_prices(
                             number,
                             &inflight.prices,
                             tokens,
                         )?;
-                        self.journal.event(&RunEvent::RefereeCheck {
+                        self.emit_referee_check(RefereeCheckEvent {
                             agent: Some(number),
                             leg: Some(inflight.leg),
                             tool_calls: Some(inflight.tool_calls_at_trigger),
-                            trigger: "plateau".to_owned(),
-                            status: "transient_error".to_owned(),
-                            cancelled: false,
-                            stale_discarded: false,
-                            actions_count: None,
-                            verdict: None,
-                            decision: None,
-                            plateau_score: None,
-                            diagnosis: None,
+                            trigger: "plateau",
+                            status,
                             error: Some(detail),
-                            input_tokens: tokens.input_tokens,
-                            cached_input_tokens: tokens.cached_input_tokens,
-                            cache_write_input_tokens: tokens.cache_write_input_tokens,
-                            output_tokens: tokens.output_tokens,
-                            referee_spend_dollars: call_dollars,
+                            tokens,
+                            spend_dollars,
+                            ..RefereeCheckEvent::default()
                         })?;
                         if self.budget_cap_reached()? {
                             return Ok(Some(Reason::Budget));
@@ -1088,47 +1020,9 @@ impl Supervisor {
                         if self.agents[index].leg.current == inflight.leg
                             && self.agents[index].is_active()
                         {
-                            self.agents[index].leg.last_referee_tool_calls =
-                                inflight.tool_calls_at_trigger;
-                        }
-                    }
-                    Err(RefereeError::Fatal { detail, usage }) => {
-                        let tokens = usage.unwrap_or_default();
-                        let call_dollars = self.record_referee_tokens_with_prices(
-                            number,
-                            &inflight.prices,
-                            tokens,
-                        )?;
-                        self.journal.event(&RunEvent::RefereeCheck {
-                            agent: Some(number),
-                            leg: Some(inflight.leg),
-                            tool_calls: Some(inflight.tool_calls_at_trigger),
-                            trigger: "plateau".to_owned(),
-                            status: "fatal_error".to_owned(),
-                            cancelled: false,
-                            stale_discarded: false,
-                            actions_count: None,
-                            verdict: None,
-                            decision: None,
-                            plateau_score: None,
-                            diagnosis: None,
-                            error: Some(detail),
-                            input_tokens: tokens.input_tokens,
-                            cached_input_tokens: tokens.cached_input_tokens,
-                            cache_write_input_tokens: tokens.cache_write_input_tokens,
-                            output_tokens: tokens.output_tokens,
-                            referee_spend_dollars: call_dollars,
-                        })?;
-                        if self.budget_cap_reached()? {
-                            return Ok(Some(Reason::Budget));
-                        }
-                        if Instant::now() >= self.deadline {
-                            return Ok(Some(Reason::Time));
-                        }
-                        if self.agents[index].leg.current == inflight.leg
-                            && self.agents[index].is_active()
-                        {
-                            self.agents[index].referee_disabled = true;
+                            if is_fatal {
+                                self.agents[index].referee_disabled = true;
+                            }
                             self.agents[index].leg.last_referee_tool_calls =
                                 inflight.tool_calls_at_trigger;
                         }
@@ -1161,12 +1055,6 @@ impl Supervisor {
             }
 
             if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
-                if self.budget_cap_reached()? {
-                    return Ok(Some(Reason::Budget));
-                }
-                if Instant::now() >= self.deadline {
-                    return Ok(Some(Reason::Time));
-                }
                 if let Some(reason) = self.begin_or_defer_cap_reset(index, hard_reason, None)? {
                     return Ok(Some(reason));
                 }
@@ -1175,21 +1063,15 @@ impl Supervisor {
 
             let _ = self.maybe_deliver_wrap_up_warnings(index)?;
 
-            if let RefereeSpec::Plateau { check_every_turns } = effective_referee
+            if let Some(check_every_turns) = plateau_check_every
                 && self.can_trigger_plateau_referee(index, check_every_turns)
             {
                 self.spawn_plateau_referee_check(index);
             }
         }
 
-        if let RefereeSpec::Command {
-            command,
-            sandbox,
-            time_limit_seconds,
-            ..
-        } = &effective_referee
-            && let Some(reason) =
-                self.poll_custom_referee(command, *sandbox, *time_limit_seconds)?
+        if matches!(self.setup.effective_referee, RefereeSpec::Command { .. })
+            && let Some(reason) = self.poll_custom_referee()?
         {
             return Ok(Some(reason));
         }

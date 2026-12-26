@@ -2,17 +2,16 @@ use super::{
     BASELINE_DIRECTORY_NAME, BRIEF_FILE_NAME, CATALOG_DIRECTORY_NAME, DEFAULT_CHECK_EVERY_TURNS,
     DEFAULT_JUDGE_CONCURRENCY, DEFAULT_REFEREE_MEMORY_BYTES, DEFAULT_REFEREE_TIME_LIMIT_SECONDS,
     Direction, FRONTIER_DIRECTORY_NAME, JUDGE_DIRECTORY_NAME, MANIFEST_FILE_NAME,
-    PUBLIC_DIRECTORY_NAME, RECORD_DIRECTORY_NAME, RECORD_FILE_NAME, REFEREE_DIRECTORY_NAME,
-    REJECTED_FILE_NAME, ROLES_DIRECTORY_NAME, SandboxMode, WORKSPACE_DIRECTORY_NAME,
-    duration_fits_instant, files_regular, relative_package_hint, validate_metric_name,
-    validate_role_name,
+    PUBLIC_DIRECTORY_NAME, RECORD_DIRECTORY_NAME, REFEREE_DIRECTORY_NAME, ROLES_DIRECTORY_NAME,
+    SandboxMode, WORKSPACE_DIRECTORY_NAME, duration_fits_instant, files_regular,
+    relative_package_hint, validate_metric_name, validate_role_name,
 };
 use crate::fs_safe::{
-    canonicalize_dir_or_file, collect_tree_inodes, file_read_regular_nofollow,
-    is_real_dir_nofollow, open_dir_nofollow, read_optional_utf8_regular_nofollow,
-    scan_tree_no_escaping_symlinks_or_forbidden_inodes, scan_tree_regular_only_no_forbidden_inodes,
-    sorted_dir_children_safe, symlink_metadata_nofollow, text_read_regular_nofollow,
+    collect_tree_inodes, file_read_regular_nofollow, is_real_dir_nofollow, open_dir_nofollow,
+    read_optional_utf8_regular_nofollow, scan_tree_no_escaping_symlinks_or_forbidden_inodes,
+    scan_tree_regular_only_no_forbidden_inodes, text_read_regular_nofollow,
 };
+use crate::judge::check_reserved_single_direction_filename;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -737,42 +736,6 @@ pub struct Package {
     pub baseline: Option<Vec<String>>,
 }
 
-fn validate_confined_package_subdir(
-    dir: &Path,
-    forbidden_inodes: &HashSet<(u64, u64)>,
-) -> Result<(), String> {
-    scan_tree_no_escaping_symlinks_or_forbidden_inodes(dir, forbidden_inodes)?;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        for child in sorted_dir_children_safe(&cur)? {
-            let meta = symlink_metadata_nofollow(&child)
-                .map_err(|error| format!("cannot inspect {}: {error}", child.display()))?;
-            let kind = meta.file_type();
-            if kind.is_dir() {
-                stack.push(child);
-            } else if kind.is_symlink() {
-                let resolved = canonicalize_dir_or_file(&child)
-                    .map_err(|error| format!("cannot resolve {}: {error}", child.display()))?;
-                let target_meta = symlink_metadata_nofollow(&resolved)
-                    .map_err(|error| format!("cannot inspect {}: {error}", resolved.display()))?;
-                if !target_meta.file_type().is_file() && !target_meta.file_type().is_dir() {
-                    return Err(format!(
-                        "{} points to {}, which is not a regular file or directory",
-                        child.display(),
-                        resolved.display()
-                    ));
-                }
-            } else if !kind.is_file() {
-                return Err(format!(
-                    "{} is not a regular file or directory",
-                    child.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 impl Package {
     pub fn read(directory: &Path) -> Result<Self, String> {
         Self::read_with_hint(directory, "")
@@ -784,7 +747,7 @@ impl Package {
     }
 
     fn read_with_hint(directory: &Path, hint: &str) -> Result<Self, String> {
-        let directory = canonicalize_dir_or_file(directory).map_err(|error| {
+        let directory = directory.canonicalize().map_err(|error| {
             format!(
                 "cannot use the package {}: {error}{hint}",
                 directory.display()
@@ -813,11 +776,11 @@ impl Package {
         let empty_inodes = HashSet::new();
         let candidate_judge = directory.join(JUDGE_DIRECTORY_NAME);
         if is_real_dir_nofollow(&candidate_judge)? {
-            validate_confined_package_subdir(&candidate_judge, &empty_inodes)?;
+            scan_tree_no_escaping_symlinks_or_forbidden_inodes(&candidate_judge, &empty_inodes)?;
         }
         let candidate_referee = directory.join(REFEREE_DIRECTORY_NAME);
         if is_real_dir_nofollow(&candidate_referee)? {
-            validate_confined_package_subdir(&candidate_referee, &empty_inodes)?;
+            scan_tree_no_escaping_symlinks_or_forbidden_inodes(&candidate_referee, &empty_inodes)?;
         }
         let mut forbidden_inodes = collect_tree_inodes(&candidate_judge)?;
         forbidden_inodes.extend(collect_tree_inodes(&candidate_referee)?);
@@ -825,7 +788,10 @@ impl Package {
         forbidden_inodes.extend(collect_tree_inodes(&directory.join(GIT_ENTRY_NAME))?);
         let candidate_public = directory.join(PUBLIC_DIRECTORY_NAME);
         let public_dir = if is_real_dir_nofollow(&candidate_public)? {
-            validate_confined_package_subdir(&candidate_public, &forbidden_inodes)?;
+            scan_tree_no_escaping_symlinks_or_forbidden_inodes(
+                &candidate_public,
+                &forbidden_inodes,
+            )?;
             Some(candidate_public)
         } else {
             None
@@ -842,13 +808,8 @@ impl Package {
             scan_tree_regular_only_no_forbidden_inodes(&candidate_baseline, &forbidden_inodes)?;
             let files = files_regular(&candidate_baseline)?;
             if matches!(manifest.objective, Objective::SingleDirection { .. }) {
-                for reserved in [RECORD_FILE_NAME, REJECTED_FILE_NAME] {
-                    if files.iter().any(|name| name == reserved) {
-                        return Err(format!(
-                            "{} cannot contain {reserved} on a single-direction package because {reserved} is reserved for record metadata; rename that file",
-                            candidate_baseline.display()
-                        ));
-                    }
+                for name in &files {
+                    check_reserved_single_direction_filename(name, Some(&candidate_baseline))?;
                 }
             }
             Some(files)

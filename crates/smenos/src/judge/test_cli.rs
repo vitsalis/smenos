@@ -1,6 +1,7 @@
 use super::{
     BATON_STAGE_NAME, JUDGE_BWRAP_RESERVED_PATHS, JudgeInput, JudgeRuntime, Judging, Judgment,
-    Outcome, SUBMISSION_STAGE_NAME, duplicate_finding_for_mode, withdraws_wrong,
+    Outcome, SUBMISSION_STAGE_NAME, check_reserved_single_direction_filename,
+    evaluate_baseline_synchronously, prepare_empty_baton_dir, settle_judgment,
 };
 use crate::auth::{
     default_account_for_provider, resolve_account_auth_file, validate_account_name,
@@ -10,15 +11,14 @@ use crate::cli::{TEST_JUDGE_USAGE, parse_provider_shorthand, split_flag, take_fl
 use crate::config::{
     BASELINE_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
     DEFAULT_REASONING_EFFORT, FRONTIER_FILE_NAME, ModelSpec, Objective, Package, Prices, Provider,
-    RECORD_FILE_NAME, REJECTED_FILE_NAME, SandboxMode, directory_create, file_write_atomic,
-    files_copy, files_regular, resolve_cli_path,
+    RECORD_FILE_NAME, SandboxMode, directory_create, files_copy, files_regular, resolve_cli_path,
 };
 use crate::fs_safe::{
-    copy_workspace_tree_nofollow, is_real_dir_nofollow, open_dir_nofollow, path_exists_nofollow,
-    remove_dir_all_safe, validate_filename,
+    copy_workspace_tree_nofollow, file_write_atomic, is_real_dir_nofollow, open_dir_nofollow,
+    path_exists_nofollow, remove_dir_all_safe, validate_filename,
 };
 use crate::proxy::Proxy;
-use crate::results::{self, FaultKind, Judged, Score};
+use crate::results::{Judged, Score};
 use crate::sandbox::{
     Bwrap, OomPolicy, ResourceLimit, is_bwrap_reserved_path, package_binds_for_judge,
     resolve_via_existing_ancestor,
@@ -27,6 +27,7 @@ use crate::spend::TokenCounts;
 use crate::status::{
     collapse_single_line, format_measure, format_metrics_display, format_sub_cent_dollars,
 };
+use crate::supervise::spawn_interrupt_watcher;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -34,7 +35,6 @@ use std::fs::DirBuilder;
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const TEST_JUDGE_SCRATCH_PREFIX: &str = "smenos-test-judge";
@@ -42,7 +42,6 @@ const BASELINE_STAGE_NAME: &str = "baseline-submission";
 const TEST_JUDGE_DIR_MODE: u32 = 0o700;
 const VAR_TMP_DIRECTORY: &str = "/var/tmp";
 const DEFAULT_TEST_JUDGE_BUDGET_DOLLARS: f64 = 5.0;
-const MAX_BASELINE_ATTEMPTS: u8 = 3;
 
 static TEST_JUDGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -126,18 +125,14 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
     let cap_prices = cap_prices_raw.resolved_for_provider(provider);
     Ok(ModelSpec {
         provider,
-        configured_provider: Some(provider),
         model: model.to_owned(),
         reasoning_effort: DEFAULT_REASONING_EFFORT.to_owned(),
         api_base: provider.default_api_base().to_owned(),
-        api_base_configured: false,
         account,
-        account_configured: true,
         auth_file,
         max_output_tokens: (provider == Provider::Anthropic)
             .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
         prices: cap_prices,
-        prices_raw: cap_prices_raw,
         timeout_seconds: None,
     })
 }
@@ -258,21 +253,6 @@ fn create_test_judge_scratch(
     create_test_judge_scratch_from(&candidates, package_dir, bwrap)
 }
 
-fn prepare_empty_baton_dir(baton_dir: &Path, objective: &Objective) -> Result<(), String> {
-    directory_create(baton_dir)?;
-    file_write_atomic(&baton_dir.join(REJECTED_FILE_NAME), b"[]\n")?;
-    match objective {
-        Objective::SingleDirection { .. } => {}
-        Objective::ParetoFrontier { .. } => {
-            file_write_atomic(&baton_dir.join(FRONTIER_FILE_NAME), b"[]\n")?;
-        }
-        Objective::Catalog { .. } => {
-            file_write_atomic(&baton_dir.join(CATALOG_FILE_NAME), b"[]\n")?;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Serialize)]
 struct TestRecordBatonMeta {
     id: u64,
@@ -300,56 +280,11 @@ fn check_submission_filenames(
 ) -> Result<(), String> {
     for name in files {
         validate_filename(name)?;
-    }
-    if matches!(objective, Objective::SingleDirection { .. }) {
-        for (reserved, label) in [
-            (RECORD_FILE_NAME, "record"),
-            (REJECTED_FILE_NAME, "rejected"),
-        ] {
-            if files.iter().any(|name| name == reserved) {
-                return Err(format!(
-                    "{} cannot contain {reserved} on a single-direction package because {reserved} is reserved for {label} metadata; rename that file",
-                    dir.display()
-                ));
-            }
+        if matches!(objective, Objective::SingleDirection { .. }) {
+            check_reserved_single_direction_filename(name, Some(dir))?;
         }
     }
     Ok(())
-}
-
-fn settle_test_judgment(
-    results: &[Judged],
-    number: u64,
-    author: Option<u32>,
-    baton_mode: BatonMode,
-    objective: &Objective,
-    judgment: Judgment,
-) -> Judgment {
-    let spend_dollars = judgment.spend_dollars();
-    if let Judgment::Valid {
-        score, withdraws, ..
-    } = &judgment
-    {
-        if let Err(why) = results::withdrawable(results, number, withdraws) {
-            return withdraws_wrong(&why, spend_dollars);
-        }
-        if matches!(objective, Objective::Catalog { rank: None })
-            && let Score::Finding { key, .. } = score
-        {
-            let existing = if baton_mode == BatonMode::Blind {
-                author.and_then(|agent| {
-                    let visible = results::blind_visible_results(results, agent);
-                    results::duplicate_key(visible.iter(), key, withdraws)
-                })
-            } else {
-                results::duplicate_key(results.iter(), key, withdraws)
-            };
-            if let Some(existing) = existing {
-                return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
-            }
-        }
-    }
-    judgment
 }
 
 fn stage_valid_baseline_into_baton(
@@ -414,105 +349,40 @@ fn evaluate_package_baseline_for_submission(
     let Some(baseline_files) = &package.baseline else {
         return Ok(Vec::new());
     };
-    let baseline_dir = package.directory.join(BASELINE_DIRECTORY_NAME);
+    let baseline_dir = package.baseline_directory();
     let _ = open_dir_nofollow(&baseline_dir)
         .map_err(|error| format!("cannot use {}: {error}", baseline_dir.display()))?;
     check_submission_filenames(&baseline_dir, baseline_files, &package.manifest.objective)?;
     let staged_baseline = scratch_root.join(BASELINE_STAGE_NAME);
     directory_create(&staged_baseline)?;
     files_copy(&baseline_dir, baseline_files, &staged_baseline)?;
-    let mut raw_judgment: Option<Judgment> = None;
-    for attempt in 1..=MAX_BASELINE_ATTEMPTS {
-        let input = JudgeInput {
-            submission_id: 0,
-            agent: None,
-            role: None,
-            leg: None,
-        };
-        let outcome = Judging::start(
-            scratch_root,
-            package,
-            input,
-            &staged_baseline,
-            baton_dir,
-            0,
-            runtime,
-        )?
-        .wait_interruptible(runtime, interrupted)?;
-        match outcome {
-            Outcome::Settled(judgment) => {
-                raw_judgment = Some(judgment);
-                break;
-            }
-            Outcome::Retry { feedback } => {
-                if attempt == MAX_BASELINE_ATTEMPTS {
-                    raw_judgment = Some(Judgment::JudgeFault {
-                        fault: FaultKind::JudgeError,
-                        feedback: format!(
-                            "judge requested retry {MAX_BASELINE_ATTEMPTS} times: {feedback}"
-                        ),
-                        spend_dollars: None,
-                    });
-                    break;
-                }
-            }
-            Outcome::UsageLimit(detail) => {
-                return Err(format!(
-                    "the judge reached its usage limit on the package's baseline ({detail}); try again later"
-                ));
-            }
-        }
-    }
-    let Some(raw_judgment) = raw_judgment else {
-        unreachable!("baseline loop produces a judgment");
+    let settled = evaluate_baseline_synchronously(
+        scratch_root,
+        package,
+        &staged_baseline,
+        baton_dir,
+        runtime,
+        interrupted,
+    )?;
+    let (verdict, _, _) = settled.into_verdict();
+    let baseline_judged = Judged {
+        number: 0,
+        author: None,
+        at: 0,
+        settled_seq: Some(0),
+        judge_spend_dollars: None,
+        baton: None,
+        files: baseline_files.clone(),
+        verdict,
     };
-    let settled = settle_test_judgment(
-        &[],
-        0,
-        None,
-        BatonMode::Observe,
+    stage_valid_baseline_into_baton(
+        &staged_baseline,
+        baseline_files,
+        baton_dir,
         &package.manifest.objective,
-        raw_judgment,
-    );
-    match settled {
-        Judgment::Valid { .. } => {
-            let (verdict, _, _) = settled.into_verdict();
-            let baseline_judged = Judged {
-                number: 0,
-                author: None,
-                at: 0,
-                settled_seq: Some(0),
-                judge_spend_dollars: None,
-                baton: None,
-                files: baseline_files.clone(),
-                verdict,
-            };
-            stage_valid_baseline_into_baton(
-                &staged_baseline,
-                baseline_files,
-                baton_dir,
-                &package.manifest.objective,
-                &baseline_judged,
-            )?;
-            Ok(vec![baseline_judged])
-        }
-        Judgment::Invalid { code, feedback, .. } => {
-            let suffix = code
-                .as_deref()
-                .map_or_else(String::new, |c| format!(" (code: {c})"));
-            Err(format!(
-                "the judge does not accept the package's baseline ({feedback}); fix {} or remove it{suffix}",
-                baseline_dir.display(),
-            ))
-        }
-        Judgment::JudgeFault {
-            fault, feedback, ..
-        } => Err(format!(
-            "the judge faulted on the package's baseline ({feedback}); fix {} or the judge ({})",
-            baseline_dir.display(),
-            fault.as_str(),
-        )),
-    }
+        &baseline_judged,
+    )?;
+    Ok(vec![baseline_judged])
 }
 
 fn emit_test_judge_output(
@@ -594,7 +464,7 @@ fn emit_test_judge_output(
                 root.insert("spend_dollars".to_owned(), json!(spend_dollars));
                 feedback.as_str()
             }
-            Outcome::Retry { feedback } => feedback.as_str(),
+            Outcome::Retry { feedback, .. } => feedback.as_str(),
             Outcome::UsageLimit(message) => message.as_str(),
         };
         root.insert("feedback".to_owned(), json!(feedback));
@@ -671,7 +541,7 @@ fn emit_test_judge_output(
             println!("judge\tjudge_fault ({})", fault.as_str());
             (*spend_dollars, None, feedback.as_str())
         }
-        Outcome::Retry { feedback } => {
+        Outcome::Retry { feedback, .. } => {
             println!("judge\tretry");
             (None, None, feedback.as_str())
         }
@@ -707,12 +577,7 @@ enum ExpectedVerdict {
 }
 
 pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, String> {
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let closed = Arc::clone(&interrupted);
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
-        closed.store(true, Ordering::Relaxed);
-    });
+    let interrupted = spawn_interrupt_watcher();
     let package_path = resolve_cli_path(package_raw, "package directory")?;
     let mut submission_raw: Option<String> = None;
     let mut model_raw: Option<String> = None;
@@ -757,7 +622,7 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
                     if value.trim().is_empty() {
                         return Err("--api-base is blank; give a valid API base URL".to_owned());
                     }
-                    crate::proxy::validate_base_url(value)
+                    agent::auth::validate_base_url(value)
                         .map_err(|error| format!("--api-base is not a valid URL: {error}"))?;
                     api_base_raw = Some(value.to_owned());
                 }
@@ -895,7 +760,6 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     };
     if let (Some(spec), Some(custom_base)) = (&mut judge_model_spec, api_base_raw) {
         spec.api_base = custom_base;
-        spec.api_base_configured = true;
     }
 
     let bwrap = if package.manifest.judge.needs_bwrap() {
@@ -1001,7 +865,7 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     )?
     .wait_interruptible(&runtime, &interrupted)?;
     if let Outcome::Settled(judgment) = outcome {
-        outcome = Outcome::Settled(settle_test_judgment(
+        outcome = Outcome::Settled(settle_judgment(
             &prior_results,
             sub_number,
             sub_author,

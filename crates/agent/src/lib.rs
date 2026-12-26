@@ -10,8 +10,12 @@ use serde::Deserialize;
 use serde_json::json;
 pub use session::{
     Config as SessionConfig, Credentials, EndReason, JournalEvent, JournalRecord, Provider,
-    RejectAction, TraceTurn, file_write_atomic, unix_seconds, user_message,
+    RejectAction, TraceTurn, file_write_atomic, file_write_atomic_with_mode,
+    open_append_jsonl_nofollow, open_regular_nofollow_opts, read_file_bounded, unix_seconds,
+    user_message,
 };
+#[cfg(target_os = "linux")]
+pub use session::{ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH};
 use session::{Session, Stop, tool_output_message};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -34,7 +38,7 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn collapse_single_line(text: &str) -> String {
+pub fn collapse_single_line(text: &str) -> String {
     if !text.contains(['\n', '\r']) {
         return text.trim().to_owned();
     }
@@ -217,7 +221,6 @@ fn model_call(
             Credentials::AuthFile(auth_file) => auth::resolve_token(
                 http,
                 session.config.provider,
-                None,
                 auth_file,
                 Some(Duration::from_secs(session.config.model_call_seconds_max)),
             )

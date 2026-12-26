@@ -1,11 +1,10 @@
 use super::{
-    AGENT_JOURNAL_FILE_NAME, Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT,
-    INBOX_CONTINUE_IMMEDIATE, INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, LegState, Life, Phase,
-    Reason, Running, Setup, Supervisor, WORK_DIRECTORY_NAME, continue_wait_seconds,
-    shares_credential,
+    Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT, INBOX_CONTINUE_IMMEDIATE,
+    INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, LegState, Life, Phase, Reason, Running, Setup,
+    Supervisor, continue_wait_seconds, shares_credential,
 };
 use crate::config::{
-    AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME,
+    AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONTINUE_MIN,
     DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, FRONTIER_FILE_NAME, Objective,
     PACKAGE_VARIABLE, Prices, RECORD_FILE_NAME, REJECTED_FILE_NAME, RESTART_WINDOW,
     RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND, SandboxMode, scrub_proxy_env,
@@ -24,14 +23,15 @@ use crate::sandbox::{
     next_scope_unit_name, package_binds_for_agent,
 };
 use crate::session_dir::{
-    HOME_DIRECTORY_NAME, LegTaskHints, TASK_FILE_NAME, begin_disk_leg_retirement,
-    create_session_subdirs, finish_disk_leg_retirement, inbox_put_to_session,
-    open_agent_command_io, open_output_tail_handle, prepare_session_for_start,
+    HOME_DIRECTORY_NAME, TASK_FILE_NAME, WORK_DIRECTORY_NAME, begin_disk_leg_retirement,
+    finish_disk_leg_retirement, inbox_put_to_session, open_agent_command_io,
+    open_output_tail_handle, prepare_session_for_start, read_output_last_line,
     restore_session_files, session_directory, write_session_files,
 };
 use crate::spend::{AgentEpoch, AgentJournal, TokenCounts};
 use crate::spool;
 use agent::kill_process_group as group_kill;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -62,15 +62,83 @@ fn backoff_wait_seconds(wait_base: u64, streak: u32) -> u64 {
     wait_base.saturating_mul(1_u64 << shift)
 }
 
-pub(super) fn inbox_put_to(agent: &Agent, kind: &str, text: &str) -> Result<(), String> {
-    inbox_put_to_session(&agent.session, kind, text)
+fn compute_exit_backoff(
+    then: &str,
+    elapsed: Duration,
+    wait_base: u64,
+    turn_tool_calls: u64,
+    continue_streak: &mut u32,
+    unhealthy_streak: &mut u32,
+) -> Option<u64> {
+    let rapid_or_idle = elapsed
+        < Duration::from_secs(wait_base.saturating_mul(CONTINUE_RAPID_FACTOR))
+        || turn_tool_calls == 0;
+    match then {
+        EXIT_CONTINUE => {
+            *unhealthy_streak = 0;
+            if wait_base > 0 && rapid_or_idle {
+                *continue_streak = continue_streak.saturating_add(1);
+                Some(backoff_wait_seconds(wait_base, *continue_streak))
+            } else {
+                *continue_streak = 0;
+                None
+            }
+        }
+        EXIT_RESTART => {
+            *continue_streak = 0;
+            if wait_base > 0 {
+                if !rapid_or_idle {
+                    *unhealthy_streak = 0;
+                }
+                *unhealthy_streak = unhealthy_streak.saturating_add(1);
+                Some(backoff_wait_seconds(wait_base, *unhealthy_streak))
+            } else {
+                *unhealthy_streak = 0;
+                None
+            }
+        }
+        EXIT_FINISHED | EXIT_ENDED | EXIT_REJECTED | EXIT_USAGE_LIMIT => {
+            *continue_streak = 0;
+            *unhealthy_streak = 0;
+            None
+        }
+        _ => unreachable!("every exit outcome is handled"),
+    }
+}
+
+fn prune_restart_window(restart_times: &mut VecDeque<Instant>, now: Instant) {
+    while restart_times
+        .front()
+        .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
+    {
+        restart_times.pop_front();
+    }
+}
+
+fn grant_restart_in_window(
+    restart_times: &mut VecDeque<Instant>,
+    now: Instant,
+) -> (&'static str, u64) {
+    prune_restart_window(restart_times, now);
+    let allowed = u64::from(DEFAULT_RESTARTS_MAX);
+    let then = if (restart_times.len() as u64) < allowed {
+        restart_times.push_back(now);
+        EXIT_RESTART
+    } else {
+        EXIT_ENDED
+    };
+    assert!(
+        (restart_times.len() as u64) <= allowed,
+        "granted restarts within window never exceed restarts_max"
+    );
+    (then, restart_times.len() as u64)
 }
 
 pub(super) fn inbox_deliver(agent: &mut Agent, kind: &str, text: &str) -> Result<(), String> {
     if !agent.has_session {
         return Ok(());
     }
-    inbox_put_to(agent, kind, text)?;
+    inbox_put_to_session(&agent.session, kind, text)?;
     agent.continue_streak = 0;
     if let Life::WaitingContinue { after } = &mut agent.life {
         *after = Instant::now();
@@ -127,7 +195,7 @@ impl Setup {
         }
     }
 
-    pub(super) fn task(&self, agent: u32, hints: &LegTaskHints) -> Result<String, String> {
+    pub(super) fn task(&self, agent: u32, seeded_line: Option<&str>) -> Result<String, String> {
         let config = &self.config;
         let run = &self.run;
         let (role_name, baton_mode, _) = self.slot_role_baton_leg(agent)?;
@@ -194,12 +262,12 @@ impl Setup {
             };
             facts.push(baton_fact);
             if baton_mode == BatonMode::Seed
-                && let Some(seeded_line) = &hints.seeded_line
+                && let Some(line) = seeded_line
             {
-                facts.push(seeded_line.clone());
+                facts.push(line.to_owned());
             }
-        } else if let Some(seeded_line) = &hints.seeded_line {
-            facts.push(seeded_line.clone());
+        } else if let Some(line) = seeded_line {
+            facts.push(line.to_owned());
         }
         let host_cpus = std::thread::available_parallelism()
             .map(NonZeroUsize::get)
@@ -240,10 +308,6 @@ impl Setup {
         Ok(task)
     }
 
-    pub(super) fn session_create_dirs(&self, agent: u32) -> Result<(), String> {
-        create_session_subdirs(&self.run, agent)
-    }
-
     fn proxy_socket_for_session(&self, agent: u32) -> Option<&Path> {
         match self.config.sandbox {
             SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
@@ -254,13 +318,13 @@ impl Setup {
     pub(super) fn session_refresh_with_hints(
         &self,
         agent: u32,
-        hints: &LegTaskHints,
+        seeded_line: Option<&str>,
     ) -> Result<bool, String> {
-        let native = self.runner(agent);
+        let slot = self.config.slot(agent);
         let session_config = self
             .config
-            .agent_config(&native, self.proxy_socket_for_session(agent));
-        let next_task = self.task(agent, hints)?;
+            .agent_config(slot, self.proxy_socket_for_session(agent));
+        let next_task = self.task(agent, seeded_line)?;
         write_session_files(
             &self.run,
             agent,
@@ -270,13 +334,13 @@ impl Setup {
         )
     }
 
-    pub(super) fn restore_session_config(&self, agent: u32, hints: &LegTaskHints) {
-        let native = self.runner(agent);
+    pub(super) fn restore_session_config(&self, agent: u32, seeded_line: Option<&str>) {
+        let slot = self.config.slot(agent);
         let session_config = self
             .config
-            .agent_config(&native, self.proxy_socket_for_session(agent));
+            .agent_config(slot, self.proxy_socket_for_session(agent));
         restore_session_files(&self.run, agent, DEFAULT_AGENT_PROMPT, &session_config);
-        if let Ok(task_text) = self.task(agent, hints) {
+        if let Ok(task_text) = self.task(agent, seeded_line) {
             let session = session_directory(&self.run, agent);
             if let Ok(session_dir) = open_dir_nofollow(&session) {
                 let _ = write_atomic_in_dir_nofollow(
@@ -298,7 +362,7 @@ impl Setup {
         let package = self.package_seen();
         let (_, baton_mode, _) = self.slot_role_baton_leg(agent)?;
         let host_baton_dir = self.baton_directory();
-        let native = self.runner(agent);
+        let slot = self.config.slot(agent);
         let Some(launch) = &self.launch else {
             unreachable!("validated run has agent launch");
         };
@@ -371,7 +435,6 @@ impl Setup {
                     (AGENT_VARIABLE, OsStr::new(&agent_value)),
                 ];
                 if baton_mode != BatonMode::Blind {
-                    binds.push(Bind::read_only(host_baton_dir.clone()));
                     binds.push(Bind::read_only_mapped(
                         host_baton_dir,
                         PathBuf::from(BATON_INSIDE),
@@ -398,7 +461,7 @@ impl Setup {
                 } else {
                     &custom_args
                 };
-                if native.allow_host_network {
+                if slot.allow_host_network {
                     bwrap.command_with_host_network(
                         confinement,
                         &env,
@@ -449,16 +512,14 @@ impl Supervisor {
         self.agent_journal_read(index)?;
         self.spool_accept()?;
         let tokens = self.agents[index].journal.tokens();
-        let fallback_prices = self.setup.config.prices_for_agent(agent).clone();
-        let fallback_model = self.setup.config.model_for_agent(agent).to_owned();
         let session_dollars = self.agents[index].spend_state.current_session_dollars(
             tokens,
-            &fallback_prices,
+            self.setup.config.prices_for_agent(agent),
             agent,
         )?;
         let (active_model, active_prices) = match self.agents[index].spend_state.active_epoch() {
             Some(epoch) => (epoch.model.clone(), epoch.prices.clone()),
-            None => (fallback_model, fallback_prices),
+            None => unreachable!("live supervisor agent has an active spend epoch"),
         };
         let trace_offset = begin_disk_leg_retirement(&self.setup.run, agent, old_leg)?;
         let leg_tools = self.agents[index].journal.tool_calls;
@@ -489,13 +550,12 @@ impl Supervisor {
         snapshot: &RetiredLegSnapshot,
         new_epoch: &AgentEpoch,
     ) -> Result<(), String> {
-        let session = session_directory(&self.setup.run, snapshot.agent);
         self.agents[index].leg = LegState::fresh(
             snapshot.new_leg,
             snapshot.trace_offset,
             since_epoch().as_secs(),
         );
-        self.agents[index].journal = AgentJournal::new(session.join(AGENT_JOURNAL_FILE_NAME));
+        self.agents[index].journal = AgentJournal::new(&self.setup.run, snapshot.agent);
         self.agents[index].last_journal_error = None;
         self.agents[index].journal_rejections_this_start = 0;
         self.agents[index].spend_state.apply_replaced(
@@ -553,10 +613,6 @@ impl Supervisor {
         for error in rejected {
             self.emit_journal_rejection(index, error)?;
         }
-        if self.agents[index].journal.tool_calls > self.agents[index].leg.last_observed_tool_calls {
-            self.agents[index].leg.last_observed_tool_calls = self.agents[index].journal.tool_calls;
-            self.agents[index].leg.quiesced_idle = false;
-        }
         Ok(())
     }
 
@@ -573,34 +629,15 @@ impl Supervisor {
             stop_running_agent(self.setup.memory.as_ref(), number, running)?;
         }
         let now = Instant::now();
-        let restart_times = &mut self.agents[index].restart_times;
-        while restart_times
-            .front()
-            .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
-        {
-            restart_times.pop_front();
-        }
-        let allowed = u64::from(DEFAULT_RESTARTS_MAX);
-        let then = if (restart_times.len() as u64) < allowed {
-            restart_times.push_back(now);
-            EXIT_RESTART
-        } else {
-            EXIT_ENDED
-        };
-        let window_restarts = restart_times.len() as u64;
+        let (then, window_restarts) =
+            grant_restart_in_window(&mut self.agents[index].restart_times, now);
         let wait_base = continue_wait_seconds();
-        let wait_seconds = if then == EXIT_RESTART {
-            self.agents[index].continue_streak = 0;
-            if wait_base > 0 {
-                let agent = &mut self.agents[index];
-                agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
-                Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
-            } else {
-                self.agents[index].unhealthy_streak = 0;
-                None
-            }
+        self.agents[index].continue_streak = 0;
+        let wait_seconds = if then == EXIT_RESTART && wait_base > 0 {
+            let agent = &mut self.agents[index];
+            agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
+            Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
         } else {
-            self.agents[index].continue_streak = 0;
             self.agents[index].unhealthy_streak = 0;
             None
         };
@@ -621,8 +658,6 @@ impl Supervisor {
                 .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
                 .unwrap_or(now);
             self.agents[index].life = Life::WaitingRestart { after };
-        } else {
-            self.agents[index].life = Life::Ended;
         }
         Ok(())
     }
@@ -633,7 +668,7 @@ impl Supervisor {
         kind: &str,
         text: &str,
     ) -> Result<bool, String> {
-        match inbox_put_to(&self.agents[index], kind, text) {
+        match inbox_put_to_session(&self.agents[index].session, kind, text) {
             Ok(()) => Ok(true),
             Err(error) => {
                 self.handle_agent_session_fault(index, error)?;
@@ -663,7 +698,7 @@ impl Supervisor {
         if self.setup.config.sandbox == SandboxMode::Bwrap {
             prepare_agent_tmp_directory(&self.setup.run, number)?;
             if self.setup.use_workspace_overlay {
-                let _ = prepare_agent_overlay_workdir(&self.setup.overlay_root, number)?;
+                prepare_agent_overlay_workdir(&self.setup.overlay_root, number)?;
             }
         }
         let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
@@ -692,6 +727,7 @@ impl Supervisor {
             output_start,
             started_at: Instant::now(),
             start_tool_calls: self.agents[index].journal.tool_calls,
+            wrap_up_delivered: false,
         })
     }
 
@@ -741,42 +777,21 @@ impl Supervisor {
         let now = Instant::now();
         let left = self.deadline.saturating_duration_since(now);
         let mut window_restarts = None;
+        let turn_wrap_up_delivered = running.wrap_up_delivered;
         let then = match status.code() {
-            Some(AGENT_REPLIED_STATUS) if left < self.setup.config.continue_min() => EXIT_FINISHED,
+            Some(AGENT_REPLIED_STATUS) if left < CONTINUE_MIN => EXIT_FINISHED,
             Some(AGENT_REPLIED_STATUS) => EXIT_CONTINUE,
             Some(AGENT_USAGE_LIMIT_STATUS) => EXIT_USAGE_LIMIT,
             Some(AGENT_FAILED_STATUS) if fresh_rejected => EXIT_REJECTED,
             Some(AGENT_FAILED_STATUS) if fatal_end => {
-                let restart_times = &mut self.agents[index].restart_times;
-                while restart_times
-                    .front()
-                    .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
-                {
-                    restart_times.pop_front();
-                }
-                window_restarts = Some(restart_times.len() as u64);
+                prune_restart_window(&mut self.agents[index].restart_times, now);
+                window_restarts = Some(self.agents[index].restart_times.len() as u64);
                 EXIT_ENDED
             }
             Some(_) | None => {
-                let restart_times = &mut self.agents[index].restart_times;
-                while restart_times
-                    .front()
-                    .is_some_and(|&oldest| now.saturating_duration_since(oldest) >= RESTART_WINDOW)
-                {
-                    restart_times.pop_front();
-                }
-                let allowed = u64::from(DEFAULT_RESTARTS_MAX);
-                let then = if (restart_times.len() as u64) < allowed {
-                    restart_times.push_back(now);
-                    EXIT_RESTART
-                } else {
-                    EXIT_ENDED
-                };
-                assert!(
-                    (restart_times.len() as u64) <= allowed,
-                    "granted restarts within window never exceed restarts_max"
-                );
-                window_restarts = Some(restart_times.len() as u64);
+                let (then, restarts) =
+                    grant_restart_in_window(&mut self.agents[index].restart_times, now);
+                window_restarts = Some(restarts);
                 then
             }
         };
@@ -785,51 +800,19 @@ impl Supervisor {
             .journal
             .tool_calls
             .saturating_sub(running.start_tool_calls);
-        let wait_seconds = match then {
-            EXIT_CONTINUE => {
-                self.agents[index].unhealthy_streak = 0;
-                let elapsed = now.saturating_duration_since(running.started_at);
-                let rapid_or_idle = elapsed
-                    < Duration::from_secs(wait_base.saturating_mul(CONTINUE_RAPID_FACTOR))
-                    || turn_tool_calls == 0;
-                if wait_base > 0 && rapid_or_idle {
-                    let agent = &mut self.agents[index];
-                    agent.continue_streak = agent.continue_streak.saturating_add(1);
-                    Some(backoff_wait_seconds(wait_base, agent.continue_streak))
-                } else {
-                    self.agents[index].continue_streak = 0;
-                    None
-                }
-            }
-            EXIT_RESTART => {
-                self.agents[index].continue_streak = 0;
-                let elapsed = now.saturating_duration_since(running.started_at);
-                let rapid_or_idle = elapsed
-                    < Duration::from_secs(wait_base.saturating_mul(CONTINUE_RAPID_FACTOR))
-                    || turn_tool_calls == 0;
-                if wait_base > 0 {
-                    let agent = &mut self.agents[index];
-                    if !rapid_or_idle {
-                        agent.unhealthy_streak = 0;
-                    }
-                    agent.unhealthy_streak = agent.unhealthy_streak.saturating_add(1);
-                    Some(backoff_wait_seconds(wait_base, agent.unhealthy_streak))
-                } else {
-                    self.agents[index].unhealthy_streak = 0;
-                    None
-                }
-            }
-            EXIT_FINISHED | EXIT_ENDED | EXIT_REJECTED | EXIT_USAGE_LIMIT => {
-                self.agents[index].continue_streak = 0;
-                self.agents[index].unhealthy_streak = 0;
-                None
-            }
-            _ => unreachable!("every exit outcome is handled"),
-        };
+        let elapsed = now.saturating_duration_since(running.started_at);
+        let agent = &mut self.agents[index];
+        let wait_seconds = compute_exit_backoff(
+            then,
+            elapsed,
+            wait_base,
+            turn_tool_calls,
+            &mut agent.continue_streak,
+            &mut agent.unhealthy_streak,
+        );
         let mut output_last_line = None;
         let event_output_last_line = if status.code() != Some(AGENT_REPLIED_STATUS) {
-            output_last_line = running
-                .output_last_line()
+            output_last_line = read_output_last_line(&mut running.output, running.output_start)
                 .map_err(|error| format!("cannot read the output of agent {number}: {error}"))?;
             self.agents[index].last_exit_failed = true;
             self.agents[index].last_failure_detail =
@@ -838,7 +821,7 @@ impl Supervisor {
                     .or_else(|| match (status.code(), status.signal()) {
                         (Some(code), _) => Some(format!("exit {code}")),
                         (None, Some(sig)) => Some(format!("signal {sig}")),
-                        (None, None) => Some("exited without status".to_owned()),
+                        (None, None) => unreachable!("a process ends with a code or a signal"),
                     });
             Some(output_last_line.clone())
         } else {
@@ -879,19 +862,17 @@ impl Supervisor {
                 self.agents[index].life = Life::WaitingContinue {
                     after: wait_after.unwrap_or(now),
                 };
-                let delivered_wrap_up = self.maybe_deliver_wrap_up_warnings(index)?;
+                let delivered_wrap_up =
+                    self.maybe_deliver_wrap_up_warnings(index)? || turn_wrap_up_delivered;
                 if !matches!(self.agents[index].life, Life::WaitingContinue { .. }) {
                     return Ok(None);
                 }
-                if delivered_wrap_up {
-                    self.agents[index].leg.quiesced_idle = false;
-                } else if self.agents[index].leg.starts > 1
+                if !delivered_wrap_up
+                    && self.agents[index].leg.starts > 1
                     && turn_tool_calls == 0
                     && !self.has_unsettled_submission(number, self.agents[index].leg.current)
                 {
                     self.agents[index].leg.quiesced_idle = true;
-                } else if turn_tool_calls > 0 {
-                    self.agents[index].leg.quiesced_idle = false;
                 }
                 if self.is_quiesced_stalled() {
                     return Ok(Some(Reason::Stalled));
@@ -925,12 +906,9 @@ impl Supervisor {
                 }
             }
             EXIT_FINISHED => {
-                self.agents[index].leg.quiesced_idle = false;
                 self.agents[index].life = Life::Finished;
             }
-            EXIT_ENDED | EXIT_REJECTED => {
-                self.agents[index].leg.quiesced_idle = false;
-            }
+            EXIT_ENDED | EXIT_REJECTED => {}
             _ => unreachable!("every exit outcome is handled"),
         }
         Ok(None)
@@ -964,6 +942,21 @@ impl Supervisor {
             .find_map(|(seen, triggered_by)| (seen == credential).then_some(*triggered_by))
     }
 
+    fn quiesce_agent_to_usage_limited(&mut self, index: usize) -> Result<(), String> {
+        let number = self.agents[index].number;
+        self.cancel_in_flight_referee(index);
+        self.agents[index].leg.quiesced_idle = false;
+        let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
+        self.agents[index].continue_streak = 0;
+        self.agents[index].unhealthy_streak = 0;
+        if let Life::Running(running) = previous {
+            stop_running_agent(self.setup.memory.as_ref(), number, running)?;
+            self.agent_journal_read(index)?;
+            self.agents[index].journal.clear_last_end();
+        }
+        Ok(())
+    }
+
     pub(super) fn handle_usage_limit(
         &mut self,
         index: usize,
@@ -971,16 +964,7 @@ impl Supervisor {
     ) -> Result<Option<Reason>, String> {
         let trigger_number = self.agents[index].number;
         let trigger_credential = self.agents[index].credential.clone();
-        self.cancel_in_flight_referee(index);
-        self.agents[index].leg.quiesced_idle = false;
-        let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
-        self.agents[index].continue_streak = 0;
-        self.agents[index].unhealthy_streak = 0;
-        if let Life::Running(running) = previous {
-            stop_running_agent(self.setup.memory.as_ref(), trigger_number, running)?;
-            self.agent_journal_read(index)?;
-            self.agents[index].journal.clear_last_end();
-        }
+        self.quiesce_agent_to_usage_limited(index)?;
         let has_healthy_other_credential =
             self.agents.iter().enumerate().any(|(other_index, other)| {
                 other_index != index
@@ -1027,16 +1011,7 @@ impl Supervisor {
             self.agents[index].is_active(),
             "only active siblings are quiesced"
         );
-        self.cancel_in_flight_referee(index);
-        self.agents[index].leg.quiesced_idle = false;
-        let previous = std::mem::replace(&mut self.agents[index].life, Life::UsageLimited);
-        self.agents[index].continue_streak = 0;
-        self.agents[index].unhealthy_streak = 0;
-        if let Life::Running(running) = previous {
-            stop_running_agent(self.setup.memory.as_ref(), number, running)?;
-            self.agent_journal_read(index)?;
-            self.agents[index].journal.clear_last_end();
-        }
+        self.quiesce_agent_to_usage_limited(index)?;
         self.journal.event(&RunEvent::AgentQuiesced {
             agent: number,
             reason: EXIT_USAGE_LIMIT.to_owned(),
@@ -1065,13 +1040,13 @@ impl Supervisor {
                 }
                 Life::WaitingContinue { after } => {
                     let after = *after;
-                    if left < self.setup.config.continue_min() {
+                    if left < CONTINUE_MIN {
                         self.agents[index].life = Life::Finished;
                         self.agents[index].continue_streak = 0;
                         self.agents[index].leg.quiesced_idle = false;
                         self.journal
                             .event(&RunEvent::AgentFinished { agent: number })?;
-                    } else if now >= after && now < self.deadline {
+                    } else if now >= after {
                         if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
                             if let Some(reason) =
                                 self.begin_or_defer_cap_reset(index, hard_reason, None)?
@@ -1151,33 +1126,133 @@ impl Supervisor {
 
     pub(super) fn agents_end(&mut self) -> Result<(), String> {
         if let Some(mut custom_ref) = self.in_flight_custom_referee.take() {
-            custom_ref.run.kill(self.setup.referee_memory.as_ref());
+            custom_ref.run.kill();
         }
         let mut first_error: Option<String> = None;
         for index in 0..self.agents.len() {
             self.cancel_in_flight_referee(index);
             self.agents[index].leg.quiesced_idle = false;
-            if matches!(self.agents[index].life, Life::Running(_)) {
-                let Life::Running(running) =
+            if self.agents[index].is_active()
+                && let Life::Running(running) =
                     std::mem::replace(&mut self.agents[index].life, Life::Ended)
-                else {
-                    unreachable!("matched running agent");
-                };
-                if let Err(error) = stop_running_agent(
+                && let Err(error) = stop_running_agent(
                     self.setup.memory.as_ref(),
                     self.agents[index].number,
                     running,
-                ) && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-            } else if self.agents[index].is_active() {
-                self.agents[index].life = Life::Ended;
+                )
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_backoff_escalates_on_rapid_crashes_and_caps() {
+        let mut continue_streak = 2;
+        let mut unhealthy_streak = 0;
+        let waits: Vec<Option<u64>> = (0..8)
+            .map(|_| {
+                compute_exit_backoff(
+                    EXIT_RESTART,
+                    Duration::from_secs(1),
+                    2,
+                    1,
+                    &mut continue_streak,
+                    &mut unhealthy_streak,
+                )
+            })
+            .collect();
+        assert_eq!(continue_streak, 0);
+        assert_eq!(unhealthy_streak, 8);
+        assert_eq!(
+            waits,
+            vec![
+                Some(2),
+                Some(4),
+                Some(8),
+                Some(16),
+                Some(32),
+                Some(64),
+                Some(64),
+                Some(64),
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_backoff_healthy_turn_resets_unhealthy_streak_while_idle_long_turn_does_not() {
+        let mut continue_streak = 0;
+        let mut unhealthy_streak = 3;
+        let after_idle_long = compute_exit_backoff(
+            EXIT_RESTART,
+            Duration::from_secs(100),
+            10,
+            0,
+            &mut continue_streak,
+            &mut unhealthy_streak,
+        );
+        assert_eq!(unhealthy_streak, 4);
+        assert_eq!(after_idle_long, Some(80));
+
+        let after_healthy = compute_exit_backoff(
+            EXIT_RESTART,
+            Duration::from_secs(40),
+            10,
+            1,
+            &mut continue_streak,
+            &mut unhealthy_streak,
+        );
+        assert_eq!(unhealthy_streak, 1);
+        assert_eq!(after_healthy, Some(10));
+    }
+
+    #[test]
+    fn exit_backoff_continue_resets_streaks_after_healthy_turn() {
+        let mut continue_streak = 0;
+        let mut unhealthy_streak = 3;
+        let rapid = compute_exit_backoff(
+            EXIT_CONTINUE,
+            Duration::from_secs(5),
+            10,
+            1,
+            &mut continue_streak,
+            &mut unhealthy_streak,
+        );
+        assert_eq!(unhealthy_streak, 0);
+        assert_eq!(continue_streak, 1);
+        assert_eq!(rapid, Some(10));
+
+        let idle_long = compute_exit_backoff(
+            EXIT_CONTINUE,
+            Duration::from_secs(60),
+            10,
+            0,
+            &mut continue_streak,
+            &mut unhealthy_streak,
+        );
+        assert_eq!(continue_streak, 2);
+        assert_eq!(idle_long, Some(20));
+
+        let healthy = compute_exit_backoff(
+            EXIT_CONTINUE,
+            Duration::from_secs(40),
+            10,
+            2,
+            &mut continue_streak,
+            &mut unhealthy_streak,
+        );
+        assert_eq!(continue_streak, 0);
+        assert_eq!(unhealthy_streak, 0);
+        assert_eq!(healthy, None);
     }
 }

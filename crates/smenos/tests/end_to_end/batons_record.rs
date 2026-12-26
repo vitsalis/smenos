@@ -229,7 +229,7 @@ await test -e $ROOT/two-heard
 exit 1"#,
         r#"
 await test -e $ROOT/replaced-zero
-cp "$SMENOS_RUN/record/record.json" seen_record.json
+cp "$SMENOS_BATON/record.json" seen_record.json
 touch $ROOT/two-heard
 exit 1"#,
     ])

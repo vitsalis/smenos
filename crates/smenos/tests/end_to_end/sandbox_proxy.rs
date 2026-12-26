@@ -1281,3 +1281,104 @@ fn builtin_proxy_fails_closed_when_usage_persistence_breaks_mid_run() {
         "host path leaked: {last_line}"
     );
 }
+
+#[test]
+fn judge_proxy_fails_closed_when_usage_persistence_breaks_mid_run() {
+    let (req0_tx, req0_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let (port, seen) = spawn_mock_model_server(move |_body, index| {
+        if index == 0 {
+            let _ = req0_tx.send(());
+            let _ = release_rx
+                .lock()
+                .expect("lock release")
+                .recv_timeout(STATE_WAIT);
+        }
+        (
+            200,
+            "application/json",
+            json!({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 1_000_000},
+            })
+            .to_string(),
+        )
+    });
+
+    let judge_cmd = format!(
+        r#"python3 - <<'PY'
+import json, os, socket, sys
+
+{py_unix_raw}
+
+sock = os.environ["SMENOS_PROXY_SOCKET"]
+body = json.dumps({{"model": "gpt-test", "input": "grade"}}).encode()
+req = f"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {{len(body)}}\r\nConnection: close\r\n\r\n".encode() + body
+resp = unix_raw_bytes(req, sock, 10.0)
+if not resp.startswith(b"HTTP/1.1 200 "):
+    sys.stderr.write(f"unexpected judge proxy reply: {{resp[:200]!r}}\n")
+    sys.exit(2)
+print(json.dumps({{"status": "valid", "score": 1, "feedback": "ok"}}))
+PY"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
+
+    let swarm = Swarm::new(&[
+        "echo 1 > answer\nsubmit answer > /dev/null\necho 2 > answer\nsubmit answer > /dev/null\nexit 1",
+    ]);
+    write_valid_openai_auth(&swarm);
+    let swarm = swarm
+        .with(
+            "judge_model",
+            json!({
+                "provider": "openai-responses",
+                "model": "gpt-test",
+                "account": "openai",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
+                "timeout_seconds": 10,
+            }),
+        )
+        .with("judge_budget_dollars", json!(0.50))
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "command": judge_cmd,
+                "sandbox": "bwrap",
+                "concurrency": 1,
+                "time_limit_seconds": 15,
+                "memory_bytes": 134_217_728,
+            },
+        }));
+
+    let child = swarm.spawn();
+    req0_rx
+        .recv_timeout(STATE_WAIT)
+        .expect("first judge request reached upstream");
+    assert!(swarm.run.join("proxy-usage/judge.json").is_file());
+    std::fs::remove_dir_all(swarm.run.join("proxy-usage")).expect("remove proxy-usage dir");
+    let _ = release_tx.send(());
+
+    let out = finished(child);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "run must fail closed when judge usage persistence breaks; stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("authoritative usage persistence failed"),
+        "expected fail-closed persistence error, got stderr={stderr}"
+    );
+    assert!(
+        !swarm.run.join("results/1/2.json").exists(),
+        "second submission must not be judged after judge persistence failure"
+    );
+    let seen_reqs = seen.lock().expect("lock seen");
+    assert_eq!(
+        seen_reqs.len(),
+        1,
+        "judge proxy must not dispatch another submission after persistence failure: {seen_reqs:?}"
+    );
+}

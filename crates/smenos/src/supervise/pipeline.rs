@@ -2,16 +2,13 @@ use super::{JUDGE_BATON_DIRECTORY_NAME, Reason, Standing, Supervisor};
 use crate::config::{BatonMode, Objective, SandboxMode, directory_create};
 use crate::events::{RunEvent, since_epoch};
 use crate::fs_safe::{copy_workspace_tree_nofollow, remove_dir_all_safe};
-use crate::judge::{
-    JudgeInput, Judging, Judgment, Outcome, duplicate_finding_for_mode, withdraws_wrong,
-};
+use crate::judge::{JudgeInput, Judging, Judgment, MAX_JUDGE_ATTEMPTS, Outcome, settle_judgment};
 use crate::results::{self, FaultKind, Judged, Score, SubmissionAuthor, Verdict, files_directory};
 use crate::spend::add_finite_dollars;
 use crate::spool::{self, Accepted, SpoolReply, SpooledKind, StageError};
 use std::path::PathBuf;
 
 const MAX_PENDING_PER_AGENT: usize = 1;
-pub(super) const MAX_JUDGE_ATTEMPTS: u8 = 3;
 
 pub(super) enum DispatchBudget<'a> {
     Unlimited,
@@ -67,41 +64,6 @@ pub(super) fn select_usage_limit(
     }
 }
 
-pub(super) fn settled(
-    results: &[Judged],
-    number: u64,
-    author: Option<SubmissionAuthor>,
-    baton_mode: BatonMode,
-    objective: &Objective,
-    judgment: Judgment,
-) -> Judgment {
-    let spend_dollars = judgment.spend_dollars();
-    if let Judgment::Valid {
-        score, withdraws, ..
-    } = &judgment
-    {
-        if let Err(why) = results::withdrawable(results, number, withdraws) {
-            return withdraws_wrong(&why, spend_dollars);
-        }
-        if matches!(objective, Objective::Catalog { rank: None })
-            && let Score::Finding { key, .. } = score
-        {
-            let existing = if baton_mode == BatonMode::Blind {
-                author.and_then(|own| {
-                    let visible = results::blind_visible_results(results, own.agent);
-                    results::duplicate_key(visible.iter(), key, withdraws)
-                })
-            } else {
-                results::duplicate_key(results.iter(), key, withdraws)
-            };
-            if let Some(existing) = existing {
-                return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
-            }
-        }
-    }
-    judgment
-}
-
 impl Supervisor {
     pub(super) fn enqueue_accepted(&mut self, accepted: Accepted) {
         let number = accepted.number;
@@ -128,58 +90,31 @@ impl Supervisor {
                 .judging
                 .iter()
                 .any(|item| item.queued.accepted.agent == agent && item.queued.accepted.leg == leg)
-            || self
-                .usage_limited
-                .iter()
-                .any(|&(_, owner, sub_leg, _)| owner == agent && sub_leg == leg)
-    }
-
-    fn unstarted_queued_count(&self, agent: u32, leg: u64) -> usize {
-        self.pending
-            .values()
-            .filter(|item| item.is_retractable_unstarted(agent, leg))
-            .count()
-    }
-
-    fn oldest_unstarted_queued_leg_number(&self, agent: u32, leg: u64) -> Option<u64> {
-        self.pending
-            .values()
-            .find(|item| item.is_retractable_unstarted(agent, leg))
-            .map(|item| item.accepted.leg_number)
     }
 
     fn retract_unstarted_queued(
         &mut self,
-        agent: u32,
-        current_leg: u64,
-        target_leg_number: u64,
+        target_global: u64,
         replacement_global: u64,
         replacement_leg: u64,
     ) -> Result<(), String> {
+        let Some(queued) = self.pending.remove(&target_global) else {
+            unreachable!("queued submission {target_global} exists in pending");
+        };
+        assert!(
+            !queued.started_judging && queued.attempts == 0,
+            "cannot retract submission that already started judging"
+        );
+        let accepted = queued.accepted;
+        let agent = accepted.agent;
+        let current_leg = accepted.leg;
+        let target_leg_number = accepted.leg_number;
         assert!(target_leg_number >= 1, "leg submission numbers start at 1");
         assert_ne!(
             replacement_leg, target_leg_number,
             "a submission cannot replace itself"
         );
-        let Some(&target_global) = self.pending.iter().find_map(|(key, item)| {
-            (item.is_retractable_unstarted(agent, current_leg)
-                && item.accepted.leg_number == target_leg_number)
-                .then_some(key)
-        }) else {
-            unreachable!("oldest unstarted queued submission is retractable");
-        };
-        let Some(queued) = self.pending.remove(&target_global) else {
-            unreachable!("queued submission exists at found key");
-        };
-        assert!(
-            !queued.started_judging,
-            "cannot retract submission that already started judging"
-        );
-        let accepted = queued.accepted;
         assert_eq!(accepted.number, target_global);
-        assert_eq!(accepted.agent, agent);
-        assert_eq!(accepted.leg, current_leg);
-        assert_eq!(accepted.leg_number, target_leg_number);
         assert!(
             !results::path(&self.setup.run, Some(agent), target_global).exists(),
             "retracted submission {target_global} has no prior result file"
@@ -189,10 +124,6 @@ impl Supervisor {
                 .iter()
                 .all(|result| result.number != target_global),
             "retracted submission {target_global} is not already in results"
-        );
-        assert!(
-            !self.pending.contains_key(&target_global),
-            "retracted submission {target_global} is not in pending"
         );
         assert!(
             self.judging
@@ -323,23 +254,19 @@ impl Supervisor {
                         spool::cleanup_staged(&self.setup.run, &staged_spool);
                         return Err(error);
                     }
-                    while self.unstarted_queued_count(staged_spool.agent, current_leg)
-                        >= MAX_PENDING_PER_AGENT
-                    {
-                        let Some(oldest_leg_number) = self
-                            .oldest_unstarted_queued_leg_number(staged_spool.agent, current_leg)
-                        else {
-                            unreachable!(
-                                "unstarted queued count is at least MAX_PENDING_PER_AGENT >= 1"
-                            );
-                        };
-                        if let Err(error) = self.retract_unstarted_queued(
-                            staged_spool.agent,
-                            current_leg,
-                            oldest_leg_number,
-                            number,
-                            leg_number,
-                        ) {
+                    let retractable: Vec<u64> = self
+                        .pending
+                        .iter()
+                        .filter_map(|(&key, item)| {
+                            item.is_retractable_unstarted(staged_spool.agent, current_leg)
+                                .then_some(key)
+                        })
+                        .collect();
+                    let excess = retractable.len().saturating_sub(MAX_PENDING_PER_AGENT - 1);
+                    for target_global in retractable.into_iter().take(excess) {
+                        if let Err(error) =
+                            self.retract_unstarted_queued(target_global, number, leg_number)
+                        {
                             spool::cleanup_staged(&self.setup.run, &staged_spool);
                             return Err(error);
                         }
@@ -390,23 +317,13 @@ impl Supervisor {
         })
     }
 
-    fn attempt_judge_spend(&self, slot: usize, invocation_id: u64) -> Result<Option<f64>, String> {
-        let (Some(proxy), Some(jmodel)) = (&self.setup.proxy, &self.setup.config.judge_model)
-        else {
-            return Ok(None);
-        };
-        let tokens = proxy.judge_invocation_tokens(slot, invocation_id);
-        let dollars = tokens.dollars(&jmodel.prices)?;
-        Ok(Some(if dollars == 0.0 { 0.0 } else { dollars }))
-    }
-
     fn has_concurrent_duplicate_withdrawal(
         &self,
         number: u64,
         settled_watermark: usize,
         withdraws: &[u64],
     ) -> bool {
-        let settled_since = self.results.get(settled_watermark..).unwrap_or(&[]);
+        let settled_since = &self.results[settled_watermark..];
         if settled_since.is_empty() {
             return false;
         }
@@ -430,8 +347,6 @@ impl Supervisor {
         let mut finished: Vec<FinishedJudge> = Vec::new();
         let mut requeued: Vec<QueuedSubmission> = Vec::new();
         for mut item in judging {
-            let slot = item.judging.slot();
-            let invocation_id = item.judging.invocation_id();
             let polled = {
                 let runtime = self.setup.judge_runtime();
                 item.judging.poll(&runtime)?
@@ -448,8 +363,7 @@ impl Supervisor {
                         judgment.spend_dollars(),
                     )?;
                     let judgment = judgment.with_spend_dollars(total_spend);
-                    let budget_exceeded = self.is_judge_budget_exceeded()?;
-                    if budget_exceeded
+                    if self.is_judge_budget_exceeded()?
                         && matches!(
                             judgment,
                             Judgment::JudgeFault {
@@ -469,10 +383,12 @@ impl Supervisor {
                         });
                     }
                 }
-                Outcome::Retry { feedback } => {
-                    let attempt_spend = self.attempt_judge_spend(slot, invocation_id)?;
+                Outcome::Retry {
+                    feedback,
+                    spend_dollars,
+                } => {
                     let total_spend =
-                        merge_optional_spend(item.queued.accumulated_spend, attempt_spend)?;
+                        merge_optional_spend(item.queued.accumulated_spend, spend_dollars)?;
                     let next_attempts = item.queued.attempts.saturating_add(1);
                     if self.is_judge_budget_exceeded()? {
                         let mut queued = item.queued;
@@ -500,20 +416,8 @@ impl Supervisor {
                     }
                 }
                 Outcome::UsageLimit(detail) => {
-                    let attempt_spend = self.attempt_judge_spend(slot, invocation_id)?;
-                    let total_spend =
-                        merge_optional_spend(item.queued.accumulated_spend, attempt_spend)?;
-                    let accepted = &item.queued.accepted;
-                    self.usage_limited.push((
-                        accepted.number,
-                        accepted.agent,
-                        accepted.leg,
-                        accepted.leg_number,
-                    ));
-                    select_usage_limit(&mut limit, accepted.number, Some(detail));
-                    let mut queued = item.queued;
-                    queued.accumulated_spend = total_spend;
-                    requeued.push(queued);
+                    select_usage_limit(&mut limit, item.queued.accepted.number, Some(detail));
+                    requeued.push(item.queued);
                 }
             }
         }
@@ -559,18 +463,17 @@ impl Supervisor {
                 leg: accepted.leg,
                 leg_number: accepted.leg_number,
             };
-            let judgment = settled(
+            let judgment = settle_judgment(
                 &self.results,
                 accepted.number,
-                Some(author),
+                Some(author.agent),
                 baton_mode,
                 &self.setup.package.manifest.objective,
                 item.judgment,
             );
             self.result_add(
                 accepted.number,
-                Some(author),
-                Some(baton_mode),
+                Some((author, baton_mode)),
                 accepted.files,
                 judgment,
             )?;
@@ -679,11 +582,11 @@ impl Supervisor {
     pub(super) fn result_add(
         &mut self,
         number: u64,
-        author: Option<SubmissionAuthor>,
-        baton: Option<BatonMode>,
+        authored: Option<(SubmissionAuthor, BatonMode)>,
         files: Vec<String>,
         judgment: Judgment,
     ) -> Result<(), String> {
+        let (author, baton) = authored.unzip();
         let agent = author.map(|a| a.agent);
         let (verdict, withdraws, spend_dollars) = judgment.into_verdict();
         if let Some(judge_spend_dollars) = spend_dollars {
@@ -707,10 +610,6 @@ impl Supervisor {
         assert!(
             !results::path(&self.setup.run, agent, number).exists(),
             "result {number} is judged once"
-        );
-        assert!(
-            withdraws.is_empty() || matches!(judged.verdict, Verdict::Valid { .. }),
-            "only valid judgments may withdraw earlier results"
         );
         judged.write(&self.setup.run)?;
         let mut withdrawn_events = Vec::new();
@@ -737,7 +636,7 @@ impl Supervisor {
                 withdrawn_owners.push((owner_author, result.baton));
             }
         }
-        let event = RunEvent::from_judged(&judged, spend_dollars);
+        let event = RunEvent::from_judged(&judged);
         self.journal.event(&event)?;
         let added = self.results.len();
         self.results.push(judged);
@@ -752,19 +651,16 @@ impl Supervisor {
         if is_invalid {
             self.sync_rejected_json()?;
         }
-        if let Some(sub_author) = author {
+        if let Some((sub_author, sub_baton)) = authored {
             let author_agent = sub_author.agent;
             let sub_leg = sub_author.leg;
             let sub_leg_number = sub_author.leg_number;
-            let is_blind =
-                baton.unwrap_or_else(|| self.slot_baton_mode(author_agent)) == BatonMode::Blind;
+            let is_blind = sub_baton == BatonMode::Blind;
+            let Ok(feedback_json) = serde_json::to_string(self.results[added].feedback()) else {
+                unreachable!("a string serializes");
+            };
             let text = match &self.results[added].verdict {
-                Verdict::Valid {
-                    score, feedback, ..
-                } => {
-                    let Ok(feedback_json) = serde_json::to_string(feedback) else {
-                        unreachable!("a string serializes");
-                    };
+                Verdict::Valid { score, .. } => {
                     let (label, detail) = match score {
                         Score::Measure { measure } => ("record", format!("measure {measure}")),
                         Score::Metrics { metrics } => {
@@ -778,50 +674,35 @@ impl Supervisor {
                             ("catalog", detail)
                         }
                     };
-                    if is_blind {
-                        format!(
-                            "Submission {sub_leg_number} is valid: {detail}. Feedback: {feedback_json}\n"
-                        )
-                    } else {
-                        let is_top = match &self.standing {
+                    let is_top = !is_blind
+                        && match &self.standing {
                             Standing::SingleDirection(held) => *held == Some(number),
                             Standing::ParetoFrontier(numbers) | Standing::Catalog(numbers) => {
                                 numbers.contains(&number)
                             }
                         };
-                        if is_top {
-                            format!(
-                                "Submission {sub_leg_number} is valid ({label}): {detail}. Feedback: {feedback_json}\n"
-                            )
-                        } else {
-                            format!(
-                                "Submission {sub_leg_number} is valid: {detail}. Feedback: {feedback_json}\n"
-                            )
-                        }
+                    if is_top {
+                        format!(
+                            "Submission {sub_leg_number} is valid ({label}): {detail}. Feedback: {feedback_json}\n"
+                        )
+                    } else {
+                        format!(
+                            "Submission {sub_leg_number} is valid: {detail}. Feedback: {feedback_json}\n"
+                        )
                     }
                 }
-                Verdict::Invalid { code, feedback, .. } => {
-                    let Ok(feedback_json) = serde_json::to_string(feedback) else {
-                        unreachable!("a string serializes");
-                    };
-                    match code {
-                        Some(code) => format!(
-                            "Submission {sub_leg_number} is invalid ({code}). Feedback: {feedback_json}\n"
-                        ),
-                        None => format!(
-                            "Submission {sub_leg_number} is invalid. Feedback: {feedback_json}\n"
-                        ),
-                    }
-                }
-                Verdict::JudgeFault { fault, feedback } => {
-                    let Ok(feedback_json) = serde_json::to_string(feedback) else {
-                        unreachable!("a string serializes");
-                    };
-                    format!(
-                        "Submission {sub_leg_number} hit a judge fault ({}). Feedback: {feedback_json}\n",
-                        fault.as_str()
-                    )
-                }
+                Verdict::Invalid { code, .. } => match code {
+                    Some(code) => format!(
+                        "Submission {sub_leg_number} is invalid ({code}). Feedback: {feedback_json}\n"
+                    ),
+                    None => format!(
+                        "Submission {sub_leg_number} is invalid. Feedback: {feedback_json}\n"
+                    ),
+                },
+                Verdict::JudgeFault { fault, .. } => format!(
+                    "Submission {sub_leg_number} hit a judge fault ({}). Feedback: {feedback_json}\n",
+                    fault.as_str()
+                ),
                 Verdict::Retracted { .. } => {
                     unreachable!("a new judgment is valid, invalid or judge_fault");
                 }
@@ -836,22 +717,18 @@ impl Supervisor {
         for (owner, owner_baton) in withdrawn_owners {
             let owner_is_blind = owner_baton.unwrap_or_else(|| self.slot_baton_mode(owner.agent))
                 == BatonMode::Blind;
-            let same_author_leg = author.is_some_and(|sub_author| {
-                sub_author.agent == owner.agent && sub_author.leg == owner.leg
-            });
-            if owner_is_blind && !same_author_leg {
+            let same_leg_number = author
+                .filter(|sub_author| sub_author.agent == owner.agent && sub_author.leg == owner.leg)
+                .map(|sub_author| sub_author.leg_number);
+            if owner_is_blind && same_leg_number.is_none() {
                 continue;
             }
-            let text = match author {
-                Some(sub_author)
-                    if sub_author.agent == owner.agent && sub_author.leg == owner.leg =>
-                {
-                    format!(
-                        "Submission {} was withdrawn by submission {}.\n",
-                        owner.leg_number, sub_author.leg_number
-                    )
-                }
-                _ => format!("Submission {} was withdrawn.\n", owner.leg_number),
+            let text = match same_leg_number {
+                Some(by_leg_number) => format!(
+                    "Submission {} was withdrawn by submission {by_leg_number}.\n",
+                    owner.leg_number
+                ),
+                None => format!("Submission {} was withdrawn.\n", owner.leg_number),
             };
             self.deliver_to_agent_if_leg(
                 owner.agent,
@@ -864,10 +741,9 @@ impl Supervisor {
     }
 
     pub(super) fn judging_end(&mut self) -> Result<(), String> {
-        let runtime = self.setup.judge_runtime();
         let mut first_error: Option<String> = None;
         for mut item in std::mem::take(&mut self.judging) {
-            if let Err(error) = item.judging.kill(&runtime)
+            if let Err(error) = item.judging.kill(self.setup.proxy.as_ref())
                 && first_error.is_none()
             {
                 first_error = Some(error);

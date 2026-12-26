@@ -6,20 +6,18 @@ use super::{
         validate_add_minutes,
     },
     lifecycle::{inbox_deliver, stop_running_agent},
+    referee_ops::{merge_notices, normalize_notice},
 };
 use crate::auth::{
-    default_account_for_provider, resolve_account_auth_file, validate_account_name,
-    validate_and_canonicalize_account_auth,
+    resolve_account_auth_file, validate_account_name, validate_and_canonicalize_account_auth,
 };
 use crate::cli::MODIFY_USAGE;
-use crate::config::{
-    CONFIG_FILE_NAME, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, Provider, default_context_window_tokens,
-    prices_check, relative_path_between, validate_agent_name,
-};
+use crate::config::{CONFIG_FILE_NAME, prices_check, relative_path_between, validate_agent_name};
 use crate::events::{EXIT_USAGE_LIMIT, RunEvent};
 use crate::fs_safe::has_control_char;
 use crate::session_dir::{
-    prepare_session_for_modify, resolve_auth_file_identity, validate_live_brief_file,
+    LIVE_BRIEF_BYTES_MAX, prepare_session_for_modify, resolve_auth_file_identity,
+    validate_brief_file,
 };
 use crate::spend::{AgentEpoch, TokenCounts};
 use std::time::{Duration, Instant};
@@ -35,15 +33,6 @@ impl Supervisor {
         leg_dollars: Option<f64>,
         stall_dollars: Option<f64>,
     ) -> Result<ControlReply, String> {
-        if self.phase == Phase::Ending {
-            return Ok(ControlReply::Error {
-                error: format!(
-                    "run {} is already ending; wait for it to finish, edit {} and run `smenos continue` instead",
-                    self.setup.run.display(),
-                    self.setup.run.join(CONFIG_FILE_NAME).display()
-                ),
-            });
-        }
         if add_minutes.is_none()
             && budget_dollars.is_none()
             && judge_budget_dollars.is_none()
@@ -145,8 +134,8 @@ impl Supervisor {
         {
             let mut next_config = self.setup.config.clone();
             next_config.set_extended_limits(
-                budget_dollars.map(|_| new_budget),
-                judge_budget_dollars.and(new_judge_budget),
+                budget_dollars,
+                judge_budget_dollars,
                 leg_dollars,
                 stall_dollars,
             );
@@ -180,7 +169,6 @@ impl Supervisor {
             / SECONDS_PER_MINUTE as f64;
         let remaining_minutes = remaining.as_secs_f64() / SECONDS_PER_MINUTE as f64;
         Ok(ControlReply::Ok {
-            ends_at: self.ends_at.as_secs(),
             remaining_minutes,
             part_minutes,
             budget_dollars: self.budget_dollars,
@@ -216,7 +204,12 @@ impl Supervisor {
         let brief_update = match &update.brief {
             Some(BriefUpdate::Set(path)) => Some(ResolvedBriefUpdate::Set {
                 path: path.clone(),
-                text: validate_live_brief_file(path, self.setup.accounts_dir.as_deref())?,
+                text: validate_brief_file(
+                    path,
+                    self.setup.accounts_dir.as_deref(),
+                    None,
+                    LIVE_BRIEF_BYTES_MAX,
+                )?,
             }),
             Some(BriefUpdate::Clear) => Some(ResolvedBriefUpdate::Clear),
             None => None,
@@ -277,53 +270,35 @@ impl Supervisor {
             || update.provider.is_some()
             || update.account.is_some()
         {
-            let top_provider = self.setup.config.provider.unwrap_or_default();
-            let matches_top_provider = target_provider == top_provider;
-            let top_account = self
-                .setup
-                .config
-                .account
-                .as_deref()
-                .unwrap_or_else(|| default_account_for_provider(top_provider));
+            let (
+                default_account,
+                default_api_base,
+                default_max_output_tokens,
+                default_context_window,
+            ) = self.setup.config.default_provider_fields(target_provider);
             let account = match update.account.as_deref() {
                 Some(account) => {
                     validate_account_name(account)?;
                     account.to_owned()
                 }
-                None if !switched_provider => current.account.clone(),
-                None if matches_top_provider => top_account.to_owned(),
-                None => default_account_for_provider(target_provider).to_owned(),
+                None if switched_provider => default_account.to_owned(),
+                None => current.account.clone(),
             };
             let auth_file = resolve_account_auth_file(&account)?;
             let canonical =
                 validate_and_canonicalize_account_auth(&auth_file, &account, target_provider)?;
-            let api_base = if switched_provider {
-                if matches_top_provider {
-                    self.setup.config.api_base.clone()
-                } else {
-                    target_provider.default_api_base().to_owned()
-                }
+            let (api_base, max_output_tokens, context_window_tokens) = if switched_provider {
+                (
+                    default_api_base.to_owned(),
+                    default_max_output_tokens,
+                    default_context_window,
+                )
             } else {
-                current.api_base.clone()
-            };
-            let max_output_tokens = if switched_provider {
-                if matches_top_provider {
-                    self.setup.config.max_output_tokens
-                } else if target_provider == Provider::Anthropic {
-                    Some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-                } else {
-                    None
-                }
-            } else {
-                current.max_output_tokens
-            };
-            let context_window_tokens = if switched_provider {
-                self.setup
-                    .config
-                    .context_window_tokens_override
-                    .unwrap_or_else(|| default_context_window_tokens(target_provider))
-            } else {
-                current.context_window_tokens
+                (
+                    current.api_base.clone(),
+                    current.max_output_tokens,
+                    current.context_window_tokens,
+                )
             };
             if let Some(min_ctx) = self
                 .setup
@@ -364,19 +339,19 @@ impl Supervisor {
         update: LiveAgentUpdate,
         brief_update: Option<ResolvedBriefUpdate>,
         resolved_auth: Option<ResolvedAuthUpdate>,
-    ) -> Result<bool, String> {
+    ) -> bool {
         let agent = update.agent;
         let index = agent as usize - 1;
         let mut endpoint_changed = false;
-        let top_provider = self.setup.config.provider.unwrap_or_default();
+        let top_provider = self.setup.config.top_provider();
         let top_configured_provider = self.setup.config.provider;
-        let top_account = self
-            .setup
-            .config
-            .account
-            .as_deref()
-            .unwrap_or_else(|| default_account_for_provider(top_provider))
-            .to_owned();
+        let expected_auth_account = resolved_auth.as_ref().map(|auth| {
+            self.setup
+                .config
+                .default_provider_fields(auth.provider)
+                .0
+                .to_owned()
+        });
         let top_model = self.setup.config.model.clone();
         let top_effort = self.setup.config.reasoning_effort.clone();
         let top_prices = self.setup.config.prices.clone();
@@ -386,13 +361,14 @@ impl Supervisor {
         if let Some(auth) = &resolved_auth {
             if let Some(proxy) = &self.setup.proxy
                 && proxy.has_agent_sockets()
-            {
-                proxy.update_agent_upstream(
+                && let Err(error) = proxy.update_agent_upstream(
                     agent,
                     auth.provider,
                     &auth.api_base,
                     auth.auth_file.clone(),
-                )?;
+                )
+            {
+                unreachable!("validated live upstream update failed: {error}");
             }
             let slot = self.setup.config.slot_mut(agent);
             slot.provider = auth.provider;
@@ -469,14 +445,10 @@ impl Supervisor {
                         || top_configured_provider.is_none())
                     .then_some(explicit);
                 }
-                let expected_account = if auth.provider != top_provider {
-                    default_account_for_provider(auth.provider)
-                } else {
-                    top_account.as_str()
-                };
                 if auth.switched_provider || explicit_account_flag {
-                    raw_spec.account =
-                        (auth.account != expected_account).then(|| auth.account.clone());
+                    raw_spec.account = (Some(auth.account.as_str())
+                        != expected_auth_account.as_deref())
+                    .then(|| auth.account.clone());
                 }
             }
             if let Some(name) = update.name {
@@ -510,7 +482,7 @@ impl Supervisor {
             }
         });
 
-        Ok(endpoint_changed)
+        endpoint_changed
     }
 
     fn maybe_reenable_referee_after_slot_update(
@@ -553,7 +525,7 @@ impl Supervisor {
             Err(error) => return Ok(ControlReply::Error { error }),
         };
         let agent = update.agent;
-        let message = update.message.take();
+        let message = update.message.take().map(normalize_notice);
         let index = agent as usize - 1;
         let was_active = self.agents[index].is_active();
         let snapshot = match self.stop_and_drain_for_leg_retirement(index) {
@@ -565,10 +537,7 @@ impl Supervisor {
                 return Err(error);
             }
         };
-        let endpoint_changed = match self.apply_slot_updates(update, brief_update, resolved_auth) {
-            Ok(changed) => changed,
-            Err(error) => return Ok(ControlReply::Error { error }),
-        };
+        let endpoint_changed = self.apply_slot_updates(update, brief_update, resolved_auth);
         let quiesced_by = self.quiesced_triggered_by(self.agents[index].credential.as_ref());
         self.agents[index].referee_disabled = false;
         self.maybe_reenable_referee_after_slot_update(
@@ -577,7 +546,7 @@ impl Supervisor {
             quiesced_by.is_none(),
             endpoint_changed,
         );
-        let new_provider = self.setup.runner(agent).provider;
+        let new_provider = self.setup.config.slot(agent).provider;
         let new_model = self.setup.config.model_for_agent(agent).to_owned();
         let new_prices = self.setup.config.prices_for_agent(agent).clone();
         let new_name = self.setup.config.slot_name(agent).map(str::to_owned);
@@ -607,45 +576,27 @@ impl Supervisor {
         self.agents[index].last_exit_failed = false;
         self.agents[index].last_failure_detail = None;
 
-        let mut initial_notice = String::new();
         if let Some(message) = message {
-            initial_notice.push_str(&message);
-            if !initial_notice.ends_with('\n') {
-                initial_notice.push('\n');
-            }
-        }
-        if !initial_notice.is_empty() {
-            self.agents[index].leg.pending_initial_notice = Some(initial_notice);
+            self.agents[index].leg.pending_initial_notice = Some(message);
         }
 
         let prepare_result = self.prepare_fresh_leg_session(index, snapshot.new_leg);
-
-        match (prepare_result, quiesced_by) {
-            (Ok(()), Some(triggered_by)) => {
-                self.agents[index].life = Life::UsageLimited;
-                self.journal.event(&RunEvent::AgentQuiesced {
-                    agent,
-                    reason: EXIT_USAGE_LIMIT.to_owned(),
-                    triggered_by,
-                    output_last_line: None,
-                })?;
-            }
-            (Ok(()), None) => {
-                self.agent_start(index)?;
-            }
-            (Err(error), Some(triggered_by)) => {
+        if let Some(triggered_by) = quiesced_by {
+            if let Err(error) = prepare_result {
                 self.agents[index].last_exit_failed = true;
                 self.agents[index].last_failure_detail = Some(error);
-                self.agents[index].life = Life::UsageLimited;
-                self.journal.event(&RunEvent::AgentQuiesced {
-                    agent,
-                    reason: EXIT_USAGE_LIMIT.to_owned(),
-                    triggered_by,
-                    output_last_line: None,
-                })?;
             }
-            (Err(error), None) => {
-                self.handle_agent_session_fault(index, error)?;
+            self.agents[index].life = Life::UsageLimited;
+            self.journal.event(&RunEvent::AgentQuiesced {
+                agent,
+                reason: EXIT_USAGE_LIMIT.to_owned(),
+                triggered_by,
+                output_last_line: None,
+            })?;
+        } else {
+            match prepare_result {
+                Ok(()) => self.agent_start(index)?,
+                Err(error) => self.handle_agent_session_fault(index, error)?,
             }
         }
 
@@ -686,11 +637,11 @@ impl Supervisor {
             "modify never overrides provider or account"
         );
         let agent = update.agent;
-        let message = update.message.take();
+        let message = update.message.take().map(normalize_notice);
         let index = agent as usize - 1;
         let was_active = self.agents[index].is_active();
         let old_model = self.setup.config.model_for_agent(agent).to_owned();
-        let old_effort = self.setup.runner(agent).reasoning_effort.to_owned();
+        let old_effort = self.setup.config.slot(agent).reasoning_effort.clone();
         let old_prices = self.setup.config.slot(agent).prices_raw.clone();
         let model_changed = update
             .model
@@ -741,10 +692,24 @@ impl Supervisor {
         let saved_referee_disabled: Vec<bool> =
             self.agents.iter().map(|a| a.referee_disabled).collect();
         let saved_credential = self.agents[index].credential.clone();
-        let endpoint_changed = match self.apply_slot_updates(update, brief_update, None) {
-            Ok(changed) => changed,
-            Err(error) => return Ok(ControlReply::Error { error }),
+        let rollback = |sup: &mut Self| {
+            sup.setup.config = saved_config;
+            match saved_brief_override {
+                Some(value) => {
+                    sup.setup.brief_overrides.insert(agent, value);
+                }
+                None => {
+                    sup.setup.brief_overrides.remove(&agent);
+                }
+            }
+            for (ag, prev) in sup.agents.iter_mut().zip(saved_referee_disabled) {
+                ag.referee_disabled = prev;
+            }
+            sup.agents[index].credential = saved_credential;
+            sup.setup
+                .restore_session_config(agent, sup.agents[index].leg.seeded_line.as_deref());
         };
+        let endpoint_changed = self.apply_slot_updates(update, brief_update, None);
         self.maybe_reenable_referee_after_slot_update(
             agent,
             was_active,
@@ -753,60 +718,28 @@ impl Supervisor {
         );
         let task_changed = match self
             .setup
-            .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)
+            .session_refresh_with_hints(agent, self.agents[index].leg.seeded_line.as_deref())
         {
             Ok(changed) => changed,
             Err(error) => {
-                self.setup.config = saved_config;
-                match saved_brief_override {
-                    Some(value) => {
-                        self.setup.brief_overrides.insert(agent, value);
-                    }
-                    None => {
-                        self.setup.brief_overrides.remove(&agent);
-                    }
-                }
-                for (ag, prev) in self.agents.iter_mut().zip(saved_referee_disabled) {
-                    ag.referee_disabled = prev;
-                }
-                self.agents[index].credential = saved_credential;
-                self.setup
-                    .restore_session_config(agent, &self.agents[index].leg.task_hints);
+                rollback(self);
                 return Ok(ControlReply::Error { error });
             }
         };
 
         let mut notice = String::new();
-        let post_reset_message = message.clone();
         if task_changed {
             notice.push_str(INBOX_MODIFIED_TASK_CHANGED);
         }
-        if let Some(message) = message {
-            notice.push_str(&message);
-            if !notice.ends_with('\n') {
-                notice.push('\n');
-            }
+        if let Some(ref message) = message {
+            notice.push_str(message);
         }
 
         if !need_restart
             && !notice.is_empty()
             && let Err(error) = inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &notice)
         {
-            self.setup.config = saved_config;
-            match saved_brief_override {
-                Some(value) => {
-                    self.setup.brief_overrides.insert(agent, value);
-                }
-                None => {
-                    self.setup.brief_overrides.remove(&agent);
-                }
-            }
-            for (ag, prev) in self.agents.iter_mut().zip(saved_referee_disabled) {
-                ag.referee_disabled = prev;
-            }
-            self.agents[index].credential = saved_credential;
-            self.setup
-                .restore_session_config(agent, &self.agents[index].leg.task_hints);
+            rollback(self);
             return Ok(ControlReply::Error { error });
         }
 
@@ -881,21 +814,7 @@ impl Supervisor {
             };
             match hard_reason.or(saved_reason) {
                 Some(reset_reason) => {
-                    let formatted = post_reset_message.map(|mut msg| {
-                        if !msg.ends_with('\n') {
-                            msg.push('\n');
-                        }
-                        msg
-                    });
-                    let combined_notice = match (saved_notice, formatted) {
-                        (Some(mut existing), Some(next)) => {
-                            existing.push_str(&next);
-                            Some(existing)
-                        }
-                        (Some(existing), None) => Some(existing),
-                        (None, Some(next)) => Some(next),
-                        (None, None) => None,
-                    };
+                    let combined_notice = merge_notices(saved_notice, message);
                     self.begin_or_defer_cap_reset(index, reset_reason, combined_notice)?;
                 }
                 None => {
@@ -906,15 +825,9 @@ impl Supervisor {
             notice: pending_notice,
             ..
         } = &mut self.agents[index].life
-            && let Some(mut msg) = post_reset_message
+            && message.is_some()
         {
-            if !msg.ends_with('\n') {
-                msg.push('\n');
-            }
-            match pending_notice {
-                Some(existing) => existing.push_str(&msg),
-                None => *pending_notice = Some(msg),
-            }
+            *pending_notice = merge_notices(pending_notice.take(), message);
         }
 
         Ok(ControlReply::AgentModified {

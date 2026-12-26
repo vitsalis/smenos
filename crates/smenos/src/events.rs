@@ -2,7 +2,7 @@ use crate::config::{BatonMode, JOURNAL_FILE_NAME, Prices, SandboxMode};
 use crate::fs_safe::{symlink_metadata_nofollow, visit_regular_lines_streaming};
 use crate::results::{Judged, SubmissionAuthor, Verdict};
 use crate::spend::AgentEpoch;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -305,13 +305,13 @@ pub enum RunEvent {
 }
 
 impl RunEvent {
-    pub fn from_judged(judged: &Judged, judge_spend_dollars: Option<f64>) -> Self {
+    pub fn from_judged(judged: &Judged) -> Self {
         Self::Result {
             number: judged.number,
             author: judged.author,
             files: judged.files.clone(),
             verdict: judged.verdict.clone(),
-            judge_spend_dollars,
+            judge_spend_dollars: judged.judge_spend_dollars,
         }
     }
 
@@ -372,33 +372,18 @@ impl RunEvent {
     }
 }
 
-impl AsRef<RunEvent> for RunEvent {
-    fn as_ref(&self) -> &RunEvent {
-        self
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub struct JournalRecord {
-    pub at: u64,
+    #[serde(flatten)]
     pub event: RunEvent,
+    pub at: u64,
 }
 
-impl AsRef<RunEvent> for JournalRecord {
-    fn as_ref(&self) -> &RunEvent {
-        &self.event
-    }
-}
-
-impl Serialize for JournalRecord {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
-        let Some(obj) = value.as_object_mut() else {
-            unreachable!("RunEvent serializes as a JSON object");
-        };
-        obj.insert("at".to_owned(), Value::from(self.at));
-        obj.serialize(serializer)
-    }
+#[derive(Serialize)]
+struct JournalRecordRef<'a> {
+    #[serde(flatten)]
+    event: &'a RunEvent,
+    at: u64,
 }
 
 impl<'de> Deserialize<'de> for JournalRecord {
@@ -437,10 +422,7 @@ impl Journal {
     }
 
     pub fn event_at(&mut self, event: &RunEvent, at: u64) -> Result<(), String> {
-        let record = JournalRecord {
-            at,
-            event: event.clone(),
-        };
+        let record = JournalRecordRef { event, at };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             unreachable!("validated RunEvent serializes to JSON");
         };
@@ -469,7 +451,7 @@ pub fn read_events_streaming(run: &Path) -> Result<(u64, Vec<JournalRecord>), St
         }
     };
     let mut parsed = Vec::new();
-    let (complete_bytes, _) = match visit_regular_lines_streaming(&path, |_, line| {
+    let (complete_bytes, _) = match visit_regular_lines_streaming(&path, |line| {
         let record: JournalRecord = serde_json::from_str(line).map_err(|error| {
             format!(
                 "{} has a line that is not an event: {error}",

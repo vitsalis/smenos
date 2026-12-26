@@ -1,15 +1,14 @@
 use crate::config::{
-    AGENT_VARIABLE, BatonMode, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, RESULTS_COMMAND,
-    RUN_VARIABLE, SUBMIT_COMMAND, SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME,
-    directory_create,
+    AGENT_VARIABLE, BatonMode, Objective, RESULTS_COMMAND, RUN_VARIABLE, SUBMIT_COMMAND,
+    SUBMIT_DIRECTORY_NAME, SUBMIT_WORK_DIRECTORY_NAME, directory_create,
 };
 use crate::fs_safe::{
-    CleanupMode, chmod_dir_nofollow, ensure_owner_rwx_io, has_control_char, live_cleanup_mode,
-    open_dir_nofollow, open_regular_nofollow, open_staged_regular_at, read_dir_at,
-    read_staged_regular_at, remove_dir_all_safe, remove_file_if_exists, remove_untrusted_dir,
-    validate_filename,
+    chmod_dir_nofollow, clear_dir_entries_strict, ensure_owner_rwx_io, has_control_char,
+    live_cleanup_mode, open_dir_nofollow, open_regular_nofollow, open_staged_regular_at,
+    read_dir_at, read_staged_regular_at, remove_dir_all_safe, remove_file_if_exists,
+    remove_untrusted_dir, validate_filename,
 };
-use crate::judge::POLL_PAUSE;
+use crate::judge::{POLL_PAUSE, check_reserved_single_direction_filename};
 use crate::results::{self, Judged, Score, author_directory, files_directory};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -222,25 +221,7 @@ pub fn work_directory(run: &Path) -> PathBuf {
 }
 
 pub fn clear_work_directory(run: &Path) -> Result<(), String> {
-    let work_dir = work_directory(run);
-    let meta = match std::fs::symlink_metadata(&work_dir) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", work_dir.display())),
-    };
-    if !meta.file_type().is_dir() {
-        return Err(format!("{} is not a directory", work_dir.display()));
-    }
-    ensure_owner_rwx_io(&work_dir)
-        .map_err(|error| format!("cannot prepare {}: {error}", work_dir.display()))?;
-    let entries = std::fs::read_dir(&work_dir)
-        .map_err(|error| format!("cannot read {}: {error}", work_dir.display()))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("cannot read {}: {error}", work_dir.display()))?;
-        remove_untrusted_dir(&work_dir, &entry.path(), CleanupMode::Stopped)?;
-    }
-    Ok(())
+    clear_dir_entries_strict(&work_directory(run))
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -628,15 +609,8 @@ fn check_attachments_and_stage(
     let mut expected_set = HashSet::new();
     for name in expected {
         validate_filename(name).map_err(StageError::Rejected)?;
-        if forbid_record_json && name == RECORD_FILE_NAME {
-            return Err(StageError::Rejected(format!(
-                "file name {RECORD_FILE_NAME:?} is reserved for record metadata on single-direction packages; rename that file"
-            )));
-        }
-        if forbid_record_json && name == REJECTED_FILE_NAME {
-            return Err(StageError::Rejected(format!(
-                "file name {REJECTED_FILE_NAME:?} is reserved for rejected metadata on single-direction packages; rename that file"
-            )));
+        if forbid_record_json {
+            check_reserved_single_direction_filename(name, None).map_err(StageError::Rejected)?;
         }
         if !expected_set.insert(name.as_str()) {
             return Err(StageError::Rejected(format!(
