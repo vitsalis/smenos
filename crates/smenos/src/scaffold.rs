@@ -25,6 +25,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const JUDGE_SCRIPT_FILE_NAME: &str = "judge.py";
+const REFEREE_SCRIPT_FILE_NAME: &str = "plateau.py";
 const DEFAULT_JUDGE_TIME_LIMIT_SECONDS: u64 = 30;
 const DEFAULT_JUDGE_MEMORY_BYTES: u64 = 536_870_912;
 const DEFAULT_INIT_AGENTS: u32 = 4;
@@ -37,6 +38,12 @@ enum ScaffoldObjective {
     SingleDirection,
     ParetoFrontier,
     Catalog,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScaffoldReferee {
+    Relay,
+    Plateau,
 }
 
 fn brief_template(objective: ScaffoldObjective) -> &'static str {
@@ -53,7 +60,7 @@ fn brief_template(objective: ScaffoldObjective) -> &'static str {
     }
 }
 
-fn manifest_json_template(objective: ScaffoldObjective) -> Value {
+fn manifest_json_template(objective: ScaffoldObjective, referee: ScaffoldReferee) -> Value {
     let (default_baton, objective_val) = match objective {
         ScaffoldObjective::SingleDirection => (
             "seed",
@@ -67,9 +74,10 @@ fn manifest_json_template(objective: ScaffoldObjective) -> Value {
             json!({
                 "kind": "pareto-frontier",
                 "metrics": {
-                    "quality": "higher",
-                    "cost": "lower",
+                    "quality": { "direction": "higher", "min_delta": 0.5 },
+                    "cost": { "direction": "lower", "min_delta": 0.5 },
                 },
+                "max_entries": 12,
             }),
         ),
         ScaffoldObjective::Catalog => (
@@ -78,6 +86,17 @@ fn manifest_json_template(objective: ScaffoldObjective) -> Value {
                 "kind": "catalog",
             }),
         ),
+    };
+    let referee_val = match referee {
+        ScaffoldReferee::Relay => json!("relay"),
+        ScaffoldReferee::Plateau => json!({
+            "command": "python3 \"$PACKAGE/referee/plateau.py\"",
+            "scope": "slot",
+            "check_every_turns": 25,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 60,
+            "memory_bytes": 536_870_912,
+        }),
     };
     json!({
         "roles": {
@@ -91,8 +110,301 @@ fn manifest_json_template(objective: ScaffoldObjective) -> Value {
             "time_limit_seconds": DEFAULT_JUDGE_TIME_LIMIT_SECONDS,
             "memory_bytes": DEFAULT_JUDGE_MEMORY_BYTES,
         },
-        "referee": "relay",
+        "referee": referee_val,
     })
+}
+
+fn plateau_referee_py_template() -> &'static str {
+    concat!(
+        "import http.client\n",
+        "import json\n",
+        "import os\n",
+        "import pathlib\n",
+        "import socket\n",
+        "import sys\n",
+        "\n",
+        "MAX_RESPONSE_BYTES = 1024 * 1024\n",
+        "DEFAULT_MAX_OUTPUT_TOKENS = 1024\n",
+        "\n",
+        "\n",
+        "def fail(message):\n",
+        "    sys.stderr.write(f\"plateau referee error: {message}\\n\")\n",
+        "    sys.exit(1)\n",
+        "\n",
+        "\n",
+        "class UnixHTTPConnection(http.client.HTTPConnection):\n",
+        "    def __init__(self, sock_path, timeout=50):\n",
+        "        super().__init__(\"localhost\", timeout=timeout)\n",
+        "        self.sock_path = sock_path\n",
+        "\n",
+        "    def connect(self):\n",
+        "        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+        "        sock.settimeout(self.timeout)\n",
+        "        sock.connect(self.sock_path)\n",
+        "        self.sock = sock\n",
+        "\n",
+        "\n",
+        "def parse_max_output_tokens():\n",
+        "    raw = os.environ.get(\"SMENOS_REFEREE_MAX_OUTPUT_TOKENS\")\n",
+        "    if raw is None or not raw.strip():\n",
+        "        return None\n",
+        "    try:\n",
+        "        val = int(raw.strip())\n",
+        "    except ValueError:\n",
+        "        fail(f\"invalid SMENOS_REFEREE_MAX_OUTPUT_TOKENS: {raw!r}\")\n",
+        "    if val <= 0:\n",
+        "        fail(f\"SMENOS_REFEREE_MAX_OUTPUT_TOKENS must be positive, got {val}\")\n",
+        "    return val\n",
+        "\n",
+        "\n",
+        "def query_model(sock_path, prompt):\n",
+        "    model = os.environ.get(\"SMENOS_REFEREE_MODEL\")\n",
+        "    if not model:\n",
+        "        fail(\"SMENOS_PROXY_SOCKET is set without SMENOS_REFEREE_MODEL\")\n",
+        "    provider = os.environ.get(\"SMENOS_REFEREE_PROVIDER\", \"openai-responses\")\n",
+        "    max_out = parse_max_output_tokens()\n",
+        "    headers = {\"Content-Type\": \"application/json\"}\n",
+        "    if provider == \"anthropic\":\n",
+        "        path = \"/messages\"\n",
+        "        headers[\"anthropic-version\"] = \"2023-06-01\"\n",
+        "        body = {\n",
+        "            \"model\": model,\n",
+        "            \"max_tokens\": max_out if max_out is not None else DEFAULT_MAX_OUTPUT_TOKENS,\n",
+        "            \"messages\": [{\"role\": \"user\", \"content\": prompt}],\n",
+        "        }\n",
+        "    elif provider == \"openrouter\":\n",
+        "        path = \"/chat/completions\"\n",
+        "        body = {\"model\": model, \"messages\": [{\"role\": \"user\", \"content\": prompt}]}\n",
+        "        if max_out is not None:\n",
+        "            body[\"max_tokens\"] = max_out\n",
+        "    else:\n",
+        "        path = \"/responses\"\n",
+        "        body = {\"model\": model, \"store\": False, \"input\": [{\"role\": \"user\", \"content\": prompt}]}\n",
+        "        if max_out is not None:\n",
+        "            body[\"max_output_tokens\"] = max_out\n",
+        "    conn = UnixHTTPConnection(sock_path)\n",
+        "    try:\n",
+        "        conn.request(\"POST\", path, body=json.dumps(body).encode(\"utf-8\"), headers=headers)\n",
+        "        resp = conn.getresponse()\n",
+        "        raw_bytes = resp.read(MAX_RESPONSE_BYTES + 1)\n",
+        "    except (http.client.HTTPException, OSError, TimeoutError) as exc:\n",
+        "        fail(f\"proxy request failed: {exc}\")\n",
+        "    finally:\n",
+        "        conn.close()\n",
+        "    if len(raw_bytes) > MAX_RESPONSE_BYTES:\n",
+        "        fail(f\"proxy response exceeded {MAX_RESPONSE_BYTES} bytes\")\n",
+        "    try:\n",
+        "        raw = raw_bytes.decode(\"utf-8\")\n",
+        "    except UnicodeDecodeError as exc:\n",
+        "        fail(f\"proxy response is not UTF-8: {exc}\")\n",
+        "    if resp.status < 200 or resp.status >= 300:\n",
+        "        fail(f\"proxy returned HTTP {resp.status}: {raw[:240].strip()}\")\n",
+        "    if not raw.strip():\n",
+        "        fail(\"proxy returned empty response body\")\n",
+        "    try:\n",
+        "        data = json.loads(raw)\n",
+        "    except json.JSONDecodeError as exc:\n",
+        "        fail(f\"proxy response is not valid JSON: {exc}\")\n",
+        "    if not isinstance(data, dict):\n",
+        "        fail(\"proxy response JSON must be an object\")\n",
+        "    if provider == \"anthropic\":\n",
+        "        blocks = data.get(\"content\")\n",
+        "        if not isinstance(blocks, list):\n",
+        "            fail(\"anthropic response missing content list\")\n",
+        "        text = \"\".join(\n",
+        "            b.get(\"text\", \"\")\n",
+        "            for b in blocks\n",
+        "            if isinstance(b, dict) and b.get(\"type\") == \"text\" and isinstance(b.get(\"text\"), str)\n",
+        "        )\n",
+        "    elif provider == \"openrouter\":\n",
+        "        choices = data.get(\"choices\")\n",
+        "        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):\n",
+        "            fail(\"openrouter response missing choices\")\n",
+        "        msg = choices[0].get(\"message\")\n",
+        "        text = msg.get(\"content\", \"\") if isinstance(msg, dict) and isinstance(msg.get(\"content\"), str) else \"\"\n",
+        "    else:\n",
+        "        if isinstance(data.get(\"output_text\"), str):\n",
+        "            text = data[\"output_text\"]\n",
+        "        else:\n",
+        "            texts = []\n",
+        "            output = data.get(\"output\")\n",
+        "            if isinstance(output, list):\n",
+        "                for item in output:\n",
+        "                    if isinstance(item, dict) and item.get(\"type\") == \"message\":\n",
+        "                        content = item.get(\"content\")\n",
+        "                        if isinstance(content, list):\n",
+        "                            for block in content:\n",
+        "                                if isinstance(block, dict) and block.get(\"type\") == \"output_text\" and isinstance(block.get(\"text\"), str):\n",
+        "                                    texts.append(block[\"text\"])\n",
+        "            text = \"\".join(texts)\n",
+        "    if not text.strip():\n",
+        "        fail(\"model reply text was empty\")\n",
+        "    return text\n",
+        "\n",
+        "\n",
+        "def parse_model_decision(reply):\n",
+        "    stripped = reply.strip()\n",
+        "    parsed = None\n",
+        "    try:\n",
+        "        parsed = json.loads(stripped)\n",
+        "    except json.JSONDecodeError:\n",
+        "        start = stripped.find(\"{\")\n",
+        "        end = stripped.rfind(\"}\")\n",
+        "        if start != -1 and end > start:\n",
+        "            try:\n",
+        "                parsed = json.loads(stripped[start:end + 1])\n",
+        "            except json.JSONDecodeError as exc:\n",
+        "                fail(f\"model reply JSON parse failed: {exc}\")\n",
+        "    if not isinstance(parsed, dict):\n",
+        "        fail(\"model reply must be a JSON object\")\n",
+        "    raw_decision = parsed.get(\"decision\")\n",
+        "    if not isinstance(raw_decision, str):\n",
+        "        fail(\"model reply missing string 'decision'\")\n",
+        "    decision = raw_decision.strip().upper()\n",
+        "    if decision not in (\"CONTINUE\", \"RESET\"):\n",
+        "        fail(f\"invalid model decision {raw_decision!r}; expected CONTINUE or RESET\")\n",
+        "    raw_diag = parsed.get(\"diagnosis\", \"\")\n",
+        "    diagnosis = raw_diag.strip() if isinstance(raw_diag, str) else \"\"\n",
+        "    return decision, diagnosis\n",
+        "\n",
+        "\n",
+        "def load_state(state_path):\n",
+        "    if not state_path.is_file():\n",
+        "        return {}\n",
+        "    try:\n",
+        "        data = json.loads(state_path.read_text(encoding=\"utf-8\"))\n",
+        "    except Exception:\n",
+        "        return {}\n",
+        "    return data if isinstance(data, dict) else {}\n",
+        "\n",
+        "\n",
+        "def save_state(state_path, data):\n",
+        "    tmp = state_path.with_suffix(\".tmp\")\n",
+        "    tmp.write_text(json.dumps(data) + \"\\n\", encoding=\"utf-8\")\n",
+        "    tmp.replace(state_path)\n",
+        "\n",
+        "\n",
+        "def is_int(value):\n",
+        "    return isinstance(value, int) and not isinstance(value, bool)\n",
+        "\n",
+        "\n",
+        "def main():\n",
+        "    payload = json.loads(sys.stdin.read() or \"{}\")\n",
+        "    if not isinstance(payload, dict) or payload.get(\"scope\") != \"slot\":\n",
+        "        print(json.dumps({\"actions\": []}))\n",
+        "        return\n",
+        "    agent = int(payload[\"agent\"])\n",
+        "    leg = int(payload[\"leg\"])\n",
+        "    tool_calls = int(payload.get(\"tool_calls\", 0))\n",
+        "    state_dir = pathlib.Path(os.environ.get(\"SMENOS_REFEREE_STATE\", \".\"))\n",
+        "    state_path = state_dir / \"state.json\"\n",
+        "    state = load_state(state_path)\n",
+        "    same_leg = state.get(\"leg\") == leg\n",
+        "    raw_seen = state.get(\"seen_valid_ids\", []) if same_leg else []\n",
+        "    prev_seen_ids = [int(x) for x in raw_seen if is_int(x)] if isinstance(raw_seen, list) else []\n",
+        "    visible = payload.get(\"visible_results\", [])\n",
+        "    own_visible_valid_ids = [\n",
+        "        int(r[\"number\"])\n",
+        "        for r in visible\n",
+        "        if isinstance(r, dict)\n",
+        "        and r.get(\"agent\") == agent\n",
+        "        and r.get(\"leg\") == leg\n",
+        "        and r.get(\"verdict\") == \"valid\"\n",
+        "        and is_int(r.get(\"number\"))\n",
+        "    ] if isinstance(visible, list) else []\n",
+        "    seen_valid_ids = sorted(set(prev_seen_ids) | set(own_visible_valid_ids))\n",
+        "    if is_int(payload.get(\"leg_valid_submissions\")):\n",
+        "        leg_valid = int(payload[\"leg_valid_submissions\"])\n",
+        "    else:\n",
+        "        leg_valid = len(seen_valid_ids)\n",
+        "    has_warn_counter = is_int(payload.get(\"referee_warn_count\"))\n",
+        "    warn_count = int(payload[\"referee_warn_count\"]) if has_warn_counter else 0\n",
+        "    prev_valid = int(state.get(\"leg_valid_submissions\", 0)) if same_leg and is_int(state.get(\"leg_valid_submissions\")) else 0\n",
+        "    if not same_leg or leg_valid > prev_valid:\n",
+        "        save_state(\n",
+        "            state_path,\n",
+        "            {\n",
+        "                \"leg\": leg,\n",
+        "                \"leg_valid_submissions\": leg_valid,\n",
+        "                \"seen_valid_ids\": seen_valid_ids,\n",
+        "                \"warn_baseline\": warn_count,\n",
+        "                \"strikes\": 0,\n",
+        "            },\n",
+        "        )\n",
+        "        print(json.dumps({\"actions\": []}))\n",
+        "        return\n",
+        "    raw_baseline = state.get(\"warn_baseline\")\n",
+        "    warn_baseline = min(int(raw_baseline), warn_count) if is_int(raw_baseline) else warn_count\n",
+        "    prev_strikes = int(state.get(\"strikes\", 0)) if is_int(state.get(\"strikes\")) else 0\n",
+        "    sock_path = os.environ.get(\"SMENOS_PROXY_SOCKET\")\n",
+        "    if sock_path:\n",
+        "        prompt = (\n",
+        "            \"Decide whether this agent leg is stuck in a plateau. \"\n",
+        "            \"Reply ONLY JSON {\\\"decision\\\": \\\"CONTINUE\\\" or \\\"RESET\\\", \\\"diagnosis\\\": \\\"...\\\"}.\\n\"\n",
+        "            + json.dumps(\n",
+        "                {\n",
+        "                    \"leg\": leg,\n",
+        "                    \"tool_calls\": tool_calls,\n",
+        "                    \"leg_valid_submissions\": leg_valid,\n",
+        "                    \"leg_budget_fraction\": payload.get(\"leg_budget_fraction\"),\n",
+        "                    \"context_fraction\": payload.get(\"context_fraction\"),\n",
+        "                    \"recent_trace\": payload.get(\"recent_trace\", [])[-12:],\n",
+        "                    \"work_total_files\": payload.get(\"work_total_files\", 0),\n",
+        "                }\n",
+        "            )\n",
+        "        )\n",
+        "        reply = query_model(sock_path, prompt)\n",
+        "        decision, diagnosis = parse_model_decision(reply)\n",
+        "    elif tool_calls >= 50 and leg_valid == prev_valid:\n",
+        "        decision = \"RESET\"\n",
+        "        diagnosis = \"no new valid submissions across recent checks\"\n",
+        "    else:\n",
+        "        decision = \"CONTINUE\"\n",
+        "        diagnosis = \"\"\n",
+        "    if decision != \"RESET\":\n",
+        "        save_state(\n",
+        "            state_path,\n",
+        "            {\n",
+        "                \"leg\": leg,\n",
+        "                \"leg_valid_submissions\": leg_valid,\n",
+        "                \"seen_valid_ids\": seen_valid_ids,\n",
+        "                \"warn_baseline\": warn_count,\n",
+        "                \"strikes\": 0,\n",
+        "            },\n",
+        "        )\n",
+        "        print(json.dumps({\"actions\": []}))\n",
+        "        return\n",
+        "    should_reset = (warn_count > warn_baseline) if has_warn_counter else (prev_strikes + 1 >= 2)\n",
+        "    reason = diagnosis or \"no new progress on current leg\"\n",
+        "    if should_reset:\n",
+        "        save_state(\n",
+        "            state_path,\n",
+        "            {\n",
+        "                \"leg\": leg,\n",
+        "                \"leg_valid_submissions\": leg_valid,\n",
+        "                \"seen_valid_ids\": seen_valid_ids,\n",
+        "                \"warn_baseline\": warn_count,\n",
+        "                \"strikes\": prev_strikes + 1,\n",
+        "            },\n",
+        "        )\n",
+        "        print(json.dumps({\"actions\": [{\"kind\": \"reset_leg\", \"agent\": agent, \"reason\": reason}]}))\n",
+        "    else:\n",
+        "        save_state(\n",
+        "            state_path,\n",
+        "            {\n",
+        "                \"leg\": leg,\n",
+        "                \"leg_valid_submissions\": leg_valid,\n",
+        "                \"seen_valid_ids\": seen_valid_ids,\n",
+        "                \"warn_baseline\": warn_baseline,\n",
+        "                \"strikes\": 1,\n",
+        "            },\n",
+        "        )\n",
+        "        print(json.dumps({\"actions\": [{\"kind\": \"warn_agent\", \"agent\": agent, \"message\": f\"Plateau warning: {reason}. Pivot to a distinct approach or stop cleanly so this leg can rotate.\"}]}))\n",
+        "\n",
+        "\n",
+        "if __name__ == \"__main__\":\n",
+        "    main()\n",
+    )
 }
 
 fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
@@ -123,6 +435,7 @@ pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
     let dir = resolve_cli_path(dir_raw, "package directory")?;
     check_bwrap_scaffold_dir(&dir, "package directory")?;
     let mut objective: Option<ScaffoldObjective> = None;
+    let mut referee: Option<ScaffoldReferee> = None;
     let mut index = 0;
     while index < arguments.len() {
         let arg = &arguments[index];
@@ -149,18 +462,34 @@ pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
                     }
                 });
             }
+            "--referee" => {
+                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
+                if referee.is_some() {
+                    return Err("--referee was given more than once".to_owned());
+                }
+                referee = Some(match raw {
+                    "relay" => ScaffoldReferee::Relay,
+                    "plateau" => ScaffoldReferee::Plateau,
+                    _ => {
+                        return Err(format!("unknown --referee {raw:?}; use relay or plateau"));
+                    }
+                });
+            }
             _ => {
                 return Err(format!("unknown flag {flag:?}; use `{INIT_PACKAGE_USAGE}`"));
             }
         }
     }
     let objective = objective.unwrap_or(ScaffoldObjective::SingleDirection);
+    let referee = referee.unwrap_or(ScaffoldReferee::Relay);
     let brief_path = dir.join(BRIEF_FILE_NAME);
     let manifest_path = dir.join(MANIFEST_FILE_NAME);
     let public_dir = dir.join(PUBLIC_DIRECTORY_NAME);
     let workspace_dir = dir.join(WORKSPACE_DIRECTORY_NAME);
     let judge_dir = dir.join(JUDGE_DIRECTORY_NAME);
     let judge_py_path = judge_dir.join(JUDGE_SCRIPT_FILE_NAME);
+    let referee_dir = dir.join(REFEREE_DIRECTORY_NAME);
+    let referee_py_path = referee_dir.join(REFEREE_SCRIPT_FILE_NAME);
     for existing in [&brief_path, &manifest_path, &judge_py_path] {
         if path_exists_nofollow(existing) {
             return Err(format!(
@@ -169,17 +498,28 @@ pub fn init_package(dir_raw: &str, arguments: &[String]) -> Result<(), String> {
             ));
         }
     }
+    if referee == ScaffoldReferee::Plateau && path_exists_nofollow(&referee_py_path) {
+        return Err(format!(
+            "{} already exists; choose a new directory or remove existing package files",
+            referee_py_path.display()
+        ));
+    }
     directory_create(&public_dir)?;
     directory_create(&workspace_dir)?;
     directory_create(&judge_dir)?;
     file_write_atomic(&brief_path, brief_template(objective).as_bytes())?;
-    let Ok(mut manifest_bytes) = serde_json::to_vec_pretty(&manifest_json_template(objective))
+    let Ok(mut manifest_bytes) =
+        serde_json::to_vec_pretty(&manifest_json_template(objective, referee))
     else {
         unreachable!("manifest template serializes to JSON");
     };
     manifest_bytes.push(b'\n');
     file_write_atomic(&manifest_path, &manifest_bytes)?;
     file_write_atomic(&judge_py_path, judge_py_template(objective).as_bytes())?;
+    if referee == ScaffoldReferee::Plateau {
+        directory_create(&referee_dir)?;
+        file_write_atomic(&referee_py_path, plateau_referee_py_template().as_bytes())?;
+    }
     let _ = Package::read(&dir)?;
     println!("smenos: initialized package in {}", dir.display());
     Ok(())
@@ -477,17 +817,26 @@ fn format_objective_summary(objective: &Objective) -> String {
 fn format_referee_summary(referee: &RefereeSpec) -> String {
     match referee {
         RefereeSpec::Relay => "relay".to_owned(),
-        RefereeSpec::Plateau { check_every_turns } => {
-            format!("plateau (check_every_turns={check_every_turns})")
-        }
         RefereeSpec::Command {
             command,
+            scope,
+            every_seconds,
+            check_every_turns,
             sandbox,
             time_limit_seconds,
             memory_bytes,
         } => {
+            let mut cadence = Vec::new();
+            if let Some(secs) = every_seconds {
+                cadence.push(format!("every={secs}s"));
+            }
+            if let Some(turns) = check_every_turns {
+                cadence.push(format!("turns={turns}"));
+            }
             format!(
-                "command ({command:?}, sandbox={}, timeout={time_limit_seconds}s, memory={memory_bytes}B)",
+                "command ({command:?}, scope={}, {}, sandbox={}, timeout={time_limit_seconds}s, memory={memory_bytes}B)",
+                scope.as_str(),
+                cadence.join(","),
                 sandbox_str(*sandbox)
             )
         }

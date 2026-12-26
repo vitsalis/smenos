@@ -432,7 +432,7 @@ pub(super) fn call_anthropic(
         ModelResponse::Json(body) => anthropic_json_reply(&body, started),
         ModelResponse::Sse(body) => {
             let mut state = AnthropicStream::default();
-            if let Some(reply) = read_sse_events(body, |data, at_eof| {
+            if let Some(reply) = read_sse_events(body, started, request.timeout, |data, at_eof| {
                 let Some(event) = parse_sse_json(data, at_eof)? else {
                     return Ok(None);
                 };

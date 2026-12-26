@@ -18,7 +18,6 @@ if str(EVAL_DIR) not in sys.path:
 
 from env import read_unix_http_request, send_unix_chunked_json
 
-REFEREE_THRESHOLD_RE = re.compile(r"plateau_score\s*(?:>=|below)\s*80")
 VALID_WORD_RE = re.compile(r"\bvalid(?:ity)?\b")
 
 
@@ -73,11 +72,17 @@ def _run_smenos(
 
 
 def _init_package(
-    env_dir: Path, cfg_dir: Path, pkg: Path, objective: str | None = None
+    env_dir: Path,
+    cfg_dir: Path,
+    pkg: Path,
+    objective: str | None = None,
+    referee: str | None = None,
 ) -> None:
     args = ["init-package", str(pkg)]
     if objective is not None:
         args.extend(["--objective", objective])
+    if referee is not None:
+        args.extend(["--referee", referee])
     out = _run_smenos(env_dir, args, cfg_dir)
     assert out.returncode == 0, f"init-package failed: {out.stderr or out.stdout}"
 
@@ -989,19 +994,19 @@ def case_t08_docs_proxy_client_all_providers_and_chunked_retry(
     return {"checks": checks}
 
 
-def case_t09_referee_threshold_alignment_and_model_inheritance(
+def case_t09_referee_proxy_pinning_and_stateful_reset(
     env_dir: Path,
 ) -> dict:
     checks = []
     with _scratch("t09") as root:
         cfg_dir = _make_dummy_config_dir(root)
         pkg = root / "pkg"
-        _init_package(env_dir, cfg_dir, pkg)
+        _init_package(env_dir, cfg_dir, pkg, referee="plateau")
 
         run_dir = root / "run"
         run_dir.mkdir()
         stop_ev = threading.Event()
-        seen_referee = {"models": [], "instructions": []}
+        seen_referee = {"models": [], "saw_warning_in_worker": False}
         worker_state = {"leg1_started": False}
         lock = threading.Lock()
 
@@ -1009,7 +1014,9 @@ def case_t09_referee_threshold_alignment_and_model_inheritance(
             return [
                 e
                 for e in _read_jsonl(run_dir / "journal.jsonl")
-                if e.get("event") == "referee_check" and e.get("status") == "ok"
+                if e.get("event") == "referee_check"
+                and e.get("status") == "ok"
+                and not e.get("stale_discarded", False)
             ]
 
         def ref_leg_resets() -> list[dict]:
@@ -1023,28 +1030,30 @@ def case_t09_referee_threshold_alignment_and_model_inheritance(
             if "tools" not in req:
                 with lock:
                     seen_referee["models"].append(req.get("model", ""))
-                    instr = req.get("instructions", "")
-                    seen_referee["instructions"].append(instr)
-                    call_num = len(seen_referee["models"])
-                if call_num == 1:
-                    verdict = {
-                        "decision": "RESET",
-                        "plateau_score": 74,
-                        "diagnosis": "Sub-threshold reset should be discarded as CONTINUE.",
-                    }
-                else:
-                    verdict = {
-                        "decision": "RESET",
-                        "plateau_score": 85
-                        if REFEREE_THRESHOLD_RE.search(instr) is not None
-                        else 74,
-                        "diagnosis": "Repeating identical failed micro-tweak.",
-                    }
+                verdict = {
+                    "decision": "RESET",
+                    "diagnosis": "Repeating identical failed micro-tweak.",
+                }
                 return _openai_text_reply(
                     json.dumps(verdict), input_tok=200, output_tok=40
                 )
 
+            raw_in = json.dumps(req.get("input", []))
+            if "Plateau warning:" in raw_in:
+                with lock:
+                    seen_referee["saw_warning_in_worker"] = True
+
             call_ids = _request_call_ids(req)
+            if "call_6" in call_ids:
+                _wait_until(
+                    lambda: len(ref_leg_resets()) >= 1
+                    or len(ok_referee_checks()) >= 3,
+                    stop_ev,
+                    timeout=15.0,
+                )
+                return _openai_tool_reply("call_7", "echo finish", input_tok=2_000_000)
+            if "call_5" in call_ids:
+                return _openai_tool_reply("call_6", "echo step_6")
             if "call_4" in call_ids:
                 _wait_until(
                     lambda: len(ref_leg_resets()) >= 1
@@ -1056,11 +1065,17 @@ def case_t09_referee_threshold_alignment_and_model_inheritance(
                     _wait_until(
                         lambda: len(ref_leg_resets()) >= 1, stop_ev, timeout=0.5
                     )
-                return _openai_tool_reply("call_5", "echo finish", input_tok=2_000_000)
+                if ref_leg_resets():
+                    return _openai_tool_reply(
+                        "call_5", "echo finish", input_tok=2_000_000
+                    )
+                return _openai_tool_reply("call_5", "echo step_5")
             if "call_3" in call_ids:
                 return _openai_tool_reply("call_4", "echo step_4")
             if "call_2" in call_ids:
-                _wait_until(lambda: len(ok_referee_checks()) >= 1, stop_ev, timeout=15.0)
+                _wait_until(
+                    lambda: len(ok_referee_checks()) >= 1, stop_ev, timeout=15.0
+                )
                 return _openai_tool_reply("call_3", "echo step_3")
             if "call_1" in call_ids:
                 return _openai_tool_reply("call_2", "echo step_2")
@@ -1083,7 +1098,20 @@ def case_t09_referee_threshold_alignment_and_model_inheritance(
                     "minutes": 1.0,
                     "budget_dollars": 1.5,
                     "api_base": base_url,
-                    "referee": {"kind": "plateau", "check_every_turns": 2},
+                    "referee_model": {
+                        "provider": "openai-responses",
+                        "model": "referee-pinned-model",
+                        "api_base": base_url,
+                        "prices": {"input": 1.0, "cached_input": 0.1, "output": 1.0},
+                    },
+                    "referee": {
+                        "command": "python3 \"$PACKAGE/referee/plateau.py\"",
+                        "scope": "slot",
+                        "check_every_turns": 2,
+                        "sandbox": "bwrap",
+                        "time_limit_seconds": 60,
+                        "memory_bytes": 536870912,
+                    },
                     "prices": {"input": 1.0, "cached_input": 0.1, "output": 1.0},
                     "agents": [
                         {
@@ -1096,39 +1124,61 @@ def case_t09_referee_threshold_alignment_and_model_inheritance(
             )
             _run_smenos(env_dir, ["run", str(run_dir)], cfg_dir, timeout=40)
 
-        ref_checks = ok_referee_checks()
-        ref_resets = ref_leg_resets()
+        events = _read_jsonl(run_dir / "journal.jsonl")
+        ref_resets = [
+            e
+            for e in events
+            if e.get("event") == "leg_reset" and e.get("reason") == "referee"
+        ]
+        ref_checks = [e for e in events if e.get("event") == "referee_check"]
+        used_referee_model = bool(seen_referee["models"]) and all(
+            m == "referee-pinned-model" for m in seen_referee["models"]
+        )
+        metered_spend = any(
+            float(e.get("referee_spend_dollars", 0.0)) > 0.0 for e in ref_checks
+        )
         checks.append(
             _check(
-                "referee_inherits_top_level_model_over_slot1_override",
-                bool(seen_referee["models"])
-                and all(m == "top-level-strong-model" for m in seen_referee["models"]),
-                f"referee_models={seen_referee['models']}",
+                "referee_uses_referee_model_via_proxy_over_slot1",
+                used_referee_model and metered_spend,
+                f"referee_models={seen_referee['models']} metered={metered_spend}",
             )
         )
-        threshold_documented = bool(seen_referee["instructions"]) and all(
-            REFEREE_THRESHOLD_RE.search(s) is not None
-            for s in seen_referee["instructions"]
-        )
-        sub_threshold_seen = any(
-            e.get("decision") == "RESET" and e.get("plateau_score") == 74
-            for e in ref_checks
-        )
-        sub_threshold_reset = any(e.get("plateau_score") == 74 for e in ref_resets)
-        above_threshold_reset = (
-            len(ref_resets) == 1 and ref_resets[0].get("plateau_score") == 85
+        leg1_ok_checks = [
+            (idx, e)
+            for idx, e in enumerate(events)
+            if e.get("event") == "referee_check"
+            and e.get("leg") == 1
+            and e.get("status") == "ok"
+            and not e.get("stale_discarded", False)
+        ]
+        leg1_reset_indices = [
+            idx
+            for idx, e in enumerate(events)
+            if e.get("event") == "leg_reset"
+            and e.get("from_leg") == 1
+            and e.get("reason") == "referee"
+        ]
+        first_reset_idx = leg1_reset_indices[0] if leg1_reset_indices else -1
+        warn_checks_before_reset = [
+            e
+            for idx, e in leg1_ok_checks
+            if idx < first_reset_idx and e.get("actions_count", 0) == 1
+        ]
+        two_strike_ok = (
+            bool(leg1_reset_indices)
+            and seen_referee["saw_warning_in_worker"]
+            and len(warn_checks_before_reset) >= 2
         )
         checks.append(
             _check(
-                "referee_prompt_threshold_contract_executes_reset",
-                threshold_documented
-                and sub_threshold_seen
-                and not sub_threshold_reset
-                and above_threshold_reset,
+                "stateful_slot_referee_executes_two_strike_reset",
+                two_strike_ok,
                 (
-                    f"threshold_doc={threshold_documented} "
-                    f"sub_seen={sub_threshold_seen} sub_reset={sub_threshold_reset} "
-                    f"resets={[(r.get('plateau_score'), r.get('from_leg')) for r in ref_resets]}"
+                    f"referee_resets={len(ref_resets)} "
+                    f"saw_warning_in_worker={seen_referee['saw_warning_in_worker']} "
+                    f"warn_checks_before_reset={len(warn_checks_before_reset)} "
+                    f"ref_checks={len(ref_checks)}"
                 ),
             )
         )
@@ -1167,12 +1217,29 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
         cfg_dir = _make_dummy_config_dir(root)
         pkg = root / "pkg"
         _init_package(env_dir, cfg_dir, pkg)
+        ref_dir = pkg / "referee"
+        ref_dir.mkdir(parents=True, exist_ok=True)
+        (ref_dir / "force_reset.py").write_text(
+            "import json, os, pathlib, sys\n"
+            "data = json.loads(sys.stdin.read() or '{}')\n"
+            "agent = int(data.get('agent', 1))\n"
+            "ctx = float(data.get('context_fraction', 0.0))\n"
+            "state = pathlib.Path(os.environ['SMENOS_REFEREE_STATE']) / 'calls.jsonl'\n"
+            "with state.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'tool_calls': data.get('tool_calls'), 'context_fraction': ctx}) + '\\n')\n"
+            "if ctx < 0.85:\n"
+            "    print(json.dumps({'actions': [{'kind': 'warn_agent', 'agent': agent, 'message': 'pre-wrapup control check'}]}))\n"
+            "else:\n"
+            "    print(json.dumps({'actions': [{'kind': 'reset_leg', 'agent': agent, 'reason': 'force reset during wrap-up'}]}))\n",
+            encoding="utf-8",
+        )
 
         run_dir = root / "run"
         run_dir.mkdir()
+        calls_path = run_dir / "referee-state" / "slot-1" / "calls.jsonl"
         stop_ev = threading.Event()
         lock = threading.Lock()
-        turn_state = {"n": 0, "wrap_msgs": [], "referee_calls_after_wrap": 0}
+        turn_state = {"n": 0, "wrap_msgs": []}
 
         def wrap_up_delivered() -> bool:
             inbox_dir = run_dir / "agents" / "1" / "inbox"
@@ -1184,17 +1251,6 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
                 return bool(turn_state["wrap_msgs"])
 
         def handler(req: dict) -> dict:
-            if "tools" not in req:
-                with lock:
-                    if turn_state["wrap_msgs"] or wrap_up_delivered():
-                        turn_state["referee_calls_after_wrap"] += 1
-                verdict = {
-                    "decision": "RESET",
-                    "plateau_score": 95,
-                    "diagnosis": "Force reset attempt during wrap-up.",
-                }
-                return _openai_text_reply(json.dumps(verdict))
-
             wrap_hits = _extract_wrap_up_messages(req)
             with lock:
                 if wrap_hits and not turn_state["wrap_msgs"]:
@@ -1202,14 +1258,21 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
                 turn_state["n"] += 1
                 n = turn_state["n"]
             if n == 1:
-                return _openai_tool_reply("w1", "echo step1", 88_000, 1_000)
+                return _openai_tool_reply("w1", "echo pre_wrap_1", 20_000, 500)
             if n == 2:
-                _wait_until(wrap_up_delivered, stop_ev, timeout=15.0)
-                return _openai_tool_reply("w2", "results", 89_000, 500)
+                return _openai_tool_reply("w2", "echo pre_wrap_2", 22_000, 500)
             if n == 3:
-                return _openai_tool_reply("w3", "results", 90_000, 500)
+                _wait_until(
+                    lambda: bool(_read_jsonl(calls_path)),
+                    stop_ev,
+                    timeout=15.0,
+                )
+                return _openai_tool_reply(
+                    "w3", "echo cross_wrapup_threshold", 88_000, 1_000
+                )
             if n == 4:
-                return _openai_tool_reply("w4", "results", 90_500, 500)
+                _wait_until(wrap_up_delivered, stop_ev, timeout=15.0)
+                return _openai_tool_reply("w4", "results", 89_000, 500)
             if n == 5:
                 return _openai_tool_reply(
                     "w5",
@@ -1231,7 +1294,14 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
                     "leg_dollars": 1.4,
                     "context_window_tokens": 100_000,
                     "api_base": base_url,
-                    "referee": {"kind": "plateau", "check_every_turns": 2},
+                    "referee": {
+                        "command": "python3 \"$PACKAGE/referee/force_reset.py\"",
+                        "scope": "slot",
+                        "check_every_turns": 2,
+                        "sandbox": "bwrap",
+                        "time_limit_seconds": 30,
+                        "memory_bytes": 536870912,
+                    },
                     "prices": {"input": 1.0, "cached_input": 0.1, "output": 1.0},
                 },
             )
@@ -1259,25 +1329,29 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
             and e.get("reason") == "referee"
             for e in events
         )
-        leg1_ref_checks = sum(
-            1
-            for e in events
-            if e.get("event") == "referee_check" and e.get("leg") == 1
-        )
         leg1_submitted = any(
             e.get("event") == "submission" and e.get("leg") == 1 for e in events
         )
-        ref_calls_after_wrap = turn_state["referee_calls_after_wrap"]
+        ref_calls = _read_jsonl(calls_path)
+        pre_wrapup_ran = any(
+            float(c.get("context_fraction", 1.0)) < 0.85 for c in ref_calls
+        )
+        ran_during_wrapup = any(
+            float(c.get("context_fraction", 0.0)) >= 0.85 for c in ref_calls
+        )
         checks.append(
             _check(
-                "plateau_referee_does_not_kill_leg_during_85pct_wrapup",
-                leg1_submitted
-                and not leg1_ref_reset
-                and ref_calls_after_wrap == 0
-                and leg1_ref_checks == 0,
+                "slot_referee_does_not_kill_leg_during_85pct_wrapup",
+                pre_wrapup_ran
+                and not ran_during_wrapup
+                and leg1_submitted
+                and not leg1_ref_reset,
                 (
-                    f"leg1_submitted={leg1_submitted} leg1_ref_reset={leg1_ref_reset} "
-                    f"ref_calls_after_wrap={ref_calls_after_wrap} leg1_ref_checks={leg1_ref_checks}"
+                    f"pre_wrapup_ran={pre_wrapup_ran} "
+                    f"ran_during_wrapup={ran_during_wrapup} "
+                    f"leg1_submitted={leg1_submitted} "
+                    f"leg1_ref_reset={leg1_ref_reset} "
+                    f"calls={ref_calls}"
                 ),
             )
         )
@@ -1293,6 +1367,6 @@ TOOL_CASES = [
     ("T06_blind_catalog_cross_leg_self_settled_visibility", "Baton/Blind", case_t06_blind_catalog_cross_leg_self_settled_visibility),
     ("T07_init_package_defaults_and_closed_key_catalog", "Scaffold/AntiGaming", case_t07_init_package_defaults_and_closed_key_catalog),
     ("T08_docs_proxy_client_all_providers_and_chunked_retry", "Docs/Skill/Proxy", case_t08_docs_proxy_client_all_providers_and_chunked_retry),
-    ("T09_referee_threshold_alignment_and_model_inheritance", "Referee/Prompt", case_t09_referee_threshold_alignment_and_model_inheritance),
+    ("T09_referee_proxy_pinning_and_stateful_reset", "Referee/Proxy", case_t09_referee_proxy_pinning_and_stateful_reset),
     ("T10_wrapup_no_panic_prompt_and_referee_suspension", "Supervisor/Prompt", case_t10_wrapup_no_panic_prompt_and_referee_suspension),
 ]

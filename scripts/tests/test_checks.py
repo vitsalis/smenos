@@ -997,11 +997,14 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             )
 
             for bad_ref in [
+                {"kind": "relay"},
                 {"kind": "relay", "check_every_turns": 25},
+                {"kind": "plateau", "check_every_turns": 25},
                 {"kind": "bogus"},
                 {},
                 {"check_every_turns": 25},
                 {"kind": "relay", "command": "./ref.sh"},
+                "plateau",
                 "bogus",
                 123,
                 None,
@@ -1030,10 +1033,9 @@ class SurfaceAndMetricsTests(unittest.TestCase):
 
             for good_ref in [
                 "relay",
-                "plateau",
-                {"kind": "relay"},
-                {"kind": "plateau", "check_every_turns": 25},
                 {"command": "./ref.sh"},
+                {"command": "./ref.sh", "scope": "slot", "check_every_turns": 25},
+                {"command": "./ref.sh", "scope": "swarm", "every_seconds": 30},
             ]:
                 with self.subTest(manifest_referee=good_ref):
                     (root / "README.md").write_text(

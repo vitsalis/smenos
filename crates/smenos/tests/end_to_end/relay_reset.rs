@@ -147,7 +147,7 @@ idle
     let seen_rec: Value =
         serde_json::from_str(&read(&reset_swarm.work(1, "leg2_seen_record.json")))
             .expect("leg2 seen record.json");
-    assert_eq!(seen_rec, json!({ "id": 2, "measure": 3.0 }));
+    assert_eq!(seen_rec, json!({ "id": 1, "measure": 20.0 }));
     assert_eq!(read(&reset_swarm.work(1, "leg2_inbox_before")), "");
     assert_eq!(read(&reset_swarm.work(1, "leg2_num")), "1\n");
     let inbox_after = read(&reset_swarm.work(1, "leg2_inbox_after"));
@@ -327,8 +327,25 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
         .with("context_window_tokens", json!(1_000_000))
         .with("leg_dollars", json!(25.0))
         .with(
+            "referee_model",
+            json!({
+                "provider": "openai-responses",
+                "model": "gpt-5-referee",
+                "reasoning_effort": "medium",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "prices": { "input": 10.0, "cached_input": 5.0, "output": 20.0 }
+            }),
+        )
+        .with(
             "referee",
-            json!({ "kind": "plateau", "check_every_turns": 8 }),
+            json!({
+                "command": "python3 \"$PACKAGE/referee/relay_slot.py\"",
+                "scope": "slot",
+                "check_every_turns": 8,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728
+            }),
         )
         .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "lower" },
@@ -339,6 +356,29 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 "memory_bytes": DEFAULT_MEMORY_BYTES,
             },
         }));
+    std::fs::create_dir_all(swarm.package.join("referee")).expect("mkdir referee");
+    std::fs::write(
+        swarm.package.join("referee/relay_slot.py"),
+        r#"import http.client, json, os, socket, sys
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, p):
+        super().__init__('localhost', timeout=20)
+        self.p = p
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.p)
+        self.sock = s
+inp = json.loads(sys.stdin.read() or '{}')
+conn = UnixHTTP(os.environ['SMENOS_PROXY_SOCKET'])
+body = {'model': os.environ['SMENOS_REFEREE_MODEL'], 'store': False, 'reasoning': {'effort': 'medium'}, 'input': [{'role': 'user', 'content': json.dumps(inp)}]}
+conn.request('POST', '/responses', body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+resp = conn.getresponse()
+resp.read()
+conn.close()
+print(json.dumps({'actions': [{'kind': 'reset_leg', 'agent': int(inp['agent']), 'reason': 'stuck in loop'}]}))
+"#,
+    )
+    .expect("write relay_slot.py");
     write_valid_openai_auth(&swarm);
 
     let mut child = swarm.spawn();
@@ -361,13 +401,13 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
 
     assert_eq!(referee_reqs.lock().expect("lock referee").len(), 1);
     let ref_body = referee_reqs.lock().expect("lock referee")[0].clone();
+    assert_eq!(ref_body["model"], "gpt-5-referee");
     assert_eq!(ref_body["reasoning"]["effort"], "medium");
     let ref_input = ref_body["input"].to_string();
     assert!(ref_input.contains("sweep.py"), "{ref_input}");
-    assert!(ref_input.contains("[NEW BEST]"), "{ref_input}");
-    assert!(ref_input.contains("[redacted]"), "{ref_input}");
-    assert!(!ref_input.contains("$42.50"), "{ref_input}");
-    assert!(!ref_input.contains("$99.99"), "{ref_input}");
+    assert!(ref_input.contains("recent_trace"), "{ref_input}");
+    assert!(ref_input.contains("active_baton_ids"), "{ref_input}");
+    assert!(!ref_input.contains("digest"), "{ref_input}");
 
     assert!(!swarm.work(1, "sweep.py").exists());
     assert_eq!(
@@ -394,7 +434,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
     assert_eq!(leg_resets[0]["from_leg"], 1);
     assert_eq!(leg_resets[0]["leg"], 2);
     assert_eq!(leg_resets[0]["reason"], "referee");
-    assert_eq!(leg_resets[0]["plateau_score"], 88);
+    assert_eq!(leg_resets[0]["diagnosis"], "stuck in loop");
     assert!((leg_resets[0]["dollars"].as_f64().expect("dollars") - 2.20).abs() < 1e-9);
 
     let ref_events = swarm.events_named("referee_check");
@@ -465,10 +505,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
             .and_then(Value::as_array)
             .is_some_and(|tools| !tools.is_empty());
         if !has_tools {
-            ref_bg
-                .lock()
-                .expect("ref")
-                .push(body["instructions"].as_str().unwrap_or_default().to_owned());
+            ref_bg.lock().expect("ref").push(body["input"].to_string());
             l2_bg.store(true, Ordering::SeqCst);
             let reply = json!({
                 "decision": "RESET",
@@ -549,8 +586,24 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
         .with("minutes", json!(5.0))
         .with("leg_dollars", json!(10.0))
         .with(
+            "referee_model",
+            json!({
+                "provider": "openai-responses",
+                "model": "gpt-5-referee",
+                "api_base": format!("http://127.0.0.1:{port}/v1"),
+                "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+            }),
+        )
+        .with(
             "referee",
-            json!({ "kind": "plateau", "check_every_turns": 2 }),
+            json!({
+                "command": "python3 \"$PACKAGE/referee/cat_slot.py\"",
+                "scope": "slot",
+                "check_every_turns": 2,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728
+            }),
         )
         .manifest_json(json!({
             "objective": { "kind": "catalog" },
@@ -561,6 +614,29 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                 "memory_bytes": DEFAULT_MEMORY_BYTES,
             },
         }));
+    std::fs::create_dir_all(swarm.package.join("referee")).expect("mkdir referee");
+    std::fs::write(
+        swarm.package.join("referee/cat_slot.py"),
+        r#"import http.client, json, os, socket, sys
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, p):
+        super().__init__('localhost', timeout=20)
+        self.p = p
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.p)
+        self.sock = s
+inp = json.loads(sys.stdin.read() or '{}')
+conn = UnixHTTP(os.environ['SMENOS_PROXY_SOCKET'])
+body = {'model': os.environ['SMENOS_REFEREE_MODEL'], 'store': False, 'input': [{'role': 'user', 'content': json.dumps(inp)}]}
+conn.request('POST', '/responses', body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+resp = conn.getresponse()
+resp.read()
+conn.close()
+print(json.dumps({'actions': [{'kind': 'reset_leg', 'agent': int(inp['agent']), 'reason': 'catalog reset'}]}))
+"#,
+    )
+    .expect("write cat_slot.py");
     write_valid_openai_auth(&swarm);
 
     let mut child = swarm.spawn();
@@ -595,7 +671,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
     let resets = swarm.events_named("leg_reset");
     assert_eq!(resets.len(), 1);
     assert_eq!(resets[0]["reason"], "referee");
-    assert_eq!(resets[0]["plateau_score"], 91);
+    assert_eq!(resets[0]["diagnosis"], "catalog reset");
 }
 
 #[test]
@@ -673,19 +749,26 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .starting_record("10\n")
         .with("sandbox", json!("bwrap"))
-        .with("baton", json!("blind"))
+        .with("baton", json!("observe"))
         .with("minutes", json!(5.0))
         .with("context_window_tokens", json!(10_000))
         .with("budget_dollars", json!(100.0))
         .with("leg_dollars", json!(50.0))
         .with(
             "referee",
-            json!({ "kind": "plateau", "check_every_turns": 8 }),
+            json!({
+                "command": "python3 -c 'import json, sys; _ = sys.stdin.read(); print(json.dumps({\"actions\": []}))'",
+                "scope": "slot",
+                "check_every_turns": 8,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728
+            }),
         );
     write_valid_openai_auth(&swarm);
 
     let mut child = swarm.spawn();
-    wait_for("below-threshold referee check recorded", || {
+    wait_for("noop slot referee check recorded", || {
         !swarm.events_named("referee_check").is_empty()
     });
     assert!(
@@ -703,8 +786,9 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
 
     let ref_ev = swarm.events_named("referee_check");
     assert_eq!(ref_ev.len(), 1);
-    assert_eq!(ref_ev[0]["decision"], "RESET");
-    assert_eq!(ref_ev[0]["plateau_score"], 79);
+    assert_eq!(ref_ev[0]["status"], "ok");
+    assert_eq!(ref_ev[0]["trigger"], "slot");
+    assert_eq!(ref_ev[0]["actions_count"], 0);
     assert!(ref_ev[0].get("cancelled").is_none(), "{ref_ev:?}");
     assert!(ref_ev[0].get("stale_discarded").is_none(), "{ref_ev:?}");
     let resets = swarm.events_named("leg_reset");
@@ -758,29 +842,12 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     let or_bg = Arc::clone(&openrouter_turns);
     let a1_quiesced = Arc::new(AtomicBool::new(false));
     let a1_quiesced_bg = Arc::clone(&a1_quiesced);
-    let or_ref_hit = Arc::new(AtomicBool::new(false));
-    let or_ref_hit_bg = Arc::clone(&or_ref_hit);
-    let or_ref_recorded = Arc::new(AtomicBool::new(false));
-    let or_ref_recorded_bg = Arc::clone(&or_ref_recorded);
     let (or_port, _or_seen) = spawn_concurrent_mock_model_server(move |body, _| {
         let has_tools = body.get("tools").is_some();
-        if !has_tools {
-            or_ref_hit_bg.store(true, Ordering::SeqCst);
-            let non_sse = json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"decision\":\"CONTINUE\",\"plateau_score\":15,\"diagnosis\":\"Exploring actively.\"}"
-                    }
-                }],
-                "usage": {
-                    "prompt_tokens": 300,
-                    "prompt_tokens_details": { "cached_tokens": 0 },
-                    "completion_tokens": 25
-                }
-            })
-            .to_string();
-            return (200, "application/json", non_sse);
-        }
+        assert!(
+            has_tools,
+            "pinned Anthropic referee_model must not send referee requests to OpenRouter: {body}"
+        );
         let t = or_bg.fetch_add(1, Ordering::SeqCst) + 1;
         if t <= 8 {
             if t == 8 {
@@ -819,9 +886,6 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"),
             )
         } else {
-            while !or_ref_recorded_bg.load(Ordering::SeqCst) {
-                pause_poll();
-            }
             let chunk1 = json!({
                 "choices": [{
                     "delta": { "content": "OpenRouter agent done." },
@@ -891,9 +955,50 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
         .with("budget_dollars", json!(200.0))
         .with("leg_dollars", json!(50.0))
         .with(
+            "referee_model",
+            json!({
+                "provider": "anthropic",
+                "model": "claude-test",
+                "api_base": format!("http://127.0.0.1:{anthropic_port}/v1"),
+                "account": "anthropic",
+                "max_output_tokens": 1024,
+                "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+            }),
+        )
+        .with(
             "referee",
-            json!({ "kind": "plateau", "check_every_turns": 8 }),
+            json!({
+                "command": "python3 \"$PACKAGE/referee/quota_slot.py\"",
+                "scope": "slot",
+                "check_every_turns": 8,
+                "sandbox": "bwrap",
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728
+            }),
         );
+    std::fs::create_dir_all(multi.package.join("referee")).expect("mkdir referee");
+    std::fs::write(
+        multi.package.join("referee/quota_slot.py"),
+        r#"import http.client, json, os, socket, sys
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, p):
+        super().__init__('localhost', timeout=20)
+        self.p = p
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.p)
+        self.sock = s
+inp = json.loads(sys.stdin.read() or '{}')
+conn = UnixHTTP(os.environ['SMENOS_PROXY_SOCKET'])
+body = {'model': os.environ['SMENOS_REFEREE_MODEL'], 'max_tokens': 128, 'messages': [{'role': 'user', 'content': json.dumps(inp)}]}
+conn.request('POST', '/messages', body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+resp = conn.getresponse()
+resp.read()
+conn.close()
+print(json.dumps({'actions': []}))
+"#,
+    )
+    .expect("write quota_slot.py");
 
     let multi_child = multi.spawn();
     wait_for("agent 1 quiesced by referee usage limit", || {
@@ -903,17 +1008,6 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             .any(|ev| ev["agent"] == 1)
     });
     a1_quiesced.store(true, Ordering::SeqCst);
-    wait_for(
-        "agent 2 referee served by OpenRouter endpoint after failover",
-        || {
-            or_ref_hit.load(Ordering::SeqCst)
-                && multi
-                    .events_named("referee_check")
-                    .iter()
-                    .any(|ev| ev["agent"] == 2)
-        },
-    );
-    or_ref_recorded.store(true, Ordering::SeqCst);
     let out = finished(multi_child);
     assert!(
         out.status.success(),
@@ -925,12 +1019,16 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     assert_eq!(quiesced.len(), 1);
     assert_eq!(quiesced[0]["agent"], 1);
     assert_eq!(quiesced[0]["reason"], "usage_limit");
+    let checks = multi.events_named("referee_check");
     assert!(
-        or_ref_hit.load(Ordering::SeqCst),
-        "OpenRouter referee handler must have been invoked"
+        checks
+            .iter()
+            .any(|ev| ev["agent"] == 1 && ev["status"] == "error"),
+        "{checks:?}"
     );
-    let or_checks = multi.events_named("referee_check");
-    assert_eq!(or_checks.len(), 1);
-    assert_eq!(or_checks[0]["agent"], 2);
-    assert_eq!(or_checks[0]["decision"], "CONTINUE");
+    assert!(
+        checks.iter().all(|ev| ev["agent"] != 2),
+        "exhausted pinned referee_model must stay disabled for agent 2: {checks:?}"
+    );
+    let _ = or_port;
 }

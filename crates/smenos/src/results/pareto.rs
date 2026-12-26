@@ -144,10 +144,16 @@ pub fn blind_visible_results(results: &[Judged], agent: u32) -> Vec<Judged> {
         .filter(|result| result.agent() == Some(agent))
         .map(|result| {
             let mut copy = result.clone();
-            if let Verdict::Valid { withdrawn_by, .. } = &mut copy.verdict
-                && withdrawn_by.is_some_and(|by| !own_numbers.contains(&by))
+            if let Verdict::Valid {
+                withdraws,
+                withdrawn_by,
+                ..
+            } = &mut copy.verdict
             {
-                *withdrawn_by = None;
+                withdraws.retain(|id| own_numbers.contains(id));
+                if withdrawn_by.is_some_and(|by| !own_numbers.contains(&by)) {
+                    *withdrawn_by = None;
+                }
             }
             copy
         })
@@ -828,35 +834,6 @@ fn replay_catalog_iter<'a>(
     (active, milestones)
 }
 
-pub fn historical_milestones<'a>(
-    results: impl IntoIterator<Item = &'a Judged>,
-    objective: &Objective,
-) -> HashMap<u64, &'static str> {
-    match objective {
-        Objective::SingleDirection {
-            direction,
-            min_delta,
-        } => replay_record(results, *direction, *min_delta)
-            .1
-            .into_iter()
-            .map(|id| (id, "[NEW BEST]"))
-            .collect(),
-        Objective::ParetoFrontier {
-            metrics: spec,
-            max_entries,
-        } => replay_pareto(results, spec, *max_entries)
-            .1
-            .into_iter()
-            .map(|id| (id, "[NEW FRONTIER]"))
-            .collect(),
-        Objective::Catalog { rank } => replay_catalog_iter(results, *rank)
-            .1
-            .into_iter()
-            .map(|id| (id, "[NEW FINDING]"))
-            .collect(),
-    }
-}
-
 pub fn frontier<'a>(
     results: impl IntoIterator<Item = &'a Judged>,
     objective: &Objective,
@@ -1067,6 +1044,38 @@ mod tests {
             .map(|r| r.number)
             .collect();
         assert_eq!(cap3_ids, vec![2, 4, 5]);
+    }
+
+    #[test]
+    fn blind_visible_results_scrubs_peer_withdraws_and_withdrawn_by() {
+        let mut own = mk_measure(2, 12.0, Some(3));
+        own.verdict = Verdict::Valid {
+            score: Score::Measure { measure: 12.0 },
+            withdraws: vec![1, 99],
+            withdrawn_by: Some(3),
+            feedback: String::new(),
+            summary: None,
+        };
+        let own_old = mk_measure(1, 10.0, Some(2));
+        let mut peer = mk_measure(3, 15.0, None);
+        peer.author = Some(SubmissionAuthor {
+            agent: 2,
+            leg: 1,
+            leg_number: 1,
+        });
+        let visible = blind_visible_results(&[own_old, own, peer], 1);
+        assert_eq!(visible.len(), 2);
+        match &visible[1].verdict {
+            Verdict::Valid {
+                withdraws,
+                withdrawn_by,
+                ..
+            } => {
+                assert_eq!(withdraws, &vec![1]);
+                assert_eq!(*withdrawn_by, None);
+            }
+            other => panic!("expected valid verdict, got {other:?}"),
+        }
     }
 
     #[test]

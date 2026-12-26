@@ -768,8 +768,8 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
             .expect("agent 1 config");
     assert_eq!(agent_cfg["provider"], "anthropic");
     assert_eq!(agent_cfg["api_base"], "https://api.anthropic.com/v1");
-    assert_eq!(agent_cfg["max_output_tokens"], 32768);
-    assert_eq!(agent_cfg["context_window_tokens"], 200000);
+    assert_eq!(agent_cfg["max_output_tokens"], 128000);
+    assert_eq!(agent_cfg["context_window_tokens"], 960000);
     assert_eq!(
         agent_cfg["auth_file"],
         cfg_dir

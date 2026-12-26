@@ -58,18 +58,28 @@ fn execute_session(directory: &Path) -> Result<(), Stop> {
             message: None,
             error: None,
             fatal: false,
+            refused: false,
         },
         Err(Stop::UsageLimit(message)) => JournalEvent::End {
             reason: EndReason::UsageLimit,
             message: Some(message.clone()),
             error: None,
             fatal: false,
+            refused: false,
         },
         Err(Stop::Rejected(error)) => JournalEvent::End {
             reason: EndReason::Rejected,
             message: None,
             error: Some(collapse_single_line(error)),
             fatal: false,
+            refused: false,
+        },
+        Err(Stop::Refused(error)) => JournalEvent::End {
+            reason: EndReason::Failed,
+            message: None,
+            error: Some(collapse_single_line(error)),
+            fatal: false,
+            refused: true,
         },
         Err(Stop::Locked) => unreachable!("the session lock is taken before the run starts"),
         Err(Stop::Failed(error)) => JournalEvent::End {
@@ -77,12 +87,14 @@ fn execute_session(directory: &Path) -> Result<(), Stop> {
             message: None,
             error: Some(collapse_single_line(error)),
             fatal: false,
+            refused: false,
         },
         Err(Stop::Fatal(error)) => JournalEvent::End {
             reason: EndReason::Failed,
             message: None,
             error: Some(collapse_single_line(error)),
             fatal: true,
+            refused: false,
         },
     };
     let journaled = session.journal(end_event);
@@ -98,7 +110,7 @@ fn stop_message(stop: &Stop) -> String {
             )
         }
         Stop::Locked => "another process runs this session".to_owned(),
-        Stop::Rejected(error) | Stop::Failed(error) | Stop::Fatal(error) => {
+        Stop::Rejected(error) | Stop::Refused(error) | Stop::Failed(error) | Stop::Fatal(error) => {
             collapse_single_line(error)
         }
     }
@@ -109,7 +121,9 @@ fn stop_report(stop: &Stop) -> ExitCode {
     match stop {
         Stop::UsageLimit(_) => ExitCode::from(EXIT_USAGE_LIMIT),
         Stop::Locked => ExitCode::from(EXIT_LOCKED),
-        Stop::Rejected(_) | Stop::Failed(_) | Stop::Fatal(_) => ExitCode::from(EXIT_FAILED),
+        Stop::Rejected(_) | Stop::Refused(_) | Stop::Failed(_) | Stop::Fatal(_) => {
+            ExitCode::from(EXIT_FAILED)
+        }
     }
 }
 
@@ -193,7 +207,7 @@ fn reject_non_fresh(session: &mut Session, refusals: &mut u64, reason: &str) -> 
         if session.config.refusals_max > 0 {
             session.reset_after_rejection(reason)?;
         }
-        return Err(Stop::Failed(format!(
+        return Err(Stop::Refused(format!(
             "gave up after {} refused transcripts: {reason}",
             session.config.refusals_max
         )));

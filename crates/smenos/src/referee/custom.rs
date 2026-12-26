@@ -1,32 +1,69 @@
 use crate::config::{
-    BATON_VARIABLE, BatonMode, PACKAGE_VARIABLE, REFEREE_DIRECTORY_NAME, RUN_VARIABLE, SandboxMode,
-    directory_create,
+    BATON_VARIABLE, BatonMode, PACKAGE_VARIABLE, PROXY_SOCKET_VARIABLE, Provider,
+    REFEREE_DIRECTORY_NAME, REFEREE_MAX_OUTPUT_TOKENS_VARIABLE, REFEREE_MODEL_VARIABLE,
+    REFEREE_PROVIDER_VARIABLE, REFEREE_STATE_DIRECTORY_NAME, REFEREE_STATE_VARIABLE, RUN_VARIABLE,
+    SandboxMode, directory_create,
 };
-use crate::fs_safe::remove_dir_all_safe;
+use crate::fs_safe::{is_real_dir_nofollow, open_regular_nofollow, remove_dir_all_safe};
 use crate::judge::{
     BwrapScriptSpec, PipedChild, PipedChildSpec, TMP_DIRECTORY_NAME, spawn_bwrap_shell_script,
     status_description,
 };
+use crate::proxy::PROXY_SOCKET_INSIDE;
 use crate::sandbox::{
-    BATON_INSIDE, Bind, Bwrap, PACKAGE_INSIDE, ResourceLimit, next_scope_unit_name,
-    package_binds_for_referee, spawn_host_shell_command,
+    BATON_INSIDE, Bind, Bwrap, PACKAGE_INSIDE, REFEREE_STATE_INSIDE, ResourceLimit,
+    next_scope_unit_name, package_binds_for_referee, spawn_host_shell_command,
 };
 use crate::session_dir::HOME_DIRECTORY_NAME;
+use agent::TraceTurn;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const CUSTOM_REFEREE_STDOUT_BYTES_MAX: usize = 1024 * 1024;
 const CUSTOM_REFEREE_STDERR_BYTES_MAX: usize = 4096;
+const TRACE_TAIL_BYTES_MAX: u64 = 64 * 1024;
+const TRACE_TAIL_LINES_MAX: usize = 40;
+const TRACE_LINE_CHARS_MAX: usize = 240;
 const REFEREE_SCRIPT_NAME: &str = "referee.sh";
 
 static REFEREE_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RefereeAgentSnapshot {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkFileEntry {
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SlotRefereeInput {
+    pub agent: u32,
+    pub role: String,
+    pub baton: BatonMode,
+    pub leg: u64,
+    pub tool_calls: u64,
+    pub leg_submissions: u64,
+    pub leg_valid_submissions: u64,
+    pub leg_elapsed_seconds: u64,
+    pub leg_budget_fraction: Option<f64>,
+    pub context_fraction: f64,
+    pub work_inventory: Vec<WorkFileEntry>,
+    pub work_total_files: usize,
+    pub work_inventory_truncated: bool,
+    pub recent_trace: Vec<String>,
+    pub visible_results: Vec<Value>,
+    pub visible_results_total: usize,
+    pub referee_warn_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_baton_ids: Option<Vec<u64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwarmSlotSummary {
     pub agent: u32,
     pub role: String,
     pub baton: BatonMode,
@@ -42,11 +79,10 @@ pub struct RefereeAgentSnapshot {
     pub peak_context_tokens: u64,
     pub context_window_tokens: u64,
     pub total_dollars: f64,
-    pub digest: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct RefereeInput {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwarmRefereeInput {
     pub elapsed_seconds: u64,
     pub remaining_seconds: u64,
     pub spent_dollars: f64,
@@ -57,7 +93,14 @@ pub struct RefereeInput {
     pub total_submissions: u64,
     pub valid_submissions: u64,
     pub active_baton_ids: Vec<u64>,
-    pub agents: Vec<RefereeAgentSnapshot>,
+    pub agents: Vec<SwarmSlotSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "lowercase")]
+pub enum RefereeInput {
+    Slot(SlotRefereeInput),
+    Swarm(SwarmRefereeInput),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -88,7 +131,10 @@ pub struct CustomRefereeStartSpec<'a> {
     pub bwrap: Option<&'a Bwrap>,
     pub package_directory: &'a Path,
     pub run_directory: &'a Path,
-    pub baton_directory: &'a Path,
+    pub baton_directory: Option<&'a Path>,
+    pub state_directory: &'a Path,
+    pub proxy_socket: Option<&'a Path>,
+    pub referee_model: Option<(&'a str, Provider, Option<u64>)>,
     pub input: &'a RefereeInput,
     pub time_limit_seconds: u64,
     pub resource: Option<&'a ResourceLimit>,
@@ -97,6 +143,175 @@ pub struct CustomRefereeStartSpec<'a> {
 pub struct CustomRefereeRun {
     process: PipedChild<Vec<u8>>,
     deadline: Option<Instant>,
+}
+
+pub fn sanitize_referee_warning(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut pending_space = false;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                break;
+            }
+            cleaned.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            break;
+        }
+        cleaned.push(ch);
+        count += 1;
+    }
+    cleaned
+}
+
+fn summarize_tool_command(args_value: Option<&Value>) -> Option<String> {
+    let val = args_value?;
+    if let Some(obj) = val.as_object() {
+        if let Some(cmd) = obj.get("command").and_then(Value::as_str) {
+            return Some(cmd.to_owned());
+        }
+    } else if let Some(raw) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Some(cmd) = parsed.get("command").and_then(Value::as_str)
+    {
+        return Some(cmd.to_owned());
+    }
+    None
+}
+
+fn summarize_trace_turn(turn: &TraceTurn) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in &turn.output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                if let Some(cmd) = summarize_tool_command(item.get("arguments")) {
+                    parts.push(format!("{name}: {cmd}"));
+                } else {
+                    parts.push(name.to_owned());
+                }
+            }
+            Some("tool_use") => {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                if let Some(cmd) = summarize_tool_command(item.get("input")) {
+                    parts.push(format!("{name}: {cmd}"));
+                } else {
+                    parts.push(name.to_owned());
+                }
+            }
+            Some("message") => {
+                if let Some(content) = item.get("content").and_then(Value::as_array) {
+                    for block in content {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                parts.push(trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Some("text") => {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            _ => {
+                if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let func = call.get("function");
+                        let name = func
+                            .and_then(|f| f.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        if let Some(cmd) =
+                            summarize_tool_command(func.and_then(|f| f.get("arguments")))
+                        {
+                            parts.push(format!("{name}: {cmd}"));
+                        } else {
+                            parts.push(name.to_owned());
+                        }
+                    }
+                } else if let Some(text) = item.get("content").and_then(Value::as_str) {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let prefix = format!("turn {}: ", turn.turn);
+    let body = sanitize_referee_warning(
+        &parts.join(" | "),
+        TRACE_LINE_CHARS_MAX.saturating_sub(prefix.len()),
+    );
+    (!body.is_empty()).then(|| format!("{prefix}{body}"))
+}
+
+pub fn read_recent_trace_lines(trace_path: &Path, start_offset: u64) -> Vec<String> {
+    let Ok(mut file) = open_regular_nofollow(trace_path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return Vec::new();
+    };
+    if file_len <= start_offset {
+        return Vec::new();
+    }
+    let tail_start = start_offset.max(file_len.saturating_sub(TRACE_TAIL_BYTES_MAX));
+    let skipped_partial = tail_start > start_offset;
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return Vec::new();
+    }
+    let to_read = (file_len - tail_start).min(TRACE_TAIL_BYTES_MAX);
+    let mut buf = Vec::with_capacity(to_read as usize);
+    if file.take(to_read).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let slice = if skipped_partial {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(turn) = serde_json::from_str::<TraceTurn>(trimmed)
+            && let Some(summary) = summarize_trace_turn(&turn)
+        {
+            lines.push(summary);
+        }
+    }
+    if lines.len() > TRACE_TAIL_LINES_MAX {
+        lines.drain(..(lines.len() - TRACE_TAIL_LINES_MAX));
+    }
+    lines
 }
 
 fn read_capped_stdout<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -163,13 +378,33 @@ pub fn parse_custom_referee_output(stdout_bytes: &[u8]) -> Result<RefereeOutput,
 }
 
 impl CustomRefereeRun {
+    fn ensure_real_dir(path: &Path, label: &str) -> Result<(), String> {
+        if !is_real_dir_nofollow(path)? {
+            directory_create(path)?;
+            if !is_real_dir_nofollow(path)? {
+                return Err(format!(
+                    "{label} {} is not a real directory",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn start(spec: CustomRefereeStartSpec<'_>) -> Result<Self, String> {
         let seq = REFEREE_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
         let unit = next_scope_unit_name("referee", seq);
-        let scratch = spec
-            .run_directory
-            .join(REFEREE_DIRECTORY_NAME)
-            .join(seq.to_string());
+        let referee_root = spec.run_directory.join(REFEREE_DIRECTORY_NAME);
+        Self::ensure_real_dir(&referee_root, "referee directory")?;
+        let state_root = spec.run_directory.join(REFEREE_STATE_DIRECTORY_NAME);
+        Self::ensure_real_dir(&state_root, "referee state directory")?;
+        if let Some(parent) = spec.state_directory.parent()
+            && parent != state_root
+        {
+            Self::ensure_real_dir(parent, "referee state parent directory")?;
+        }
+        Self::ensure_real_dir(spec.state_directory, "referee state path")?;
+        let scratch = referee_root.join(seq.to_string());
         remove_dir_all_safe(&scratch)?;
         directory_create(&scratch)?;
         match Self::start_in_scratch(spec, unit, scratch.clone()) {
@@ -194,7 +429,9 @@ impl CustomRefereeRun {
         let home = scratch.join(HOME_DIRECTORY_NAME);
         directory_create(&tmp)?;
         directory_create(&home)?;
-        directory_create(spec.baton_directory)?;
+        if let Some(baton_dir) = spec.baton_directory {
+            directory_create(baton_dir)?;
+        }
 
         let child = match spec.sandbox {
             SandboxMode::Bwrap => {
@@ -202,16 +439,39 @@ impl CustomRefereeRun {
                     unreachable!("bwrap was probed for sandboxed custom referee");
                 };
                 let mut binds = package_binds_for_referee(spec.package_directory)?;
-                binds.push(Bind::read_only_mapped(
-                    spec.baton_directory.to_path_buf(),
-                    PathBuf::from(BATON_INSIDE),
+                binds.push(Bind::read_write_mapped(
+                    spec.state_directory.to_path_buf(),
+                    PathBuf::from(REFEREE_STATE_INSIDE),
                 ));
                 binds.push(Bind::read_write(home.clone()));
-                let env: [(&str, &OsStr); 3] = [
+                let mut env: Vec<(&str, &OsStr)> = vec![
                     ("HOME", home.as_os_str()),
                     (PACKAGE_VARIABLE, OsStr::new(PACKAGE_INSIDE)),
-                    (BATON_VARIABLE, OsStr::new(BATON_INSIDE)),
+                    (REFEREE_STATE_VARIABLE, OsStr::new(REFEREE_STATE_INSIDE)),
                 ];
+                if let Some(baton_dir) = spec.baton_directory {
+                    binds.push(Bind::read_only_mapped(
+                        baton_dir.to_path_buf(),
+                        PathBuf::from(BATON_INSIDE),
+                    ));
+                    env.push((BATON_VARIABLE, OsStr::new(BATON_INSIDE)));
+                }
+                let max_out_str: Option<String>;
+                if let (Some(sock), Some((model_name, provider, max_output_tokens))) =
+                    (spec.proxy_socket, spec.referee_model)
+                {
+                    binds.push(Bind::read_only_mapped(
+                        sock.to_path_buf(),
+                        PathBuf::from(PROXY_SOCKET_INSIDE),
+                    ));
+                    env.push((PROXY_SOCKET_VARIABLE, OsStr::new(PROXY_SOCKET_INSIDE)));
+                    env.push((REFEREE_MODEL_VARIABLE, OsStr::new(model_name)));
+                    env.push((REFEREE_PROVIDER_VARIABLE, OsStr::new(provider.as_str())));
+                    max_out_str = max_output_tokens.map(|val| val.to_string());
+                    if let Some(val_str) = max_out_str.as_deref() {
+                        env.push((REFEREE_MAX_OUTPUT_TOKENS_VARIABLE, OsStr::new(val_str)));
+                    }
+                }
                 spawn_bwrap_shell_script(BwrapScriptSpec {
                     bwrap,
                     script_path: scratch.join(REFEREE_SCRIPT_NAME),
@@ -226,13 +486,16 @@ impl CustomRefereeRun {
                 })?
             }
             SandboxMode::None => {
-                let env: [(&str, &OsStr); 5] = [
+                let mut env: Vec<(&str, &OsStr)> = vec![
                     ("HOME", home.as_os_str()),
                     ("TMPDIR", tmp.as_os_str()),
                     (PACKAGE_VARIABLE, spec.package_directory.as_os_str()),
-                    (BATON_VARIABLE, spec.baton_directory.as_os_str()),
                     (RUN_VARIABLE, spec.run_directory.as_os_str()),
+                    (REFEREE_STATE_VARIABLE, spec.state_directory.as_os_str()),
                 ];
+                if let Some(baton_dir) = spec.baton_directory {
+                    env.push((BATON_VARIABLE, baton_dir.as_os_str()));
+                }
                 spawn_host_shell_command(
                     spec.command,
                     spec.package_directory,
@@ -308,7 +571,7 @@ mod tests {
     use crate::fs_safe::file_write_atomic;
 
     fn sample_referee_input() -> RefereeInput {
-        RefereeInput {
+        RefereeInput::Swarm(SwarmRefereeInput {
             elapsed_seconds: 1,
             remaining_seconds: 59,
             spent_dollars: 0.0,
@@ -320,7 +583,7 @@ mod tests {
             valid_submissions: 0,
             active_baton_ids: Vec::new(),
             agents: Vec::new(),
-        }
+        })
     }
 
     #[test]
@@ -334,7 +597,8 @@ mod tests {
         let pkg = root.join("pkg");
         let run_dir = root.join("run");
         let baton = root.join("baton");
-        for dir in [&pkg, &run_dir, &baton] {
+        let state = run_dir.join(REFEREE_STATE_DIRECTORY_NAME).join("swarm");
+        for dir in [&pkg, &run_dir, &baton, &state] {
             if let Err(err) = directory_create(dir) {
                 panic!("mkdir {}: {err}", dir.display());
             }
@@ -347,7 +611,10 @@ mod tests {
             bwrap: None,
             package_directory: &pkg,
             run_directory: &run_dir,
-            baton_directory: &baton,
+            baton_directory: Some(&baton),
+            state_directory: &state,
+            proxy_socket: None,
+            referee_model: None,
             input: &input,
             time_limit_seconds: 30,
             resource: None,
@@ -378,7 +645,10 @@ mod tests {
             bwrap: None,
             package_directory: &pkg,
             run_directory: &run_dir,
-            baton_directory: &baton,
+            baton_directory: Some(&baton),
+            state_directory: &state,
+            proxy_socket: None,
+            referee_model: None,
             input: &input,
             time_limit_seconds: 30,
             resource: None,
@@ -415,7 +685,8 @@ mod tests {
         let pkg = root.join("pkg");
         let run_dir = root.join("run");
         let baton = root.join("baton");
-        for dir in [&pkg, &run_dir, &baton] {
+        let state = run_dir.join(REFEREE_STATE_DIRECTORY_NAME).join("swarm");
+        for dir in [&pkg, &run_dir, &baton, &state] {
             if let Err(err) = directory_create(dir) {
                 panic!("mkdir {}: {err}", dir.display());
             }
@@ -431,7 +702,10 @@ printf '{"actions":[]}\n'
             bwrap: None,
             package_directory: &pkg,
             run_directory: &run_dir,
-            baton_directory: &baton,
+            baton_directory: Some(&baton),
+            state_directory: &state,
+            proxy_socket: None,
+            referee_model: None,
             input: &input,
             time_limit_seconds: 30,
             resource: None,

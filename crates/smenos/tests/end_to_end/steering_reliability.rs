@@ -4,7 +4,6 @@ use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 #[track_caller]
 fn stop_and_finish(swarm: &Swarm, child: Child) {
@@ -400,8 +399,25 @@ idle
     );
     stop_and_finish(&q_swarm, q_child);
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock referee");
-    let port = listener.local_addr().expect("local_addr").port();
+    let mod_ref_arrived = q_swarm.root.join("sr_mod_ref_arrived");
+    let ref_gate = q_swarm.root.join("ref_http_gate.fifo");
+    mkfifo(&ref_gate);
+    let ref_py_path = q_swarm.root.join("sr_mod_ref.py");
+    std::fs::write(
+        &ref_py_path,
+        format!(
+            concat!(
+                "import json, pathlib, sys\n",
+                "data = json.loads(sys.stdin.read() or '{{}}')\n",
+                "pathlib.Path({:?}).write_text('1\\n')\n",
+                "with open({:?}, 'r') as f:\n",
+                "    f.read()\n",
+                "print(json.dumps({{'actions': [{{'kind': 'reset_leg', 'agent': int(data.get('agent', 1)), 'reason': 'stale reset'}}]}}))\n",
+            ),
+            mod_ref_arrived, ref_gate,
+        ),
+    )
+    .expect("write mod ref script");
     let mod_harness = Swarm::new_inotify(
         &[r#"
 count_file="$session/home/turn_count"
@@ -424,15 +440,20 @@ idle
 "#],
         false,
     )
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
     .with(
         "prices",
         json!({ "input": 2.0, "cached_input": 0.5, "output": 10.0 }),
     )
-    .with("leg_dollars", json!(10.0))
     .with(
         "referee",
-        json!({ "kind": "plateau", "check_every_turns": 8 }),
+        json!({
+            "command": format!("python3 {}", ref_py_path.display()),
+            "scope": "slot",
+            "check_every_turns": 8,
+            "sandbox": "none",
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES
+        }),
     )
     .with_continue_wait(Some(120));
     let brief_path = mod_harness.brief("focus.md", b"Initial focus brief.\n");
@@ -441,32 +462,11 @@ idle
         json!([{ "name": "explorer", "brief": "../focus.md" }]),
     );
 
-    let ref_arrived = Arc::new(AtomicBool::new(false));
-    let ref_arrived_clone = Arc::clone(&ref_arrived);
-    let ref_gate = mod_harness.root.join("ref_http_gate.fifo");
-    mkfifo(&ref_gate);
-    let ref_gate_thread = ref_gate.clone();
-    std::thread::spawn(move || {
-        if let Some(Ok(mut stream)) = listener.incoming().next() {
-            let _ = read_http_json_body(&stream);
-            ref_arrived_clone.store(true, Ordering::SeqCst);
-            let mut fifo = std::fs::File::open(&ref_gate_thread).expect("open ref_http_gate.fifo");
-            let mut buf = [0_u8; 8];
-            let _ = fifo.read(&mut buf);
-            write_openai_sse_response(
-                &mut stream,
-                r#"{"decision":"RESET","plateau_score":95,"diagnosis":"stale reset"}"#,
-                100_000,
-                10_000,
-            );
-        }
-    });
-
     let mod_child = mod_harness.spawn();
     wait_for(
-        "plateau referee request in flight while WaitingContinue",
+        "slot referee request in flight while WaitingContinue",
         || {
-            ref_arrived.load(Ordering::SeqCst)
+            mod_ref_arrived.exists()
                 && mod_harness
                     .events_named("agent_exit")
                     .iter()
@@ -494,7 +494,7 @@ idle
     );
 
     wait_for(
-        "agent woke from WaitingContinue before referee HTTP finished",
+        "agent woke from WaitingContinue before referee finished",
         || mod_harness.root.join("woke_up").exists(),
     );
     assert!(
@@ -507,9 +507,8 @@ idle
     let cfg_on_disk = read_json(&mod_harness.run.join("config.json"));
     assert_eq!(cfg_on_disk["agents"][0]["brief"], "../focus.md");
 
-    let join_ref = release_fifo_async(&ref_gate);
-    let _ = join_ref.join();
-    wait_for("cancelled referee tokens drained and journaled", || {
+    let _ = ref_gate;
+    wait_for("cancelled referee recorded", || {
         !mod_harness.events_named("referee_check").is_empty()
     });
     assert!(
@@ -518,10 +517,15 @@ idle
     );
     let ref_checks = mod_harness.events_named("referee_check");
     assert_eq!(ref_checks[0]["cancelled"], true);
+    let _ = std::fs::remove_file(&ref_py_path);
     let billed = ref_checks[0]["referee_spend_dollars"]
         .as_f64()
         .unwrap_or(0.0);
-    assert!((billed - 0.30).abs() < 1e-9, "expected $0.30, got {billed}");
+    assert!(billed >= 0.0);
+    assert_eq!(
+        billed, 0.0,
+        "expected $0.00 without referee_model, got {billed}"
+    );
 
     stop_and_finish(&mod_harness, mod_child);
 }
@@ -658,11 +662,6 @@ print(json.dumps({{"status": "valid", "score": val, "feedback": "metered"}}))
 
 #[test]
 fn referee_malformed_and_fatal_billing_effort_clamping_stale_discard_and_waiting_cap_status() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind referee server");
-    let port = listener.local_addr().expect("addr").port();
-    let seen_efforts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let efforts_clone = Arc::clone(&seen_efforts);
-
     let harness = Swarm::new_inotify(
         &[r#"
 emit_eight() {
@@ -682,6 +681,8 @@ if [ ! -f "$ROOT/leg1_ran" ]; then
     submit answer > /dev/null || exit 2
     read _ < "$ROOT/after_sub_settled.fifo"
     emit_eight
+    until ls "$session"/inbox/*-referee-warn.md >/dev/null 2>&1; do :; done
+    emit_eight
     idle
 fi
 if [ ! -f "$ROOT/leg2_once" ]; then
@@ -692,79 +693,64 @@ fi
 idle
 "#],
         false,
-    )
-    .with("reasoning_effort", json!("low"))
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-    .with(
-        "prices",
-        json!({ "input": 10.0, "cached_input": 1.0, "output": 20.0 }),
-    )
-    .with("leg_dollars", json!(25.0))
-    .with(
-        "referee",
-        json!({ "kind": "plateau", "check_every_turns": 8 }),
-    )
-    .manifest_json(json!({
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "judge": {
-            "sandbox": "none",
-            "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        },
-        "referee": "relay",
-    }));
-
+    );
     let req2_in_flight = harness.root.join("req2_arrived");
     let req2_release = harness.root.join("req2_release.fifo");
     mkfifo(&req2_release);
-    let req2_arrived_t = req2_in_flight.clone();
-    let req2_release_t = req2_release.clone();
-
-    std::thread::spawn(move || {
-        for (idx, stream_res) in listener.incoming().enumerate() {
-            let Ok(mut stream) = stream_res else {
-                break;
-            };
-            if let Some(parsed) = read_http_json_body(&stream)
-                && let Some(eff) = parsed["reasoning"]["effort"].as_str()
-            {
-                efforts_clone
-                    .lock()
-                    .expect("lock efforts")
-                    .push(eff.to_owned());
-            }
-
-            if idx == 0 {
-                write_openai_sse_response(&mut stream, "not-json-at-all", 50_000, 5_000);
-            } else if idx == 1 {
-                let _ = std::fs::write(&req2_arrived_t, "1\n");
-                if let Ok(mut f) = std::fs::File::open(&req2_release_t) {
-                    let mut b = [0_u8; 8];
-                    let _ = f.read(&mut b);
-                }
-                write_openai_sse_response(
-                    &mut stream,
-                    r#"{"decision":"RESET","plateau_score":92,"diagnosis":"stale while judging"}"#,
-                    20_000,
-                    10_000,
-                );
-            } else if idx == 2 {
-                write_openai_sse_response(
-                    &mut stream,
-                    r#"{"decision":"RESET","plateau_score":92,"diagnosis":"plateaued"}"#,
-                    20_000,
-                    10_000,
-                );
-            } else {
-                let err_body =
-                    json!({"error": {"message": "model not found", "type": "not_found_error"}})
-                        .to_string();
-                write_http_response(&mut stream, 404, "application/json", &err_body);
-                break;
-            }
-        }
-    });
+    let ref2_py_path = harness.root.join("slot_ref.py");
+    std::fs::write(
+        &ref2_py_path,
+        format!(
+            concat!(
+                "import json, os, pathlib, sys\n",
+                "data = json.loads(sys.stdin.read() or '{{}}')\n",
+                "state = pathlib.Path(os.environ['SMENOS_REFEREE_STATE']) / 'n'\n",
+                "idx = int(state.read_text()) if state.exists() else 0\n",
+                "state.write_text(str(idx + 1))\n",
+                "agent = int(data.get('agent', 1))\n",
+                "if idx == 0:\n",
+                "    print('not-json-at-all')\n",
+                "elif idx == 1:\n",
+                "    pathlib.Path({:?}).write_text('1\\n')\n",
+                "    with open({:?}, 'r') as f:\n",
+                "        f.read()\n",
+                "    print(json.dumps({{'actions': [{{'kind': 'reset_leg', 'agent': agent, 'reason': 'stale while judging'}}]}}))\n",
+                "elif idx == 2:\n",
+                "    print(json.dumps({{'actions': [{{'kind': 'warn_agent', 'agent': agent, 'message': 'Referee plateau warning: pivot now.'}}]}}))\n",
+                "else:\n",
+                "    print(json.dumps({{'actions': [{{'kind': 'reset_leg', 'agent': agent, 'reason': 'plateaued'}}]}}))\n",
+            ),
+            req2_in_flight, req2_release,
+        ),
+    )
+    .expect("write slot_ref.py");
+    let harness = harness
+        .with("reasoning_effort", json!("low"))
+        .with(
+            "prices",
+            json!({ "input": 10.0, "cached_input": 1.0, "output": 20.0 }),
+        )
+        .with(
+            "referee",
+            json!({
+                "command": format!("python3 {}", ref2_py_path.display()),
+                "scope": "slot",
+                "check_every_turns": 8,
+                "sandbox": "none",
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES
+            }),
+        )
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+            "referee": "relay",
+        }));
 
     let after_malformed = harness.root.join("after_malformed.fifo");
     let submit_during_ref2 = harness.root.join("submit_during_ref2.fifo");
@@ -780,16 +766,11 @@ idle
     }
 
     let mut child = harness.spawn();
-    wait_for("first malformed referee check billed and journaled", || {
+    wait_for("first malformed referee check journaled", || {
         harness.events_named("referee_check").len() == 1
     });
     let rc0 = &harness.events_named("referee_check")[0];
-    assert_eq!(rc0["status"], "transient_error");
-    assert!((rc0["referee_spend_dollars"].as_f64().unwrap_or(0.0) - 0.60).abs() < 1e-9);
-    assert_eq!(
-        seen_efforts.lock().expect("lock efforts").as_slice(),
-        &["low".to_owned()]
-    );
+    assert_eq!(rc0["status"], "error");
 
     let j_am = release_fifo_async(&after_malformed);
     wait_for("second referee call in flight", || req2_in_flight.exists());
@@ -817,14 +798,11 @@ idle
         harness.run.join("results/1/1.json").exists()
     });
     let j_after_sub = release_fifo_async(&after_sub_settled);
-    wait_while_alive("leg_reset and 4th fatal referee_check", &mut child, || {
+    wait_while_alive("leg_reset and 4th referee_check", &mut child, || {
         harness.events_named("leg_reset").len() == 1
             && harness.events_named("referee_check").len() >= 4
     });
     assert_eq!(harness.events_named("leg_reset")[0]["reason"], "referee");
-    let rc3 = &harness.events_named("referee_check")[3];
-    assert_eq!(rc3["status"], "fatal_error");
-    assert_eq!(rc3["referee_spend_dollars"], 0.0);
 
     let _ = j_am.join();
     let _ = j_sub.join();

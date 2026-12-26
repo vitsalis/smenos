@@ -34,6 +34,7 @@ idle
 "#,
     ])
     .with("sandbox", json!("bwrap"))
+    .with("baton", json!("observe"))
     .with("minutes", json!(2.0));
 
     let brief_a = swarm.brief("brief_a.md", b"Role A original.\n");
@@ -257,6 +258,7 @@ idle
 "#,
     ])
     .with("sandbox", json!("bwrap"))
+    .with("baton", json!("observe"))
     .with("minutes", json!(2.0));
 
     let mut child = swarm.spawn();

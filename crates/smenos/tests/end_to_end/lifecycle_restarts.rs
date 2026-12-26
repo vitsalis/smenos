@@ -318,7 +318,8 @@ ls /tmp > tmp
 touch done
 idle"#,
     ])
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!("bwrap"))
+    .with("baton", json!("observe"));
     std::fs::write(swarm.root.join("secret"), "secret\n").expect("write a secret");
     std::fs::write(swarm.package.join("public/info.txt"), PROBLEM).expect("write public info");
     let child = swarm.spawn();
@@ -777,15 +778,7 @@ idle
 }
 
 #[test]
-fn deliver_to_agent_if_leg_does_not_fault_waiting_cap_reset_and_preserves_referee_reset() {
-    let ref_script = r#"#!/bin/sh
-if [ ! -e "$SMENOS_RUN/ref_fired" ]; then
-    touch "$SMENOS_RUN/ref_fired"
-    printf '{"actions":[{"kind":"reset_leg","agent":1,"reason":"pivot from tampered session"}]}\n'
-else
-    printf '{"actions":[]}\n'
-fi
-"#;
+fn deliver_to_agent_if_leg_does_not_fault_waiting_cap_reset_and_preserves_cap_reset() {
     let swarm = Swarm::new(&[r#"
 if [ -e "$ROOT/in-leg2" ]; then
     touch "$ROOT/leg2-started"
@@ -795,52 +788,25 @@ echo 'hold g1 10' > answer
 submit answer >/dev/null || exit 2
 await test -e "$PACKAGE/started-g1"
 chmod 0500 "$session/inbox"
-i=1
-while [ "$i" -le 25 ]; do
-    printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-    i=$((i + 1))
-done
+printf '{"event":"model","at":1000,"input_tokens":150000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
 touch "$ROOT/in-leg2"
 idle
 "#])
     .allow_restarts()
     .with_continue_wait(Some(1))
+    .with("context_window_tokens", json!(100_000))
     .with("minutes", json!(5.0));
 
-    let ref_dir = swarm.package.join("referee");
-    std::fs::create_dir_all(&ref_dir).expect("create referee dir");
-    let ref_path = ref_dir.join("run.sh");
-    std::fs::write(&ref_path, ref_script).expect("write referee script");
-    std::fs::set_permissions(&ref_path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod referee");
-
-    let swarm = swarm.manifest_json(json!({
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "judge": {
-            "sandbox": "none",
-            "command": JUDGE,
-            "concurrency": 1,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": 67108864,
-        },
-        "referee": {
-            "command": "referee/run.sh",
-            "sandbox": "none",
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        },
-    }));
-
     let child = swarm.spawn();
-    wait_for("agent 1 waiting for cap reset from custom referee", || {
+    wait_for("agent 1 waiting for cap reset", || {
         swarm
             .events_named("agent_waiting_cap")
             .iter()
-            .any(|ev| ev["agent"] == 1 && ev["leg"] == 1 && ev["reason"] == "referee")
+            .any(|ev| ev["agent"] == 1 && ev["leg"] == 1 && ev["reason"] == "context_window")
     });
 
     std::fs::write(swarm.package.join("open-g1"), "").expect("release gated judge");
-    wait_for("leg 2 started after deferred referee reset", || {
+    wait_for("leg 2 started after deferred cap reset", || {
         swarm.root.join("leg2-started").exists()
     });
     let output = finished(child);
@@ -851,9 +817,12 @@ idle
     );
     assert!(
         swarm.events_named("leg_reset").iter().any(|ev| {
-            ev["agent"] == 1 && ev["from_leg"] == 1 && ev["leg"] == 2 && ev["reason"] == "referee"
+            ev["agent"] == 1
+                && ev["from_leg"] == 1
+                && ev["leg"] == 2
+                && ev["reason"] == "context_window"
         }),
-        "expected deferred referee leg_reset to survive tampered inbox: {:?}",
+        "expected deferred cap leg_reset to survive tampered inbox: {:?}",
         swarm.events()
     );
     assert!(

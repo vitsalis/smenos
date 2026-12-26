@@ -491,6 +491,7 @@ impl Config {
         let per_agent_budget = self.budget_dollars / (self.agents as f64);
         let mut max_leg_dollars: Option<f64> = None;
         let mut warned_tight_leg = false;
+        let mut assigned_roles = std::collections::BTreeSet::new();
         let mut first_agent: u32 = 1;
 
         for group in &self.groups {
@@ -501,11 +502,12 @@ impl Config {
                 (group.count as usize).min(num_roles)
             };
             for step in 0..span {
-                let _ = self.resolve_slot_role_and_baton(
+                let (role_name, _, _) = self.resolve_slot_role_and_baton(
                     slot,
                     package,
                     first_agent.saturating_add(step as u32),
                 )?;
+                assigned_roles.insert(role_name);
             }
 
             if let Some(leg) = slot.leg_dollars.or(self.leg_dollars) {
@@ -566,12 +568,6 @@ impl Config {
         }
 
         if package.manifest.roles.len() > 1 {
-            let mut assigned_roles = std::collections::BTreeSet::new();
-            for agent in 1..=self.agents {
-                if let Ok((role_name, _, _)) = self.resolved_slot_role_and_baton(package, agent) {
-                    assigned_roles.insert(role_name.to_owned());
-                }
-            }
             for (declared_role, _) in &package.manifest.roles {
                 if !assigned_roles.contains(declared_role.as_str()) {
                     warnings.push(format!(
@@ -657,6 +653,20 @@ impl Config {
         if package.manifest.judge.sandbox == SandboxMode::None {
             warnings.push(
                 "judge.sandbox is \"none\"; judge commands run without namespace isolation"
+                    .to_owned(),
+            );
+        }
+        if self.referee_model.is_some()
+            && !matches!(
+                self.effective_referee(package),
+                RefereeSpec::Command {
+                    sandbox: SandboxMode::Bwrap,
+                    ..
+                }
+            )
+        {
+            return Err(
+                "referee_model requires an executable {\"command\": ...} referee with sandbox \"bwrap\""
                     .to_owned(),
             );
         }

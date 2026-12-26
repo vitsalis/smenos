@@ -1,14 +1,17 @@
 mod baton;
 mod control;
+mod leg_ops;
 mod lifecycle;
 mod pipeline;
+mod prior;
 mod referee_ops;
 mod start;
 mod steering_ops;
 
 use crate::config::{
-    BatonMode, Config, DEFAULT_CONTINUE_WAIT_SECONDS, Objective, Package, Provider, RefereeSpec,
-    TEST_AGENT_PROGRAM_VARIABLE, TEST_CONTINUE_WAIT_SECONDS_VARIABLE,
+    BatonMode, Config, DEFAULT_CONTINUE_WAIT_SECONDS, LEG_BATON_DIRECTORY_NAME, Objective, Package,
+    Provider, REFEREE_DIRECTORY_NAME, RefereeSpec, TEST_AGENT_PROGRAM_VARIABLE,
+    TEST_CONTINUE_WAIT_SECONDS_VARIABLE,
 };
 use crate::events::{
     EXIT_JUDGE_BUDGET, EXIT_JUDGE_USAGE_LIMIT, EXIT_STALLED, EXIT_USAGE_LIMIT, Journal, RunEvent,
@@ -18,16 +21,17 @@ use crate::judge::{JudgeRuntime, POLL_PAUSE};
 use crate::proxy::Proxy;
 use crate::results::Judged;
 use crate::sandbox::{Bwrap, ResourceLimit};
-use crate::session_dir::{BATON_STAGING_NAME, resolve_auth_file_identity};
+use crate::session_dir::{BATON_STAGING_NAME, read_output_last_line, resolve_auth_file_identity};
 use crate::spend::{
     AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars, budget_cap_reached,
+    referee_ledger_spend_dollars,
 };
 use crate::spool;
 use control::ControlSocket;
 pub(crate) use control::canonicalize_run_cli;
 pub use control::{extend, modify, parse_drain_args, replace, stop};
 use pipeline::{DispatchBudget, InFlightJudging, QueuedSubmission};
-use referee_ops::{DrainingReferee, InFlightCustomReferee, InFlightReferee};
+use referee_ops::{InFlightSlotReferee, InFlightSwarmReferee};
 pub use start::run;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
@@ -41,6 +45,7 @@ use std::time::{Duration, Instant};
 
 const INBOX_PART_KIND: &str = "continues";
 const INBOX_MODIFY_KIND: &str = "modified";
+const INBOX_WRAP_UP_EXIT_KIND: &str = "wrap-up";
 const INBOX_WRAP_UP_CONTEXT_KIND: &str = "wrap-up-context";
 const INBOX_WRAP_UP_BUDGET_KIND: &str = "wrap-up-budget";
 const INBOX_REFEREE_WARN_KIND: &str = "referee-warn";
@@ -49,8 +54,11 @@ const INBOX_CONTINUES: &str = "The run continues.\n";
 const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
 const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
-const INBOX_WRAP_UP_CONTEXT: &str = "Wrap-up warning: this leg has reached 85% of its context window. Finish your current check and call `submit` only if you have a candidate that passes the package's validity checks (do not submit candidates known to fail validation) before the leg resets to a clean workspace.\n";
-const INBOX_WRAP_UP_BUDGET: &str = "Wrap-up warning: this leg has reached 85% of its leg budget. Finish your current check and call `submit` only if you have a candidate that passes the package's validity checks (do not submit candidates known to fail validation) before the leg resets to a clean workspace.\n";
+const INBOX_WRAP_UP_EXIT: &str = "If your current line of work is complete, call `submit` ONLY if you already have a candidate that passes all package validity checks; otherwise reply without tool calls on this turn to cleanly rotate to a fresh leg.\n";
+const INBOX_WRAP_UP_CONTINUE: &str =
+    "Continue, or reply without a tool call to end this leg cleanly and rotate to a fresh leg.\n";
+const INBOX_WRAP_UP_CONTEXT: &str = "Wrap-up warning: this leg has reached 85% of its context window. Finish your current check: call `submit` ONLY if you already have a candidate that passes all package validity checks (do not submit candidates known to fail preflight); otherwise stop cleanly without starting new work before the leg resets to a clean workspace.\n";
+const INBOX_WRAP_UP_BUDGET: &str = "Wrap-up warning: this leg has reached 85% of its leg budget. Finish your current check: call `submit` ONLY if you already have a candidate that passes all package validity checks (do not submit candidates known to fail preflight); otherwise stop cleanly without starting new work before the leg resets to a clean workspace.\n";
 const STARTING_RECORD_NUMBER: u64 = 0;
 const SECONDS_PER_MINUTE: u64 = 60;
 const JUDGE_BATON_DIRECTORY_NAME: &str = "judge-baton";
@@ -110,7 +118,7 @@ enum Reason {
     Time,
     Budget,
     JudgeBudget,
-    Stalled,
+    Stalled(Option<String>),
     UsageLimit {
         agent: u32,
         output_last_line: Option<String>,
@@ -132,7 +140,7 @@ impl Reason {
             Reason::Time => "time",
             Reason::Budget => "budget",
             Reason::JudgeBudget => EXIT_JUDGE_BUDGET,
-            Reason::Stalled => EXIT_STALLED,
+            Reason::Stalled(_) => EXIT_STALLED,
             Reason::UsageLimit { .. } => EXIT_USAGE_LIMIT,
             Reason::JudgeUsageLimit { .. } => EXIT_JUDGE_USAGE_LIMIT,
             Reason::Interrupted => "interrupted",
@@ -144,14 +152,13 @@ impl Reason {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum LegResetReason {
     LegBudget,
     ContextWindow,
-    Referee {
-        plateau_score: Option<u8>,
-        diagnosis: String,
-    },
+    Completed,
+    Refusal { diagnosis: String },
+    Referee { diagnosis: String },
 }
 
 impl LegResetReason {
@@ -159,6 +166,8 @@ impl LegResetReason {
         match self {
             LegResetReason::LegBudget => "leg_budget",
             LegResetReason::ContextWindow => "context_window",
+            LegResetReason::Completed => "completed",
+            LegResetReason::Refusal { .. } => "refusal",
             LegResetReason::Referee { .. } => "referee",
         }
     }
@@ -169,6 +178,7 @@ enum Life {
     WaitingCapReset {
         reason: LegResetReason,
         notice: Option<String>,
+        valid_at_defer: Option<u64>,
     },
     WaitingContinue {
         after: Instant,
@@ -210,6 +220,27 @@ struct Running {
     started_at: Instant,
     start_tool_calls: u64,
     wrap_up_delivered: bool,
+    started_in_wrap_up: bool,
+}
+
+impl Running {
+    fn output_last_line(&mut self) -> std::io::Result<Option<String>> {
+        read_output_last_line(&mut self.output, self.output_start)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WrapUp {
+    Active,
+    ExitPending { low_tool_exits: u32 },
+    ExitPrompted { low_tool_exits: u32 },
+    CapWarned { low_tool_exits: u32 },
+}
+
+impl WrapUp {
+    fn is_in_wrap_up(self) -> bool {
+        matches!(self, WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. })
+    }
 }
 
 struct LegState {
@@ -219,10 +250,13 @@ struct LegState {
     trace_start_offset: u64,
     start_at: u64,
     last_referee_tool_calls: u64,
-    warned_context_wrap_up: bool,
-    warned_budget_wrap_up: bool,
+    last_referee_check_at: Instant,
+    referee_warn_count: u64,
+    warned_context: bool,
+    warned_budget: bool,
+    wrap_up: WrapUp,
     quiesced_idle: bool,
-    in_flight_referee: Option<InFlightReferee>,
+    in_flight_referee: Option<InFlightSlotReferee>,
     seeded_line: Option<String>,
     pending_initial_notice: Option<String>,
 }
@@ -236,8 +270,11 @@ impl LegState {
             trace_start_offset,
             start_at,
             last_referee_tool_calls: 0,
-            warned_context_wrap_up: false,
-            warned_budget_wrap_up: false,
+            last_referee_check_at: Instant::now(),
+            referee_warn_count: 0,
+            warned_context: false,
+            warned_budget: false,
+            wrap_up: WrapUp::Active,
             quiesced_idle: false,
             in_flight_referee: None,
             seeded_line: None,
@@ -250,7 +287,8 @@ struct Agent {
     number: u32,
     leg: LegState,
     prior_legs_tool_calls: u64,
-    referee_disabled: bool,
+    zero_sub_completed_streak: u32,
+    steering_generation: u64,
     credential: Option<CredentialIdentity>,
     session: PathBuf,
     has_session: bool,
@@ -336,6 +374,12 @@ impl Setup {
             .join(self.package.manifest.objective.baton_directory_name())
     }
 
+    fn leg_baton_directory(&self, agent: u32) -> PathBuf {
+        self.run
+            .join(LEG_BATON_DIRECTORY_NAME)
+            .join(agent.to_string())
+    }
+
     fn judge_runtime(&self) -> JudgeRuntime<'_> {
         JudgeRuntime {
             bwrap: self.bwrap.as_ref(),
@@ -360,7 +404,6 @@ struct Supervisor {
     is_drain: bool,
     journal: Journal,
     agents: Vec<Agent>,
-    draining_referees: Vec<DrainingReferee>,
     quiesced_credentials: Vec<(CredentialIdentity, u32)>,
     results: Vec<Judged>,
     next_settled_seq: u64,
@@ -368,10 +411,14 @@ struct Supervisor {
     submissions: u64,
     pending: BTreeMap<u64, QueuedSubmission>,
     judging: Vec<InFlightJudging>,
-    in_flight_custom_referee: Option<InFlightCustomReferee>,
-    last_custom_referee_swarm_tools: u64,
-    last_custom_referee_settled_results: usize,
+    in_flight_swarm_referee: Option<InFlightSwarmReferee>,
+    last_swarm_referee_at: Instant,
+    last_swarm_referee_tool_calls: u64,
+    referee_disabled: bool,
     referee_spent: f64,
+    unledgered_prior_referee_spent: f64,
+    baton_move_generation: u64,
+    swarm_steering_generation: u64,
     spend_at_last_move: f64,
     last_move_active_secs: Option<u64>,
     prior_active_seconds: u64,
@@ -472,8 +519,8 @@ impl Supervisor {
         Ok(proxy.judge_budget_exceeded() || budget_cap_reached(spent, jbudget))
     }
 
-    fn spend(&mut self) -> Result<f64, String> {
-        let mut dollars = self.referee_spent;
+    fn worker_spend(&mut self) -> Result<f64, String> {
+        let mut dollars = 0.0_f64;
         for index in 0..self.agents.len() {
             self.agent_journal_read(index)?;
             let agent = &self.agents[index];
@@ -485,6 +532,26 @@ impl Supervisor {
             dollars = add_finite_dollars(dollars, agent_dollars, "total run spend")?;
         }
         Ok(dollars)
+    }
+
+    fn referee_spend(&self) -> Result<f64, String> {
+        if let Some(proxy) = &self.setup.proxy
+            && let Some(ledger_dollars) = proxy.referee_spent_dollars()?
+        {
+            let reconciled = add_finite_dollars(
+                self.unledgered_prior_referee_spent,
+                ledger_dollars,
+                "referee spend",
+            )?;
+            return Ok(self.referee_spent.max(reconciled));
+        }
+        Ok(self.referee_spent)
+    }
+
+    fn spend(&mut self) -> Result<f64, String> {
+        let workers = self.worker_spend()?;
+        let referee = self.referee_spend()?;
+        add_finite_dollars(workers, referee, "total run spend")
     }
 
     pub(super) fn budget_cap_reached(&mut self) -> Result<bool, String> {
@@ -515,7 +582,7 @@ impl Supervisor {
                 return Ok(reason);
             }
             if self.is_quiesced_stalled() {
-                return Ok(Reason::Stalled);
+                return Ok(Reason::Stalled(None));
             }
             if let Some(stall_cap) = self.setup.config.stall_dollars
                 && self.pending.is_empty()
@@ -524,7 +591,7 @@ impl Supervisor {
                 let latest_spend = self.spend()?;
                 let since_move = (latest_spend - self.spend_at_last_move).max(0.0);
                 if budget_cap_reached(since_move, stall_cap) {
-                    return Ok(Reason::Stalled);
+                    return Ok(Reason::Stalled(None));
                 }
             }
             if let Some(reason) = self.referee_poll()? {
@@ -545,7 +612,6 @@ impl Supervisor {
         };
         self.agents_end()?;
         self.spool_accept()?;
-        let mut skip_referee_grace = false;
         if skip_judge_drain {
             self.control_poll()?;
             self.judging_end()?;
@@ -553,10 +619,8 @@ impl Supervisor {
             let mut drain_interrupted = false;
             loop {
                 self.control_poll()?;
-                let _ = self.poll_draining_referees()?;
                 if !drain_interrupted && self.interrupted.load(Ordering::Relaxed) {
                     drain_interrupted = true;
-                    skip_referee_grace = true;
                     self.phase = Phase::Ending;
                     reason = Reason::Interrupted;
                 }
@@ -585,7 +649,7 @@ impl Supervisor {
                 );
             }
         }
-        self.complete(reason, skip_referee_grace)
+        self.complete(reason)
     }
 
     fn drain(&mut self, max_submissions: Option<NonZeroUsize>) -> Result<(), String> {
@@ -633,19 +697,28 @@ impl Supervisor {
             }
             std::thread::sleep(POLL_PAUSE);
         };
-        self.complete(reason, was_interrupted)
+        self.complete(reason)
     }
 
-    fn complete(&mut self, mut reason: Reason, skip_referee_grace: bool) -> Result<(), String> {
-        if self.drain_referees_bounded_on_shutdown(skip_referee_grace)? {
-            reason = Reason::Interrupted;
-        }
+    fn complete(&mut self, reason: Reason) -> Result<(), String> {
+        self.shutdown_referees()?;
         self.phase = Phase::Ending;
         spool::clear_work_directory(&self.setup.run)?;
         clear_agent_tmp_root(&self.setup.run)?;
         remove_dir_all_safe(&self.setup.overlay_root)?;
         remove_dir_all_safe(&self.setup.run.join(BATON_STAGING_NAME))?;
         remove_dir_all_safe(&self.setup.run.join(JUDGE_BATON_DIRECTORY_NAME))?;
+        remove_dir_all_safe(&self.setup.run.join(REFEREE_DIRECTORY_NAME))?;
+        self.setup.proxy = None;
+        if let Some(spec) = &self.setup.config.referee_model {
+            let ledger_dollars = referee_ledger_spend_dollars(&self.setup.run, Some(&spec.prices))?;
+            let reconciled = add_finite_dollars(
+                self.unledgered_prior_referee_spent,
+                ledger_dollars,
+                "referee spend",
+            )?;
+            self.referee_spent = self.referee_spent.max(reconciled);
+        }
         let spend = self.spend()?;
         let (end_agent, end_submission, end_output) = match &reason {
             Reason::UsageLimit {
@@ -656,10 +729,11 @@ impl Supervisor {
                 submission,
                 output_last_line,
             } => (None, Some(*submission), Some(output_last_line.clone())),
+            Reason::Stalled(Some(stop_reason)) => (None, None, Some(Some(stop_reason.clone()))),
             Reason::Time
             | Reason::Budget
             | Reason::JudgeBudget
-            | Reason::Stalled
+            | Reason::Stalled(None)
             | Reason::Interrupted
             | Reason::AgentsEnded
             | Reason::AgentsFinished
@@ -673,7 +747,6 @@ impl Supervisor {
             submission: end_submission,
             output_last_line: end_output,
         };
-        self.setup.proxy = None;
         self.control_drain_ending()?;
         self.control = None;
         self.journal.event(&event)?;

@@ -352,7 +352,7 @@ pub(super) fn call_openrouter(
         ModelResponse::Sse(body) => body,
     };
     let mut state = OpenRouterStream::default();
-    read_sse_events(body, |data, at_eof| {
+    read_sse_events(body, started, request.timeout, |data, at_eof| {
         if data.trim() == "[DONE]" {
             state.saw_done = true;
             return Ok(Some(()));

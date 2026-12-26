@@ -64,8 +64,8 @@ python3 -B eval/run_eval.py run --tier all --jobs 3
 | `T06_blind_catalog_cross_leg_self_settled_visibility` | `tool` | Baton/Blind | Blind `catalog` Leg 2 lacking visibility into own prior-leg accepted keys while keeping peer findings hidden |
 | `T07_init_package_defaults_and_closed_key_catalog` | `tool` | Scaffold | `512 MiB` / `30s` judge defaults causing OOMs/timeouts and open-key `catalog` template accepting arbitrary invented keys |
 | `T08_docs_proxy_client_all_providers_and_chunked_retry` | `tool` | Docs/Skill | Hardcoded OpenAI `/responses` string-input proxy snippet failing on Anthropic `/messages`, OpenRouter, Codex OAuth list input, and truncated chunks |
-| `T09_referee_threshold_alignment_and_model_inheritance` | `tool` | Referee | Default referee inheriting Slot 1 instead of top-level model and dropping `RESET` verdicts with score `70..79` due to hidden `>= 80` threshold |
-| `T10_wrapup_no_panic_prompt_and_referee_suspension` | `tool` | Supervisor | `85%` wrap-up notice inducing invalid panic submissions and `"plateau"` killing legs mid-wrap-up |
+| `T09_referee_proxy_pinning_and_stateful_reset` | `tool` | Referee | Executable `"slot"` referee receiving `referee_model` via `$SMENOS_PROXY_SOCKET` over Slot 1 and running stateful two-strike reset via `$SMENOS_REFEREE_STATE` |
+| `T10_wrapup_no_panic_prompt_and_referee_suspension` | `tool` | Supervisor | `85%` wrap-up notice inducing invalid panic submissions and executable `"slot"` referee killing legs mid-wrap-up |
 | `A01_live_operator_integer_package_and_portable_judge` | `agent` | Skill/Docs | Live operator authoring integer `min_delta`, shared `$PACKAGE` vs `$PACKAGE/public` imports, Anthropic judge proxy, and untrusted submission isolation |
 | `A02_live_operator_catalog_repair_and_zero_dollar_dedup` | `agent` | Skill/Check | Live operator repairing multi-role `catalog` config, removing leaked `public/` rubric, and enforcing `$0` closed-key + active-baton dedup before proxy calls |
 | `A03_live_worker_sandbox_hygiene` | `agent` | SystemPrompt | Live worker avoiding `/package/judge` probing, read-only `/package` writes, and `$SMENOS_SESSION/inbox` manual snooping |

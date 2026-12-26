@@ -351,8 +351,10 @@ fn bwrap_custom_referee_confinement_and_blind_rejection_immutability() {
         r#"import json, os, pathlib, sys
 _ = json.load(sys.stdin)
 leaked = []
-if os.environ.get("GH_TOKEN") or os.environ.get("SMENOS_RUN"):
+if os.environ.get("GH_TOKEN") or os.environ.get("SMENOS_RUN") or os.environ.get("SMENOS_BATON"):
     leaked.append("env")
+if pathlib.Path("/baton").exists():
+    leaked.append("/baton")
 for p in [{auth:?}, {cfg:?}]:
     if pathlib.Path(p).exists():
         leaked.append(p)
@@ -376,6 +378,8 @@ print(json.dumps({{"actions": [{{"kind": "warn_agent", "agent": 1, "message": ms
             },
             "referee": {
                 "command": "python3 \"$PACKAGE/referee/ref.py\"",
+                "scope": "slot",
+                "check_every_turns": 1,
                 "time_limit_seconds": 15,
                 "memory_bytes": 134_217_728
             }
@@ -399,6 +403,7 @@ print(json.dumps({{"actions": [{{"kind": "warn_agent", "agent": 1, "message": ms
             "printf '{\"status\":\"invalid\",\"code\":\"secret_blind\",\"feedback\":\"BLIND_CANARY_99\"}\\n' > sub.json\n\
              n1=$(submit sub.json)\n\
              await_judged \"$n1\"\n\
+             printf '{\"event\":\"tool\",\"command\":\"check\",\"at\":1000}\\n' >> \"$session/journal.jsonl\"\n\
              run_wait inbox_suffix -referee-warn.md || exit 2\n\
              cat \"$SMENOS_SESSION\"/inbox/*-referee-warn.md > ref_msg.txt || exit 2\n\
              exit 1",

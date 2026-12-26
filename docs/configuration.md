@@ -44,22 +44,22 @@ Validate any package or run configuration before starting with
 | `account` | from `provider` | Named credential account (`"openai"`, `"anthropic"`, or `"openrouter"` by default) resolved under `~/.config/smenos/accounts/<account>/auth.json`. |
 | `judge_model` | none | Model string (inheriting top-level provider/account/prices) or object `{ "provider"?, "account"?, "model", "prices"?, "reasoning_effort"?, "api_base"?, "max_output_tokens"?, "timeout_seconds"? }` exposed to `judge.command` via `$SMENOS_PROXY_SOCKET`, `$SMENOS_JUDGE_MODEL`, and `$SMENOS_JUDGE_PROVIDER`. Requires `judge_budget_dollars`. |
 | `judge_budget_dollars` | none | Host-metered cumulative judge LLM spend cap in USD (`> 0`), required whenever `judge_model` is set (and refused otherwise). Exceeding it ends the run with `judge_budget`. |
-| `referee_model` | first worker model | Optional model string or object used by `"plateau"` referee checks (charged to `budget_dollars`). |
+| `referee_model` | none | Optional model string or object exposed to an executable `"bwrap"` `referee.command` via `$SMENOS_PROXY_SOCKET`, `$SMENOS_REFEREE_MODEL`, `$SMENOS_REFEREE_PROVIDER`, and optional `$SMENOS_REFEREE_MAX_OUTPUT_TOKENS` (charged to `budget_dollars`; concurrent in-flight worker and `"slot"` referee proxy calls follow soft-cap semantics where already-dispatched calls may finish before the cap trips). Refused when the effective referee is `"relay"` or `sandbox: "none"`. |
 | `leg_dollars` | none | Default per-leg worker spend cap in USD (`> 0`; overridable per `agents` entry). Reaching `85%` sends an inbox wrap-up warning; reaching `100%` resets the leg (`leg_budget`). Must satisfy `budget_dollars / agents >= leg_dollars` (`smenos check` warns below `1.5 * leg_dollars`). |
 | `stall_dollars` | none | Optional run-level spend window in USD (`> 0`, at least `agents * max(leg_dollars)`). When `worker + referee` spend since the last baton advance reaches `stall_dollars` with no unsettled submissions, the run ends with `stalled`. |
-| `baton` | from `manifest.json` role | Optional run-wide baton visibility override: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`). Overridable per `agents` entry. |
-| `referee` | from `manifest.json` | Optional run-level referee override: `"relay"`, `"plateau"`, `{"kind": "plateau", "check_every_turns"?: 25}`, or `{"command": "...", "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
+| `baton` | from `manifest.json` role | Optional run-wide baton visibility override: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`; `"blind"` is refused on `single-direction`). Overridable per `agents` entry. |
+| `referee` | from `manifest.json` | Optional run-level referee override: `"relay"` or `{"command": "...", "scope"?: "slot" \| "swarm", "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
 | `sandbox` | `"bwrap"` | `"bwrap"` confines filesystem, PIDs, and network and proxies credentials on the host; `"none"` runs workers with host user access while routing model calls through the host proxy (see [security.md](security.md)). |
 | `allow_host_network` | `false` | When `true` under `"sandbox": "bwrap"`, omits `--unshare-net` for workers while keeping credentials on the host and judges `--unshare-net`. Refused with `"sandbox": "none"`. |
 | `reasoning_effort` | `"high"` | Default reasoning effort requested by workers; overridable per agent entry. |
 | `api_base` | from `provider` | Model API base URL (`https://...`, or loopback `http://127.0.0.1` / `localhost` / `[::1]`). |
-| `max_output_tokens` | `32768` on `"anthropic"`, unset otherwise | Positive output-token cap; overridable per agent entry. |
+| `max_output_tokens` | `128000` on allowlisted `"anthropic"` (`claude-opus-4-6*`, `claude-opus-4-7*`, `claude-opus-5*`, `claude-fable-5*`, `claude-sonnet-5*`), `64000` on other `"anthropic"` models (including `claude-sonnet-4-6*` and unknown IDs), unset otherwise | Positive output-token cap; overridable per agent entry. |
 | `max_submission_bytes` | `67108864` (`64 MiB`) | Maximum total bytes across all files in one submission (`>= 1`). |
 | `max_submission_files` | `64` | Maximum number of files in one submission (`>= 1`). |
 | `agent_memory_bytes` | none | Per-agent memory cap in bytes (`> 0`) enforced via `systemd-run --user --scope` (`MemoryMax`, `MemorySwapMax=0`), validated against `manifest.json` `requires.memory_bytes`. |
 | `agent_cpus` | none | Per-agent CPU quota (`>= 0.01`, e.g. `2.0` -> `CPUQuota=200%`) enforced via `systemd-run --user --scope`, validated against `requires.cpus` and host `nproc`. |
 | `bash_timeout_seconds` | `120` | Default `bash -lc` command timeout in seconds (`> 0`); per-call cap is `max(bash_timeout_seconds, 300)`. |
-| `context_window_tokens` | per `provider` (`200000` `"anthropic"`, `272000` `"openai-responses"`, `128000` `"openrouter"`) | Positive context token cap, validated against `requires.context_tokens`. Reaching `85%` sends a wrap-up warning; reaching `100%` triggers a clean `context_window` leg reset. |
+| `context_window_tokens` | per `provider` (`960000` on allowlisted `"anthropic"` `claude-opus-4-6*`/`4-7*`/`5*`, `claude-fable-5*`, `claude-sonnet-5*`, and `claude-sonnet-4-6*`; `200000` on other/unknown `"anthropic"` IDs; `272000` `"openai-responses"`; `128000` `"openrouter"`) | Positive context token cap, validated against `requires.context_tokens`. Reaching `85%` sends a wrap-up warning; reaching `100%` triggers a clean `context_window` leg reset. |
 
 ## Agent Specifications
 
@@ -111,7 +111,7 @@ and `smenos test-judge --model` accept `"openai"` as a shorthand for
 | Provider (`provider`) | Default `account` | Default `api_base` + path | Credential formats & behavior |
 |---|---|---|---|
 | `"openai-responses"` | `"openai"` | `https://api.openai.com/v1/responses` | Static API key (`{"api_key": "sk-..."}`) or ChatGPT OAuth (`{"access_token", "refresh_token", "client_id", "expires_at"}`). Refreshes expiring OAuth tokens under `auth.json.lock`. |
-| `"anthropic"` | `"anthropic"` | `https://api.anthropic.com/v1/messages` | Static key (`{"api_key": "sk-ant-..."}`). Sends `x-api-key`, defaults `max_output_tokens` to `32768`, and maps `reasoning_effort` to adaptive thinking. |
+| `"anthropic"` | `"anthropic"` | `https://api.anthropic.com/v1/messages` | Static key (`{"api_key": "sk-ant-..."}`). Sends `x-api-key`, defaults `max_output_tokens` to `128000` on allowlisted 128k models (`64000` on `claude-sonnet-4-6*` and all other/unknown IDs), and maps `reasoning_effort` to adaptive thinking. |
 | `"openrouter"` | `"openrouter"` | `https://openrouter.ai/api/v1/chat/completions` | Static key (`{"api_key": "sk-or-v1-..."}`). Sends `Authorization: Bearer`, `stream_options.include_usage`, and `reasoning.effort`. |
 
 When an agent hits a provider quota or subscription usage limit, the supervisor
@@ -127,14 +127,16 @@ quiesces only slots sharing that `(provider, account)` credential
 | `control.sock` | Host Unix socket for live `stop`, `extend`, `modify`, and `replace` (hidden from `"bwrap"` sandboxes). |
 | `journal.jsonl` | Append-only supervisor event log (`start`, `end`, `agent_start`, `agent_exit`, `agent_finished`, `agent_waiting_cap`, `agent_journal_rejected`, `submission`, `result`, `record`, `record_none`, `frontier`, `catalog`, `withdrawn`, `retracted`, `leg_reset`, `referee_check`, `run_extended`, `agent_modified`, `agent_replaced`, `agent_quiesced`). |
 | `bin/` | Helper command symlinks (`submit`, `results`) mounted read-only first on every worker's `PATH`. |
-| `proxy-usage/` | Host-metered cumulative token counts per worker slot (`proxy-usage/<n>.json`) and judge (`proxy-usage/judge.json`), authoritative for `budget_dollars`, `leg_dollars`, `context_window_tokens`, and `judge_budget_dollars`. |
+| `proxy-usage/` | Host-metered cumulative token counts per worker slot (`proxy-usage/<n>.json`), judge (`proxy-usage/judge.json`), and referee (`proxy-usage/referee.json`), authoritative for `budget_dollars`, `leg_dollars`, `context_window_tokens`, and `judge_budget_dollars`. |
 | `traces/<n>.jsonl` | Append-only streaming turn and tool-call trace across legs for slot `<n>`. |
 | `agents/<n>/` | Current leg's session (`config.json`, `prompt.md`, `task.md`, `journal.jsonl`, `transcript.json`, `inbox/`, `work/`). |
+| `leg-archives/<n>/<leg>/` | Best-effort host-only snapshot of up to `64` regular non-symlink files from `agents/<n>/work/` (up to `2 MiB` per leg, prioritizing `.md`, `.json`, `.py`, `.rs`, `.txt`) preserved before each `leg_reset`. |
+| `referee-state/` | Persistent writable state mounted at `/referee-state` (`$SMENOS_REFEREE_STATE`) for custom executable referees (`referee-state/slot-<n>/` or `referee-state/swarm/`; hidden from workers and judges). |
 | `agent-overlay/<n>/` | Kernel `overlayfs` workdirs backing `bwrap --overlay` mounts over `<package>/workspace/`. |
 | `submit/<n>/` | Per-worker spool directory for `submit` and `results` requests (mounted read-write only in slot `<n>`). |
 | `submit-work/` | Host-only staging workspace where spooled requests are moved and verified out of worker reach. |
 | `results/<author>/<id>/` | Immutable copy of submission `<id>`'s files, paired with judgment metadata at `results/<author>/<id>.json` (`<author>` is `"package"` for `result 0` from `<package>/baseline/`, or `"1".."<agents>"`). |
-| `record/` \| `frontier/` \| `catalog/` | Active objective baton directory (mounted read-only at `/baton` for `"observe"` and `"seed"` slots; omitted for `"blind"` slots). |
+| `record/` \| `frontier/` \| `catalog/` | Active objective baton directory (mounted live read-only at `/baton` for `"observe"` slots and snapshotted per leg at `<run>/leg-baton/<n>/` for `"seed"` slots; `"blind"` `catalog` slots on leg `>= 2` mount only `/baton/self_settled.json`). |
 
 ## CLI Subcommand Reference
 
@@ -146,7 +148,8 @@ smenos auth list
 smenos auth remove <account>
 
 # Scaffolding, static validation, and local judge verification
-smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>]
+smenos init-package <dir> [--objective <single-direction|pareto-frontier|catalog>] \
+  [--referee <relay|plateau>]
 smenos init <run> --package <dir> \
   [--provider <openai|openai-responses|anthropic|openrouter>] [--model <model>] \
   [--account <name>] [--agents <n>] [--minutes <min>] \
@@ -185,12 +188,12 @@ smenos --version | -V
 - **`smenos check <package-or-run> [--json]`**: Validates
   `<package>/manifest.json` (or `<run>/config.json` against its referenced
   package), rejecting schema errors, invalid role bindings, `catalog` +
-  `"seed"`, `requires` CPU / memory / context violations against explicit caps,
-  `leg_dollars` vs `budget_dollars` and `stall_dollars` arithmetic, `/tmp` or
-  nested run paths under `"bwrap"`, and escaping symlinks or cross-tree
-  hardlinks, while emitting readiness warnings when `bwrap`, `systemd-run`,
-  host memory/CPU capacity, or account `auth.json` files are missing or
-  `"sandbox": "none"` is configured.
+  `"seed"` and `single-direction` + `"blind"`, `requires` CPU / memory /
+  context violations against explicit caps, `leg_dollars` vs `budget_dollars`
+  and `stall_dollars` arithmetic, `/tmp` or nested run paths under `"bwrap"`,
+  and escaping symlinks or cross-tree hardlinks, while emitting readiness
+  warnings when `bwrap`, `systemd-run`, host memory/CPU capacity, or account
+  `auth.json` files are missing or `"sandbox": "none"` is configured.
 - **`smenos init <run> --package <dir>`**: Scaffolds a 7-key `<run>/config.json`
   (defaulting `--agents 4`, `--minutes 30`, `--budget-dollars 25`, and
   `--provider` to `"openai-responses"`).

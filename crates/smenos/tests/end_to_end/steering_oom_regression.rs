@@ -480,12 +480,18 @@ idle
     .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
     .with(
         "referee",
-        json!({ "kind": "plateau", "check_every_turns": 8 }),
+        json!({
+            "command": "python3 -c 'import os, pathlib, signal, sys; p = pathlib.Path(os.environ[\"SMENOS_REFEREE_STATE\"]) / \"started\"; p.write_text(\"1\"); sys.stdin.read(); signal.pause()'",
+            "scope": "slot",
+            "check_every_turns": 8,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 60,
+            "memory_bytes": 134_217_728
+        }),
     );
     let stall_child = stall_h.spawn();
-    wait_for("stalled referee request connected", || {
-        !held_streams.lock().expect("lock held").is_empty()
-    });
+    let ref_started = stall_h.run.join("referee-state/slot-1/started");
+    wait_for("stalled referee started", || ref_started.exists());
     let stop_started = Instant::now();
     let s1_out = stall_h
         .command("stop")
@@ -496,13 +502,13 @@ idle
     let stall_out = finished(stall_child);
     assert!(
         stop_started.elapsed() < Duration::from_secs(5),
-        "stop hung on stalled referee HTTP call: {:?}",
+        "stop hung on stalled referee process: {:?}",
         stop_started.elapsed()
     );
     assert!(stall_out.status.success());
     let ref_evs = stall_h.events_named("referee_check");
     assert_eq!(ref_evs.len(), 1);
-    assert_eq!(ref_evs[0]["verdict"], "cancelled");
+    assert_eq!(ref_evs[0]["status"], "cancelled");
     assert_eq!(ref_evs[0]["cancelled"], true);
     assert_eq!(ref_evs[0]["referee_spend_dollars"], 0.0);
     drop(held_streams);

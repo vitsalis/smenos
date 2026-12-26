@@ -651,7 +651,7 @@ await judged "$good"
 exit 1
 "#])
     .with("sandbox", json!("bwrap"))
-    .with("baton", json!("blind"))
+    .with("baton", json!("observe"))
     .with("minutes", json!(0.5));
 
     let host_secret = swarm.root.join("host_secret.txt");

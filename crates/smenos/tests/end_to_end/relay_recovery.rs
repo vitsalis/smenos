@@ -143,7 +143,7 @@ fn relay_idle_resumed_turn_defers_while_unsettled_and_preserves_zero_tool_backof
     let release_turn3 = Arc::new(AtomicBool::new(false));
     let turn3_reached_bg = Arc::clone(&turn3_reached);
     let release_turn3_bg = Arc::clone(&release_turn3);
-    let (port, seen) = spawn_concurrent_mock_model_server(move |_body, index| match index {
+    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, index| match index {
         0 => (
             200,
             "text/event-stream",
@@ -216,25 +216,21 @@ fn relay_idle_resumed_turn_defers_while_unsettled_and_preserves_zero_tool_backof
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(swarm.end()["reason"], "stalled");
-    assert_eq!(swarm.events_named("agent_start").len(), 3);
-    assert_eq!(seen.lock().expect("seen").len(), 4);
-    assert!(
-        swarm.events_named("leg_reset").is_empty(),
-        "exit 0 must never wipe workspace via leg_reset"
+    let resets = swarm.events_named("leg_reset");
+    assert_eq!(resets.len(), 1, "{resets:?}");
+    assert_eq!(resets[0]["reason"], "completed");
+    assert_eq!(
+        read(&swarm.run.join("leg-archives/1/1/scratch.txt")),
+        "keep_me\n"
     );
-    assert_eq!(read(&swarm.work(1, "scratch.txt")), "keep_me\n");
     let agent_exits = swarm.events_named("agent_exit");
-    assert_eq!(agent_exits.len(), 3, "{agent_exits:?}");
     let w1 = agent_exits[0]["wait_seconds"].as_u64();
     let w2 = agent_exits[1]["wait_seconds"]
         .as_u64()
         .expect("turn 2 wait_seconds");
-    let w3 = agent_exits[2]["wait_seconds"]
-        .as_u64()
-        .expect("turn 3 wait_seconds");
     match w1 {
-        Some(1) => assert_eq!((w2, w3), (2, 1), "{agent_exits:?}"),
-        None => assert_eq!((w2, w3), (1, 1), "{agent_exits:?}"),
+        Some(1) => assert_eq!(w2, 2, "{agent_exits:?}"),
+        None => assert_eq!(w2, 1, "{agent_exits:?}"),
         other => panic!("unexpected turn 1 wait_seconds {other:?}: {agent_exits:?}"),
     }
 }
@@ -713,6 +709,8 @@ idle
         },
         "referee": {
             "command": "referee/run.sh",
+            "scope": "swarm",
+            "check_every_turns": 25,
             "sandbox": "none",
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
@@ -723,9 +721,13 @@ idle
     let checks = swarm.events_named("referee_check");
     assert!(!checks.is_empty());
     assert_eq!(
-        checks[0]["diagnosis"],
+        checks[0]["stop_reason"],
         json!("diminishing returns on frontier"),
-        "expected StopRun reason recorded on referee_check diagnosis: {checks:?}"
+        "expected StopRun reason recorded on referee_check stop_reason: {checks:?}"
+    );
+    assert_eq!(
+        swarm.end()["output_last_line"],
+        json!("diminishing returns on frontier")
     );
 }
 
@@ -795,145 +797,20 @@ fn continue_after_offline_replace_and_grown_slot_preserves_proxy_usage_file() {
 }
 
 #[test]
-fn fallback_referee_slot_reenables_referee_disabled_when_agent_1_inactive() {
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _index| {
-        let model = body["model"].as_str().unwrap_or("");
-        if model == "bad-referee-model" {
-            (
-                400,
-                "application/json",
-                json!({"error": {"message": "unknown model"}}).to_string(),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage(
-                    r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"progressing"}"#,
-                    100,
-                    20,
-                ),
-            )
-        }
-    });
-
-    let swarm = Swarm::new(&[
-        "exit 1",
-        r#"
-printf '{"event":"tool","at":1000,"command":"true","exit":0}\n{"event":"tool","at":1001,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-idle
-"#,
-        r#"
-printf '{"event":"tool","at":1000,"command":"true","exit":0}\n{"event":"tool","at":1001,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-await test -e "$ROOT/a3-second-burst"
-printf '{"event":"tool","at":1002,"command":"true","exit":0}\n{"event":"tool","at":1003,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-idle
-"#,
-    ])
-    .with("sandbox", json!("none"))
-    .with("minutes", json!(5.0))
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-    .with(
-        "referee",
-        json!({ "kind": "plateau", "check_every_turns": 2 }),
-    )
-    .with(
-        "agents",
-        json!([
-            { "name": "a1", "model": "bad-referee-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } },
-            { "name": "a2", "model": "bad-referee-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } },
-            { "name": "a3", "model": "bad-referee-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } }
-        ]),
-    );
-    let mut swarm = swarm;
-    swarm
-        .config
-        .as_object_mut()
-        .expect("config object")
-        .remove("model");
-    swarm
-        .config
-        .as_object_mut()
-        .expect("config object")
-        .remove("prices");
-
-    let child = swarm.spawn();
-    wait_for(
-        "agent 1 ended and agents 2 & 3 hit fatal referee errors",
-        || {
-            let checks = swarm.events_named("referee_check");
-            swarm
-                .events_named("agent_exit")
-                .iter()
-                .any(|ev| ev["agent"] == 1 && ev["then"] == "ended")
-                && checks
-                    .iter()
-                    .any(|ev| ev["agent"] == 2 && ev["status"] == "fatal_error")
-                && checks
-                    .iter()
-                    .any(|ev| ev["agent"] == 3 && ev["status"] == "fatal_error")
-        },
-    );
-
-    let mod_out = swarm
-        .command("modify")
-        .args(["2", "--model", "good-referee-model"])
-        .output()
-        .expect("fix fallback referee slot agent 2");
-    assert!(
-        mod_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&mod_out.stderr)
-    );
-
-    std::fs::write(swarm.root.join("a3-second-burst"), "").expect("trigger agent 3 burst");
-    wait_for(
-        "agent 3 referee re-enabled after fixing fallback slot agent 2",
-        || {
-            swarm
-                .events_named("referee_check")
-                .iter()
-                .any(|ev| ev["agent"] == 3 && ev["status"] == "ok")
-        },
-    );
-
-    signal(&child, "TERM");
-    finished(child);
-    swarm.wait_end("interrupted");
-}
-
-#[test]
-fn draining_referee_finishing_over_budget_stops_run_with_budget() {
+fn cancelled_referee_spend_over_budget_stops_run_with_budget() {
     let ref_arrived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ref_release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let arrived_srv = std::sync::Arc::clone(&ref_arrived);
-    let release_srv = std::sync::Arc::clone(&ref_release);
-    let (port, seen) = spawn_concurrent_mock_model_server(move |_body, index| {
-        if index == 0 {
-            arrived_srv.store(true, Ordering::SeqCst);
-            while !release_srv.load(Ordering::SeqCst) {
-                std::thread::yield_now();
-            }
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage(
-                    r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"draining spent"}"#,
-                    100_000,
-                    10_000,
-                ),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage(
-                    r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"unexpected extra"}"#,
-                    100_000,
-                    10_000,
-                ),
-            )
-        }
+    let (port, seen) = spawn_concurrent_mock_model_server(move |_body, _index| {
+        arrived_srv.store(true, Ordering::SeqCst);
+        (
+            200,
+            "text/event-stream",
+            openai_sse_message_with_usage(
+                r#"{"decision":"CONTINUE","diagnosis":"spent over budget"}"#,
+                100_000,
+                10_000,
+            ),
+        )
     });
 
     let swarm = Swarm::new(&[r#"
@@ -949,28 +826,72 @@ idle
         json!({ "input": 2.0, "cached_input": 0.5, "output": 10.0 }),
     )
     .with(
+        "referee_model",
+        json!({
+            "provider": "openai-responses",
+            "model": "gpt-5-referee",
+            "api_base": format!("http://127.0.0.1:{port}/v1"),
+            "prices": { "input": 2.0, "cached_input": 0.5, "output": 10.0 }
+        }),
+    )
+    .with(
         "referee",
-        json!({ "kind": "plateau", "check_every_turns": 2 }),
+        json!({
+            "command": "python3 \"$PACKAGE/referee/spend_hold.py\"",
+            "scope": "slot",
+            "check_every_turns": 2,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 30,
+            "memory_bytes": 134_217_728
+        }),
     );
+    std::fs::create_dir_all(swarm.package.join("referee")).expect("mkdir referee");
+    std::fs::write(
+        swarm.package.join("referee/spend_hold.py"),
+        r#"import http.client, json, os, pathlib, signal, socket, sys
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, p):
+        super().__init__('localhost', timeout=20)
+        self.p = p
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.p)
+        self.sock = s
+_ = sys.stdin.read()
+conn = UnixHTTP(os.environ['SMENOS_PROXY_SOCKET'])
+body = {'model': os.environ['SMENOS_REFEREE_MODEL'], 'store': False, 'input': [{'role': 'user', 'content': 'check'}]}
+conn.request('POST', '/responses', body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+resp = conn.getresponse()
+resp.read()
+conn.close()
+(pathlib.Path(os.environ['SMENOS_REFEREE_STATE']) / 'billed').write_text('1\n')
+signal.pause()
+"#,
+    )
+    .expect("write spend_hold.py");
 
     let child = swarm.spawn();
+    let billed_marker = swarm.run.join("referee-state/slot-1/billed");
     wait_for(
-        "plateau referee call arrived and control socket ready",
-        || ref_arrived.load(Ordering::SeqCst) && swarm.run.join("control.sock").exists(),
+        "slot referee completed proxy call and control socket ready",
+        || {
+            ref_arrived.load(Ordering::SeqCst)
+                && billed_marker.exists()
+                && swarm.run.join("control.sock").exists()
+        },
     );
 
     let mod_out = swarm
         .command("modify")
         .args(["1", "--message", "cancel in-flight referee"])
         .output()
-        .expect("modify agent 1 to move referee to draining_referees");
+        .expect("modify agent 1 to cancel in-flight referee");
     assert!(
         mod_out.status.success(),
         "{}",
         String::from_utf8_lossy(&mod_out.stderr)
     );
 
-    ref_release.store(true, Ordering::SeqCst);
     let output = finished(child);
     assert!(
         output.status.success(),
@@ -981,6 +902,10 @@ idle
     let checks = swarm.events_named("referee_check");
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0]["cancelled"], true);
+    assert!(
+        checks[0]["referee_spend_dollars"].as_f64().unwrap_or(0.0) >= 0.25,
+        "{checks:?}"
+    );
     assert_eq!(seen.lock().expect("lock seen").len(), 1);
 }
 
@@ -1055,7 +980,7 @@ fn continue_with_missing_or_tampered_session_dir_preserves_proxy_usage_and_enfor
 }
 
 #[test]
-fn flagless_replace_clears_referee_disabled_even_with_dedicated_referee_model() {
+fn slot_referee_recovers_on_leg_two_after_leg_one_error_and_flagless_replace() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_srv = std::sync::Arc::clone(&calls);
     let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, _index| {
@@ -1064,14 +989,14 @@ fn flagless_replace_clears_referee_disabled_even_with_dedicated_referee_model() 
             (
                 400,
                 "application/json",
-                json!({"error": {"message": "temporary fatal on leg 1"}}).to_string(),
+                json!({"error": {"message": "temporary error on leg 1"}}).to_string(),
             )
         } else {
             (
                 200,
                 "text/event-stream",
                 openai_sse_message_with_usage(
-                    r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"healthy on leg 2"}"#,
+                    r#"{"decision":"CONTINUE","diagnosis":"healthy on leg 2"}"#,
                     100,
                     20,
                 ),
@@ -1095,16 +1020,49 @@ idle
     )
     .with(
         "referee",
-        json!({ "kind": "plateau", "check_every_turns": 2 }),
+        json!({
+            "command": "python3 \"$PACKAGE/referee/err_then_ok.py\"",
+            "scope": "slot",
+            "check_every_turns": 2,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 30,
+            "memory_bytes": 134_217_728
+        }),
     );
+    std::fs::create_dir_all(swarm.package.join("referee")).expect("mkdir referee");
+    std::fs::write(
+        swarm.package.join("referee/err_then_ok.py"),
+        r#"import http.client, json, os, socket, sys
+class UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, p):
+        super().__init__('localhost', timeout=20)
+        self.p = p
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.p)
+        self.sock = s
+_ = sys.stdin.read()
+conn = UnixHTTP(os.environ['SMENOS_PROXY_SOCKET'])
+body = {'model': os.environ['SMENOS_REFEREE_MODEL'], 'store': False, 'input': [{'role': 'user', 'content': 'check'}]}
+conn.request('POST', '/responses', body=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+resp = conn.getresponse()
+raw = resp.read()
+conn.close()
+if resp.status != 200:
+    sys.stderr.write(raw.decode('utf-8', 'replace'))
+    sys.exit(1)
+print(json.dumps({'actions': []}))
+"#,
+    )
+    .expect("write err_then_ok.py");
 
     let child = swarm.spawn();
-    wait_for("leg 1 hit fatal referee error", || {
+    wait_for("leg 1 hit referee error", || {
         swarm.run.join("control.sock").exists()
             && swarm
                 .events_named("referee_check")
                 .iter()
-                .any(|ev| ev["agent"] == 1 && ev["leg"] == 1 && ev["status"] == "fatal_error")
+                .any(|ev| ev["agent"] == 1 && ev["leg"] == 1 && ev["status"] == "error")
     });
 
     swarm.replace(1);
@@ -1114,123 +1072,6 @@ idle
             .iter()
             .any(|ev| ev["agent"] == 1 && ev["leg"] == 2 && ev["status"] == "ok")
     });
-
-    signal(&child, "TERM");
-    finished(child);
-    swarm.wait_end("interrupted");
-}
-
-#[test]
-fn quiescing_fallback_slot_1_switches_referee_to_slot_2_and_clears_disabled() {
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _index| {
-        let model = body["model"].as_str().unwrap_or("");
-        if model == "bad-slot1-model" {
-            (
-                400,
-                "application/json",
-                json!({"error": {"message": "unknown slot1 model"}}).to_string(),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage(
-                    r#"{"decision":"CONTINUE","plateau_score":10,"diagnosis":"slot2 fallback ok"}"#,
-                    100,
-                    20,
-                ),
-            )
-        }
-    });
-
-    let swarm = Swarm::new(&[
-        r#"
-printf '{"event":"tool","at":1000,"command":"true","exit":0}\n{"event":"tool","at":1001,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-idle
-"#,
-        r#"
-printf '{"event":"tool","at":1000,"command":"true","exit":0}\n{"event":"tool","at":1001,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-await test -e "$ROOT/a2-second-burst"
-printf '{"event":"tool","at":1002,"command":"true","exit":0}\n{"event":"tool","at":1003,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
-idle
-"#,
-        "echo quota-q >&2; exit 3",
-    ])
-    .with("sandbox", json!("none"))
-    .with("minutes", json!(5.0))
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-    .with(
-        "referee",
-        json!({ "kind": "plateau", "check_every_turns": 2 }),
-    );
-    swarm.add_account("acct-a", r#"{"api_key":"sk-a"}"#);
-    swarm.add_account("acct-b", r#"{"api_key":"sk-b"}"#);
-    swarm.add_account("acct-q", r#"{"api_key":"sk-q"}"#);
-    let mut swarm = swarm.with(
-        "agents",
-        json!([
-            { "name": "a1", "account": "acct-a", "model": "bad-slot1-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } },
-            { "name": "a2", "account": "acct-b", "model": "good-slot2-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } },
-            { "name": "a3", "account": "acct-q", "model": "good-slot2-model", "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 } }
-        ]),
-    );
-    swarm
-        .config
-        .as_object_mut()
-        .expect("config object")
-        .remove("model");
-    swarm
-        .config
-        .as_object_mut()
-        .expect("config object")
-        .remove("prices");
-
-    let child = swarm.spawn();
-    wait_for(
-        "acct-q quiesced and slot 1 & 2 hit fatal referee errors",
-        || {
-            let checks = swarm.events_named("referee_check");
-            swarm.run.join("control.sock").exists()
-                && swarm
-                    .events_named("agent_quiesced")
-                    .iter()
-                    .any(|ev| ev["agent"] == 3)
-                && checks
-                    .iter()
-                    .any(|ev| ev["agent"] == 1 && ev["status"] == "fatal_error")
-                && checks
-                    .iter()
-                    .any(|ev| ev["agent"] == 2 && ev["status"] == "fatal_error")
-        },
-    );
-
-    let rep_out = swarm
-        .command("replace")
-        .args(["1", "--account", "acct-q"])
-        .output()
-        .expect("replace slot 1 onto quiesced acct-q");
-    assert!(
-        rep_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rep_out.stderr)
-    );
-    wait_for("slot 1 quiesced onto acct-q", || {
-        swarm
-            .events_named("agent_quiesced")
-            .iter()
-            .any(|ev| ev["agent"] == 1)
-    });
-
-    std::fs::write(swarm.root.join("a2-second-burst"), "").expect("trigger slot 2 second burst");
-    wait_for(
-        "slot 2 referee re-enabled after fallback switched from slot 1 to slot 2",
-        || {
-            swarm
-                .events_named("referee_check")
-                .iter()
-                .any(|ev| ev["agent"] == 2 && ev["status"] == "ok")
-        },
-    );
 
     signal(&child, "TERM");
     finished(child);

@@ -1,0 +1,532 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+
+fn ok_bash(call_id: &str, command: &str, input: u64, output: u64) -> (u16, &'static str, String) {
+    (
+        200,
+        "text/event-stream",
+        openai_sse_bash_with_usage(call_id, command, input, output),
+    )
+}
+
+fn ok_msg(text: &str, input: u64, output: u64) -> (u16, &'static str, String) {
+    (
+        200,
+        "text/event-stream",
+        openai_sse_message_with_usage(text, input, output),
+    )
+}
+
+#[test]
+fn three_tool_zero_sub_completed_legs_staggered_latch_quiesced_and_wake_on_modify() {
+    let three_tool_w1 = r#"
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+total=0
+if [ -f "$ROOT/w1_total_turns" ]; then total=$(cat "$ROOT/w1_total_turns"); fi
+total=$((total + 1))
+echo "$total" > "$ROOT/w1_total_turns"
+if [ "$count" -eq 1 ]; then
+    printf '{"event":"tool","command":"ls /baton","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"cat /baton/record.json","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"echo hi > notes.md","exit":0}\n' >> "$session/journal.jsonl"
+fi
+if [ "$total" -eq 4 ]; then touch "$ROOT/w1_latched"; fi
+exit 0
+"#;
+    let three_tool_w2 = r#"
+until [ -e "$ROOT/w1_latched" ]; do :; done
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+if [ "$count" -eq 1 ]; then
+    printf '{"event":"tool","command":"ls /baton","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"cat /baton/record.json","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"echo hi > notes.md","exit":0}\n' >> "$session/journal.jsonl"
+fi
+exit 0
+"#;
+    let staggered = Swarm::new(&[three_tool_w1, three_tool_w2])
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0));
+    staggered.ended("stalled");
+    let resets = staggered.events_named("leg_reset");
+    assert_eq!(resets.len(), 4, "{resets:?}");
+    assert!(resets.iter().all(|r| r["reason"] == "completed"));
+
+    let noop_w1 = r#"
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+total=0
+if [ -f "$ROOT/n1_total" ]; then total=$(cat "$ROOT/n1_total"); fi
+total=$((total + 1))
+echo "$total" > "$ROOT/n1_total"
+if [ "$count" -eq 1 ]; then
+    printf '{"event":"tool","command":"a","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"b","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"c","exit":0}\n' >> "$session/journal.jsonl"
+fi
+if [ "$total" -eq 4 ]; then touch "$ROOT/n1_latched"; fi
+exit 0
+"#;
+    let noop_w2 = r#"
+until [ -e "$ROOT/n2_go" ]; do :; done
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+if [ "$count" -eq 1 ]; then
+    printf '{"event":"tool","command":"a","exit":0}\n' >> "$session/journal.jsonl"
+fi
+exit 0
+"#;
+    let noop_swarm = Swarm::new(&[noop_w1, noop_w2])
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0));
+    let mut noop_child = noop_swarm.spawn();
+    wait_for("agent 1 latched before noop modify", || {
+        noop_swarm
+            .events_named("leg_reset")
+            .iter()
+            .filter(|r| r["agent"] == 1)
+            .count()
+            == 2
+    });
+    let noop_out = noop_swarm
+        .command("modify")
+        .args(["1", "--name", "renamed-while-latched"])
+        .output()
+        .expect("noop modify");
+    assert!(
+        noop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&noop_out.stderr)
+    );
+    std::fs::write(noop_swarm.root.join("n2_go"), "").expect("release w2");
+    exited(&mut noop_child);
+    noop_swarm.wait_end("stalled");
+    assert_eq!(noop_swarm.events_named("leg_reset").len(), 4);
+
+    let wake_worker1 = r#"
+if [ -f "$session/home/seen_steer" ]; then
+    touch "$ROOT/a1_woke"
+    idle
+fi
+for f in "$session"/inbox/*modified*.md; do
+    if [ -e "$f" ]; then
+        touch "$session/home/seen_steer"
+        touch "$ROOT/a1_woke"
+        idle
+    fi
+done
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+if [ "$count" -eq 1 ]; then
+    printf '{"event":"tool","command":"a","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"b","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"c","exit":0}\n' >> "$session/journal.jsonl"
+fi
+exit 0
+"#;
+    let wake_swarm = Swarm::new(&[wake_worker1, r#"touch "$ROOT/a2_idle"; idle"#])
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0));
+    let mut child = wake_swarm.spawn();
+    wait_for("agent 1 latched on leg 3", || {
+        wake_swarm
+            .events_named("leg_reset")
+            .iter()
+            .filter(|r| r["agent"] == 1)
+            .count()
+            == 2
+            && wake_swarm.root.join("a2_idle").exists()
+    });
+    let starts_before = wake_swarm
+        .events_named("agent_start")
+        .iter()
+        .filter(|e| e["agent"] == 1)
+        .count();
+    let out = wake_swarm
+        .command("modify")
+        .args(["1", "--message", "try a new angle"])
+        .output()
+        .expect("modify wake");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wait_for("agent 1 woke on steering", || {
+        wake_swarm.root.join("a1_woke").exists()
+    });
+    let starts_after = wake_swarm
+        .events_named("agent_start")
+        .iter()
+        .filter(|e| e["agent"] == 1)
+        .count();
+    assert!(starts_after > starts_before);
+    signal(&child, "TERM");
+    exited(&mut child);
+    wake_swarm.wait_end("interrupted");
+}
+
+#[test]
+fn anthropic_allowlist_defaults_and_sonnet46_64k_output_and_unknown_fallback() {
+    let (ant_port, _) = spawn_concurrent_mock_model_server(|_, _| {
+        (
+            200,
+            "application/json",
+            json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "ok" }],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 5 }
+            })
+            .to_string(),
+        )
+    });
+    let swarm = Swarm::new(&[r#"touch "$ROOT/ready"; idle"#])
+        .with("provider", json!("anthropic"))
+        .with("api_base", json!(format!("http://127.0.0.1:{ant_port}/v1")))
+        .with("model", json!("claude-opus-4-6"))
+        .with("minutes", json!(2.0))
+        .with("budget_dollars", json!(50.0))
+        .with(
+            "prices",
+            json!({ "input": 5.0, "cached_input": 0.5, "output": 25.0 }),
+        );
+    swarm.add_account(
+        "anthropic",
+        r#"{"provider":"anthropic","api_key":"sk-ant-test-key"}"#,
+    );
+    let mut child = swarm.spawn();
+    wait_for("anthropic slot ready", || swarm.root.join("ready").exists());
+
+    let cases = [
+        ("claude-opus-4-6", 960_000, 128_000),
+        ("claude-opus-4-7", 960_000, 128_000),
+        ("claude-opus-5-5", 960_000, 128_000),
+        ("claude-fable-5-2", 960_000, 128_000),
+        ("claude-sonnet-5-0", 960_000, 128_000),
+        ("claude-sonnet-4-6", 960_000, 64_000),
+        ("claude-sonnet-4-6-20260201", 960_000, 64_000),
+        ("anthropic/claude-opus-4-6", 960_000, 128_000),
+        ("claude-experimental-alias", 200_000, 64_000),
+        ("claude-haiku-4-5", 200_000, 64_000),
+    ];
+    for (model, expected_ctx, expected_out) in cases {
+        let out = swarm
+            .command("modify")
+            .args(["1", "--model", model])
+            .output()
+            .expect("modify model");
+        assert!(
+            out.status.success(),
+            "{model}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cfg: Value =
+            serde_json::from_str(&read(&swarm.run.join("agents/1/config.json"))).expect("cfg");
+        assert_eq!(
+            (
+                cfg["context_window_tokens"].as_u64(),
+                cfg["max_output_tokens"].as_u64()
+            ),
+            (Some(expected_ctx), Some(expected_out)),
+            "model {model}"
+        );
+    }
+
+    signal(&child, "TERM");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+}
+
+#[test]
+fn referee_model_requires_bwrap_command_referee_and_legacy_plateau_is_rejected() {
+    let manifest_legacy_str = json!({
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "judge": {
+            "sandbox": "none",
+            "command": "cat poc.json",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67_108_864
+        },
+        "referee": "plateau"
+    });
+    let swarm_legacy = Swarm::new(&["exit 0"]).manifest_json(manifest_legacy_str);
+    swarm_legacy.config_write();
+    let legacy_out = swarm_legacy
+        .command("check")
+        .output()
+        .expect("check legacy str");
+    assert!(!legacy_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&legacy_out.stderr).contains("removed"),
+        "{}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+
+    let manifest_legacy_obj = json!({
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "judge": {
+            "sandbox": "none",
+            "command": "cat poc.json",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67_108_864
+        },
+        "referee": { "kind": "plateau", "check_every_turns": 10 }
+    });
+    let swarm_obj = Swarm::new(&["exit 0"]).manifest_json(manifest_legacy_obj);
+    swarm_obj.config_write();
+    let obj_out = swarm_obj
+        .command("check")
+        .output()
+        .expect("check legacy obj");
+    assert!(!obj_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&obj_out.stderr).contains("no longer accept \"kind\""),
+        "{}",
+        String::from_utf8_lossy(&obj_out.stderr)
+    );
+
+    let manifest_relay = json!({
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "judge": {
+            "sandbox": "none",
+            "command": "cat poc.json",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67_108_864
+        },
+        "referee": "relay"
+    });
+    let swarm_relay = Swarm::new(&["exit 0"]).manifest_json(manifest_relay).with(
+        "referee_model",
+        json!({
+            "provider": "openai-responses",
+            "model": "ref-m",
+            "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
+        }),
+    );
+    swarm_relay.config_write();
+    let relay_out = swarm_relay
+        .command("check")
+        .output()
+        .expect("check relay with referee_model");
+    assert!(!relay_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&relay_out.stderr).contains("referee_model requires"),
+        "{}",
+        String::from_utf8_lossy(&relay_out.stderr)
+    );
+}
+
+#[test]
+fn cap_warned_persists_until_limit_raised_below_warning_threshold() {
+    let calls = Arc::new(Mutex::new(0_usize));
+    let calls_bg = Arc::clone(&calls);
+    let call2_input = Arc::new(Mutex::new(String::new()));
+    let call2_input_bg = Arc::clone(&call2_input);
+    let call3_input = Arc::new(Mutex::new(String::new()));
+    let call3_input_bg = Arc::clone(&call3_input);
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    let gate_rx_bg = Arc::clone(&gate_rx);
+    let (sent_tx, sent_rx) = mpsc::channel::<()>();
+    let sent_tx = Arc::new(Mutex::new(Some(sent_tx)));
+    let sent_tx_bg = Arc::clone(&sent_tx);
+    let (call3_tx, call3_rx) = mpsc::channel::<()>();
+    let call3_tx = Arc::new(Mutex::new(Some(call3_tx)));
+    let call3_tx_bg = Arc::clone(&call3_tx);
+    let (hold3_tx, hold3_rx) = mpsc::channel::<()>();
+    let hold3_rx = Arc::new(Mutex::new(hold3_rx));
+    let hold3_rx_bg = Arc::clone(&hold3_rx);
+
+    let (port, _) = spawn_concurrent_mock_model_server(move |body, _| {
+        let mut g = calls_bg.lock().expect("calls");
+        *g += 1;
+        let call = *g;
+        drop(g);
+        match call {
+            1 => ok_bash("cw_1", "echo work > note.txt", 86_000, 1_000),
+            2 => {
+                *call2_input_bg.lock().expect("c2i") = body["input"].to_string();
+                if let Some(tx) = sent_tx_bg.lock().expect("tx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = gate_rx_bg.lock().expect("rx").recv();
+                ok_msg("Pausing after steering.", 1_000, 100)
+            }
+            3 => {
+                *call3_input_bg.lock().expect("c3i") = body["input"].to_string();
+                if let Some(tx) = call3_tx_bg.lock().expect("c3tx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = hold3_rx_bg.lock().expect("h3rx").recv();
+                ok_msg("Still leg 1.", 1_000, 100)
+            }
+            _ => ok_msg("Still leg 1.", 1_000, 100),
+        }
+    });
+    let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with("leg_dollars", json!(50.0))
+        .with("context_window_tokens", json!(100_000))
+        .with(
+            "prices",
+            json!({ "input": 1.0, "cached_input": 0.1, "output": 1.0 }),
+        );
+    write_valid_openai_auth(&swarm);
+    let mut child = swarm.spawn();
+
+    sent_rx.recv().expect("turn 2 reached");
+    wait_for("wrap-up context warning delivered", || {
+        call2_input
+            .lock()
+            .expect("c2i")
+            .contains("reached 85% of its context window")
+            || std::fs::read_dir(swarm.run.join("agents/1/inbox"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains("wrap-up-context"))
+    });
+    let mod_out = swarm
+        .command("modify")
+        .args(["1", "--message", "try one more idea"])
+        .output()
+        .expect("modify keep cap warned");
+    assert!(
+        mod_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_out.stderr)
+    );
+    gate_tx.send(()).expect("release turn 2");
+    call3_rx.recv().expect("turn 3 reached");
+    let seen_call3 = call3_input.lock().expect("c3i").clone();
+    assert!(
+        seen_call3.contains("reply without a tool call to end this leg cleanly"),
+        "CapWarned must remain active when context is still >= 85%: {seen_call3}"
+    );
+    assert!(
+        swarm.events_named("leg_reset").is_empty(),
+        "{:?}",
+        swarm.events_named("leg_reset")
+    );
+    hold3_tx.send(()).expect("release turn 3");
+
+    signal(&child, "TERM");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+
+    let ext_calls = Arc::new(Mutex::new(0_usize));
+    let ext_calls_bg = Arc::clone(&ext_calls);
+    let ext_c2 = Arc::new(Mutex::new(String::new()));
+    let ext_c2_bg = Arc::clone(&ext_c2);
+    let ext_c3 = Arc::new(Mutex::new(String::new()));
+    let ext_c3_bg = Arc::clone(&ext_c3);
+    let (egate_tx, egate_rx) = mpsc::channel::<()>();
+    let egate_rx = Arc::new(Mutex::new(egate_rx));
+    let egate_rx_bg = Arc::clone(&egate_rx);
+    let (esent_tx, esent_rx) = mpsc::channel::<()>();
+    let esent_tx = Arc::new(Mutex::new(Some(esent_tx)));
+    let esent_tx_bg = Arc::clone(&esent_tx);
+    let (ec3_tx, ec3_rx) = mpsc::channel::<()>();
+    let ec3_tx = Arc::new(Mutex::new(Some(ec3_tx)));
+    let ec3_tx_bg = Arc::clone(&ec3_tx);
+    let (ehold_tx, ehold_rx) = mpsc::channel::<()>();
+    let ehold_rx = Arc::new(Mutex::new(ehold_rx));
+    let ehold_rx_bg = Arc::clone(&ehold_rx);
+
+    let (port2, _) = spawn_concurrent_mock_model_server(move |body, _| {
+        let mut g = ext_calls_bg.lock().expect("calls2");
+        *g += 1;
+        let call = *g;
+        drop(g);
+        match call {
+            1 => ok_bash("bw_1", "echo work > note.txt", 90_000, 0),
+            2 => {
+                *ext_c2_bg.lock().expect("ec2") = body["input"].to_string();
+                if let Some(tx) = esent_tx_bg.lock().expect("etx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = egate_rx_bg.lock().expect("erx").recv();
+                ok_msg("Checking extended leg budget.", 1_000, 0)
+            }
+            3 => {
+                *ext_c3_bg.lock().expect("ec3") = body["input"].to_string();
+                if let Some(tx) = ec3_tx_bg.lock().expect("ec3tx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = ehold_rx_bg.lock().expect("ehrx").recv();
+                ok_msg("Continuing leg 1.", 1_000, 0)
+            }
+            _ => ok_msg("Continuing leg 1.", 1_000, 0),
+        }
+    });
+    let swarm2 = configure_real_agent(Swarm::new(&["exit 1"]), port2)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with("leg_dollars", json!(1.0))
+        .with("context_window_tokens", json!(500_000))
+        .with(
+            "prices",
+            json!({ "input": 10.0, "cached_input": 1.0, "output": 10.0 }),
+        );
+    write_valid_openai_auth(&swarm2);
+    let mut child2 = swarm2.spawn();
+
+    esent_rx.recv().expect("turn 2 reached");
+    wait_for("wrap-up budget warning delivered", || {
+        ext_c2
+            .lock()
+            .expect("ec2")
+            .contains("reached 85% of its leg budget")
+            || std::fs::read_dir(swarm2.run.join("agents/1/inbox"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains("wrap-up-budget"))
+    });
+    let ext_out = swarm2
+        .command("extend")
+        .args(["--leg-dollars", "10.0"])
+        .output()
+        .expect("extend leg dollars");
+    assert!(
+        ext_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ext_out.stderr)
+    );
+    egate_tx.send(()).expect("release turn 2");
+    ec3_rx.recv().expect("turn 3 reached");
+    let seen_ext_call3 = ext_c3.lock().expect("ec3").clone();
+    assert!(
+        !seen_ext_call3.contains("reply without a tool call to end this leg cleanly"),
+        "extend raising leg_dollars below 85% must clear CapWarned: {seen_ext_call3}"
+    );
+    assert!(
+        swarm2.events_named("leg_reset").is_empty(),
+        "{:?}",
+        swarm2.events_named("leg_reset")
+    );
+    ehold_tx.send(()).expect("release turn 3");
+
+    signal(&child2, "TERM");
+    exited(&mut child2);
+    swarm2.wait_end("interrupted");
+}

@@ -9,9 +9,10 @@ use crate::auth::{
 };
 use crate::cli::{TEST_JUDGE_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{
-    BASELINE_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
-    DEFAULT_REASONING_EFFORT, FRONTIER_FILE_NAME, ModelSpec, Objective, Package, Prices, Provider,
-    RECORD_FILE_NAME, SandboxMode, directory_create, files_copy, files_regular, resolve_cli_path,
+    BASELINE_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, DEFAULT_REASONING_EFFORT,
+    FRONTIER_FILE_NAME, ModelSpec, Objective, Package, Prices, Provider, RECORD_FILE_NAME,
+    SandboxMode, default_max_output_tokens, directory_create, files_copy, files_regular,
+    resolve_cli_path,
 };
 use crate::fs_safe::{
     copy_workspace_tree_nofollow, file_write_atomic, is_real_dir_nofollow, open_dir_nofollow,
@@ -130,8 +131,8 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
         api_base: provider.default_api_base().to_owned(),
         account,
         auth_file,
-        max_output_tokens: (provider == Provider::Anthropic)
-            .then_some(DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS),
+        max_output_tokens: default_max_output_tokens(provider, model),
+        max_output_tokens_configured: false,
         prices: cap_prices,
         timeout_seconds: None,
     })

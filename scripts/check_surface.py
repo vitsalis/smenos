@@ -486,12 +486,11 @@ def check_doc_json_blocks(root: Path) -> list[str]:
             manifest_rs, "RawMetricSpecObj", "config/manifest.rs"
         ),
         "objectives": _extract_objective_fields(manifest_rs),
-        "referee_kinds": {
-            "relay": {"kind"},
-            "plateau": {"kind", "check_every_turns"},
-        },
         "referee_cmd": {
             "command",
+            "scope",
+            "every_seconds",
+            "check_every_turns",
             "sandbox",
             "time_limit_seconds",
             "memory_bytes",
@@ -511,47 +510,22 @@ def check_doc_json_blocks(root: Path) -> list[str]:
 
     def validate_referee_value(rel: str, lineno: int, label: str, val):
         if isinstance(val, str):
-            if val not in schemas["referee_kinds"]:
+            if val != "relay":
                 errors.append(
-                    f"{rel}:{lineno}: unknown {label} {val!r} in JSON example"
+                    f"{rel}:{lineno}: invalid scalar {label} {val!r}; expected 'relay'"
                 )
-            return
-        if not isinstance(val, dict):
-            errors.append(
-                f"{rel}:{lineno}: invalid {label} {val!r} in JSON example"
-            )
-            return
-        has_kind = "kind" in val
-        has_command = "command" in val
-        if has_kind and has_command:
-            errors.append(
-                f"{rel}:{lineno}: {label} cannot specify both 'kind' and 'command'"
-            )
-            return
-        if not has_kind and not has_command:
-            errors.append(
-                f"{rel}:{lineno}: {label} must specify either 'kind' or 'command'"
-            )
-            return
-        if has_kind:
-            kind = val.get("kind")
-            if kind not in schemas["referee_kinds"]:
+        elif isinstance(val, dict):
+            if "command" in val:
+                errors.extend(
+                    _validate_keys(rel, lineno, label, val, schemas["referee_cmd"])
+                )
+            else:
                 errors.append(
-                    f"{rel}:{lineno}: unknown {label} kind {kind!r} in JSON example"
+                    f"{rel}:{lineno}: {label} object must specify 'command'"
                 )
-                return
-            errors.extend(
-                _validate_keys(
-                    rel,
-                    lineno,
-                    f"{label}({kind})",
-                    val,
-                    schemas["referee_kinds"][kind],
-                )
-            )
         else:
-            errors.extend(
-                _validate_keys(rel, lineno, label, val, schemas["referee_cmd"])
+            errors.append(
+                f"{rel}:{lineno}: {label} must be 'relay' or a command object"
             )
 
     def validate_objective_obj(rel: str, lineno: int, obj: dict):

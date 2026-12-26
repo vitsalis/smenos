@@ -465,7 +465,7 @@ fn blind_role_vs_observe_role_isolation_and_rejected_json_filtering() {
     );
     write_bytes(
         &ws.package.join("baseline/verdict.json"),
-        br#"{"status":"valid","score":500.0,"feedback":"baseline_500"}"#,
+        br#"{"status":"valid","score":{"m":500.0},"feedback":"baseline_500"}"#,
     );
     write_json(
         &ws.package.join("manifest.json"),
@@ -474,7 +474,10 @@ fn blind_role_vs_observe_role_isolation_and_rejected_json_filtering() {
                 "blind_solver": "blind",
                 "observer": "observe"
             },
-            "objective": { "kind": "single-direction", "direction": "higher" },
+            "objective": {
+                "kind": "pareto-frontier",
+                "metrics": { "m": "higher" }
+            },
             "judge": {
                 "command": "cat \"$SMENOS_SUBMISSION/verdict.json\"",
                 "sandbox": "bwrap",
@@ -494,22 +497,22 @@ test ! -e verdict.json || exit 53
 grep -q "Work independently." "$session/task.md" || exit 55
 
 sub_json verdict.json '{"status":"invalid","code":"blind_code","feedback":"SECRET_BLIND_REJECT_99"}'
-sub_json verdict.json '{"status":"valid","score":100.0,"feedback":"blind_100"}'
+sub_json verdict.json '{"status":"valid","score":{"m":100.0},"feedback":"blind_100"}'
 results > blind_results_after_2.txt
-sub_json verdict.json '{"status":"valid","score":600.0,"feedback":"blind_600"}'
+sub_json verdict.json '{"status":"valid","score":{"m":600.0},"feedback":"blind_600"}'
 cat "$session/inbox"/*.md > blind_inbox_all.txt
 exit 1
 "#;
 
     let observe_agent = r#"
 test "${SMENOS_BATON:-}" = "/baton" || exit 61
-test -f /baton/record.json || exit 62
+test -f /baton/frontier.json || exit 62
 grep -q "Inspect baton state." "$session/task.md" || exit 63
 
 sub_json verdict.json '{"status":"invalid","code":"obs_code","feedback":"PUBLIC_OBS_REJECT_11"}'
-sub_json verdict.json '{"status":"valid","score":50.0,"feedback":"obs_50"}'
+sub_json verdict.json '{"status":"valid","score":{"m":50.0},"feedback":"obs_50"}'
 results > obs_results_after_2.txt
-await_baton_measure 600.0
+until python3 -c 'import json; d=json.load(open("/baton/frontier.json")); raise SystemExit(0 if any(e["metrics"]["m"] == 600.0 for e in d) else 1)' 2>/dev/null; do :; done
 cp /baton/rejected.json obs_seen_rejected.json
 exit 1
 "#;
@@ -527,20 +530,20 @@ exit 1
 
     let blind_res_table = read(&blind_work.join("blind_results_after_2.txt"));
     assert!(
-        blind_res_table.contains("2\tvalid\t100\trecord\t\"blind_100\""),
+        blind_res_table.contains("2\tvalid\tm=100\tfrontier\t\"blind_100\""),
         "blind results table must evaluate standing solely against own leg (no leak of baseline 500): {blind_res_table}"
     );
     let blind_inbox = read(&blind_work.join("blind_inbox_all.txt"));
     assert!(
-        blind_inbox.contains("Submission 2 is valid: measure 100.")
-            && blind_inbox.contains("Submission 3 is valid: measure 600.")
-            && !blind_inbox.contains("valid (record)"),
-        "blind inbox feedback must omit global (record) standing tag: {blind_inbox}"
+        blind_inbox.contains("Submission 2 is valid: m=100.")
+            && blind_inbox.contains("Submission 3 is valid: m=600.")
+            && !blind_inbox.contains("valid (frontier)"),
+        "blind inbox feedback must omit global (frontier) standing tag: {blind_inbox}"
     );
 
     let obs_res_table = read(&obs_work.join("obs_results_after_2.txt"));
     assert!(
-        obs_res_table.contains("2\tvalid\t50\t-\t\"obs_50\""),
+        obs_res_table.contains("2\tvalid\tm=50\t-\t\"obs_50\""),
         "observe results table must reflect global peer standing (50 < 500 is '-'): {obs_res_table}"
     );
 
@@ -751,6 +754,9 @@ fn relay_referee_wrap_up_warning_exit_zero_continuation_quiesced_stall_and_stall
     );
 
     let quiesce_body = r#"
+if [ -e "$SMENOS_RUN/leg-archives/1/1/turn1_marker.txt" ]; then
+    exit 0
+fi
 if [ ! -e turn1_marker.txt ]; then
     printf 'keep-across-exit-0\n' > turn1_marker.txt
     printf '{"event":"tool","command":"work_step","exit":0}\n' >> "$session/journal.jsonl"
@@ -777,18 +783,18 @@ exit 0
     assert!(
         ws_quiesce
             .run
-            .join("agents/1/work/turn2_saw_wrap_up.txt")
+            .join("leg-archives/1/1/turn2_saw_wrap_up.txt")
             .is_file()
     );
     let q_status = ws_quiesce.status_json();
     assert_eq!(q_status["ended_reason"], "stalled");
-    assert_eq!(q_status["agents"][0]["leg"], 1);
+    assert_eq!(q_status["agents"][0]["leg"], 2);
     let q_starts = ws_quiesce
         .events()
         .iter()
         .filter(|ev| ev["event"] == "agent_start" && ev["agent"] == 1)
         .count();
-    assert_eq!(q_starts, 2);
+    assert_eq!(q_starts, 4);
 
     let ws_stall = manifest_ws();
     write_bytes(&ws_stall.package.join("brief.md"), b"Stall budget test.\n");
@@ -875,6 +881,8 @@ print(json.dumps(out))
             },
             "referee": {
                 "command": "python3 \"$PACKAGE/referee/ref.py\"",
+                "scope": "swarm",
+                "check_every_turns": 1,
                 "sandbox": "none",
                 "time_limit_seconds": 15,
                 "memory_bytes": 134_217_728
@@ -888,17 +896,20 @@ if [ ! -e "$SMENOS_RUN/results/1/2.json" ]; then
     printf '{"status":"valid","score":10.0,"feedback":"s1"}\n' > score.json
     n1=$(submit score.json)
     await_judged "$n1"
+    printf '{"event":"tool","command":"step1","at":1000}\n' >> "$session/journal.jsonl"
     await_inbox "CUSTOM_REF_WARN_TOKEN"
     printf 'warn_received\n' > "$SMENOS_RUN/warn_ack.txt"
     printf '{"status":"valid","score":20.0,"feedback":"s2"}\n' > score.json
     n2=$(submit score.json)
     await_judged "$n2"
+    printf '{"event":"tool","command":"step2","at":1001}\n' >> "$session/journal.jsonl"
     idle
 fi
 printf 'leg2_active\n' > "$SMENOS_RUN/leg2_ack.txt"
 printf '{"status":"valid","score":30.0,"feedback":"s3"}\n' > score.json
 n3=$(submit score.json)
 await_judged "$n3"
+printf '{"event":"tool","command":"step3","at":1002}\n' >> "$session/journal.jsonl"
 idle
 "#;
 
@@ -917,17 +928,20 @@ idle
     assert_eq!(read(&ws.run.join("leg2_ack.txt")).trim(), "leg2_active");
 
     let ref_inp1 = read_json(&ws.run.join("ref_seen_1.json"));
+    assert_eq!(ref_inp1["scope"], "swarm");
+    assert!(ref_inp1["agents"][0].get("digest").is_none());
     assert_eq!(ref_inp1["agents"][0]["leg"], 1);
     assert_eq!(ref_inp1["active_baton_ids"], json!([1]));
 
     let ref_inp3 = read_json(&ws.run.join("ref_seen_3.json"));
+    assert_eq!(ref_inp3["scope"], "swarm");
     assert_eq!(ref_inp3["agents"][0]["leg"], 2);
     assert_eq!(ref_inp3["active_baton_ids"], json!([3]));
 
     let events = ws.events();
     let ref_checks: Vec<&Value> = events
         .iter()
-        .filter(|ev| ev["event"] == "referee_check" && ev["trigger"] == "command")
+        .filter(|ev| ev["event"] == "referee_check" && ev["trigger"] == "swarm")
         .collect();
     assert_eq!(ref_checks.len(), 3, "{ref_checks:?}");
     assert!(ref_checks.iter().all(|ev| ev["status"] == "ok"));

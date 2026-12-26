@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 pub const PACKAGE_INSIDE: &str = "/package";
 pub const SUBMISSION_INSIDE: &str = "/submission";
 pub const BATON_INSIDE: &str = "/baton";
+pub const REFEREE_STATE_INSIDE: &str = "/referee-state";
 const DEV_NULL: &str = "/dev/null";
 const GIT_ENTRY_NAME: &str = ".git";
 const MASKED_JUDGE_PACKAGE_ENTRIES: [&str; 3] =
@@ -38,11 +39,12 @@ const HOST_RESOLVE_FILES: [&str; 2] = [
     "/run/systemd/resolve/stub-resolv.conf",
     "/run/systemd/resolve/resolv.conf",
 ];
-const BWRAP_MOUNT_RESERVED_PATHS: [&str; 6] = [
+const BWRAP_MOUNT_RESERVED_PATHS: [&str; 7] = [
     "/dev",
     "/proc",
     SUBMISSION_INSIDE,
     BATON_INSIDE,
+    REFEREE_STATE_INSIDE,
     "/run/smenos-proxy.sock",
     "/run/smenos-stage.sh",
 ];
@@ -182,6 +184,17 @@ impl Bind {
                 access: Access::ReadWrite,
             },
             target: path,
+            is_package_mount: false,
+        }
+    }
+
+    pub fn read_write_mapped(source: PathBuf, target: PathBuf) -> Self {
+        Self {
+            source: BindSource::Host {
+                source,
+                access: Access::ReadWrite,
+            },
+            target,
             is_package_mount: false,
         }
     }
