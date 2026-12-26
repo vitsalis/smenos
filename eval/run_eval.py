@@ -1,19 +1,49 @@
 #!/usr/bin/env python3
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 from pathlib import Path
-import shutil
 import sys
+import tempfile
 import time
 
 EVAL_DIR = Path(__file__).resolve().parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
-from env import WT_ROOT, init_env, make_ephemeral_env, sync_back, validate_env
+from env import init_env, sync_back, validate_env
 from tier_agent import AGENT_CASES
 from tier_tool import TOOL_CASES
+
+PROVIDER_DEFAULTS = {
+    "anthropic": {
+        "account": "anthropic",
+        "model": "claude-opus-4-6",
+        "api_base": "https://api.anthropic.com/v1",
+    },
+    "openai-responses": {
+        "account": "openai",
+        "model": "gpt-5",
+        "api_base": "https://api.openai.com/v1",
+    },
+    "openrouter": {
+        "account": "openrouter",
+        "model": "openai/gpt-5",
+        "api_base": "https://openrouter.ai/api/v1",
+    },
+}
+
+
+def _resolve_model_cfg(args) -> dict:
+    defaults = PROVIDER_DEFAULTS[args.provider]
+    return {
+        "provider": args.provider,
+        "account": args.account if args.account is not None else defaults["account"],
+        "model": args.model if args.model is not None else defaults["model"],
+        "api_base": args.api_base if args.api_base is not None else defaults["api_base"],
+        "reasoning_effort": args.reasoning_effort,
+    }
 
 
 def _select_cases(tier: str, selected_ids: list[str] | None):
@@ -24,14 +54,25 @@ def _select_cases(tier: str, selected_ids: list[str] | None):
     if tier in ("agent", "all"):
         for cid, layer, fn in AGENT_CASES:
             entries.append(("agent", cid, layer, fn))
-    if selected_ids:
-        wanted = set(selected_ids)
-        entries = [
-            e
-            for e in entries
-            if e[1] in wanted or any(e[1].startswith(w) for w in wanted)
-        ]
-    return entries
+    if selected_ids is None:
+        return entries
+    if not selected_ids:
+        raise ValueError("empty --case filter list")
+    matched_ids = set()
+    unmatched = []
+    for raw in selected_ids:
+        if not raw or not raw.strip():
+            raise ValueError("empty --case filter is not allowed")
+        hits = [e[1] for e in entries if e[1].startswith(raw)]
+        if not hits:
+            unmatched.append(raw)
+        else:
+            matched_ids.update(hits)
+    if unmatched:
+        raise ValueError(
+            f"unmatched --case filter(s) for tier {tier!r}: {', '.join(unmatched)}"
+        )
+    return [e for e in entries if e[1] in matched_ids]
 
 
 def _execute_one(entry, env_dir: Path, model_cfg: dict, keep_root: Path | None):
@@ -79,7 +120,6 @@ def cmd_init_env(args) -> int:
     smenos_bin = Path(args.smenos_bin) if args.smenos_bin else None
     out = init_env(
         Path(args.dir),
-        repo_root=WT_ROOT,
         smenos_bin=smenos_bin,
         overwrite=args.overwrite,
     )
@@ -88,7 +128,7 @@ def cmd_init_env(args) -> int:
 
 
 def cmd_sync_back(args) -> int:
-    changed = sync_back(Path(args.env), repo_root=WT_ROOT)
+    changed = sync_back(Path(args.env))
     for rel in changed:
         print(f"synced: {rel}")
     if not changed:
@@ -97,49 +137,46 @@ def cmd_sync_back(args) -> int:
 
 
 def cmd_run(args) -> int:
-    ephemeral = False
-    if args.env:
-        env_dir = validate_env(Path(args.env))
-    else:
-        smenos_bin = Path(args.smenos_bin) if args.smenos_bin else None
-        env_dir = make_ephemeral_env(repo_root=WT_ROOT, smenos_bin=smenos_bin)
-        ephemeral = True
-
-    keep_root = Path(args.keep_artifacts).resolve() if args.keep_artifacts else None
-    if keep_root is not None:
-        keep_root.mkdir(parents=True, exist_ok=True)
-
-    model_cfg = {
-        "provider": args.provider,
-        "account": args.account,
-        "model": args.model,
-        "api_base": args.api_base,
-        "reasoning_effort": args.reasoning_effort,
-    }
-
-    cases = _select_cases(args.tier, args.case)
+    if args.jobs < 1:
+        print("eval: --jobs must be >= 1", file=sys.stderr)
+        return 2
+    try:
+        cases = _select_cases(args.tier, args.case)
+    except ValueError as exc:
+        print(f"eval: {exc}", file=sys.stderr)
+        return 2
     if not cases:
-        if ephemeral:
-            shutil.rmtree(env_dir, ignore_errors=True)
         print("eval: no matching cases selected", file=sys.stderr)
         return 2
 
-    results_by_id = {}
-    try:
-        jobs = max(1, args.jobs)
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = {
-                pool.submit(_execute_one, entry, env_dir, model_cfg, keep_root): entry[1]
-                for entry in cases
-            }
-            for fut in as_completed(futs):
-                res = fut.result()
-                results_by_id[res["id"]] = res
-    finally:
-        if ephemeral:
-            shutil.rmtree(env_dir, ignore_errors=True)
+    model_cfg = _resolve_model_cfg(args)
+    keep_root = Path(args.keep_artifacts).resolve() if args.keep_artifacts else None
 
-    ordered = [results_by_id[entry[1]] for entry in cases]
+    with ExitStack() as stack:
+        if args.env:
+            env_dir = validate_env(Path(args.env))
+        else:
+            smenos_bin = Path(args.smenos_bin) if args.smenos_bin else None
+            tmp = stack.enter_context(
+                tempfile.TemporaryDirectory(
+                    dir="/var/tmp",
+                    prefix="smenos-eval-env-",
+                    ignore_cleanup_errors=True,
+                )
+            )
+            env_dir = init_env(Path(tmp), smenos_bin=smenos_bin)
+
+        if keep_root is not None:
+            keep_root.mkdir(parents=True, exist_ok=True)
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            ordered = list(
+                pool.map(
+                    lambda entry: _execute_one(entry, env_dir, model_cfg, keep_root),
+                    cases,
+                )
+            )
+
     passed_cases = sum(1 for r in ordered if r["passed"])
     total_cases = len(ordered)
     earned_checks = sum(r["earned_checks"] for r in ordered)
@@ -180,7 +217,7 @@ def cmd_run(args) -> int:
     return 0 if passed_cases == total_cases else 1
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="run_eval.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -202,24 +239,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--case", action="append", default=None)
     p_run.add_argument("--jobs", type=int, default=3)
-    p_run.add_argument("--provider", default="anthropic")
-    p_run.add_argument("--account", default="anthropic")
-    p_run.add_argument("--model", default="claude-sonnet-5-5")
-    p_run.add_argument("--api-base", default="http://127.0.0.1:8787/v1")
+    p_run.add_argument(
+        "--provider", choices=tuple(PROVIDER_DEFAULTS), default="anthropic"
+    )
+    p_run.add_argument("--account", default=None)
+    p_run.add_argument("--model", default=None)
+    p_run.add_argument("--api-base", default=None)
     p_run.add_argument("--reasoning-effort", default="medium")
     p_run.add_argument("--keep-artifacts", default=None)
     p_run.add_argument("--json", action="store_true")
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     if args.cmd == "list":
         return cmd_list()
     if args.cmd == "init-env":
         return cmd_init_env(args)
     if args.cmd == "sync-back":
         return cmd_sync_back(args)
-    if args.cmd == "run":
-        return cmd_run(args)
-    return 2
+    assert args.cmd == "run"
+    return cmd_run(args)
 
 
 if __name__ == "__main__":
