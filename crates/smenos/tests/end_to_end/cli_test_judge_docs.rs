@@ -679,3 +679,256 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_judge_model_enforces_account_auth_symlink_confinement() {
+    use std::os::unix::fs::symlink;
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("tests dir")
+        .join(format!(
+            "test-judge-bug157-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let pkg = root.join("pkg");
+    let sub = root.join("sub");
+    let cfg_dir = root.join("cfg");
+    std::fs::create_dir_all(&pkg).expect("mkdir pkg");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+    std::fs::create_dir_all(cfg_dir.join("accounts/escaped")).expect("mkdir escaped");
+    std::fs::create_dir_all(cfg_dir.join("accounts/broken")).expect("mkdir broken");
+    let outside_auth = root.join("outside-auth.json");
+    std::fs::write(
+        &outside_auth,
+        json!({"provider": "openai-responses", "api_key": "sk-outside"}).to_string(),
+    )
+    .expect("write outside auth");
+    symlink(&outside_auth, cfg_dir.join("accounts/escaped/auth.json")).expect("symlink escaped");
+    symlink(
+        root.join("missing-auth.json"),
+        cfg_dir.join("accounts/broken/auth.json"),
+    )
+    .expect("symlink broken");
+
+    std::fs::write(pkg.join("brief.md"), "Brief.\n").expect("write brief");
+    std::fs::write(sub.join("answer"), "1\n").expect("write answer");
+    std::fs::write(
+        pkg.join("manifest.json"),
+        json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "sandbox": "bwrap",
+                "command": r#"echo '{"status":"valid","score":1}'"#,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    let esc_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--model",
+            "openai:gpt-5:escaped",
+        ])
+        .output()
+        .expect("run test-judge with escaping symlink auth");
+    assert_eq!(
+        esc_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&esc_out.stdout),
+        String::from_utf8_lossy(&esc_out.stderr)
+    );
+    let esc_err = String::from_utf8_lossy(&esc_out.stderr);
+    assert!(
+        esc_err.contains("symlink") && esc_err.contains("outside"),
+        "expected symlink confinement error, got: {esc_err}"
+    );
+
+    let broken_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--model",
+            "openai:gpt-5:broken",
+        ])
+        .output()
+        .expect("run test-judge with broken symlink auth");
+    assert_eq!(broken_out.status.code(), Some(1));
+    let broken_err = String::from_utf8_lossy(&broken_out.stderr);
+    assert!(
+        broken_err.contains("broken symlink"),
+        "expected broken symlink error, got: {broken_err}"
+    );
+
+    let outside_dir = root.join("outside-acct-dir");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside acct dir");
+    std::fs::write(
+        outside_dir.join("auth.json"),
+        json!({"provider": "openai-responses", "api_key": "sk-outside-dir"}).to_string(),
+    )
+    .expect("write outside dir auth");
+    symlink(&outside_dir, cfg_dir.join("accounts/symdir")).expect("symlink account dir");
+
+    let symdir_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", &cfg_dir)
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--model",
+            "openai:gpt-5:symdir",
+        ])
+        .output()
+        .expect("run test-judge with symlinked account dir");
+    assert_eq!(
+        symdir_out.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&symdir_out.stdout),
+        String::from_utf8_lossy(&symdir_out.stderr)
+    );
+    let symdir_err = String::from_utf8_lossy(&symdir_out.stderr);
+    assert!(
+        symdir_err.contains("symdir") && symdir_err.contains("is not a directory"),
+        "expected symlinked account dir rejection, got: {symdir_err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_judge_blind_catalog_submission_isolated_from_baseline() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("tests dir")
+        .join(format!(
+            "test-judge-bug090-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let pkg = root.join("pkg");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
+    std::fs::create_dir_all(pkg.join("roles")).expect("mkdir roles");
+    std::fs::create_dir_all(&sub).expect("mkdir sub");
+    std::fs::write(pkg.join("brief.md"), "Catalog brief.\n").expect("write brief");
+    std::fs::write(pkg.join("roles/blind-worker.md"), "Blind worker.\n").expect("write role");
+    std::fs::write(pkg.join("roles/observer.md"), "Observer.\n").expect("write role");
+    std::fs::write(pkg.join("baseline/answer"), "shared/key\n").expect("write baseline");
+    std::fs::write(sub.join("answer"), "shared/key\n").expect("write sub");
+    std::fs::write(
+        pkg.join("manifest.json"),
+        json!({
+            "roles": {
+                "blind-worker": "blind",
+                "observer": "observe",
+            },
+            "objective": { "kind": "catalog" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"k=$(cat answer); printf '{"status":"valid","key":"%s","feedback":"ok"}\n' "$k""#,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    let blind_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("test-judge blind catalog");
+    assert_eq!(
+        blind_out.status.code(),
+        Some(0),
+        "blind role must not collide with baseline R-0: stdout={} stderr={}",
+        String::from_utf8_lossy(&blind_out.stdout),
+        String::from_utf8_lossy(&blind_out.stderr)
+    );
+    let blind_json: Value = serde_json::from_slice(&blind_out.stdout).expect("parse blind json");
+    assert_eq!(blind_json["valid"], true);
+    assert_eq!(blind_json["key"], "shared/key");
+
+    let obs_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args([
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--role",
+            "observer",
+            "--json",
+        ])
+        .output()
+        .expect("test-judge observe catalog");
+    assert_eq!(obs_out.status.code(), Some(1));
+    let obs_json: Value = serde_json::from_slice(&obs_out.stdout).expect("parse obs json");
+    assert_eq!(obs_json["status"], "invalid");
+    assert_eq!(obs_json["code"], "duplicate_key");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_judge_sandbox_none_skips_bwrap_package_mask_checks() {
+    use std::os::unix::fs::symlink;
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("tests dir")
+        .join(format!(
+            "test-judge-bug089-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let pkg = root.join("pkg");
+    let fake_git = root.join("external-git");
+    std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
+    std::fs::create_dir_all(&fake_git).expect("mkdir fake git");
+    symlink(&fake_git, pkg.join(".git")).expect("symlink .git");
+    std::fs::write(pkg.join("brief.md"), "Brief.\n").expect("write brief");
+    std::fs::write(pkg.join("baseline/answer"), "1\n").expect("write baseline");
+    std::fs::write(
+        pkg.join("manifest.json"),
+        json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "sandbox": "none",
+                "command": r#"echo '{"status":"valid","score":1,"feedback":"ok"}'"#,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134217728,
+            },
+        })
+        .to_string(),
+    )
+    .expect("write manifest");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["test-judge", pkg.to_str().expect("utf8"), "--json"])
+        .output()
+        .expect("test-judge sandbox none with symlinked .git");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "sandbox=none must not reject bwrap-only .git symlink: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert_eq!(val["valid"], true);
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -428,38 +428,191 @@ pub(super) enum LastLine {
     TooLong,
 }
 
-fn check_overflow_bytes_for_non_ws(
-    pending: &mut Vec<u8>,
-    bytes: &[u8],
-    has_non_ws: &mut bool,
-    final_chunk: bool,
-) {
-    if *has_non_ws {
-        return;
+struct StreamLineAccumulator {
+    max_bytes: usize,
+    cur_buf: Vec<u8>,
+    trailing_ws_buf: Vec<u8>,
+    trailing_ws_overflowed: bool,
+    cur_overflowed: bool,
+    utf8_pending: [u8; 4],
+    utf8_len: usize,
+    last_nonempty: LastLine,
+}
+
+impl StreamLineAccumulator {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            cur_buf: Vec::new(),
+            trailing_ws_buf: Vec::new(),
+            trailing_ws_overflowed: false,
+            cur_overflowed: false,
+            utf8_pending: [0; 4],
+            utf8_len: 0,
+            last_nonempty: LastLine::Empty,
+        }
     }
-    for &byte in bytes {
-        pending.push(byte);
-        match std::str::from_utf8(pending) {
-            Ok(valid) => {
-                if valid.chars().any(|ch| !ch.is_whitespace()) {
-                    *has_non_ws = true;
-                    pending.clear();
-                    return;
+
+    fn push_non_ws(&mut self, bytes: &[u8]) {
+        if self.cur_overflowed || bytes.is_empty() {
+            return;
+        }
+        let needed = self
+            .cur_buf
+            .len()
+            .saturating_add(self.trailing_ws_buf.len())
+            .saturating_add(bytes.len());
+        if self.trailing_ws_overflowed || needed > self.max_bytes {
+            self.cur_overflowed = true;
+            self.cur_buf.clear();
+            self.trailing_ws_buf.clear();
+            return;
+        }
+        if !self.trailing_ws_buf.is_empty() {
+            self.cur_buf.extend_from_slice(&self.trailing_ws_buf);
+            self.trailing_ws_buf.clear();
+        }
+        self.cur_buf.extend_from_slice(bytes);
+    }
+
+    fn push_trailing_ws(&mut self, bytes: &[u8]) {
+        if self.cur_overflowed || self.trailing_ws_overflowed || bytes.is_empty() {
+            return;
+        }
+        let needed = self
+            .cur_buf
+            .len()
+            .saturating_add(self.trailing_ws_buf.len())
+            .saturating_add(bytes.len());
+        if needed <= self.max_bytes {
+            self.trailing_ws_buf.extend_from_slice(bytes);
+        } else {
+            self.trailing_ws_buf.clear();
+            self.trailing_ws_overflowed = true;
+        }
+    }
+
+    fn feed_str(&mut self, text: &str) {
+        if self.cur_overflowed {
+            return;
+        }
+        let active = if self.cur_buf.is_empty() {
+            text.trim_start()
+        } else {
+            text
+        };
+        if active.is_empty() {
+            return;
+        }
+        let body = active.trim_end();
+        let ws_tail = &active[body.len()..];
+        if body.is_empty() {
+            self.push_trailing_ws(ws_tail.as_bytes());
+        } else {
+            self.push_non_ws(body.as_bytes());
+            self.push_trailing_ws(ws_tail.as_bytes());
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        while self.utf8_len > 0 && !self.cur_overflowed {
+            match std::str::from_utf8(&self.utf8_pending[..self.utf8_len]) {
+                Ok(_) => {
+                    let len = self.utf8_len;
+                    let buf = self.utf8_pending;
+                    self.utf8_len = 0;
+                    let Ok(valid) = std::str::from_utf8(&buf[..len]) else {
+                        unreachable!("verified valid UTF-8 prefix");
+                    };
+                    self.feed_str(valid);
                 }
-                pending.clear();
-            }
-            Err(err) => {
-                if err.error_len().is_some() || pending.len() >= 4 {
-                    *has_non_ws = true;
-                    pending.clear();
-                    return;
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let buf = self.utf8_pending;
+                        self.utf8_pending.copy_within(valid_up_to..self.utf8_len, 0);
+                        self.utf8_len -= valid_up_to;
+                        let Ok(valid) = std::str::from_utf8(&buf[..valid_up_to]) else {
+                            unreachable!("verified valid UTF-8 prefix");
+                        };
+                        self.feed_str(valid);
+                    } else if let Some(bad_len) = err.error_len() {
+                        let buf = self.utf8_pending;
+                        self.utf8_pending.copy_within(bad_len..self.utf8_len, 0);
+                        self.utf8_len -= bad_len;
+                        self.push_non_ws(&buf[..bad_len]);
+                    } else {
+                        break;
+                    }
                 }
             }
         }
     }
-    if final_chunk && !pending.is_empty() {
-        *has_non_ws = true;
-        pending.clear();
+
+    fn feed_bytes(&mut self, mut bytes: &[u8]) {
+        if self.cur_overflowed {
+            return;
+        }
+        while !bytes.is_empty() && self.utf8_len > 0 && !self.cur_overflowed {
+            assert!(
+                self.utf8_len < self.utf8_pending.len(),
+                "incomplete UTF-8 prefix is shorter than 4 bytes"
+            );
+            self.utf8_pending[self.utf8_len] = bytes[0];
+            self.utf8_len += 1;
+            bytes = &bytes[1..];
+            self.drain_pending();
+        }
+        while !bytes.is_empty() && !self.cur_overflowed {
+            match std::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    self.feed_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let Ok(valid) = std::str::from_utf8(&bytes[..valid_up_to]) else {
+                            unreachable!("verified valid UTF-8 prefix");
+                        };
+                        self.feed_str(valid);
+                        bytes = &bytes[valid_up_to..];
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        self.push_non_ws(&bytes[..bad_len]);
+                        bytes = &bytes[bad_len..];
+                    } else {
+                        assert!(
+                            bytes.len() < self.utf8_pending.len(),
+                            "incomplete UTF-8 tail is shorter than 4 bytes"
+                        );
+                        self.utf8_pending[..bytes.len()].copy_from_slice(bytes);
+                        self.utf8_len = bytes.len();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        if !self.cur_overflowed && self.utf8_len > 0 {
+            let len = self.utf8_len;
+            let buf = self.utf8_pending;
+            self.utf8_len = 0;
+            self.push_non_ws(&buf[..len]);
+        }
+        if self.cur_overflowed {
+            self.last_nonempty = LastLine::TooLong;
+        } else if !self.cur_buf.is_empty() {
+            self.last_nonempty =
+                LastLine::Line(String::from_utf8_lossy(&self.cur_buf).into_owned());
+        }
+        self.cur_buf.clear();
+        self.trailing_ws_buf.clear();
+        self.trailing_ws_overflowed = false;
+        self.cur_overflowed = false;
+        self.utf8_len = 0;
     }
 }
 
@@ -467,35 +620,8 @@ pub(super) fn read_last_nonempty_line_stream<R: Read>(
     mut reader: R,
     max_bytes: usize,
 ) -> Result<LastLine, String> {
-    let mut last_nonempty = LastLine::Empty;
-    let mut cur_buf: Vec<u8> = Vec::new();
-    let mut cur_overflowed = false;
-    let mut cur_has_non_ws = false;
-    let mut utf8_rem: Vec<u8> = Vec::with_capacity(4);
+    let mut acc = StreamLineAccumulator::new(max_bytes);
     let mut chunk = [0_u8; STREAM_READ_CHUNK_BYTES];
-
-    let finish_line = |cur_buf: &mut Vec<u8>,
-                       cur_overflowed: &mut bool,
-                       cur_has_non_ws: &mut bool,
-                       utf8_rem: &mut Vec<u8>,
-                       last_nonempty: &mut LastLine| {
-        if *cur_overflowed {
-            check_overflow_bytes_for_non_ws(utf8_rem, &[], cur_has_non_ws, true);
-            if *cur_has_non_ws {
-                *last_nonempty = LastLine::TooLong;
-            }
-        } else if !cur_buf.is_empty() {
-            let trimmed = String::from_utf8_lossy(cur_buf).trim().to_owned();
-            if !trimmed.is_empty() {
-                *last_nonempty = LastLine::Line(trimmed);
-            }
-        }
-        cur_buf.clear();
-        *cur_overflowed = false;
-        *cur_has_non_ws = false;
-        utf8_rem.clear();
-    };
-
     loop {
         let count = match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -505,71 +631,21 @@ pub(super) fn read_last_nonempty_line_stream<R: Read>(
         };
         let mut slice = &chunk[..count];
         while !slice.is_empty() {
-            let (part, saw_nl) = match slice.iter().position(|&b| b == b'\n') {
-                Some(pos) => (&slice[..pos], true),
-                None => (slice, false),
-            };
-            if !cur_overflowed {
-                let trimmed_len = if saw_nl {
-                    let end = part
-                        .iter()
-                        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
-                        .map_or(0, |idx| idx + 1);
-                    if end == 0 && !cur_buf.is_empty() {
-                        let buf_end = cur_buf
-                            .iter()
-                            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\x0b' | b'\x0c'))
-                            .map_or(0, |idx| idx + 1);
-                        cur_buf.truncate(buf_end);
-                    }
-                    end
-                } else {
-                    part.len()
-                };
-                let effective = &part[..trimmed_len];
-                if cur_buf.len().saturating_add(effective.len()) <= max_bytes {
-                    cur_buf.extend_from_slice(effective);
-                } else {
-                    cur_overflowed = true;
-                    let existing = std::mem::take(&mut cur_buf);
-                    check_overflow_bytes_for_non_ws(
-                        &mut utf8_rem,
-                        &existing,
-                        &mut cur_has_non_ws,
-                        false,
-                    );
-                    check_overflow_bytes_for_non_ws(
-                        &mut utf8_rem,
-                        part,
-                        &mut cur_has_non_ws,
-                        saw_nl,
-                    );
+            match slice.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    acc.feed_bytes(&slice[..pos]);
+                    acc.finish_line();
+                    slice = &slice[pos + 1..];
                 }
-            } else {
-                check_overflow_bytes_for_non_ws(&mut utf8_rem, part, &mut cur_has_non_ws, saw_nl);
-            }
-            if saw_nl {
-                finish_line(
-                    &mut cur_buf,
-                    &mut cur_overflowed,
-                    &mut cur_has_non_ws,
-                    &mut utf8_rem,
-                    &mut last_nonempty,
-                );
-                slice = &slice[part.len() + 1..];
-            } else {
-                break;
+                None => {
+                    acc.feed_bytes(slice);
+                    break;
+                }
             }
         }
     }
-    finish_line(
-        &mut cur_buf,
-        &mut cur_overflowed,
-        &mut cur_has_non_ws,
-        &mut utf8_rem,
-        &mut last_nonempty,
-    );
-    Ok(last_nonempty)
+    acc.finish_line();
+    Ok(acc.last_nonempty)
 }
 
 #[cfg(test)]
@@ -610,6 +686,113 @@ mod tests {
                 scan(&data, exact_cap - 1),
                 LastLine::TooLong,
                 "cap - 1 should be TooLong at prefix_len={prefix_len}"
+            );
+        }
+    }
+
+    struct ChunkedReader<'a> {
+        data: &'a [u8],
+        chunk_size: usize,
+        offset: usize,
+    }
+
+    impl Read for ChunkedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset >= self.data.len() {
+                return Ok(0);
+            }
+            let take = self
+                .chunk_size
+                .min(buf.len())
+                .min(self.data.len() - self.offset);
+            buf[..take].copy_from_slice(&self.data[self.offset..self.offset + take]);
+            self.offset += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn stream_last_line_reader_handles_split_trailing_ws_crlf_eof_and_leading_ws() {
+        let scan = |bytes: &[u8], cap: usize| -> LastLine {
+            match read_last_nonempty_line_stream(Cursor::new(bytes), cap) {
+                Ok(res) => res,
+                Err(err) => panic!("read_last_nonempty_line_stream: {err}"),
+            }
+        };
+
+        let mut crlf_prod = vec![b'a'; 8190];
+        crlf_prod.push(b'\n');
+        let prod_payload = "v".repeat(JUDGE_VERDICT_LINE_BYTES_MAX);
+        crlf_prod.extend_from_slice(prod_payload.as_bytes());
+        crlf_prod.extend_from_slice(b"\r\n");
+        assert_eq!(
+            scan(&crlf_prod, JUDGE_VERDICT_LINE_BYTES_MAX),
+            LastLine::Line(prod_payload)
+        );
+
+        let exact_cap = 20_000_usize;
+        let payload = "v".repeat(exact_cap);
+        let mut split_spaces = vec![b'a'; 4573];
+        split_spaces.push(b'\n');
+        split_spaces.extend_from_slice(payload.as_bytes());
+        split_spaces.extend_from_slice(b"   \r\n\n");
+        assert_eq!(
+            scan(&split_spaces, exact_cap),
+            LastLine::Line(payload.clone())
+        );
+
+        let mut eof_trailing = payload.as_bytes().to_vec();
+        eof_trailing.extend_from_slice(b"   \t\r");
+        assert_eq!(
+            scan(&eof_trailing, exact_cap),
+            LastLine::Line(payload.clone())
+        );
+
+        let mut leading_and_unicode = String::from("   \t\u{00A0}\u{3000}");
+        leading_and_unicode.push_str(&payload);
+        leading_and_unicode.push_str("\u{00A0}\u{3000} \r\n");
+        assert_eq!(
+            scan(leading_and_unicode.as_bytes(), exact_cap),
+            LastLine::Line(payload.clone())
+        );
+
+        let small_cap = 16;
+        let small_payload = "x".repeat(small_cap);
+        let small_line = format!(" \u{00A0}{small_payload}\u{3000} \r\n");
+        for chunk_size in [1, 2, 3, 5] {
+            let reader = ChunkedReader {
+                data: small_line.as_bytes(),
+                chunk_size,
+                offset: 0,
+            };
+            let res = match read_last_nonempty_line_stream(reader, small_cap) {
+                Ok(res) => res,
+                Err(err) => panic!("chunked read failed: {err}"),
+            };
+            assert_eq!(
+                res,
+                LastLine::Line(small_payload.clone()),
+                "failed at chunk_size={chunk_size}"
+            );
+        }
+
+        let interior_over = format!("{}  z\n", "x".repeat(small_cap - 1));
+        assert_eq!(scan(interior_over.as_bytes(), small_cap), LastLine::TooLong);
+
+        let interior_exact = format!("{} z\n", "x".repeat(small_cap - 2));
+        for chunk_size in [1, 2, 7] {
+            let reader = ChunkedReader {
+                data: interior_exact.as_bytes(),
+                chunk_size,
+                offset: 0,
+            };
+            let res = match read_last_nonempty_line_stream(reader, small_cap) {
+                Ok(res) => res,
+                Err(err) => panic!("chunked interior exact failed: {err}"),
+            };
+            assert_eq!(
+                res,
+                LastLine::Line(format!("{} z", "x".repeat(small_cap - 2)))
             );
         }
     }

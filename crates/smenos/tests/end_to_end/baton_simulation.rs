@@ -747,3 +747,41 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
         }
     }
 }
+
+#[test]
+fn flat_metric_axis_crowding_evicts_crowded_near_duplicate_over_midpoint() {
+    let body = r#"
+submit_json() {
+    printf '%s\n' "$1" > answer
+    n=$(submit answer)
+    await_judged "$n"
+}
+submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":1.0},"feedback":"near_dup"}'
+submit_json '{"status":"valid","score":{"m1":0.0,"m2":100.0,"m3":0.0},"feedback":"ext_m2"}'
+submit_json '{"status":"valid","score":{"m1":0.0,"m2":0.0,"m3":100.0},"feedback":"ext_m3"}'
+submit_json '{"status":"valid","score":{"m1":0.0,"m2":50.0,"m3":50.0},"feedback":"midpoint"}'
+exit 1
+"#;
+    let pkg_manifest = manifest(
+        json!({
+            "kind": "pareto-frontier",
+            "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
+            "max_entries": 3
+        }),
+        FRONTIER_JUDGE,
+    );
+    let harness = Harness::new(&[body], pkg_manifest);
+    harness.run_to_end("run");
+    let frontier = read_json(&harness.run.join("frontier/frontier.json"));
+    let ids: Vec<u64> = frontier
+        .as_array()
+        .expect("frontier array")
+        .iter()
+        .map(|entry| entry["id"].as_u64().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![2, 3, 4],
+        "flat m1 axis must not protect #1 and evict midpoint #4: {frontier}"
+    );
+}

@@ -181,6 +181,8 @@ pub struct Judging {
     time_limit_seconds: u64,
     deadline: Option<Instant>,
     reaped: bool,
+    proxy_ended: bool,
+    cleaned: bool,
 }
 
 impl Drop for Judging {
@@ -191,17 +193,20 @@ impl Drop for Judging {
             }
             let _ = group_kill(self.child.id());
             let _ = self.child.wait();
-            if let Some(handle) = self.stdin_thread.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.stdout_thread.take() {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.stderr_thread.take() {
-                let _ = handle.join();
-            }
-            let _ = remove_dir_all_safe(&self.scratch);
             self.reaped = true;
+        }
+        if let Some(handle) = self.stdin_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+        if !self.cleaned {
+            let _ = remove_dir_all_safe(&self.scratch);
+            self.cleaned = true;
         }
     }
 }
@@ -538,6 +543,8 @@ impl Judging {
             time_limit_seconds: judge.time_limit_seconds,
             deadline,
             reaped: false,
+            proxy_ended: false,
+            cleaned: false,
         })
     }
 
@@ -568,19 +575,25 @@ impl Judging {
     }
 
     pub fn kill(&mut self, runtime: &JudgeRuntime<'_>) -> Result<(), String> {
-        if self.reaped {
-            return Ok(());
+        let mut kill_res = Ok(());
+        let mut wait_res = Ok(());
+        if !self.reaped {
+            if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
+                memory.kill_unit(&self.unit);
+            }
+            kill_res = group_kill(self.child.id());
+            wait_res = self
+                .child
+                .wait()
+                .map(|_| ())
+                .map_err(|error| format!("cannot wait for the judge: {error}"));
+            self.reaped = true;
         }
-        if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
-            memory.kill_unit(&self.unit);
-        }
-        let kill_res = group_kill(self.child.id());
-        let wait_res = self
-            .child
-            .wait()
-            .map_err(|error| format!("cannot wait for the judge: {error}"));
-        if let Some(proxy) = runtime.proxy {
+        if !self.proxy_ended
+            && let Some(proxy) = runtime.proxy
+        {
             proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+            self.proxy_ended = true;
         }
         if let Some(handle) = self.stdin_thread.take() {
             let _ = handle.join();
@@ -591,8 +604,15 @@ impl Judging {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
-        let clean_res = remove_dir_all_safe(&self.scratch);
-        self.reaped = true;
+        let clean_res = if self.cleaned {
+            Ok(())
+        } else {
+            let res = remove_dir_all_safe(&self.scratch);
+            if res.is_ok() {
+                self.cleaned = true;
+            }
+            res
+        };
         kill_res?;
         wait_res?;
         clean_res
@@ -605,12 +625,15 @@ impl Judging {
             .map_err(|error| format!("cannot wait for the judge: {error}"))?;
         let mut raw_outcome = match waited {
             Some(status) => {
+                self.reaped = true;
                 if let Some(memory) = runtime.judge_memory.or(self.memory.as_ref()) {
                     memory.kill_unit(&self.unit);
                 }
-                let _ = group_kill(self.child.id());
-                if let Some(proxy) = runtime.proxy {
+                if !self.proxy_ended
+                    && let Some(proxy) = runtime.proxy
+                {
                     proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+                    self.proxy_ended = true;
                 }
                 let (last_line, stderr) = self.join_pipes()?;
                 if status.success() {
@@ -657,8 +680,12 @@ impl Judging {
                     .child
                     .wait()
                     .map_err(|error| format!("cannot wait for the judge: {error}"));
-                if let Some(proxy) = runtime.proxy {
+                self.reaped = true;
+                if !self.proxy_ended
+                    && let Some(proxy) = runtime.proxy
+                {
                     proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+                    self.proxy_ended = true;
                 }
                 wait_res?;
                 let _ = self.join_pipes();
@@ -676,7 +703,9 @@ impl Judging {
         });
         if let Some(quota_msg) = quota_error {
             let clean = remove_dir_all_safe(&self.scratch);
-            self.reaped = true;
+            if clean.is_ok() {
+                self.cleaned = true;
+            }
             clean?;
             return Ok(Some(Outcome::UsageLimit(quota_msg)));
         }
@@ -696,7 +725,9 @@ impl Judging {
             raw_outcome = Outcome::Settled(judgment.with_spend_dollars(spend));
         }
         let clean = remove_dir_all_safe(&self.scratch);
-        self.reaped = true;
+        if clean.is_ok() {
+            self.cleaned = true;
+        }
         clean?;
         Ok(Some(raw_outcome))
     }
@@ -709,7 +740,7 @@ impl Judging {
         loop {
             if interrupted.load(Ordering::Relaxed) {
                 let _ = self.kill(runtime);
-                return Err("test-judge interrupted".to_owned());
+                return Err("judge interrupted".to_owned());
             }
             match self.poll(runtime) {
                 Ok(Some(outcome)) => return Ok(outcome),
@@ -720,5 +751,148 @@ impl Judging {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_safe::read_regular_nofollow;
+
+    fn make_test_package(root: &Path, command: &str) -> (Package, PathBuf, PathBuf, PathBuf) {
+        let pkg_dir = root.join("pkg");
+        let run_dir = root.join("run");
+        let sub_dir = root.join("sub");
+        let baton_dir = root.join("baton");
+        for dir in [&pkg_dir, &run_dir, &sub_dir, &baton_dir] {
+            if let Err(err) = directory_create(dir) {
+                panic!("create dir {}: {err}", dir.display());
+            }
+        }
+        if let Err(err) = file_write_atomic(&pkg_dir.join("brief.md"), b"Test brief.\n") {
+            panic!("write brief: {err}");
+        }
+        let manifest = serde_json::json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "sandbox": "none",
+                "command": command,
+                "time_limit_seconds": 30,
+                "memory_bytes": 67_108_864,
+            }
+        });
+        if let Err(err) = file_write_atomic(
+            &pkg_dir.join("manifest.json"),
+            manifest.to_string().as_bytes(),
+        ) {
+            panic!("write manifest: {err}");
+        }
+        if let Err(err) = file_write_atomic(&sub_dir.join("answer"), b"1\n") {
+            panic!("write answer: {err}");
+        }
+        let package = match Package::read(&pkg_dir) {
+            Ok(pkg) => pkg,
+            Err(err) => panic!("read package: {err}"),
+        };
+        (package, run_dir, sub_dir, baton_dir)
+    }
+
+    #[test]
+    fn poll_does_not_group_kill_after_reaping_exited_child() {
+        let root = std::env::temp_dir().join(format!(
+            "smenos-judge-bug111-{}-{}",
+            std::process::id(),
+            UNIT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = remove_dir_all_safe(&root);
+        let cmd = r#"sh -c 'printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; until [ -e "$2" ]; do :; done; printf "survived\n" > "$3"' _ "$PACKAGE/grandchild.pid" "$PACKAGE/release" "$PACKAGE/after.txt" </dev/null >/dev/null 2>&1 &
+until [ -e "$PACKAGE/grandchild.pid" ]; do :; done
+printf '{"status":"valid","score":1}\n'
+"#;
+        let (package, run_dir, sub_dir, baton_dir) = make_test_package(&root, cmd);
+        let runtime = JudgeRuntime {
+            bwrap: None,
+            proxy: None,
+            judge_model: None,
+            judge_prices: None,
+            judge_memory: None,
+        };
+        let input = JudgeInput {
+            submission_id: 1,
+            agent: Some(1),
+            role: None,
+            leg: Some(1),
+        };
+        let mut judging =
+            match Judging::start(&run_dir, &package, input, &sub_dir, &baton_dir, 0, &runtime) {
+                Ok(j) => j,
+                Err(err) => panic!("start judge: {err}"),
+            };
+        let outcome = loop {
+            match judging.poll(&runtime) {
+                Ok(Some(out)) => break out,
+                Ok(None) => std::thread::yield_now(),
+                Err(err) => panic!("poll judge: {err}"),
+            }
+        };
+        assert!(matches!(outcome, Outcome::Settled(Judgment::Valid { .. })));
+        let gpid_bytes = match read_regular_nofollow(&package.directory.join("grandchild.pid"), 64)
+        {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("read grandchild.pid: {err}"),
+        };
+        let gpid = String::from_utf8_lossy(&gpid_bytes).trim().to_owned();
+        if let Err(err) = file_write_atomic(&package.directory.join("release"), b"go\n") {
+            panic!("write release marker: {err}");
+        }
+        let proc_dir = PathBuf::from(format!("/proc/{gpid}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_dir.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let after = read_regular_nofollow(&package.directory.join("after.txt"), 64).ok();
+        let _ = remove_dir_all_safe(&root);
+        assert_eq!(
+            after.as_deref(),
+            Some(&b"survived\n"[..]),
+            "poll must not send group_kill using a reaped PID"
+        );
+    }
+
+    #[test]
+    fn wait_interruptible_reports_neutral_judge_interrupted_error() {
+        let root = std::env::temp_dir().join(format!(
+            "smenos-judge-bug110-{}-{}",
+            std::process::id(),
+            UNIT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = remove_dir_all_safe(&root);
+        let (package, run_dir, sub_dir, baton_dir) =
+            make_test_package(&root, r#"printf '{"status":"valid","score":1}\n'"#);
+        let runtime = JudgeRuntime {
+            bwrap: None,
+            proxy: None,
+            judge_model: None,
+            judge_prices: None,
+            judge_memory: None,
+        };
+        let input = JudgeInput {
+            submission_id: 1,
+            agent: None,
+            role: None,
+            leg: None,
+        };
+        let judging =
+            match Judging::start(&run_dir, &package, input, &sub_dir, &baton_dir, 0, &runtime) {
+                Ok(j) => j,
+                Err(err) => panic!("start judge: {err}"),
+            };
+        let interrupted = AtomicBool::new(true);
+        let err = match judging.wait_interruptible(&runtime, &interrupted) {
+            Ok(out) => panic!("expected interrupt error, got {out:?}"),
+            Err(err) => err,
+        };
+        let _ = remove_dir_all_safe(&root);
+        assert_eq!(err, "judge interrupted");
     }
 }
