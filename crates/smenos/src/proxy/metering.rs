@@ -1,3 +1,4 @@
+use super::lock_or_recover;
 use crate::config::{Prices, Provider};
 use crate::fs_safe::{ensure_dir_exists, file_write_atomic, remove_file_if_exists};
 use crate::spend::{
@@ -28,19 +29,6 @@ pub(super) struct SlotUsageLedger {
     state: Mutex<LedgerState>,
 }
 
-fn openai_holder_has_usage_limit(holder: &Value) -> bool {
-    let error = &holder["error"];
-    holder["code"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
-        || error["code"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
-        || error["type"].as_str() == Some(OPENAI_USAGE_LIMIT_CODE)
-        || holder["message"]
-            .as_str()
-            .is_some_and(|msg| msg.contains(OPENAI_USAGE_LIMIT_CODE))
-        || error["message"]
-            .as_str()
-            .is_some_and(|msg| msg.contains(OPENAI_USAGE_LIMIT_CODE))
-}
-
 pub(super) fn detect_non_2xx_usage_limit(
     provider: Provider,
     status_code: u16,
@@ -49,13 +37,7 @@ pub(super) fn detect_non_2xx_usage_limit(
     let body = String::from_utf8_lossy(body_bytes);
     let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
     let is_limit = match provider {
-        Provider::OpenAiResponses => {
-            status_code == 402
-                || (parsed.is_object()
-                    && (openai_holder_has_usage_limit(&parsed)
-                        || openai_holder_has_usage_limit(&parsed["response"])))
-                || body.contains(OPENAI_USAGE_LIMIT_CODE)
-        }
+        Provider::OpenAiResponses => status_code == 402 || body.contains(OPENAI_USAGE_LIMIT_CODE),
         Provider::Anthropic => status_code == 402,
         Provider::OpenRouter => {
             status_code == 402
@@ -113,27 +95,16 @@ fn persist_locked(
 }
 
 pub(super) fn add_clamped_tokens(current: TokenCounts, delta: TokenCounts) -> TokenCounts {
-    if let (Some(input), Some(cached), Some(cache_write), Some(output)) = (
-        current.input_tokens.checked_add(delta.input_tokens),
+    sanitize_counts(
+        current.input_tokens.saturating_add(delta.input_tokens),
         current
             .cached_input_tokens
-            .checked_add(delta.cached_input_tokens),
+            .saturating_add(delta.cached_input_tokens),
         current
             .cache_write_input_tokens
-            .checked_add(delta.cache_write_input_tokens),
-        current.output_tokens.checked_add(delta.output_tokens),
-    ) {
-        return sanitize_counts(input, cached, cache_write, output);
-    }
-    let input = current.input_tokens.saturating_add(delta.input_tokens);
-    let cached = current
-        .cached_input_tokens
-        .saturating_add(delta.cached_input_tokens);
-    let cache_write = current
-        .cache_write_input_tokens
-        .saturating_add(delta.cache_write_input_tokens);
-    let output = current.output_tokens.saturating_add(delta.output_tokens);
-    sanitize_counts(input, cached, cache_write, output)
+            .saturating_add(delta.cache_write_input_tokens),
+        current.output_tokens.saturating_add(delta.output_tokens),
+    )
 }
 
 impl SlotUsageLedger {
@@ -180,21 +151,14 @@ impl SlotUsageLedger {
     }
 
     pub(super) fn tokens(&self) -> TokenCounts {
-        let guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.snapshot.tokens
+        lock_or_recover(&self.state).snapshot.tokens
     }
 
     pub(super) fn persisted_spent_dollars(
         &self,
         current_prices: &Prices,
     ) -> Option<Result<f64, String>> {
-        let guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let guard = lock_or_recover(&self.state);
         if guard.persist_error.is_some() {
             return None;
         }
@@ -203,10 +167,7 @@ impl SlotUsageLedger {
 
     pub(super) fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
         let (snapshot, persist_error) = {
-            let guard = match self.state.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let guard = lock_or_recover(&self.state);
             (guard.snapshot, guard.persist_error.clone())
         };
         if let Some(error) = persist_error {
@@ -216,10 +177,7 @@ impl SlotUsageLedger {
     }
 
     pub(super) fn ensure_persisted(&self) -> Result<(), String> {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(&self.state);
         if guard.persist_error.is_none() {
             return Ok(());
         }
@@ -235,11 +193,7 @@ impl SlotUsageLedger {
     }
 
     pub(super) fn current_generation(&self) -> u64 {
-        let guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.generation
+        lock_or_recover(&self.state).generation
     }
 
     pub(super) fn record_with_peak(
@@ -248,10 +202,7 @@ impl SlotUsageLedger {
         delta_tokens: TokenCounts,
         call_peak_context: u64,
     ) -> Result<(), String> {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(&self.state);
         if guard.generation != generation {
             return Ok(());
         }
@@ -272,10 +223,7 @@ impl SlotUsageLedger {
         call_peak_context: u64,
         prices: &Prices,
     ) -> Result<(), String> {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(&self.state);
         if guard.generation != generation {
             return Ok(());
         }
@@ -299,10 +247,7 @@ impl SlotUsageLedger {
     }
 
     pub(super) fn reset(&self) -> Result<(), String> {
-        let mut guard = match self.state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(&self.state);
         guard.generation = guard.generation.wrapping_add(1);
         guard.snapshot = ProxyUsageSnapshot::default();
         if let Some(path) = self.usage_path.as_deref() {
@@ -326,6 +271,27 @@ impl SlotUsageLedger {
     }
 }
 
+pub(super) fn ensure_openrouter_stream_usage(
+    provider: Provider,
+    obj: &mut serde_json::Map<String, Value>,
+) -> Result<bool, &'static str> {
+    if provider != Provider::OpenRouter || obj.get("stream") != Some(&Value::Bool(true)) {
+        return Ok(false);
+    }
+    match obj.get_mut("stream_options") {
+        None | Some(Value::Null) => {
+            let mut opts = serde_json::Map::new();
+            opts.insert("include_usage".to_owned(), Value::Bool(true));
+            obj.insert("stream_options".to_owned(), Value::Object(opts));
+        }
+        Some(Value::Object(opts)) => {
+            opts.insert("include_usage".to_owned(), Value::Bool(true));
+        }
+        Some(_) => return Err("stream_options must be a JSON object"),
+    }
+    Ok(true)
+}
+
 pub(super) fn normalize_agent_request_body(
     provider: Provider,
     authoritative_builtin: bool,
@@ -340,20 +306,7 @@ pub(super) fn normalize_agent_request_body(
     let Some(obj) = parsed.as_object_mut() else {
         return Err("model request body must be a JSON object");
     };
-    if provider == Provider::OpenRouter && obj.get("stream") == Some(&Value::Bool(true)) {
-        match obj.get_mut("stream_options") {
-            None | Some(Value::Null) => {
-                let mut opts = serde_json::Map::new();
-                opts.insert("include_usage".to_owned(), Value::Bool(true));
-                obj.insert("stream_options".to_owned(), Value::Object(opts));
-            }
-            Some(Value::Object(opts)) => {
-                opts.insert("include_usage".to_owned(), Value::Bool(true));
-            }
-            Some(_) => {
-                return Err("stream_options must be a JSON object");
-            }
-        }
+    if ensure_openrouter_stream_usage(provider, obj)? {
         let Ok(rewritten) = serde_json::to_vec(&parsed) else {
             unreachable!("validated JSON object serializes");
         };
@@ -430,7 +383,7 @@ fn extract_balanced_json_object(bytes: &[u8], brace_start: usize) -> Option<&[u8
             b'"' => in_string = true,
             b'{' => depth += 1,
             b'}' => {
-                depth = depth.checked_sub(1)?;
+                depth -= 1;
                 if depth == 0 {
                     return Some(&bytes[brace_start..=brace_start + offset]);
                 }
@@ -444,9 +397,6 @@ fn extract_balanced_json_object(bytes: &[u8], brace_start: usize) -> Option<&[u8
 fn extract_usage_values_from_fragment(fragment: &[u8]) -> Vec<Value> {
     const NEEDLE: &[u8] = b"\"usage\"";
     let mut found = Vec::new();
-    if fragment.len() < NEEDLE.len() {
-        return found;
-    }
     let mut pos = 0usize;
     while pos + NEEDLE.len() <= fragment.len() {
         let Some(rel) = fragment[pos..]
@@ -498,28 +448,28 @@ pub(super) fn sanitize_counts(
 }
 
 fn extract_openai_usage(usage: &Value) -> Option<TokenCounts> {
-    if !usage.is_object() {
+    let input = usage.get("input_tokens").and_then(Value::as_u64);
+    let output = usage.get("output_tokens").and_then(Value::as_u64);
+    if input.is_none() && output.is_none() {
         return None;
     }
-    let has_input = usage.get("input_tokens").and_then(Value::as_u64).is_some();
-    let has_output = usage.get("output_tokens").and_then(Value::as_u64).is_some();
-    if !has_input && !has_output {
-        return None;
-    }
-    let input = usage["input_tokens"].as_u64().unwrap_or(0);
     let cached = usage["input_tokens_details"]["cached_tokens"]
         .as_u64()
         .unwrap_or(0);
-    let output = usage["output_tokens"].as_u64().unwrap_or(0);
-    Some(sanitize_counts(input, cached, 0, output))
+    Some(sanitize_counts(
+        input.unwrap_or(0),
+        cached,
+        0,
+        output.unwrap_or(0),
+    ))
 }
 
 #[derive(Default)]
 struct AnthropicMeterState {
-    uncached_input: Option<u64>,
+    uncached_input: u64,
     cache_creation_input: u64,
     cache_read_input: u64,
-    output: Option<u64>,
+    output: u64,
     saw_usage: bool,
 }
 
@@ -529,7 +479,7 @@ impl AnthropicMeterState {
             return;
         }
         if let Some(value) = usage["input_tokens"].as_u64() {
-            self.uncached_input = Some(value);
+            self.uncached_input = value;
             self.saw_usage = true;
         }
         if let Some(value) = usage["cache_creation_input_tokens"].as_u64() {
@@ -554,7 +504,7 @@ impl AnthropicMeterState {
             self.saw_usage = true;
         }
         if let Some(value) = usage["output_tokens"].as_u64() {
-            self.output = Some(value);
+            self.output = value;
             self.saw_usage = true;
         }
     }
@@ -563,41 +513,34 @@ impl AnthropicMeterState {
         if !self.saw_usage {
             return None;
         }
-        let uncached = self.uncached_input.unwrap_or(0);
-        let total_input = uncached
+        let total_input = self
+            .uncached_input
             .saturating_add(self.cache_creation_input)
             .saturating_add(self.cache_read_input);
-        let output = self.output.unwrap_or(0);
         Some(sanitize_counts(
             total_input,
             self.cache_read_input,
             self.cache_creation_input,
-            output,
+            self.output,
         ))
     }
 }
 
 fn extract_openrouter_usage(usage: &Value) -> Option<TokenCounts> {
-    if !usage.is_object() {
+    let input = usage.get("prompt_tokens").and_then(Value::as_u64);
+    let output = usage.get("completion_tokens").and_then(Value::as_u64);
+    if input.is_none() && output.is_none() {
         return None;
     }
-    let has_prompt = usage.get("prompt_tokens").and_then(Value::as_u64).is_some();
-    let has_completion = usage
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .is_some();
-    if !has_prompt && !has_completion {
-        return None;
-    }
-    let input = usage["prompt_tokens"].as_u64().unwrap_or(0);
-    let cached = usage["prompt_tokens_details"]["cached_tokens"]
-        .as_u64()
-        .unwrap_or(0);
-    let cache_write = usage["prompt_tokens_details"]["cache_write_tokens"]
-        .as_u64()
-        .unwrap_or(0);
-    let output = usage["completion_tokens"].as_u64().unwrap_or(0);
-    Some(sanitize_counts(input, cached, cache_write, output))
+    let details = &usage["prompt_tokens_details"];
+    let cached = details["cached_tokens"].as_u64().unwrap_or(0);
+    let cache_write = details["cache_write_tokens"].as_u64().unwrap_or(0);
+    Some(sanitize_counts(
+        input.unwrap_or(0),
+        cached,
+        cache_write,
+        output.unwrap_or(0),
+    ))
 }
 
 fn extract_json_body_usage(provider: Provider, body: &[u8]) -> Option<TokenCounts> {
@@ -635,31 +578,9 @@ fn extract_overflow_window_usage(
     provider: Provider,
     window: &OverflowWindow,
 ) -> Option<TokenCounts> {
-    let mut anthropic_state = AnthropicMeterState::default();
-    let mut best: Option<TokenCounts> = None;
-    for fragment in [&window.head, &window.tail] {
-        for usage in extract_usage_values_from_fragment(fragment) {
-            match provider {
-                Provider::OpenAiResponses => {
-                    if let Some(counts) = extract_openai_usage(&usage) {
-                        best = Some(pick_higher_counts(best, counts));
-                    }
-                }
-                Provider::Anthropic => {
-                    anthropic_state.update(&usage);
-                }
-                Provider::OpenRouter => {
-                    if let Some(counts) = extract_openrouter_usage(&usage) {
-                        best = Some(pick_higher_counts(best, counts));
-                    }
-                }
-            }
-        }
-    }
-    match provider {
-        Provider::Anthropic => anthropic_state.finish(),
-        Provider::OpenAiResponses | Provider::OpenRouter => best,
-    }
+    let mut state = SseProviderState::new(provider);
+    state.on_overflow_window(window);
+    state.current()
 }
 
 enum SseProviderState {
@@ -710,24 +631,20 @@ impl SseProviderState {
     }
 
     fn on_overflow_window(&mut self, window: &OverflowWindow) {
-        match self {
-            Self::OpenAiResponses(latest) => {
-                if let Some(counts) =
-                    extract_overflow_window_usage(Provider::OpenAiResponses, window)
-                {
-                    *latest = Some(pick_higher_counts(*latest, counts));
-                }
-            }
-            Self::Anthropic(state) => {
-                for fragment in [&window.head, &window.tail] {
-                    for usage in extract_usage_values_from_fragment(fragment) {
-                        state.update(&usage);
+        for fragment in [&window.head, &window.tail] {
+            for usage in extract_usage_values_from_fragment(fragment) {
+                match self {
+                    Self::OpenAiResponses(latest) => {
+                        if let Some(counts) = extract_openai_usage(&usage) {
+                            *latest = Some(pick_higher_counts(*latest, counts));
+                        }
                     }
-                }
-            }
-            Self::OpenRouter(latest) => {
-                if let Some(counts) = extract_overflow_window_usage(Provider::OpenRouter, window) {
-                    *latest = Some(pick_higher_counts(*latest, counts));
+                    Self::Anthropic(state) => state.update(&usage),
+                    Self::OpenRouter(latest) => {
+                        if let Some(counts) = extract_openrouter_usage(&usage) {
+                            *latest = Some(pick_higher_counts(*latest, counts));
+                        }
+                    }
                 }
             }
         }
@@ -741,6 +658,40 @@ impl SseProviderState {
     }
 }
 
+enum BoundedBody {
+    Buffered(Vec<u8>),
+    Overflowed(OverflowWindow),
+}
+
+impl BoundedBody {
+    fn new() -> Self {
+        Self::Buffered(Vec::new())
+    }
+
+    fn push(&mut self, chunk: &[u8], limit: usize) {
+        match self {
+            Self::Buffered(buf) => {
+                if buf.len().saturating_add(chunk.len()) <= limit {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    let mut window = OverflowWindow::default();
+                    window.push(buf);
+                    window.push(chunk);
+                    *self = Self::Overflowed(window);
+                }
+            }
+            Self::Overflowed(window) => window.push(chunk),
+        }
+    }
+
+    fn extract_usage(&self, provider: Provider) -> Option<TokenCounts> {
+        match self {
+            Self::Buffered(buf) => extract_json_body_usage(provider, buf),
+            Self::Overflowed(window) => extract_overflow_window_usage(provider, window),
+        }
+    }
+}
+
 struct SseMeter {
     provider: Provider,
     provider_state: SseProviderState,
@@ -750,10 +701,7 @@ struct SseMeter {
     data_buf: String,
     event_overflowed: bool,
     overflow_window: OverflowWindow,
-    saw_sse_data: bool,
-    fallback_raw: Vec<u8>,
-    fallback_overflowed: bool,
-    fallback_window: OverflowWindow,
+    fallback: Option<BoundedBody>,
 }
 
 impl SseMeter {
@@ -767,10 +715,7 @@ impl SseMeter {
             data_buf: String::new(),
             event_overflowed: false,
             overflow_window: OverflowWindow::default(),
-            saw_sse_data: false,
-            fallback_raw: Vec::new(),
-            fallback_overflowed: false,
-            fallback_window: OverflowWindow::default(),
+            fallback: Some(BoundedBody::new()),
         }
     }
 
@@ -798,7 +743,7 @@ impl SseMeter {
             return;
         }
         if let Some(rest) = line.strip_prefix(b"data:") {
-            self.saw_sse_data = true;
+            self.fallback = None;
             if self.event_overflowed {
                 self.overflow_window.push(b"\n");
                 self.overflow_window.push(rest);
@@ -841,7 +786,7 @@ impl SseMeter {
                 prefix.starts_with(b"data:")
             };
             if combined_starts_data {
-                self.saw_sse_data = true;
+                self.fallback = None;
                 if !self.event_overflowed && !self.data_buf.is_empty() {
                     self.overflow_window.push(self.data_buf.as_bytes());
                     self.overflow_window.push(b"\n");
@@ -867,23 +812,8 @@ impl SseMeter {
     }
 
     fn feed(&mut self, chunk: &[u8]) {
-        if !self.saw_sse_data {
-            if !self.fallback_overflowed {
-                if self.fallback_raw.len().saturating_add(chunk.len()) <= MAX_FALLBACK_RAW_BYTES {
-                    self.fallback_raw.extend_from_slice(chunk);
-                } else {
-                    self.fallback_window.push(&self.fallback_raw);
-                    self.fallback_window.push(chunk);
-                    self.fallback_raw.clear();
-                    self.fallback_overflowed = true;
-                }
-            } else {
-                self.fallback_window.push(chunk);
-            }
-        } else if !self.fallback_raw.is_empty() || !self.fallback_window.is_empty() {
-            self.fallback_raw.clear();
-            self.fallback_window.clear();
-            self.fallback_overflowed = true;
+        if let Some(fallback) = self.fallback.as_mut() {
+            fallback.push(chunk, MAX_FALLBACK_RAW_BYTES);
         }
 
         let mut slice = chunk;
@@ -934,24 +864,16 @@ impl SseMeter {
         if let Some(counts) = self.provider_state.current() {
             return Some(counts);
         }
-        if !self.saw_sse_data {
-            if !self.fallback_overflowed && !self.fallback_raw.is_empty() {
-                return extract_json_body_usage(self.provider, &self.fallback_raw);
-            }
-            if self.fallback_overflowed && !self.fallback_window.is_empty() {
-                return extract_overflow_window_usage(self.provider, &self.fallback_window);
-            }
-        }
-        None
+        self.fallback
+            .as_ref()
+            .and_then(|body| body.extract_usage(self.provider))
     }
 }
 
 enum MeterBody {
     Json {
         provider: Provider,
-        buf: Vec<u8>,
-        overflowed: bool,
-        window: OverflowWindow,
+        body: BoundedBody,
     },
     Sse(Box<SseMeter>),
 }
@@ -967,9 +889,7 @@ impl ResponseMeter {
         let body = if is_json {
             MeterBody::Json {
                 provider,
-                buf: Vec::new(),
-                overflowed: false,
-                window: OverflowWindow::default(),
+                body: BoundedBody::new(),
             }
         } else {
             MeterBody::Sse(Box::new(SseMeter::new(provider)))
@@ -1003,24 +923,8 @@ impl ResponseMeter {
 
     pub(super) fn feed_delta(&mut self, chunk: &[u8]) -> Option<(TokenCounts, u64)> {
         match &mut self.body {
-            MeterBody::Json {
-                buf,
-                overflowed,
-                window,
-                ..
-            } => {
-                if !*overflowed {
-                    if buf.len().saturating_add(chunk.len()) <= MAX_JSON_METER_BYTES {
-                        buf.extend_from_slice(chunk);
-                    } else {
-                        window.push(buf);
-                        window.push(chunk);
-                        buf.clear();
-                        *overflowed = true;
-                    }
-                } else {
-                    window.push(chunk);
-                }
+            MeterBody::Json { body, .. } => {
+                body.push(chunk, MAX_JSON_METER_BYTES);
                 None
             }
             MeterBody::Sse(sse) => {
@@ -1032,18 +936,7 @@ impl ResponseMeter {
 
     pub(super) fn finish_delta(mut self) -> (Option<TokenCounts>, Option<(TokenCounts, u64)>) {
         let final_counts = match &mut self.body {
-            MeterBody::Json {
-                provider,
-                buf,
-                overflowed,
-                window,
-            } => {
-                if !*overflowed {
-                    extract_json_body_usage(*provider, buf)
-                } else {
-                    extract_overflow_window_usage(*provider, window)
-                }
-            }
+            MeterBody::Json { provider, body } => body.extract_usage(*provider),
             MeterBody::Sse(sse) => sse.finalize(),
         };
         let delta = final_counts.and_then(|now| self.take_available_delta(now));

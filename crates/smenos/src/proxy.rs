@@ -5,35 +5,32 @@ use crate::config::{
     Config, DEFAULT_MODEL_CALL_SECONDS_MAX, ModelSpec, NativeRunner, Provider,
     duration_fits_instant,
 };
-use crate::fs_safe::proc_fd_child_path;
 use crate::spend::TokenCounts;
 use agent::auth::{AuthError, classify_transport_error, resolve_token_for_proxy};
 use judge_guard::{
-    BodyReadError, FinalizeJudgeRequest, ForwardHeaders, HEADER_END, InFlightAcquireError,
-    JudgeSlotState, SharedJudgeState, find_header_end, is_valid_header_name, is_valid_header_value,
-    is_valid_method, parse_forward_headers, read_request_body, send_json_status_body,
-    send_proxy_error, send_status_body, should_forward_response_header,
+    BodyReadError, DeadlineReader, FinalizeJudgeRequest, ForwardHeaders, HEADER_END,
+    InFlightAcquireError, JudgeSlotState, SharedJudgeState, find_header_end, is_valid_header_name,
+    is_valid_header_value, is_valid_method, parse_forward_headers, read_request_body,
+    send_json_status_body, send_proxy_error, send_status_body, should_forward_response_header,
     validate_and_normalize_judge_request_body,
 };
 use metering::{ResponseMeter, SlotUsageLedger, normalize_agent_request_body};
-use std::ffi::OsStr;
-use std::fs::{DirBuilder, File};
+use std::fs::DirBuilder;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const PROXY_SOCKET_INSIDE: &str = "/run/smenos-proxy.sock";
 pub const JUDGE_USAGE_SLOT_NAME: &str = "judge";
 const PROXY_DIR_PREFIX: &str = "smenos-proxy";
 const SOCKET_DIR_MODE: u32 = 0o700;
 const SOCKET_FILE_MODE: u32 = 0o600;
-const UNIX_SUN_PATH_LIMIT: usize = 107;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_POLL_SLICE: Duration = Duration::from_millis(200);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,6 +45,14 @@ pub use agent::auth::validate_base_url;
 
 static PROXY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn recover_poison<T>(result: LockResult<T>) -> T {
+    result.unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    recover_poison(mutex.lock())
+}
+
 #[derive(Clone)]
 struct UpstreamTarget {
     provider: Provider,
@@ -56,12 +61,16 @@ struct UpstreamTarget {
     auth_file: PathBuf,
 }
 
+enum UpstreamRole {
+    Agent(SlotUsageLedger),
+    Judge(Arc<JudgeSlotState>),
+}
+
 struct AgentUpstream {
     target: RwLock<UpstreamTarget>,
     timeout: Duration,
     http: ureq::Agent,
-    ledger: Option<SlotUsageLedger>,
-    judge_slot: Option<JudgeSlotState>,
+    role: UpstreamRole,
 }
 
 pub struct Proxy {
@@ -69,32 +78,10 @@ pub struct Proxy {
     sockets: Vec<PathBuf>,
     agent_upstreams: Vec<Arc<AgentUpstream>>,
     judge_slot_sockets: Vec<PathBuf>,
-    judge_upstreams: Vec<Arc<AgentUpstream>>,
+    judge_slots: Vec<Arc<JudgeSlotState>>,
     shared_judge: Option<Arc<SharedJudgeState>>,
-    usage_dir: Option<PathBuf>,
-    authoritative_builtin: bool,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-}
-
-fn socket_access_path(
-    directory: &Path,
-    socket_path: &Path,
-) -> Result<(Option<File>, PathBuf), String> {
-    if socket_path.as_os_str().as_encoded_bytes().len() < UNIX_SUN_PATH_LIMIT {
-        return Ok((None, socket_path.to_path_buf()));
-    }
-    let Some(file_name) = socket_path.file_name().and_then(OsStr::to_str) else {
-        unreachable!("proxy socket path has a UTF-8 file name");
-    };
-    let dir = File::open(directory).map_err(|error| {
-        format!(
-            "cannot open proxy socket directory {}: {error}",
-            directory.display()
-        )
-    })?;
-    let path = proc_fd_child_path(&dir, file_name);
-    Ok((Some(dir), path))
 }
 
 struct ConnectionSlot {
@@ -104,10 +91,7 @@ struct ConnectionSlot {
 impl ConnectionSlot {
     fn try_acquire(active: &Arc<(Mutex<usize>, Condvar)>, limit: usize) -> Option<Self> {
         let (lock, _) = &**active;
-        let mut guard = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(lock);
         if *guard >= limit {
             return None;
         }
@@ -121,10 +105,7 @@ impl ConnectionSlot {
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.active;
-        let mut guard = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = lock_or_recover(lock);
         *guard = guard.saturating_sub(1);
         if *guard == 0 {
             cvar.notify_all();
@@ -149,7 +130,7 @@ fn build_upstream_target(
 }
 
 fn build_http_pool(timeout: Duration) -> ureq::Agent {
-    let upstream_timeout = effective_upstream_timeout(timeout);
+    let upstream_timeout = duration_fits_instant(timeout).then_some(timeout);
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -163,9 +144,8 @@ fn build_http_pool(timeout: Duration) -> ureq::Agent {
 }
 
 fn agent_upstream(
-    _config: &Config,
     native: &NativeRunner<'_>,
-    ledger: Option<SlotUsageLedger>,
+    ledger: SlotUsageLedger,
 ) -> Result<AgentUpstream, String> {
     let target = build_upstream_target(
         native.provider,
@@ -177,15 +157,14 @@ fn agent_upstream(
         target: RwLock::new(target),
         timeout,
         http: build_http_pool(timeout),
-        ledger,
-        judge_slot: None,
+        role: UpstreamRole::Agent(ledger),
     })
 }
 
 fn judge_slot_upstream(
     spec: &ModelSpec,
     judge_time_limit_seconds: u64,
-    shared: Arc<SharedJudgeState>,
+    slot: Arc<JudgeSlotState>,
 ) -> Result<AgentUpstream, String> {
     let target = build_upstream_target(spec.provider, &spec.api_base, spec.auth_file.clone())?;
     let timeout_seconds = spec.timeout_seconds.unwrap_or(judge_time_limit_seconds);
@@ -198,8 +177,7 @@ fn judge_slot_upstream(
         target: RwLock::new(target),
         timeout,
         http: build_http_pool(timeout),
-        ledger: None,
-        judge_slot: Some(JudgeSlotState::new(shared)),
+        role: UpstreamRole::Judge(slot),
     })
 }
 
@@ -223,16 +201,14 @@ fn create_private_directory() -> Result<PathBuf, String> {
 }
 
 impl Proxy {
-    fn new_empty(usage_dir: Option<PathBuf>, authoritative_builtin: bool) -> Result<Self, String> {
+    fn new_empty() -> Result<Self, String> {
         Ok(Self {
             directory: create_private_directory()?,
             sockets: Vec::new(),
             agent_upstreams: Vec::new(),
             judge_slot_sockets: Vec::new(),
-            judge_upstreams: Vec::new(),
+            judge_slots: Vec::new(),
             shared_judge: None,
-            usage_dir,
-            authoritative_builtin,
             shutdown: Arc::new(AtomicBool::new(false)),
             threads: Vec::new(),
         })
@@ -251,9 +227,14 @@ impl Proxy {
             include_agents || judge_model.is_some(),
             "proxy is started only for agent proxies or judge_model"
         );
-        let mut proxy = Self::new_empty(usage_dir, authoritative_builtin)?;
+        let mut proxy = Self::new_empty()?;
         if include_agents {
-            proxy.grow_agents_with_seeds(config, seed_tokens)?;
+            proxy.init_agent_slots(
+                config,
+                usage_dir.as_deref(),
+                authoritative_builtin,
+                seed_tokens,
+            )?;
         }
         if let Some((spec, concurrency, judge_budget_dollars)) = judge_model {
             proxy.init_judge_slots(
@@ -261,6 +242,7 @@ impl Proxy {
                 concurrency,
                 judge_budget_dollars,
                 judge_time_limit_seconds,
+                usage_dir.as_deref(),
             )?;
         }
         assert!(
@@ -276,12 +258,13 @@ impl Proxy {
         judge_budget_dollars: f64,
         judge_time_limit_seconds: u64,
     ) -> Result<Self, String> {
-        let mut proxy = Self::new_empty(None, false)?;
+        let mut proxy = Self::new_empty()?;
         proxy.init_judge_slots(
             judge_model,
             concurrency,
             judge_budget_dollars,
             judge_time_limit_seconds,
+            None,
         )?;
         assert!(
             !proxy.threads.is_empty(),
@@ -296,6 +279,7 @@ impl Proxy {
         concurrency: u32,
         judge_budget_dollars: f64,
         judge_time_limit_seconds: u64,
+        usage_dir: Option<&Path>,
     ) -> Result<(), String> {
         assert!(concurrency >= 1, "judge concurrency must be at least 1");
         assert!(
@@ -303,9 +287,9 @@ impl Proxy {
             "judge_budget_dollars must be positive"
         );
         let shared_ledger = SlotUsageLedger::load(
-            self.usage_dir.as_deref(),
+            usage_dir,
             JUDGE_USAGE_SLOT_NAME,
-            self.usage_dir.is_some(),
+            usage_dir.is_some(),
             false,
             TokenCounts::default(),
         )?;
@@ -317,35 +301,33 @@ impl Proxy {
         ));
         let count = concurrency as usize;
         self.judge_slot_sockets.reserve(count);
-        self.judge_upstreams.reserve(count);
+        self.judge_slots.reserve(count);
         for slot in 0..count {
+            let judge_slot = Arc::new(JudgeSlotState::new(Arc::clone(&shared)));
             let upstream = Arc::new(judge_slot_upstream(
                 spec,
                 judge_time_limit_seconds,
-                Arc::clone(&shared),
+                Arc::clone(&judge_slot),
             )?);
-            let socket_path =
-                self.spawn_listener(&format!("judge-{slot}.sock"), Arc::clone(&upstream))?;
+            let socket_path = self.spawn_listener(&format!("judge-{slot}.sock"), upstream)?;
             self.judge_slot_sockets.push(socket_path);
-            self.judge_upstreams.push(upstream);
+            self.judge_slots.push(judge_slot);
         }
         self.shared_judge = Some(shared);
         Ok(())
     }
 
-    fn grow_agents_with_seeds(
+    fn init_agent_slots(
         &mut self,
         config: &Config,
+        usage_dir: Option<&Path>,
+        authoritative_builtin: bool,
         seed_tokens: &[TokenCounts],
     ) -> Result<(), String> {
-        let current = self.sockets.len() as u32;
-        if config.agents <= current {
-            return Ok(());
-        }
-        let add = (config.agents - current) as usize;
-        self.sockets.reserve(add);
-        self.agent_upstreams.reserve(add);
-        for agent in (current + 1)..=config.agents {
+        let count = config.agents as usize;
+        self.sockets.reserve(count);
+        self.agent_upstreams.reserve(count);
+        for agent in 1..=config.agents {
             let native = config.runner_for_agent(agent);
             let seed = seed_tokens
                 .get(agent as usize - 1)
@@ -353,13 +335,13 @@ impl Proxy {
                 .unwrap_or_default();
             let slot_name = agent.to_string();
             let ledger = SlotUsageLedger::load(
-                self.usage_dir.as_deref(),
+                usage_dir,
                 &slot_name,
-                self.authoritative_builtin,
-                self.authoritative_builtin,
+                authoritative_builtin,
+                authoritative_builtin,
                 seed,
             )?;
-            let upstream = Arc::new(agent_upstream(config, &native, Some(ledger))?);
+            let upstream = Arc::new(agent_upstream(&native, ledger)?);
             let socket_path =
                 self.spawn_listener(&format!("{agent}.sock"), Arc::clone(&upstream))?;
             self.sockets.push(socket_path);
@@ -374,8 +356,7 @@ impl Proxy {
         upstream: Arc<AgentUpstream>,
     ) -> Result<PathBuf, String> {
         let socket_path = self.directory.join(file_name);
-        let (_dir, bind_path) = socket_access_path(&self.directory, &socket_path)?;
-        let listener = UnixListener::bind(&bind_path).map_err(|error| {
+        let listener = UnixListener::bind(&socket_path).map_err(|error| {
             format!(
                 "cannot bind proxy socket {}: {error}",
                 socket_path.display()
@@ -430,10 +411,10 @@ impl Proxy {
             "agent {agent} is out of range 1..={}",
             self.agent_upstreams.len()
         );
-        if let Some(ledger) = &self.agent_upstreams[agent as usize - 1].ledger {
-            ledger.reset()?;
-        }
-        Ok(())
+        let UpstreamRole::Agent(ledger) = &self.agent_upstreams[agent as usize - 1].role else {
+            unreachable!("agent_upstreams entries always carry Agent role");
+        };
+        ledger.reset()
     }
 
     pub fn update_agent_upstream(
@@ -449,11 +430,7 @@ impl Proxy {
             self.agent_upstreams.len()
         );
         let next = build_upstream_target(provider, api_base, auth_file)?;
-        let mut guard = match self.agent_upstreams[agent as usize - 1].target.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = next;
+        *recover_poison(self.agent_upstreams[agent as usize - 1].target.write()) = next;
         Ok(())
     }
 
@@ -472,10 +449,7 @@ impl Proxy {
         let Some(socket_path) = self.judge_slot_sockets.get(slot) else {
             return;
         };
-        let Ok((_dir, access_path)) = socket_access_path(&self.directory, socket_path) else {
-            return;
-        };
-        let Ok(mut sentinel) = UnixStream::connect(&access_path) else {
+        let Ok(mut sentinel) = UnixStream::connect(socket_path) else {
             return;
         };
         let _ = sentinel.set_read_timeout(Some(DRAIN_SENTINEL_TIMEOUT));
@@ -484,11 +458,7 @@ impl Proxy {
     }
 
     pub fn begin_judge_slot_invocation(&self, slot: usize) -> u64 {
-        let Some(js) = self
-            .judge_upstreams
-            .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
-        else {
+        let Some(js) = self.judge_slots.get(slot) else {
             return 0;
         };
         js.deactivate_active_invocation();
@@ -497,11 +467,7 @@ impl Proxy {
     }
 
     pub fn end_judge_slot_invocation(&self, slot: usize, invocation_id: u64) {
-        let Some(js) = self
-            .judge_upstreams
-            .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
-        else {
+        let Some(js) = self.judge_slots.get(slot) else {
             return;
         };
         if js.end_invocation(invocation_id) {
@@ -510,22 +476,17 @@ impl Proxy {
     }
 
     pub fn judge_invocation_tokens(&self, slot: usize, invocation_id: u64) -> TokenCounts {
-        self.judge_upstreams
+        self.judge_slots
             .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
             .map_or_else(TokenCounts::default, |js| {
                 js.invocation_tokens(invocation_id)
             })
     }
 
     pub fn latest_judge_slot_tokens(&self, slot: usize) -> TokenCounts {
-        self.judge_upstreams
+        self.judge_slots
             .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
-            .map_or_else(
-                TokenCounts::default,
-                JudgeSlotState::latest_invocation_tokens,
-            )
+            .map_or_else(TokenCounts::default, |js| js.latest_invocation_tokens())
     }
 
     pub fn judge_total_tokens(&self) -> TokenCounts {
@@ -546,9 +507,8 @@ impl Proxy {
         slot: usize,
         invocation_id: u64,
     ) -> Option<String> {
-        self.judge_upstreams
+        self.judge_slots
             .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
             .and_then(|js| js.take_invocation_quota_error(invocation_id))
     }
 
@@ -557,9 +517,8 @@ impl Proxy {
         slot: usize,
         invocation_id: u64,
     ) -> Option<String> {
-        self.judge_upstreams
+        self.judge_slots
             .get(slot)
-            .and_then(|upstream| upstream.judge_slot.as_ref())
             .and_then(|js| js.take_invocation_metering_error(invocation_id))
     }
 
@@ -586,9 +545,7 @@ impl Drop for Proxy {
         for socket in self.sockets.iter().chain(self.judge_slot_sockets.iter()) {
             let _ =
                 std::fs::set_permissions(socket, std::fs::Permissions::from_mode(SOCKET_FILE_MODE));
-            if let Ok((_dir, access_path)) = socket_access_path(&self.directory, socket) {
-                let _ = UnixStream::connect(&access_path);
-            }
+            let _ = UnixStream::connect(socket);
         }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -629,8 +586,8 @@ fn accept_loop(listener: UnixListener, upstream: Arc<AgentUpstream>, shutdown: A
             }
         };
         let _ = stream.set_write_timeout(Some(HEADER_READ_TIMEOUT));
-        let judge_invocation_id = match &upstream.judge_slot {
-            Some(js) => {
+        let judge_invocation_id = match &upstream.role {
+            UpstreamRole::Judge(js) => {
                 let id = js.active_invocation_id();
                 if id == 0 {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -638,7 +595,7 @@ fn accept_loop(listener: UnixListener, upstream: Arc<AgentUpstream>, shutdown: A
                 }
                 id
             }
-            None => 0,
+            UpstreamRole::Agent(_) => 0,
         };
         let Some(slot) = ConnectionSlot::try_acquire(&active, MAX_CONNECTIONS_PER_AGENT) else {
             send_proxy_error(
@@ -671,14 +628,10 @@ fn accept_loop(listener: UnixListener, upstream: Arc<AgentUpstream>, shutdown: A
     }
     let all_finished = {
         let (lock, cvar) = &*active;
-        let guard = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match cvar.wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |count| *count > 0) {
-            Ok((_, timeout)) => !timeout.timed_out(),
-            Err(poisoned) => !poisoned.into_inner().1.timed_out(),
-        }
+        let guard = lock_or_recover(lock);
+        !recover_poison(cvar.wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |count| *count > 0))
+            .1
+            .timed_out()
     };
     for handle in conn_handles {
         if all_finished || handle.is_finished() {
@@ -710,33 +663,28 @@ fn peer_is_alive(stream: &mut UnixStream) -> bool {
     }
 }
 
+fn judge_request_live(
+    client: &mut UnixStream,
+    js: &JudgeSlotState,
+    invocation_id: u64,
+    shutdown: &AtomicBool,
+) -> bool {
+    !shutdown.load(Ordering::Relaxed)
+        && js.is_invocation_active(invocation_id)
+        && peer_is_alive(client)
+}
+
 fn read_request_head_with_timeout(
     stream: &mut UnixStream,
     timeout: Duration,
     shutdown: &AtomicBool,
     judge_cancel: Option<(&JudgeSlotState, u64)>,
 ) -> HeadRead {
-    let deadline = Instant::now().checked_add(timeout);
+    let mut reader = DeadlineReader::new(stream, timeout, shutdown, judge_cancel);
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        if shutdown.load(Ordering::Relaxed)
-            || judge_cancel.is_some_and(|(js, id)| !js.is_invocation_active(id))
-        {
-            return HeadRead::Closed;
-        }
-        if let Some(deadline) = deadline {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return HeadRead::Timeout;
-            };
-            if remaining.is_zero() {
-                return HeadRead::Timeout;
-            }
-            let _ = stream.set_read_timeout(Some(remaining.min(SHUTDOWN_POLL_SLICE)));
-        } else {
-            let _ = stream.set_read_timeout(Some(SHUTDOWN_POLL_SLICE));
-        }
-        match stream.read(&mut chunk) {
+        match reader.read(&mut chunk) {
             Ok(0) => {
                 return if buffer.is_empty() {
                     HeadRead::Closed
@@ -761,36 +709,29 @@ fn read_request_head_with_timeout(
                     return HeadRead::TooLarge;
                 }
             }
-            Err(error)
-                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
-            {
-                if shutdown.load(Ordering::Relaxed)
-                    || judge_cancel.is_some_and(|(js, id)| !js.is_invocation_active(id))
-                {
-                    return HeadRead::Closed;
-                }
-                if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                    return HeadRead::Timeout;
-                }
-                continue;
-            }
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == ErrorKind::TimedOut => return HeadRead::Timeout,
             Err(_) => return HeadRead::Closed,
         }
     }
 }
 
-fn host_auth_token(http: &ureq::Agent, target: &UpstreamTarget) -> Result<String, AuthError> {
-    resolve_token_for_proxy(http, target.provider, None, &target.auth_file, None)
+enum StreamMeterTarget<'a> {
+    Agent {
+        ledger: &'a SlotUsageLedger,
+        generation: u64,
+    },
+    Judge {
+        slot: &'a JudgeSlotState,
+        invocation_id: u64,
+        req_id: u64,
+    },
 }
 
 fn stream_upstream_response(
     client: &mut UnixStream,
     response: ureq::http::Response<ureq::Body>,
     provider: Provider,
-    upstream: &AgentUpstream,
-    generation: u64,
-    judge_req: Option<(&JudgeSlotState, u64, u64)>,
+    meter_target: StreamMeterTarget<'_>,
     shutdown: &AtomicBool,
 ) {
     let _ = client.set_write_timeout(Some(HEADER_READ_TIMEOUT));
@@ -801,20 +742,11 @@ fn stream_upstream_response(
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let ledger = upstream.ledger.as_ref();
     let is_2xx = (200..300).contains(&status_code);
-    let mut meter = if is_2xx && (ledger.is_some() || judge_req.is_some()) {
-        Some(ResponseMeter::new(provider, content_type.as_deref()))
-    } else {
-        None
-    };
-    let mut error_sample: Option<Vec<u8>> = if !is_2xx && judge_req.is_some() {
-        Some(Vec::new())
-    } else {
-        None
-    };
+    let mut meter = is_2xx.then(|| ResponseMeter::new(provider, content_type.as_deref()));
+    let mut error_sample: Option<Vec<u8>> =
+        (!is_2xx && matches!(meter_target, StreamMeterTarget::Judge { .. })).then(Vec::new);
     let finalize_tracking = |meter: Option<ResponseMeter>, err_buf: Option<Vec<u8>>| -> bool {
-        let mut persisted = true;
         let (saw_usage, final_delta) = match meter {
             Some(active_meter) => {
                 let (fc, delta) = active_meter.finish_delta();
@@ -822,16 +754,19 @@ fn stream_upstream_response(
             }
             None => (false, None),
         };
-        if let Some((delta, peak)) = final_delta
-            && let Some(primary) = ledger
-            && primary.record_with_peak(generation, delta, peak).is_err()
-        {
-            persisted = false;
-        }
-        if let Some((js, inv_id, req_id)) = judge_req
-            && js
+        match meter_target {
+            StreamMeterTarget::Agent { ledger, generation } => {
+                final_delta.is_none_or(|(delta, peak)| {
+                    ledger.record_with_peak(generation, delta, peak).is_ok()
+                })
+            }
+            StreamMeterTarget::Judge {
+                slot,
+                invocation_id,
+                req_id,
+            } => slot
                 .finalize_upstream_request(FinalizeJudgeRequest {
-                    invocation_id: inv_id,
+                    invocation_id,
                     req_id,
                     is_2xx,
                     saw_usage,
@@ -840,11 +775,8 @@ fn stream_upstream_response(
                     status_code,
                     error_bytes: err_buf.as_deref(),
                 })
-                .is_err()
-        {
-            persisted = false;
+                .is_ok(),
         }
-        persisted
     };
     let reason = status.canonical_reason().unwrap_or("");
     let mut head = format!("HTTP/1.1 {status_code} {reason}\r\n");
@@ -903,15 +835,21 @@ fn stream_upstream_response(
                 let delta = meter
                     .as_mut()
                     .and_then(|active_meter| active_meter.feed_delta(&buf[..count]));
-                if let Some((d, peak)) = delta
-                    && let Some(primary) = ledger
-                    && primary.record_with_peak(generation, d, peak).is_err()
-                {
-                    persist_failed = true;
-                }
-                if let Some((js, inv_id, req_id)) = judge_req
-                    && js.on_response_chunk(inv_id, req_id, count, delta).is_err()
-                {
+                let chunk_persisted = match meter_target {
+                    StreamMeterTarget::Agent { ledger, generation } => {
+                        delta.is_none_or(|(d, peak)| {
+                            ledger.record_with_peak(generation, d, peak).is_ok()
+                        })
+                    }
+                    StreamMeterTarget::Judge {
+                        slot,
+                        invocation_id,
+                        req_id,
+                    } => slot
+                        .on_response_chunk(invocation_id, req_id, count, delta)
+                        .is_ok(),
+                };
+                if !chunk_persisted {
                     persist_failed = true;
                 }
                 if persist_failed && client_alive {
@@ -955,10 +893,6 @@ fn stream_upstream_response(
             }
         }
     }
-}
-
-fn effective_upstream_timeout(timeout: Duration) -> Option<Duration> {
-    duration_fits_instant(timeout).then_some(timeout)
 }
 
 fn send_auth_error(client: &mut UnixStream, error: AuthError) {
@@ -1013,21 +947,18 @@ fn handle_client(
     judge_invocation_id: u64,
     shutdown: &AtomicBool,
 ) {
-    let judge_cancel = upstream
-        .judge_slot
-        .as_ref()
-        .map(|js| (js, judge_invocation_id));
+    let judge_cancel = match &upstream.role {
+        UpstreamRole::Judge(js) => Some((js.as_ref(), judge_invocation_id)),
+        UpstreamRole::Agent(_) => None,
+    };
     if judge_cancel.is_some_and(|(js, id)| !js.is_invocation_active(id)) {
         return;
     }
-    let target = match upstream.target.read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
+    let target = recover_poison(upstream.target.read()).clone();
+    let generation = match &upstream.role {
+        UpstreamRole::Agent(ledger) => ledger.current_generation(),
+        UpstreamRole::Judge(_) => 0,
     };
-    let generation = upstream
-        .ledger
-        .as_ref()
-        .map_or(0, SlotUsageLedger::current_generation);
     let (head, leftover) = match read_request_head_with_timeout(
         &mut client,
         HEADER_READ_TIMEOUT,
@@ -1067,9 +998,7 @@ fn handle_client(
         );
     };
     let mut lines = head_text.split("\r\n");
-    let Some(request_line) = lines.next() else {
-        return send_status_body(&mut client, "400 Bad Request", "missing HTTP request line");
-    };
+    let request_line = lines.next().unwrap_or("");
     if !validate_post_request_line(&mut client, request_line, target.expected_path) {
         return;
     }
@@ -1129,129 +1058,93 @@ fn handle_client(
             );
         }
     };
-    if let Some(js) = &upstream.judge_slot {
-        if shutdown.load(Ordering::Relaxed)
-            || !js.is_invocation_active(judge_invocation_id)
-            || !peer_is_alive(&mut client)
-        {
-            return;
-        }
-        let body = match validate_and_normalize_judge_request_body(
-            target.provider,
-            js.shared.expected_model(),
-            raw_body,
-        ) {
-            Ok(normalized) => normalized,
-            Err(reason) => return send_json_status_body(&mut client, "400 Bad Request", &reason),
-        };
-        let _in_flight = match js.acquire_in_flight(judge_invocation_id, upstream.timeout, shutdown)
-        {
-            Ok(guard) => guard,
-            Err(InFlightAcquireError::Shutdown | InFlightAcquireError::InvocationEnded) => {
+    let (body, _in_flight) = match &upstream.role {
+        UpstreamRole::Judge(js) => {
+            if !judge_request_live(&mut client, js, judge_invocation_id, shutdown) {
                 return;
             }
-            Err(InFlightAcquireError::Timeout) => {
+            let body = match validate_and_normalize_judge_request_body(
+                target.provider,
+                js.shared.expected_model(),
+                raw_body,
+            ) {
+                Ok(normalized) => normalized,
+                Err(reason) => {
+                    return send_json_status_body(&mut client, "400 Bad Request", &reason);
+                }
+            };
+            let in_flight =
+                match js.acquire_in_flight(judge_invocation_id, upstream.timeout, shutdown) {
+                    Ok(guard) => guard,
+                    Err(InFlightAcquireError::Shutdown | InFlightAcquireError::InvocationEnded) => {
+                        return;
+                    }
+                    Err(InFlightAcquireError::Timeout) => {
+                        return send_proxy_error(
+                            &mut client,
+                            "408 Request Timeout",
+                            "retry",
+                            "timed out waiting for active judge slot request",
+                        );
+                    }
+                };
+            if !judge_request_live(&mut client, js, judge_invocation_id, shutdown) {
+                return;
+            }
+            if js.shared.ensure_persisted().is_err() {
                 return send_proxy_error(
                     &mut client,
-                    "408 Request Timeout",
-                    "retry",
-                    "timed out waiting for active judge slot request",
+                    "500 Internal Server Error",
+                    "fatal",
+                    "host proxy could not persist authoritative judge usage ledger",
                 );
             }
-        };
-        if shutdown.load(Ordering::Relaxed)
-            || !js.is_invocation_active(judge_invocation_id)
-            || !peer_is_alive(&mut client)
-        {
-            return;
-        }
-        if js.shared.ensure_persisted().is_err() {
-            return send_proxy_error(
-                &mut client,
-                "500 Internal Server Error",
-                "fatal",
-                "host proxy could not persist authoritative judge usage ledger",
-            );
-        }
-        if js.shared.is_budget_exceeded() {
-            return send_proxy_error(
-                &mut client,
-                "429 Too Many Requests",
-                "fatal",
-                "judge_budget_dollars exceeded",
-            );
-        }
-        let _ = client.set_read_timeout(None);
-        let token = match host_auth_token(&upstream.http, &target) {
-            Ok(token) => token,
-            Err(error) => return send_auth_error(&mut client, error),
-        };
-        if shutdown.load(Ordering::Relaxed)
-            || !js.is_invocation_active(judge_invocation_id)
-            || !peer_is_alive(&mut client)
-        {
-            return;
-        }
-        let mut request = upstream.http.post(&target.upstream_url);
-        request = match target.provider {
-            Provider::Anthropic => request.header("x-api-key", &token),
-            Provider::OpenAiResponses | Provider::OpenRouter => {
-                request.header("Authorization", format!("Bearer {token}"))
-            }
-        };
-        for (name, value) in forwarded_headers {
-            request = request.header(name, value);
-        }
-        let req_id = js.begin_upstream_request(judge_invocation_id, body.len() as u64);
-        let response = match request.send(&body[..]) {
-            Ok(response) => response,
-            Err(error) => {
-                js.abort_upstream_request(judge_invocation_id, req_id);
-                let classified = classify_transport_error(
-                    &format!("the request to {} failed", target.upstream_url),
-                    error,
+            if js.shared.is_budget_exceeded() {
+                return send_proxy_error(
+                    &mut client,
+                    "429 Too Many Requests",
+                    "fatal",
+                    "judge_budget_dollars exceeded",
                 );
-                return send_auth_error(&mut client, classified);
             }
-        };
-        stream_upstream_response(
-            &mut client,
-            response,
-            target.provider,
-            upstream,
-            generation,
-            Some((js, judge_invocation_id, req_id)),
-            shutdown,
-        );
-        return;
-    }
-    let body = if let Some(ledger) = upstream.ledger.as_ref() {
-        match normalize_agent_request_body(
-            target.provider,
-            ledger.authoritative_builtin(),
-            raw_body,
-        ) {
-            Ok(normalized) => normalized,
-            Err(reason) => return send_status_body(&mut client, "400 Bad Request", reason),
+            (body, Some(in_flight))
         }
-    } else {
-        raw_body
+        UpstreamRole::Agent(ledger) => {
+            let body = match normalize_agent_request_body(
+                target.provider,
+                ledger.authoritative_builtin(),
+                raw_body,
+            ) {
+                Ok(normalized) => normalized,
+                Err(reason) => return send_status_body(&mut client, "400 Bad Request", reason),
+            };
+            if ledger.ensure_persisted().is_err() {
+                return send_proxy_error(
+                    &mut client,
+                    "500 Internal Server Error",
+                    "fatal",
+                    "host proxy could not persist authoritative usage ledger",
+                );
+            }
+            (body, None)
+        }
     };
-    if let Some(ledger) = upstream.ledger.as_ref()
-        && ledger.ensure_persisted().is_err()
-    {
-        return send_proxy_error(
-            &mut client,
-            "500 Internal Server Error",
-            "fatal",
-            "host proxy could not persist authoritative usage ledger",
-        );
-    }
     let _ = client.set_read_timeout(None);
-    let token = match host_auth_token(&upstream.http, &target) {
+    let token = match resolve_token_for_proxy(
+        &upstream.http,
+        target.provider,
+        None,
+        &target.auth_file,
+        None,
+    ) {
         Ok(token) => token,
         Err(error) => return send_auth_error(&mut client, error),
     };
+    if let UpstreamRole::Judge(js) = &upstream.role
+        && !judge_request_live(&mut client, js, judge_invocation_id, shutdown)
+    {
+        return;
+    }
     let mut request = upstream.http.post(&target.upstream_url);
     request = match target.provider {
         Provider::Anthropic => request.header("x-api-key", &token),
@@ -1262,9 +1155,25 @@ fn handle_client(
     for (name, value) in forwarded_headers {
         request = request.header(name, value);
     }
+    let meter_target = match &upstream.role {
+        UpstreamRole::Agent(ledger) => StreamMeterTarget::Agent { ledger, generation },
+        UpstreamRole::Judge(js) => StreamMeterTarget::Judge {
+            slot: js,
+            invocation_id: judge_invocation_id,
+            req_id: js.begin_upstream_request(judge_invocation_id, body.len() as u64),
+        },
+    };
     let response = match request.send(&body[..]) {
         Ok(response) => response,
         Err(error) => {
+            if let StreamMeterTarget::Judge {
+                slot,
+                invocation_id,
+                req_id,
+            } = meter_target
+            {
+                slot.abort_upstream_request(invocation_id, req_id);
+            }
             let classified = classify_transport_error(
                 &format!("the request to {} failed", target.upstream_url),
                 error,
@@ -1276,9 +1185,7 @@ fn handle_client(
         &mut client,
         response,
         target.provider,
-        upstream,
-        generation,
-        None,
+        meter_target,
         shutdown,
     );
 }
@@ -1287,53 +1194,6 @@ fn handle_client(
 mod tests {
     use super::judge_guard::BodyFraming;
     use super::*;
-
-    struct TempDir(PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn socket_access_path_handles_sun_path_limit_for_max_endpoint_name() {
-        let Ok(base) = create_private_directory() else {
-            panic!("create base dir");
-        };
-        let _guard = TempDir(base.clone());
-        let nested = base.join("long-parent-directory-exceeding-normal-prefix");
-        if let Err(err) = std::fs::create_dir_all(&nested) {
-            panic!("create nested dir: {err}");
-        }
-        let max_name = "a".repeat(64);
-        let socket_path = nested.join(format!("judge-{max_name}.sock"));
-        assert!(
-            socket_path.as_os_str().as_encoded_bytes().len() >= UNIX_SUN_PATH_LIMIT,
-            "test path should exceed sun_path limit: {}",
-            socket_path.display()
-        );
-        let Ok((_dir_bind, bind_path)) = socket_access_path(&nested, &socket_path) else {
-            panic!("bind access path");
-        };
-        assert!(
-            bind_path.starts_with("/proc/self/fd/"),
-            "expected /proc/self/fd fallback, got {}",
-            bind_path.display()
-        );
-        let Ok(listener) = UnixListener::bind(&bind_path) else {
-            panic!("bind long unix socket");
-        };
-        let Ok((_dir_conn, connect_path)) = socket_access_path(&nested, &socket_path) else {
-            panic!("connect access path");
-        };
-        let Ok(_client) = UnixStream::connect(&connect_path) else {
-            panic!("connect long unix socket");
-        };
-        let Ok(_accepted) = listener.accept() else {
-            panic!("accept long unix socket");
-        };
-    }
 
     #[test]
     fn read_head_and_body_handle_max_duration_timeout_without_overflow() {

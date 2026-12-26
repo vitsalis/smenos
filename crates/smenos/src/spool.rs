@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -148,7 +149,6 @@ impl StagedPublishDir {
                 .filter(|&total| total <= max_submission_bytes);
             let Some(next_bytes) = next_bytes else {
                 drop(dst);
-                drop(source);
                 let _ = remove_file_if_exists(&target);
                 return Err(StageError::Rejected(format!(
                     "submission exceeds max_submission_bytes ({max_submission_bytes} bytes); submit fewer or smaller files or raise max_submission_bytes in config.json"
@@ -164,14 +164,8 @@ impl StagedPublishDir {
             }
             self.bytes_copied = next_bytes;
         }
-        drop(dst);
-        drop(source);
         self.names.push(name);
         Ok(())
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.names.len()
     }
 
     pub fn publish(mut self, run: &Path, agent: u32, number: u64) -> Result<Vec<String>, String> {
@@ -316,6 +310,46 @@ fn wait_for_reply(complete: &Path) -> Result<SpoolReply, String> {
     Ok(reply)
 }
 
+fn send_request<T: Serialize>(
+    run: &Path,
+    agent: u32,
+    suffix: &str,
+    label: &str,
+    request: &T,
+    attachments: &[(&Path, &str)],
+) -> Result<SpoolReply, String> {
+    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        unreachable!("the clock is after 1970");
+    };
+    let complete = directory(run, agent).join(format!(
+        "{}-{}{suffix}",
+        since.as_nanos(),
+        std::process::id()
+    ));
+    let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
+    std::fs::create_dir(&temporary)
+        .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
+    let Ok(bytes) = serde_json::to_vec(request) else {
+        unreachable!("{label} request serializes");
+    };
+    if let Err(error) = std::fs::write(temporary.join(REQUEST_FILE_NAME), &bytes) {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(format!("cannot write {label} request: {error}"));
+    }
+    for (source, name) in attachments {
+        let target = temporary.join(format!("{ATTACHMENT_PREFIX}{name}"));
+        if let Err(error) = copy_client_file(source, &target) {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
+    }
+    if let Err(error) = std::fs::rename(&temporary, &complete) {
+        let _ = std::fs::remove_dir_all(&temporary);
+        return Err(format!("cannot complete {}: {error}", complete.display()));
+    }
+    wait_for_reply(&complete)
+}
+
 pub fn submit(arguments: &[String]) -> Result<(), String> {
     let mut saw_dd = false;
     for arg in arguments {
@@ -376,36 +410,15 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         }
         ordered_names.push(name.to_owned());
     }
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        unreachable!("the clock is after 1970");
-    };
-    let complete =
-        directory(&run, agent).join(format!("{}-{}", since.as_nanos(), std::process::id()));
-    let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
-    std::fs::create_dir(&temporary)
-        .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
     let request = SubmitRequest {
-        files: ordered_names.clone(),
+        files: ordered_names,
     };
-    let Ok(bytes) = serde_json::to_vec(&request) else {
-        unreachable!("submit request serializes");
-    };
-    if let Err(error) = std::fs::write(temporary.join(REQUEST_FILE_NAME), &bytes) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot write submit request: {error}"));
-    }
-    for (file, name) in files.iter().zip(&ordered_names) {
-        let target = temporary.join(format!("{ATTACHMENT_PREFIX}{name}"));
-        if let Err(error) = copy_client_file(Path::new(file), &target) {
-            let _ = std::fs::remove_dir_all(&temporary);
-            return Err(error);
-        }
-    }
-    if let Err(error) = std::fs::rename(&temporary, &complete) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot complete {}: {error}", complete.display()));
-    }
-    match wait_for_reply(&complete)? {
+    let attachments: Vec<(&Path, &str)> = files
+        .iter()
+        .zip(&request.files)
+        .map(|(file, name)| (Path::new(file), name.as_str()))
+        .collect();
+    match send_request(&run, agent, "", "submit", &request, &attachments)? {
         SpoolReply::Submitted { number } => {
             println!("{number}");
             Ok(())
@@ -422,11 +435,11 @@ pub fn format_leg_results(
     objective: &Objective,
     baton: BatonMode,
 ) -> String {
-    let header = match objective {
-        Objective::SingleDirection { .. } => HEADER_SINGLE,
-        Objective::ParetoFrontier { .. } => HEADER_FRONTIER,
-        Objective::Catalog { rank: None } => HEADER_CATALOG_UNRANKED,
-        Objective::Catalog { rank: Some(_) } => HEADER_CATALOG_RANKED,
+    let (header, standing_label) = match objective {
+        Objective::SingleDirection { .. } => (HEADER_SINGLE, "record"),
+        Objective::ParetoFrontier { .. } => (HEADER_FRONTIER, "frontier"),
+        Objective::Catalog { rank: None } => (HEADER_CATALOG_UNRANKED, "catalog"),
+        Objective::Catalog { rank: Some(_) } => (HEADER_CATALOG_RANKED, "catalog"),
     };
     let blind_view =
         (baton == BatonMode::Blind).then(|| results::blind_visible_results(judged, agent));
@@ -435,22 +448,12 @@ pub fn format_leg_results(
         .iter()
         .filter(|result| result.agent() == Some(agent) && result.leg() == Some(current_leg))
         .collect();
-    own_leg.sort_by_key(|result| Reverse(result.leg_number()));
-    let top: HashSet<u64> = match baton {
-        BatonMode::Blind => results::frontier(
-            source
-                .iter()
-                .filter(|result| result.leg() == Some(current_leg)),
-            objective,
-        )
-        .into_iter()
-        .map(|result| result.number)
-        .collect(),
-        BatonMode::Observe | BatonMode::Seed => results::frontier(source, objective)
-            .into_iter()
-            .map(|result| result.number)
-            .collect(),
+    let frontier = match baton {
+        BatonMode::Blind => results::frontier(own_leg.iter().copied(), objective),
+        BatonMode::Observe | BatonMode::Seed => results::frontier(source, objective),
     };
+    let top: HashSet<u64> = frontier.into_iter().map(|result| result.number).collect();
+    own_leg.sort_by_key(|result| Reverse(result.leg_number()));
     let mut output = format!("{header}\n");
     for result in own_leg {
         let Some(leg_number) = result.leg_number() else {
@@ -460,79 +463,33 @@ pub fn format_leg_results(
             unreachable!("a string serializes");
         };
         let verdict = result.verdict.label();
-        match objective {
-            Objective::SingleDirection { .. } => {
-                let score = match result.score() {
-                    Some(Score::Measure { measure }) => measure.to_string(),
-                    Some(Score::Metrics { .. } | Score::Finding { .. }) => {
-                        unreachable!("single-direction result has measure")
-                    }
-                    None => "-".to_owned(),
-                };
-                let standing = if top.contains(&result.number) {
-                    "record"
-                } else {
-                    "-"
-                };
-                output.push_str(&format!(
-                    "{leg_number}\t{verdict}\t{score}\t{standing}\t{feedback}\n"
-                ));
+        let standing = if top.contains(&result.number) {
+            standing_label
+        } else {
+            "-"
+        };
+        let middle = match (objective, result.score()) {
+            (Objective::SingleDirection { .. }, Some(Score::Measure { measure })) => {
+                measure.to_string()
             }
-            Objective::ParetoFrontier { .. } => {
-                let score = match result.score() {
-                    Some(Score::Metrics { metrics }) => results::format_metrics(metrics),
-                    Some(Score::Measure { .. } | Score::Finding { .. }) => {
-                        unreachable!("pareto-frontier result has metrics")
-                    }
-                    None => "-".to_owned(),
-                };
-                let standing = if top.contains(&result.number) {
-                    "frontier"
-                } else {
-                    "-"
-                };
-                output.push_str(&format!(
-                    "{leg_number}\t{verdict}\t{score}\t{standing}\t{feedback}\n"
-                ));
+            (Objective::ParetoFrontier { .. }, Some(Score::Metrics { metrics })) => {
+                results::format_metrics(metrics)
             }
-            Objective::Catalog { rank: None } => {
-                let key = match result.score() {
-                    Some(Score::Finding { key, .. }) => key.as_str(),
-                    Some(Score::Measure { .. } | Score::Metrics { .. }) => {
-                        unreachable!("catalog result has a finding score")
-                    }
-                    None => "-",
-                };
-                let standing = if top.contains(&result.number) {
-                    "catalog"
-                } else {
-                    "-"
-                };
-                output.push_str(&format!(
-                    "{leg_number}\t{verdict}\t{key}\t{standing}\t{feedback}\n"
-                ));
+            (Objective::Catalog { rank: None }, Some(Score::Finding { key, .. })) => key.clone(),
+            (Objective::Catalog { rank: Some(_) }, Some(Score::Finding { key, score })) => {
+                match score {
+                    Some(value) => format!("{key}\t{value}"),
+                    None => format!("{key}\t-"),
+                }
             }
-            Objective::Catalog { rank: Some(_) } => {
-                let (key, score) = match result.score() {
-                    Some(Score::Finding { key, score }) => (
-                        key.as_str(),
-                        score.map_or_else(|| "-".to_owned(), |value| value.to_string()),
-                    ),
-                    Some(Score::Measure { .. } | Score::Metrics { .. }) => {
-                        unreachable!("catalog result has a finding score")
-                    }
-                    None => ("-", "-".to_owned()),
-                };
-                let standing = if top.contains(&result.number) {
-                    "catalog"
-                } else {
-                    "-"
-                };
-                output.push_str(&format!(
-                    "{leg_number}\t{verdict}\t{key}\t{score}\t{standing}\t{feedback}\n"
-                ));
-            }
-        }
+            (Objective::Catalog { rank: Some(_) }, None) => "-\t-".to_owned(),
+            (_, None) => "-".to_owned(),
+            _ => unreachable!("result score matches objective"),
+        };
+        let _ = writeln!(
+            output,
+            "{leg_number}\t{verdict}\t{middle}\t{standing}\t{feedback}"
+        );
     }
     output
 }
@@ -548,29 +505,14 @@ pub fn results(arguments: &[String]) -> Result<(), String> {
         ));
     }
     let (run, agent) = caller()?;
-    let Ok(since) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        unreachable!("the clock is after 1970");
-    };
-    let complete = directory(&run, agent).join(format!(
-        "{}-{}{RESULTS_SUFFIX}",
-        since.as_nanos(),
-        std::process::id()
-    ));
-    let temporary = suffixed(&complete, TEMPORARY_SUFFIX);
-    std::fs::create_dir(&temporary)
-        .map_err(|error| format!("cannot create {}: {error}", temporary.display()))?;
-    let Ok(bytes) = serde_json::to_vec(&ResultsRequest {}) else {
-        unreachable!("results request serializes");
-    };
-    if let Err(error) = std::fs::write(temporary.join(REQUEST_FILE_NAME), &bytes) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot write results request: {error}"));
-    }
-    if let Err(error) = std::fs::rename(&temporary, &complete) {
-        let _ = std::fs::remove_dir_all(&temporary);
-        return Err(format!("cannot complete {}: {error}", complete.display()));
-    }
-    match wait_for_reply(&complete)? {
+    match send_request(
+        &run,
+        agent,
+        RESULTS_SUFFIX,
+        "results",
+        &ResultsRequest {},
+        &[],
+    )? {
         SpoolReply::Results { output } => {
             print!("{output}");
             Ok(())
@@ -630,11 +572,7 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
             if !metadata.file_type().is_dir() {
                 continue;
             }
-            let modified = match metadata.modified() {
-                Ok(modified) => modified,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(unreadable(error)),
-            };
+            let modified = metadata.modified().map_err(unreadable)?;
             let kind = if name.ends_with(RESULTS_SUFFIX) {
                 SpooledKind::Results
             } else {
@@ -656,7 +594,6 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
 }
 
 fn check_only_request(dir: &File, display_dir: &Path) -> Result<(), String> {
-    let mut saw_request = false;
     for entry in read_dir_at(dir, display_dir)? {
         let entry =
             entry.map_err(|error| format!("cannot read {}: {error}", display_dir.display()))?;
@@ -664,16 +601,12 @@ fn check_only_request(dir: &File, display_dir: &Path) -> Result<(), String> {
             return Err("spool request directory holds a non-UTF-8 file name".to_owned());
         };
         if entry_name == REQUEST_FILE_NAME {
-            let _ = open_staged_regular_at(dir, display_dir, &entry_name)?;
-            saw_request = true;
-        } else if entry_name.starts_with(ATTACHMENT_PREFIX) {
-            return Err("unexpected attachment in spool request".to_owned());
-        } else {
-            return Err(format!("unexpected entry {entry_name:?} in spool request"));
+            continue;
         }
-    }
-    if !saw_request {
-        return Err(format!("missing {REQUEST_FILE_NAME} in spool request"));
+        if entry_name.starts_with(ATTACHMENT_PREFIX) {
+            return Err("unexpected attachment in spool request".to_owned());
+        }
+        return Err(format!("unexpected entry {entry_name:?} in spool request"));
     }
     Ok(())
 }
@@ -717,7 +650,6 @@ fn check_attachments_and_stage(
     let mut staged_publish =
         StagedPublishDir::create(work_dir, agent).map_err(StageError::Fatal)?;
     let mut seen_names = HashSet::with_capacity(expected_sorted.len());
-    let mut saw_request = false;
     for entry in entries {
         let entry = entry.map_err(|error| {
             StageError::Rejected(format!("cannot read {}: {error}", display_dir.display()))
@@ -728,37 +660,30 @@ fn check_attachments_and_stage(
             ));
         };
         if entry_name == REQUEST_FILE_NAME {
-            let _ = open_staged_regular_at(dir, display_dir, &entry_name)
-                .map_err(StageError::Rejected)?;
-            saw_request = true;
-        } else if let Some(att_name) = entry_name.strip_prefix(ATTACHMENT_PREFIX) {
-            if !expected_set.contains(att_name) {
-                return Err(StageError::Rejected(format!(
-                    "attachment files must match {:?}",
-                    expected_sorted
-                )));
-            }
-            if !seen_names.insert(att_name.to_owned()) {
-                return Err(StageError::Rejected(format!(
-                    "{entry_name} in {} appeared more than once",
-                    display_dir.display()
-                )));
-            }
-            let file = open_staged_regular_at(dir, display_dir, &entry_name)
-                .map_err(StageError::Rejected)?;
-            staged_publish.stream_file(att_name.to_owned(), file, max_submission_bytes)?;
-        } else {
+            continue;
+        }
+        let Some(att_name) = entry_name.strip_prefix(ATTACHMENT_PREFIX) else {
             return Err(StageError::Rejected(format!(
                 "unexpected entry {entry_name:?} in spool request"
             )));
+        };
+        if !expected_set.contains(att_name) {
+            return Err(StageError::Rejected(format!(
+                "attachment files must match {:?}",
+                expected_sorted
+            )));
         }
+        if !seen_names.insert(att_name.to_owned()) {
+            return Err(StageError::Rejected(format!(
+                "{entry_name} in {} appeared more than once",
+                display_dir.display()
+            )));
+        }
+        let file =
+            open_staged_regular_at(dir, display_dir, &entry_name).map_err(StageError::Rejected)?;
+        staged_publish.stream_file(att_name.to_owned(), file, max_submission_bytes)?;
     }
-    if !saw_request {
-        return Err(StageError::Rejected(format!(
-            "missing {REQUEST_FILE_NAME} in spool request"
-        )));
-    }
-    if staged_publish.len() != expected_sorted.len() {
+    if staged_publish.names.len() != expected_sorted.len() {
         return Err(StageError::Rejected(format!(
             "attachment files must match {:?}",
             expected_sorted
