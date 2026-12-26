@@ -687,7 +687,7 @@ submit answer > sub2
 touch $ROOT/sub2-done
 exit 1"#,
         ])
-        .judge_direction(direction)
+        .judge(JUDGE_TIME_LIMIT_SECONDS, direction)
         .judge_concurrency(2);
         let child = swarm.spawn();
         wait_for("submission 2 to finish first and hold the record", || {

@@ -489,12 +489,14 @@ idle
 "#,
     ])
     .with("minutes", json!(2.0))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": judge_cmd,
+    .manifest_json(json!({
         "objective": {"kind": "single-direction", "direction": "higher"},
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }))
     .enable_judge_limit();
     let brief_a = swarm.brief("a.md", b"role a\n");

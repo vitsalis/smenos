@@ -81,12 +81,14 @@ idle
     ])
     .with("sandbox", json!("bwrap"))
     .judge_concurrency(2)
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": reset_judge,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": reset_judge,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
 
     let mut rchild = reset_swarm.spawn();
@@ -230,7 +232,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
             return (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage(&reply, 20_000, 0, 5_000),
+                openai_sse_message_with_usage(&reply, 20_000, 5_000),
             );
         }
 
@@ -250,7 +252,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                         "l1_c1",
                         "printf 'hold sub1 10\\n' > answer && submit answer > sub1_num",
                         30_000,
-                        0,
                         10_000,
                     ),
                 ),
@@ -261,14 +262,13 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                         "l1_c2",
                         "until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done; printf 'lr = 1e-4\\n' > sweep.py && echo 'spent $42.50 tuning sweep.py' && touch turn2_done",
                         60_000,
-                        0,
                         15_000,
                     ),
                 ),
                 3..=8 => (
                     200,
                     "text/event-stream",
-                    openai_sse_bash_with_usage(&format!("l1_c{call_num}"), "true", 0, 0, 0),
+                    openai_sse_bash_with_usage(&format!("l1_c{call_num}"), "true", 0, 0),
                 ),
                 _ => (
                     200,
@@ -277,7 +277,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                         "l1_c9",
                         "touch turn3_running && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
                         70_000,
-                        0,
                         5_000,
                     ),
                 ),
@@ -291,7 +290,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                         "l2_p2_c1",
                         "echo 7 > answer && submit answer > ../home/leg2_part2_num && until results | grep -q '^2\tvalid'; do sleep 0.02; done && echo part2_sub_done",
                         30_000,
-                        0,
                         10_000,
                     ),
                 )
@@ -299,7 +297,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 (
                     200,
                     "text/event-stream",
-                    openai_sse_message_with_usage("Completed leg 2 part 2.", 10_000, 0, 5_000),
+                    openai_sse_message_with_usage("Completed leg 2 part 2.", 10_000, 5_000),
                 )
             }
         } else if !input_str.contains("leg2_sub1_judged") {
@@ -310,7 +308,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "l2_c1",
                     "ls -A | sort > ../home/leg2_initial_files && cp answer ../home/seeded_answer && cp ../task.md ../home/leg2_task && echo 8 > answer && submit answer > ../home/leg2_sub1_num && until results | grep -q '^1\tvalid'; do sleep 0.02; done && results > ../home/leg2_results && echo leg2_sub1_judged",
                     30_000,
-                    0,
                     10_000,
                 ),
             )
@@ -322,7 +319,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "l2_c2",
                     "touch ../home/leg2_ready && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
                     50_000,
-                    0,
                     10_000,
                 ),
             )
@@ -345,12 +341,14 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
             "referee",
             json!({ "kind": "plateau", "check_every_turns": 8 }),
         )
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": relay_judge,
+        .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": relay_judge,
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }));
     write_valid_openai_auth(&swarm);
 
@@ -490,7 +488,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
             return (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage(&reply, 500, 0, 100),
+                openai_sse_message_with_usage(&reply, 500, 100),
             );
         }
 
@@ -504,7 +502,6 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                         "cat_l2_c1",
                         "ls -A > ../home/leg2_work_ls && cp \"$SMENOS_RUN/catalog/catalog.json\" ../home/leg2_catalog.json && cp \"$SMENOS_RUN/catalog/1/poc.txt\" ../home/leg2_poc.txt && echo CATALOG_LEG2_CHECKED && touch ../home/leg2_done",
                         500,
-                        0,
                         100,
                     ),
                 );
@@ -516,7 +513,6 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     "cat_l2_c2",
                     "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
                     500,
-                    0,
                     100,
                 ),
             );
@@ -534,7 +530,6 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     "cat_l1_c1",
                     "printf '{\"status\":\"valid\",\"key\":\"vault/reentrancy\",\"feedback\":\"confirmed\"}\\n' > poc.txt && submit poc.txt && until results | grep -q '^1\tvalid'; do sleep 0.02; done && echo scratch > notes.txt && echo fuzz > fuzz.py",
                     500,
-                    0,
                     100,
                 ),
             ),
@@ -545,14 +540,13 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     "cat_l1_c2",
                     "echo 'circling on vault/reentrancy' >> notes.txt",
                     600,
-                    0,
                     100,
                 ),
             ),
             3..=8 => (
                 200,
                 "text/event-stream",
-                openai_sse_bash_with_usage(&format!("cat_l1_c{t}"), "true", 0, 0, 0),
+                openai_sse_bash_with_usage(&format!("cat_l1_c{t}"), "true", 0, 0),
             ),
             _ => (
                 200,
@@ -561,7 +555,6 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     &format!("cat_l1_hold_{t}"),
                     "mkfifo /tmp/hold_cat_l1 && read -r _ < /tmp/hold_cat_l1",
                     700,
-                    0,
                     50,
                 ),
             ),
@@ -577,12 +570,14 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
             "referee",
             json!({ "kind": "plateau", "check_every_turns": 8 }),
         )
-        .judge_json(json!({
-            "sandbox": "none",
-            "command": "cat poc.txt",
+        .manifest_json(json!({
             "objective": { "kind": "catalog" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
+            "judge": {
+                "sandbox": "none",
+                "command": "cat poc.txt",
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
         }));
     write_valid_openai_auth(&swarm);
 
@@ -623,8 +618,6 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
 
 #[test]
 fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_quiesce() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     let turn_counter = Arc::new(Mutex::new(0_usize));
@@ -645,7 +638,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             return (
                 200,
                 "text/event-stream",
-                openai_sse_message_with_usage(&below_reply, 100, 0, 20),
+                openai_sse_message_with_usage(&below_reply, 100, 20),
             );
         }
 
@@ -662,14 +655,13 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                     "cw_c1",
                     "echo 4 > answer && submit answer && until results | grep -q '^1\tvalid'; do sleep 0.02; done",
                     200,
-                    0,
                     50,
                 ),
             ),
             2..=8 => (
                 200,
                 "text/event-stream",
-                openai_sse_bash_with_usage(&format!("cw_pad_{t}"), "true", 0, 0, 0),
+                openai_sse_bash_with_usage(&format!("cw_pad_{t}"), "true", 0, 0),
             ),
             _ => (
                 200,
@@ -678,7 +670,6 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                     "cw_hold",
                     "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
                     250,
-                    0,
                     50,
                 ),
             ),
@@ -717,85 +708,55 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
         "plateau_score 79 below threshold 80 must not emit leg_reset"
     );
 
-    let anthropic_listener = TcpListener::bind("127.0.0.1:0").expect("bind anthropic mock");
-    let anthropic_port = anthropic_listener.local_addr().expect("addr").port();
     let anth_turns = Arc::new(Mutex::new(0_usize));
     let anth_turns_bg = Arc::clone(&anth_turns);
     let or_ref_done = Arc::new(Mutex::new(false));
     let anth_ref_done_bg = Arc::clone(&or_ref_done);
-    std::thread::spawn(move || {
-        for stream in anthropic_listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut content_length = 0_usize;
-            let mut api_key: Option<String> = None;
-            let mut has_auth = false;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
+    let (anthropic_port, _) = spawn_http_server(move |req, _idx| {
+        assert_eq!(
+            req.headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-api03-test")
+        );
+        assert!(
+            !req.headers.contains_key("authorization"),
+            "anthropic requests must not send authorization"
+        );
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        if body.get("tools").is_some() {
+            let mut g = anth_turns_bg.lock().expect("anth_turns");
+            *g += 1;
+            let turn = *g;
+            let cmd = match turn {
+                1 => "{\"command\":\"touch a1_ran\"}",
+                2..=8 => "{\"command\":\"true\"}",
+                _ => {
+                    "{\"command\":\"until [ -e \\\"$PACKAGE/never-open\\\" ]; do sleep 0.05; done\"}"
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-length") {
-                        content_length = v.trim().parse().unwrap_or(0);
-                    } else if k.eq_ignore_ascii_case("x-api-key") {
-                        api_key = Some(v.trim().to_owned());
-                    } else if k.eq_ignore_ascii_case("authorization") {
-                        has_auth = true;
-                    }
-                }
-            }
-            assert_eq!(api_key.as_deref(), Some("sk-ant-api03-test"));
-            assert!(!has_auth, "anthropic requests must not send authorization");
-            let mut buf = vec![0_u8; content_length];
-            let _ = reader.read_exact(&mut buf);
-            let body: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
-            let has_tools = body.get("tools").is_some();
-            let mut writer = stream;
-            if has_tools {
-                let mut g = anth_turns_bg.lock().expect("anth_turns");
-                *g += 1;
-                let turn = *g;
-                let cmd = match turn {
-                    1 => "{\"command\":\"touch a1_ran\"}",
-                    2..=8 => "{\"command\":\"true\"}",
-                    _ => {
-                        "{\"command\":\"until [ -e \\\"$PACKAGE/never-open\\\" ]; do sleep 0.05; done\"}"
-                    }
-                };
-                drop(g);
-                let tool_id = format!("tu_{turn}");
-                let sse = format!(
-                    "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n",
-                    json!({"type":"message_start","message":{"usage":{"input_tokens":600,"output_tokens":1}}}),
-                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":tool_id,"name":"bash","input":{}}}),
-                    json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":cmd}}),
-                    json!({"type":"content_block_stop","index":0}),
-                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
-                    json!({"type":"message_stop"})
-                );
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                    sse.len()
-                );
-                let _ = writer.write_all(resp.as_bytes());
-            } else if body.to_string().contains("a1_ran") {
-                let err_body = json!({"error":{"message":"Usage limit reached"}}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
-                    err_body.len()
-                );
-                let _ = writer.write_all(resp.as_bytes());
-            } else {
-                *anth_ref_done_bg.lock().expect("or_ref") = true;
-                let ok_body = json!({
+            };
+            drop(g);
+            let tool_id = format!("tu_{turn}");
+            let sse = format!(
+                "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n",
+                json!({"type":"message_start","message":{"usage":{"input_tokens":600,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":tool_id,"name":"bash","input":{}}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":cmd}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}),
+                json!({"type":"message_stop"})
+            );
+            (200, "text/event-stream", sse)
+        } else if body.to_string().contains("a1_ran") {
+            (
+                402,
+                "application/json",
+                json!({"error":{"message":"Usage limit reached"}}).to_string(),
+            )
+        } else {
+            *anth_ref_done_bg.lock().expect("or_ref") = true;
+            (
+                200,
+                "application/json",
+                json!({
                     "content": [{
                         "type": "text",
                         "text": "{\"decision\":\"CONTINUE\",\"plateau_score\":15,\"diagnosis\":\"Exploring actively.\"}"
@@ -805,14 +766,8 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                         "output_tokens": 25
                     }
                 })
-                .to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
-                    ok_body.len()
-                );
-                let _ = writer.write_all(resp.as_bytes());
-            }
-            let _ = writer.flush();
+                .to_string(),
+            )
         }
     });
 

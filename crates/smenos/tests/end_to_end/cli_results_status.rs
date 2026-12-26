@@ -2,14 +2,7 @@ use super::*;
 
 #[test]
 fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("the tests' directory")
-        .join(format!(
-            "cli-matrix-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("cli-matrix");
     let empty_cwd = root.join("empty-cwd");
     let config_dir = root.join("empty-cfg");
     std::fs::create_dir_all(&empty_cwd).expect("create empty cwd");
@@ -236,8 +229,6 @@ fn cli_help_version_leading_dash_matrix_and_scaffold_tmp_guards() {
         measure.is_finite() && measure > 0.0 && measure <= 100.0,
         "{good_verdict}"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -280,9 +271,11 @@ results > agent_results.txt
 exit 1
 "#])
     .starting_record("baseline")
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"v=$(cat answer)
+    .manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": r#"v=$(cat answer)
 case "$v" in
   baseline) echo '{"status":"valid","score":20,"feedback":"baseline seed"}' ;;
   valid-10) echo '{"status":"valid","score":10,"feedback":"solid candidate"}' ;;
@@ -298,9 +291,9 @@ case "$v" in
   queued-2) echo '{"status":"valid","score":6,"feedback":"after hold"}' ;;
   *) echo '{"status":"invalid","feedback":"unexpected"}' ;;
 esac"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 60,
-        "memory_bytes": 67108864,
+            "time_limit_seconds": 60,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
 
     let child = swarm.spawn();
@@ -577,18 +570,20 @@ echo "agent crash detail" >&2
 exit 1
 "#])
     .with("model", json!("model-alpha"))
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"case "$(cat answer)" in
+    .manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": r#"case "$(cat answer)" in
   ok) echo '{"status":"valid","score":4.5,"feedback":"good"}' ;;
   rej) echo '{"status":"invalid","feedback":"nope"}' ;;
   coded) echo '{"status":"invalid","code":"bad_fmt","feedback":"bad format"}' ;;
   err) echo "judge exploded" >&2; exit 7 ;;
   *) echo '{"status":"valid","score":3.0,"feedback":"better"}' ;;
 esac"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 60,
-        "memory_bytes": 67108864,
+            "time_limit_seconds": 60,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     swarm.ended("agents_ended");
 

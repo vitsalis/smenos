@@ -592,16 +592,18 @@ fn agent_memory_bytes_only_cites_agent_memory_bytes_and_omit_remedy() {
 
 #[test]
 fn host_shell_command_does_not_leak_tmp_scripts_or_depend_on_rm_on_path() {
-    let swarm = Swarm::new(&["exit 1"]).judge_json(json!({
-        "sandbox": "none",
-        "command": r#"rc=$?
+    let swarm = Swarm::new(&["exit 1"]).manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "higher" },
+        "judge": {
+            "sandbox": "none",
+            "command": r#"rc=$?
 v="prefix_ok"
 printf 'rc=%s pid=%s val=%s\n' "$rc" "$$" "${v#prefix_}" > "$PACKAGE/prev_rc"
 cat > "$PACKAGE/stdin_payload"
 printf '{"status":"valid","score":1,"feedback":"ok"}\n'"#,
-        "objective": { "kind": "single-direction", "direction": "higher" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67_108_864,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     let sub_dir = swarm.root.join("sub");
     std::fs::create_dir_all(&sub_dir).expect("mkdir sub");

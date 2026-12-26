@@ -1,156 +1,16 @@
-use serde_json::{Value, json};
-use std::fmt::Display;
+use super::*;
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
-
-const STATE_WAIT: Duration = Duration::from_secs(60);
-const POLL_PAUSE: Duration = Duration::from_millis(10);
-const PROBLEM: &str = "Find the smallest number.\n";
-const MINUTES: f64 = 1.0;
-const BUDGET_DOLLARS: f64 = 10.0;
-const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
-const DEFAULT_MEMORY_BYTES: u64 = 67_108_864;
+use std::os::unix::fs::symlink;
 
 const JUDGE_DEFAULT: &str =
     r#"n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#;
 
-const SCRIPT_HEAD: &str = r#"#!/bin/sh
-session=$2
-cd "$session/work" || exit 9
-idle() { f="$session/work/.idle.$$"; mkfifo "$f" && exec 9<>"$f" && read _ <&9; }
-case "$SMENOS_AGENT" in
-"#;
-
-const SCRIPT_HEAD_FATAL_EXIT1: &str = r#"#!/bin/sh
-session=$2
-cd "$session/work" || exit 9
-idle() { f="$session/work/.idle.$$"; mkfifo "$f" && exec 9<>"$f" && read _ <&9; }
-trap 'rc=$?; if [ "$rc" -eq 1 ] && [ -d "$session" ]; then printf '\''{"event":"tool","command":"true","exit":0}\n{"event":"end","reason":"failed","fatal":true}\n'\'' >> "$session/journal.jsonl"; fi; exit "$rc"' EXIT
-case "$SMENOS_AGENT" in
-"#;
-
-static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
-
-fn must<T, E: Display>(result: Result<T, E>, context: &str) -> T {
-    match result {
-        Ok(value) => value,
-        Err(error) => panic!("{context}: {error}"),
-    }
-}
-
-fn some<T>(option: Option<T>, context: &str) -> T {
-    match option {
-        Some(value) => value,
-        None => panic!("{context}"),
-    }
-}
-
-fn pause_poll() {
-    let (_tx, rx) = mpsc::channel::<()>();
-    let _ = rx.recv_timeout(POLL_PAUSE);
-}
-
-fn wait_for(what: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + STATE_WAIT;
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        pause_poll();
-    }
-}
-
-fn read(path: &Path) -> String {
-    must(
-        std::fs::read_to_string(path),
-        &format!("read {}", path.display()),
-    )
-}
-
-fn exited(child: &mut Child) -> ExitStatus {
-    let deadline = Instant::now() + STATE_WAIT;
-    loop {
-        if let Some(status) = must(child.try_wait(), "poll swarm child") {
-            return status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("swarm did not end within {STATE_WAIT:?}");
-        }
-        pause_poll();
-    }
-}
-
-fn finished(mut child: Child) -> Output {
-    exited(&mut child);
-    must(child.wait_with_output(), "read swarm output")
-}
-
-struct Harness {
-    root: PathBuf,
-    run: PathBuf,
-    package: PathBuf,
-    config: Value,
-    test_agent_program: Option<PathBuf>,
-    test_continue_wait_seconds: Option<String>,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-impl Harness {
-    fn new(agents: &[&str]) -> Self {
-        let base = must(
-            Path::new(env!("CARGO_TARGET_TMPDIR")).canonicalize(),
-            "canonicalize CARGO_TARGET_TMPDIR",
-        );
-        let root = base.join(format!(
-            "redteam-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
-        let run = root.join("run");
-        let package = root.join("package");
-        let openai_account = root.join("smenos-config/accounts/openai");
-        for directory in [&run, &package, &openai_account] {
-            must(std::fs::create_dir_all(directory), "create test directory");
-        }
-        must(
-            std::fs::write(package.join("brief.md"), PROBLEM),
-            "write brief.md",
-        );
-        must(
-            std::fs::write(
-                openai_account.join("auth.json"),
-                r#"{"provider":"openai-responses","api_key":"sk-test-default"}"#,
-            ),
-            "write auth.json",
-        );
-        let mut script = SCRIPT_HEAD_FATAL_EXIT1.to_owned();
-        for (index, body) in agents.iter().enumerate() {
-            script.push_str(&format!("{})\n{body}\n;;\n", index + 1));
-        }
-        script.push_str("esac\n");
-        let program = root.join("agent.sh");
-        must(
-            std::fs::write(
-                &program,
-                script.replace("$ROOT", &root.display().to_string()),
-            ),
-            "write agent.sh",
-        );
-        must(
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)),
-            "chmod agent.sh",
-        );
-        let manifest_value = json!({
+fn redteam_swarm(agents: &[&str], fatal_with_tool: bool) -> Swarm {
+    Swarm::new_inotify(agents, fatal_with_tool)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(MINUTES))
+        .with("budget_dollars", json!(BUDGET_DOLLARS))
+        .manifest_json(json!({
             "objective": {
                 "kind": "single-direction",
                 "direction": "lower",
@@ -162,125 +22,23 @@ impl Harness {
                 "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
                 "memory_bytes": DEFAULT_MEMORY_BYTES,
             },
-        });
-        must(
-            std::fs::write(package.join("manifest.json"), manifest_value.to_string()),
-            "write manifest.json",
-        );
-        let config = json!({
-            "package": package,
-            "agents": agents.len(),
-            "model": "model-under-test",
-            "reasoning_effort": "high",
-            "minutes": MINUTES,
-            "budget_dollars": BUDGET_DOLLARS,
-            "sandbox": "bwrap",
-            "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "api_base": "http://127.0.0.1:9",
-            "bash_timeout_seconds": 60,
-        });
-        Self {
-            root,
-            run,
-            package,
-            config,
-            test_agent_program: Some(program),
-            test_continue_wait_seconds: Some("0".to_owned()),
-        }
-    }
+        }))
+}
 
-    fn allow_restarts(self) -> Self {
-        if let Some(program) = &self.test_agent_program {
-            let current = read(program);
-            let updated = current.replacen(SCRIPT_HEAD_FATAL_EXIT1, SCRIPT_HEAD, 1);
-            must(std::fs::write(program, updated), "rewrite agent.sh");
-        }
-        self
-    }
-
-    fn judge_spec(self, judge: Value) -> Self {
-        let manifest_val = json!({
-            "objective": {
-                "kind": "single-direction",
-                "direction": "lower",
-            },
-            "judge": judge,
-        });
-        must(
-            std::fs::write(self.package.join("manifest.json"), manifest_val.to_string()),
-            "write custom manifest.json",
-        );
-        self
-    }
-
-    fn with(mut self, key: &str, value: Value) -> Self {
-        self.config[key] = value;
-        self
-    }
-
-    fn work(&self, agent: u32, relative: &str) -> PathBuf {
-        self.run
-            .join("agents")
-            .join(agent.to_string())
-            .join("work")
-            .join(relative)
-    }
-
-    fn result(&self, author: &str, number: u64) -> Value {
-        let path = self
-            .run
-            .join("results")
-            .join(author)
-            .join(format!("{number}.json"));
-        must(serde_json::from_str(&read(&path)), "parse result json")
-    }
-
-    fn config_write(&self) {
-        must(
-            std::fs::write(self.run.join("config.json"), self.config.to_string()),
-            "write config.json",
-        );
-    }
-
-    fn command(&self, subcommand: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_smenos"));
-        command.env("SMENOS_CONFIG_DIR", self.root.join("smenos-config"));
-        match &self.test_agent_program {
-            Some(program) => {
-                command.env("SMENOS_TEST_AGENT_PROGRAM", program);
-            }
-            None => {
-                command.env_remove("SMENOS_TEST_AGENT_PROGRAM");
-            }
-        }
-        match &self.test_continue_wait_seconds {
-            Some(seconds) => {
-                command.env("SMENOS_TEST_CONTINUE_WAIT_SECONDS", seconds);
-            }
-            None => {
-                command.env_remove("SMENOS_TEST_CONTINUE_WAIT_SECONDS");
-            }
-        }
-        command.arg(subcommand).arg(&self.run);
-        command
-    }
-
-    fn spawn(&self) -> Child {
-        self.config_write();
-        must(
-            self.command("run")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn(),
-            "spawn smenos run",
-        )
-    }
+fn with_judge_spec(swarm: Swarm, judge: Value) -> Swarm {
+    swarm.manifest_json(json!({
+        "objective": {
+            "kind": "single-direction",
+            "direction": "lower",
+        },
+        "judge": judge,
+    }))
 }
 
 #[test]
 fn redteam_s1_session_tmp_symlink_escape_is_blocked_and_agent_tmp_is_isolated() {
-    let harness = Harness::new(&[r#"
+    let harness = redteam_swarm(
+        &[r#"
 if [ ! -e turn1_done ]; then
     rm -rf "$session/tmp"
     ln -s / "$session/tmp"
@@ -303,12 +61,13 @@ submit answer > /dev/null
 touch turn2_done
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
 exit 1
-"#])
-    .allow_restarts()
+"#],
+        false,
+    )
     .with("minutes", json!(5.0));
 
     let canary = harness.root.join("host_canary");
-    must(std::fs::write(&canary, "intact\n"), "write host_canary");
+    std::fs::write(&canary, "intact\n").expect("write host_canary");
 
     let output = finished(harness.spawn());
     assert_eq!(
@@ -336,11 +95,14 @@ exit 1
         "<run>/agent-tmp should be cleaned on run completion"
     );
 
-    let replace_harness = Harness::new(&[r#"
+    let replace_harness = redteam_swarm(
+        &[r#"
 echo before_replace > /tmp/persist_attempt
 touch ready
 idle
-"#]);
+"#],
+        true,
+    );
     let child = replace_harness.spawn();
     wait_for("agent ready before replace", || {
         replace_harness.work(1, "ready").exists()
@@ -349,14 +111,12 @@ idle
         read(&replace_harness.run.join("agent-tmp/1/persist_attempt")),
         "before_replace\n"
     );
-    let replace_out = must(
-        replace_harness
-            .command("replace")
-            .arg("1")
-            .stdin(Stdio::null())
-            .output(),
-        "run live smenos replace",
-    );
+    let replace_out = replace_harness
+        .command("replace")
+        .arg("1")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run live smenos replace");
     assert!(
         replace_out.status.success(),
         "{}",
@@ -365,32 +125,26 @@ idle
     wait_for("replaced agent ready", || {
         replace_harness.work(1, "ready").exists()
     });
-    let stop_out = must(
-        replace_harness
-            .command("stop")
-            .stdin(Stdio::null())
-            .output(),
-        "stop replace_harness",
-    );
+    let stop_out = replace_harness
+        .command("stop")
+        .stdin(Stdio::null())
+        .output()
+        .expect("stop replace_harness");
     assert!(stop_out.status.success());
     let _ = finished(child);
     assert!(!replace_harness.run.join("agent-tmp").exists());
 
-    let tampered = Harness::new(&["exit 1"]);
+    let tampered = redteam_swarm(&["exit 1"], true);
     let evil_target = tampered.root.join("evil_tmp_target");
-    must(
-        std::fs::create_dir_all(&evil_target),
-        "create evil_tmp_target",
-    );
-    must(
-        symlink(&evil_target, tampered.run.join("agent-tmp")),
-        "plant symlink at <run>/agent-tmp",
-    );
+    std::fs::create_dir_all(&evil_target).expect("create evil_tmp_target");
+    symlink(&evil_target, tampered.run.join("agent-tmp"))
+        .expect("plant symlink at <run>/agent-tmp");
     tampered.config_write();
-    let tampered_out = must(
-        tampered.command("run").stdin(Stdio::null()).output(),
-        "run with symlinked agent-tmp",
-    );
+    let tampered_out = tampered
+        .command("run")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run with symlinked agent-tmp");
     assert_eq!(tampered_out.status.code(), Some(1));
     let tampered_err = String::from_utf8_lossy(&tampered_out.stderr);
     assert!(
@@ -426,25 +180,30 @@ printf '{{"status":"valid","score":1,"feedback":%s}}\n' "$(python3 -c 'import js
     );
 
     for with_agent_memory in [false, true] {
-        let mut harness = Harness::new(&[&format!(
-            r#"
+        let mut harness = with_judge_spec(
+            redteam_swarm(
+                &[&format!(
+                    r#"
 ({dump_proc_environ}) > worker_leaks.json
 echo 1 > answer
 submit answer > /dev/null
 exit 1
 "#
-        )])
-        .judge_spec(json!({
-            "sandbox": "bwrap",
-            "command": judge_script,
-            "time_limit_seconds": 15,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        }));
+                )],
+                true,
+            ),
+            json!({
+                "sandbox": "bwrap",
+                "command": judge_script,
+                "time_limit_seconds": 15,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            }),
+        );
         if with_agent_memory {
             harness = harness.with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES));
         }
         harness.config_write();
-        let _ = finished(must(
+        let _ = finished(
             harness
                 .command("run")
                 .env("GH_TOKEN", "ghp_CANARY_SECRET_9911")
@@ -454,13 +213,10 @@ exit 1
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .spawn(),
-            "spawn smenos with canary secrets",
-        ));
-        let worker_report: Value = must(
-            serde_json::from_str(&read(&harness.work(1, "worker_leaks.json"))),
-            "parse worker_leaks.json",
+                .spawn()
+                .expect("spawn smenos with canary secrets"),
         );
+        let worker_report = read_json(&harness.work(1, "worker_leaks.json"));
         assert_eq!(
             worker_report["leaks"],
             json!([]),
@@ -472,10 +228,9 @@ exit 1
         );
         let judged = harness.result("1", 1);
         assert_eq!(judged["verdict"], "valid", "judge failed: {judged}");
-        let judge_report: Value = must(
-            serde_json::from_str(some(judged["feedback"].as_str(), "judge feedback str")),
-            "parse judge report",
-        );
+        let judge_report: Value =
+            serde_json::from_str(judged["feedback"].as_str().expect("judge feedback str"))
+                .expect("parse judge report");
         assert_eq!(
             judge_report["leaks"],
             json!([]),
@@ -491,27 +246,32 @@ exit 1
 set -u
 printf '{"status":"valid","score":1,"feedback":"%s|%s"}\n' "$VIRTUAL_ENV" "$CUSTOM_HOST_VAR"
 "#;
-    let none_harness = Harness::new(&[r#"
+    let none_harness = with_judge_spec(
+        redteam_swarm(
+            &[r#"
 set -u
 printf '%s|%s|%s\n' "$HOME" "$VIRTUAL_ENV" "$CUSTOM_HOST_VAR" > host_env_seen.txt
 echo 1 > answer
 submit answer > /dev/null
 exit 1
-"#])
-    .with("sandbox", json!("none"))
-    .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
-    .judge_spec(json!({
-        "sandbox": "none",
-        "command": none_judge_cmd,
-        "time_limit_seconds": 15,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
+"#],
+            true,
+        )
+        .with("sandbox", json!("none"))
+        .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES)),
+        json!({
+            "sandbox": "none",
+            "command": none_judge_cmd,
+            "time_limit_seconds": 15,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
+    );
     let custom_home = none_harness.root.join("host-home");
     let custom_venv = none_harness.root.join("host-venv");
-    must(std::fs::create_dir_all(&custom_home), "create custom_home");
-    must(std::fs::create_dir_all(&custom_venv), "create custom_venv");
+    std::fs::create_dir_all(&custom_home).expect("create custom_home");
+    std::fs::create_dir_all(&custom_venv).expect("create custom_venv");
     none_harness.config_write();
-    let _ = finished(must(
+    let _ = finished(
         none_harness
             .command("run")
             .env("HOME", &custom_home)
@@ -520,9 +280,9 @@ exit 1
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn(),
-        "spawn sandbox none run with host env",
-    ));
+            .spawn()
+            .expect("spawn sandbox none run with host env"),
+    );
     let expected_worker = format!(
         "{}|{}|host-ok-77",
         custom_home.display(),
@@ -586,26 +346,28 @@ printf '{{"status":"valid","score":1,"feedback":%s}}\n' "$(python3 -c 'import js
 "#
     );
 
-    let isolated = Harness::new(&[&format!(
-        r#"
+    let isolated = with_judge_spec(
+        redteam_swarm(
+            &[&format!(
+                r#"
 ({probe_resolve}) > resolve_report.json
 echo 1 > answer
 submit answer > /dev/null
 exit 1
 "#
-    )])
-    .judge_spec(json!({
-        "sandbox": "bwrap",
-        "command": judge_cmd,
-        "time_limit_seconds": 15,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
+            )],
+            true,
+        ),
+        json!({
+            "sandbox": "bwrap",
+            "command": judge_cmd,
+            "time_limit_seconds": 15,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
+    );
     let _ = finished(isolated.spawn());
 
-    let worker_report: Value = must(
-        serde_json::from_str(&read(&isolated.work(1, "resolve_report.json"))),
-        "parse isolated worker resolve report",
-    );
+    let worker_report = read_json(&isolated.work(1, "resolve_report.json"));
     assert_eq!(
         worker_report["varlink_connected"], false,
         "S3 EXPLOIT SUCCEEDED: --unshare-net worker connected to host /run/systemd/resolve/io.systemd.Resolve: {worker_report}"
@@ -616,15 +378,12 @@ exit 1
         "isolated worker mounted entries under /run/systemd/resolve: {worker_report}"
     );
 
-    let judge_feedback = some(
-        isolated.result("1", 1)["feedback"].as_str(),
-        "judge feedback string",
-    )
-    .to_owned();
-    let judge_report: Value = must(
-        serde_json::from_str(&judge_feedback),
-        "parse judge resolve report",
-    );
+    let judge_feedback = isolated.result("1", 1)["feedback"]
+        .as_str()
+        .expect("judge feedback string")
+        .to_owned();
+    let judge_report: Value =
+        serde_json::from_str(&judge_feedback).expect("parse judge resolve report");
     assert_eq!(
         judge_report["varlink_connected"], false,
         "S3 EXPLOIT SUCCEEDED: --unshare-net judge connected to host /run/systemd/resolve/io.systemd.Resolve: {judge_report}"
@@ -635,26 +394,25 @@ exit 1
         "isolated judge mounted entries under /run/systemd/resolve: {judge_report}"
     );
 
-    let host_net = Harness::new(&[&format!(
-        r#"
+    let host_net = redteam_swarm(
+        &[&format!(
+            r#"
 ({probe_resolve}) > resolve_report.json
 exit 1
 "#
-    )])
+        )],
+        true,
+    )
     .with("allow_host_network", json!(true));
     let _ = finished(host_net.spawn());
-    let host_net_report: Value = must(
-        serde_json::from_str(&read(&host_net.work(1, "resolve_report.json"))),
-        "parse host_network worker resolve report",
-    );
+    let host_net_report = read_json(&host_net.work(1, "resolve_report.json"));
     assert_eq!(
         host_net_report["varlink_connected"], false,
         "allow_host_network worker must not expose /run/systemd/resolve/io.systemd.Resolve socket: {host_net_report}"
     );
-    let present = some(
-        host_net_report["present"].as_object(),
-        "present object in host_net_report",
-    );
+    let present = host_net_report["present"]
+        .as_object()
+        .expect("present object in host_net_report");
     assert!(!present.contains_key("/run/systemd/resolve/io.systemd.Resolve"));
     assert!(!present.contains_key("/run/systemd/resolve/io.systemd.Resolve.Monitor"));
     if std::fs::metadata("/run/systemd/resolve/stub-resolv.conf").is_ok_and(|m| m.is_file()) {
@@ -667,10 +425,7 @@ exit 1
 
 #[test]
 fn redteam_s4_new_session_ipc_isolation_package_allowlist_masking_and_cross_tree_hardlinks() {
-    let host_ipc_ns = must(
-        std::fs::read_link("/proc/self/ns/ipc"),
-        "read host /proc/self/ns/ipc",
-    );
+    let host_ipc_ns = std::fs::read_link("/proc/self/ns/ipc").expect("read host /proc/self/ns/ipc");
 
     let probe_worker_ns_and_pkg = r#"
 python3 - "$HOST_PKG" <<'PY'
@@ -739,9 +494,11 @@ print(json.dumps({"status": "valid", "score": 1.0, "feedback": json.dumps(info)}
 PY
 "#;
 
-    let harness = Harness::new(&[
-        &format!(
-            r#"
+    let harness = with_judge_spec(
+        redteam_swarm(
+            &[
+                &format!(
+                    r#"
 HOST_PKG="$ROOT/package"
 export HOST_PKG
 ({probe_worker_ns_and_pkg}) > ns_pkg.json
@@ -749,22 +506,25 @@ echo 1 > answer
 submit answer > /dev/null
 exit 1
 "#
-        ),
-        &format!(
-            r#"
+                ),
+                &format!(
+                    r#"
 HOST_PKG="$ROOT/package"
 export HOST_PKG
 ({probe_worker_ns_and_pkg}) > ns_pkg.json
 exit 1
 "#
+                ),
+            ],
+            true,
         ),
-    ])
-    .judge_spec(json!({
-        "sandbox": "bwrap",
-        "command": judge_ns_cmd,
-        "time_limit_seconds": 15,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
+        json!({
+            "sandbox": "bwrap",
+            "command": judge_ns_cmd,
+            "time_limit_seconds": 15,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
+    );
 
     let git_objects = harness.package.join(".git/objects");
     let git_hooks = harness.package.join(".git/hooks");
@@ -778,66 +538,44 @@ exit 1
         &pkg_judge,
         &pkg_referee,
     ] {
-        must(std::fs::create_dir_all(dir), "create package subdirs");
+        std::fs::create_dir_all(dir).expect("create package subdirs");
     }
-    must(
-        std::fs::write(pkg_public.join("hint.txt"), "public-data\n"),
-        "write public/hint.txt",
-    );
-    must(
-        std::fs::write(pkg_judge.join("secret.txt"), "JUDGE_ONLY_42\n"),
-        "write judge/secret.txt",
-    );
-    must(
-        std::fs::write(pkg_referee.join("policy.txt"), "REFEREE_ONLY_99\n"),
-        "write referee/policy.txt",
-    );
-    must(
-        symlink(
-            Path::new("../../public/hint.txt"),
-            git_hooks.join("pre-commit"),
-        ),
-        "create .git/hooks/pre-commit relative symlink outside .git",
-    );
-    must(
-        symlink(
-            Path::new("/nonexistent/git-annex/missing"),
-            git_objects.join("broken_link"),
-        ),
-        "create broken symlink inside .git",
-    );
-    must(
-        std::fs::write(harness.package.join(".git/HEAD"), "ref: refs/heads/main\n"),
-        "write .git/HEAD",
-    );
-    must(
-        std::fs::write(
-            git_objects.join("secret_history"),
-            "SECRET_JUDGE_SOLUTION_42",
-        ),
-        "write .git secret history",
-    );
+    std::fs::write(pkg_public.join("hint.txt"), "public-data\n").expect("write public/hint.txt");
+    std::fs::write(pkg_judge.join("secret.txt"), "JUDGE_ONLY_42\n")
+        .expect("write judge/secret.txt");
+    std::fs::write(pkg_referee.join("policy.txt"), "REFEREE_ONLY_99\n")
+        .expect("write referee/policy.txt");
+    symlink(
+        Path::new("../../public/hint.txt"),
+        git_hooks.join("pre-commit"),
+    )
+    .expect("create .git/hooks/pre-commit relative symlink outside .git");
+    symlink(
+        Path::new("/nonexistent/git-annex/missing"),
+        git_objects.join("broken_link"),
+    )
+    .expect("create broken symlink inside .git");
+    std::fs::write(harness.package.join(".git/HEAD"), "ref: refs/heads/main\n")
+        .expect("write .git/HEAD");
+    std::fs::write(
+        git_objects.join("secret_history"),
+        "SECRET_JUDGE_SOLUTION_42",
+    )
+    .expect("write .git secret history");
 
     let _ = finished(harness.spawn());
-    let a1: Value = must(
-        serde_json::from_str(&read(&harness.work(1, "ns_pkg.json"))),
-        "parse agent 1 ns_pkg.json",
-    );
-    let a2: Value = must(
-        serde_json::from_str(&read(&harness.work(2, "ns_pkg.json"))),
-        "parse agent 2 ns_pkg.json",
-    );
+    let a1 = read_json(&harness.work(1, "ns_pkg.json"));
+    let a2 = read_json(&harness.work(2, "ns_pkg.json"));
     let r1 = harness.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "judge result: {r1}");
-    let judge_info: Value = must(
-        serde_json::from_str(some(r1["feedback"].as_str(), "judge feedback str")),
-        "parse judge ns info",
-    );
+    let judge_info: Value =
+        serde_json::from_str(r1["feedback"].as_str().expect("judge feedback str"))
+            .expect("parse judge ns info");
 
     let host_ipc = host_ipc_ns.to_string_lossy().into_owned();
-    let a1_ipc = some(a1["ipc"].as_str(), "a1 ipc");
-    let a2_ipc = some(a2["ipc"].as_str(), "a2 ipc");
-    let j_ipc = some(judge_info["ipc"].as_str(), "judge ipc");
+    let a1_ipc = a1["ipc"].as_str().expect("a1 ipc");
+    let a2_ipc = a2["ipc"].as_str().expect("a2 ipc");
+    let j_ipc = judge_info["ipc"].as_str().expect("judge ipc");
     assert_ne!(a1_ipc, host_ipc);
     assert_ne!(a2_ipc, host_ipc);
     assert_ne!(j_ipc, host_ipc);
@@ -869,50 +607,47 @@ out = {"is_chr": stat.S_ISCHR(st.st_mode), "leaked": leaked}
 print(json.dumps({"status": "valid", "score": 1.0, "feedback": json.dumps(out)}))
 PY
 "#;
-    let gitfile_harness = Harness::new(&[r#"
+    let gitfile_harness = with_judge_spec(
+        redteam_swarm(
+            &[r#"
 echo 1 > answer
 submit answer > /dev/null
 exit 1
-"#])
-    .judge_spec(json!({
-        "sandbox": "bwrap",
-        "command": gitfile_judge_cmd,
-        "time_limit_seconds": 15,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
-    must(
-        std::fs::write(
-            gitfile_harness.package.join(".git"),
-            "gitdir: /host/secret/.git/worktrees/pkg\n",
+"#],
+            true,
         ),
-        "write worktree .git gitfile",
+        json!({
+            "sandbox": "bwrap",
+            "command": gitfile_judge_cmd,
+            "time_limit_seconds": 15,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
     );
+    std::fs::write(
+        gitfile_harness.package.join(".git"),
+        "gitdir: /host/secret/.git/worktrees/pkg\n",
+    )
+    .expect("write worktree .git gitfile");
     let _ = finished(gitfile_harness.spawn());
-    let gf: Value = must(
-        serde_json::from_str(some(
-            gitfile_harness.result("1", 1)["feedback"].as_str(),
-            "gitfile judge feedback",
-        )),
-        "parse gitfile judge feedback",
-    );
+    let gf: Value = serde_json::from_str(
+        gitfile_harness.result("1", 1)["feedback"]
+            .as_str()
+            .expect("gitfile judge feedback"),
+    )
+    .expect("parse gitfile judge feedback");
     assert_eq!(gf["is_chr"], true);
     assert_eq!(gf["leaked"], "");
 
-    let symlink_git = Harness::new(&["exit 1"]);
+    let symlink_git = redteam_swarm(&["exit 1"], true);
     let outside_git = symlink_git.root.join("real-git");
-    must(std::fs::create_dir_all(&outside_git), "create outside_git");
-    must(
-        symlink(&outside_git, symlink_git.package.join(".git")),
-        "symlink .git",
-    );
-    let sym_out = must(
-        Command::new(env!("CARGO_BIN_EXE_smenos"))
-            .args(["check"])
-            .arg(&symlink_git.package)
-            .stdin(Stdio::null())
-            .output(),
-        "check package with symlink .git",
-    );
+    std::fs::create_dir_all(&outside_git).expect("create outside_git");
+    symlink(&outside_git, symlink_git.package.join(".git")).expect("symlink .git");
+    let sym_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["check"])
+        .arg(&symlink_git.package)
+        .stdin(Stdio::null())
+        .output()
+        .expect("check package with symlink .git");
     assert_eq!(sym_out.status.code(), Some(1));
     let sym_err = String::from_utf8_lossy(&sym_out.stderr);
     assert!(
@@ -925,22 +660,20 @@ exit 1
         ("workspace", "judge"),
         ("baseline", "referee"),
     ] {
-        let hl_pkg = Harness::new(&["exit 1"]);
+        let hl_pkg = redteam_swarm(&["exit 1"], true);
         let src_dir = hl_pkg.package.join(forbidden_dir);
         let dst_dir = hl_pkg.package.join(tree);
-        must(std::fs::create_dir_all(&src_dir), "mkdir forbidden");
-        must(std::fs::create_dir_all(&dst_dir), "mkdir exposed tree");
+        std::fs::create_dir_all(&src_dir).expect("mkdir forbidden");
+        std::fs::create_dir_all(&dst_dir).expect("mkdir exposed tree");
         let secret_file = src_dir.join("secret_key");
-        must(std::fs::write(&secret_file, "top-secret"), "write secret");
-        must(
-            std::fs::hard_link(&secret_file, dst_dir.join("leaked")),
-            "cross-tree hardlink",
-        );
+        std::fs::write(&secret_file, "top-secret").expect("write secret");
+        std::fs::hard_link(&secret_file, dst_dir.join("leaked")).expect("cross-tree hardlink");
         hl_pkg.config_write();
-        let hl_out = must(
-            hl_pkg.command("run").stdin(Stdio::null()).output(),
-            "run with cross-tree hardlink",
-        );
+        let hl_out = hl_pkg
+            .command("run")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run with cross-tree hardlink");
         assert_eq!(hl_out.status.code(), Some(1));
         let hl_err = String::from_utf8_lossy(&hl_out.stderr);
         assert!(
@@ -949,28 +682,21 @@ exit 1
         );
     }
 
-    let hardlink_git = Harness::new(&["exit 1"]);
+    let hardlink_git = redteam_swarm(&["exit 1"], true);
     let pack_dir = hardlink_git.package.join(".git/objects");
     let judge_dir = hardlink_git.package.join("judge");
-    must(std::fs::create_dir_all(&pack_dir), "create .git/objects");
-    must(std::fs::create_dir_all(&judge_dir), "create judge");
+    std::fs::create_dir_all(&pack_dir).expect("create .git/objects");
+    std::fs::create_dir_all(&judge_dir).expect("create judge");
     let secret_obj = pack_dir.join("obj1");
-    must(
-        std::fs::write(&secret_obj, "secret-commit"),
-        "write .git/objects/obj1",
-    );
-    must(
-        std::fs::hard_link(&secret_obj, judge_dir.join("leaked_obj")),
-        "hardlink judge/leaked_obj to .git/objects/obj1",
-    );
-    let hl_git_out = must(
-        Command::new(env!("CARGO_BIN_EXE_smenos"))
-            .arg("check")
-            .arg(&hardlink_git.package)
-            .stdin(Stdio::null())
-            .output(),
-        "check package with hardlinked .git object",
-    );
+    std::fs::write(&secret_obj, "secret-commit").expect("write .git/objects/obj1");
+    std::fs::hard_link(&secret_obj, judge_dir.join("leaked_obj"))
+        .expect("hardlink judge/leaked_obj to .git/objects/obj1");
+    let hl_git_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .arg("check")
+        .arg(&hardlink_git.package)
+        .stdin(Stdio::null())
+        .output()
+        .expect("check package with hardlinked .git object");
     assert_eq!(hl_git_out.status.code(), Some(1));
     let hl_git_err = String::from_utf8_lossy(&hl_git_out.stderr);
     assert!(
@@ -987,13 +713,11 @@ exit 1
         "/run/smenos-proxy.sock",
         "/run/smenos-stage.sh",
     ] {
-        let init_out = must(
-            Command::new(env!("CARGO_BIN_EXE_smenos"))
-                .args(["init-package", reserved])
-                .stdin(Stdio::null())
-                .output(),
-            "run smenos init-package on reserved path",
-        );
+        let init_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .args(["init-package", reserved])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run smenos init-package on reserved path");
         assert_eq!(
             init_out.status.code(),
             Some(1),
@@ -1035,20 +759,25 @@ read _ <&9
 printf '{"status":"valid","score":1,"feedback":"%s"}\n' "$(printf '%s' "$cg" | tr '\n' ' ')"
 "#;
 
-    let harness = Harness::new(&[r#"
+    let harness = with_judge_spec(
+        redteam_swarm(
+            &[r#"
 cat /proc/self/cgroup > agent_cgroup.txt
 echo 1 > answer
 submit answer > /dev/null
 touch agent_in_scope
 idle
-"#])
-    .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
-    .judge_spec(json!({
-        "sandbox": "none",
-        "command": judge_cgroup_cmd,
-        "time_limit_seconds": 30,
-        "memory_bytes": DEFAULT_MEMORY_BYTES,
-    }));
+"#],
+            true,
+        )
+        .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES)),
+        json!({
+            "sandbox": "none",
+            "command": judge_cgroup_cmd,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
+    );
 
     let child = harness.spawn();
     wait_for("agent and judge active in scopes", || {
@@ -1057,10 +786,10 @@ idle
     });
 
     let agent_cgroup = read(&harness.work(1, "agent_cgroup.txt"));
-    let agent_rel = some(
-        agent_cgroup.trim().strip_prefix("0::/"),
-        "strip 0::/ from agent cgroup",
-    );
+    let agent_rel = agent_cgroup
+        .trim()
+        .strip_prefix("0::/")
+        .expect("strip 0::/ from agent cgroup");
     let agent_pids_max = read(&Path::new("/sys/fs/cgroup").join(agent_rel).join("pids.max"));
     assert_eq!(agent_pids_max.trim(), "4096");
     let agent_parsed = parse_scope_pid_and_tag(&agent_cgroup, "agent");
@@ -1069,28 +798,26 @@ idle
         "expected smenos-agent-<pid>-<16hex>-<seq>.scope, got: {agent_cgroup}"
     );
 
-    must(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(harness.package.join("release_judge.fifo"))
-            .and_then(|mut fifo| fifo.write_all(b"go\n")),
-        "release judge fifo",
-    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(harness.package.join("release_judge.fifo"))
+        .and_then(|mut fifo| fifo.write_all(b"go\n"))
+        .expect("release judge fifo");
     wait_for("submission 1 judged", || {
         harness.run.join("results/1/1.json").exists()
     });
-    let stop_first = must(
-        harness.command("stop").stdin(Stdio::null()).output(),
-        "stop scope check harness",
-    );
+    let stop_first = harness
+        .command("stop")
+        .stdin(Stdio::null())
+        .output()
+        .expect("stop scope check harness");
     assert!(stop_first.status.success());
     let _ = finished(child);
 
-    let judge_feedback = some(
-        harness.result("1", 1)["feedback"].as_str(),
-        "judge cgroup feedback",
-    )
-    .to_owned();
+    let judge_feedback = harness.result("1", 1)["feedback"]
+        .as_str()
+        .expect("judge cgroup feedback")
+        .to_owned();
     let judge_parsed = parse_scope_pid_and_tag(&judge_feedback, "judge");
     assert!(
         judge_parsed.is_some(),
@@ -1098,11 +825,11 @@ idle
     );
     assert_eq!(agent_parsed, judge_parsed);
 
-    let no_systemctl = Harness::new(&["exit 1"])
+    let no_systemctl = redteam_swarm(&["exit 1"], true)
         .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES))
         .with("agent_cpus", json!(1.0));
     let synth_bin = no_systemctl.root.join("synth-bin");
-    must(std::fs::create_dir_all(&synth_bin), "create synth-bin");
+    std::fs::create_dir_all(&synth_bin).expect("create synth-bin");
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     for tool in ["systemd-run", "bwrap", "sh", "true"] {
         if let Some(found) = inherited_path
@@ -1111,18 +838,16 @@ idle
             .map(|d| Path::new(d).join(tool))
             .find(|p| p.is_file())
         {
-            must(symlink(found, synth_bin.join(tool)), "symlink tool");
+            symlink(found, synth_bin.join(tool)).expect("symlink tool");
         }
     }
     no_systemctl.config_write();
-    let missing_out = must(
-        no_systemctl
-            .command("run")
-            .env("PATH", &synth_bin)
-            .stdin(Stdio::null())
-            .output(),
-        "run without systemctl on PATH",
-    );
+    let missing_out = no_systemctl
+        .command("run")
+        .env("PATH", &synth_bin)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run without systemctl on PATH");
     assert_eq!(missing_out.status.code(), Some(1));
     let missing_err = String::from_utf8_lossy(&missing_out.stderr);
     assert!(
@@ -1131,55 +856,50 @@ idle
         "expected systemctl probe error, got: {missing_err}"
     );
 
-    let stalled = Harness::new(&[r#"
+    let stalled = redteam_swarm(
+        &[r#"
 touch started
 idle
-"#])
+"#],
+        true,
+    )
     .with("agent_memory_bytes", json!(DEFAULT_MEMORY_BYTES));
     let fake_bin = stalled.root.join("fake-systemctl-bin");
-    must(
-        std::fs::create_dir_all(&fake_bin),
-        "create fake-systemctl-bin",
-    );
+    std::fs::create_dir_all(&fake_bin).expect("create fake-systemctl-bin");
     let fake_systemctl = fake_bin.join("systemctl");
     let fake_pid_file = stalled.root.join("fake_systemctl.pid");
     let fake_fifo = stalled.root.join("fake_systemctl.fifo");
-    must(
-        std::fs::write(
-            &fake_systemctl,
-            format!(
-                "#!/bin/sh\necho $$ > {}\nmkfifo {}\nexec 9<>{}\nread _ <&9\n",
-                fake_pid_file.display(),
-                fake_fifo.display(),
-                fake_fifo.display()
-            ),
+    std::fs::write(
+        &fake_systemctl,
+        format!(
+            "#!/bin/sh\necho $$ > {}\nmkfifo {}\nexec 9<>{}\nread _ <&9\n",
+            fake_pid_file.display(),
+            fake_fifo.display(),
+            fake_fifo.display()
         ),
-        "write stalling systemctl",
-    );
-    must(
-        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)),
-        "chmod stalling systemctl",
-    );
+    )
+    .expect("write stalling systemctl");
+    std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod stalling systemctl");
     let combined_path = format!("{}:{inherited_path}", fake_bin.display());
     stalled.config_write();
-    let mut stalled_child = must(
-        stalled
-            .command("run")
-            .env("PATH", combined_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        "spawn smenos with stalling systemctl",
-    );
+    let mut stalled_child = stalled
+        .command("run")
+        .env("PATH", combined_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn smenos with stalling systemctl");
     wait_for("stalled test agent started", || {
         stalled.work(1, "started").exists()
     });
     let stop_started = Instant::now();
-    let stop_out = must(
-        stalled.command("stop").stdin(Stdio::null()).output(),
-        "run smenos stop on stalled systemctl run",
-    );
+    let stop_out = stalled
+        .command("stop")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run smenos stop on stalled systemctl run");
     assert!(
         stop_out.status.success(),
         "{}",

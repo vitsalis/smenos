@@ -2,17 +2,10 @@ use super::*;
 
 #[test]
 fn test_judge_command_bwrap_preflight_proxy_and_chunked_unix_http() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::net::TcpListener;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("tests dir")
-        .join(format!(
-            "test-judge-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("test-judge");
     let pkg = root.join("pkg");
     let cfg_dir = root.join("cfg");
     std::fs::create_dir_all(pkg.join("judge")).expect("mkdir judge");
@@ -25,28 +18,13 @@ fn test_judge_command_bwrap_preflight_proxy_and_chunked_unix_http() {
     .expect("write auth");
     std::fs::write(pkg.join("brief.md"), "Test package.\n").expect("write brief");
     std::fs::write(pkg.join("baseline/answer"), "42\n").expect("write baseline");
-    std::fs::write(
-        pkg.join("manifest.json"),
-        json!({
-            "objective": { "kind": "single-direction", "direction": "higher" },
-            "judge": {
-                "sandbox": "bwrap",
-                "command": r#"python3 - <<'PY'
+    let judge_cmd = format!(
+        r#"python3 - <<'PY'
 import http.client, json, os, socket
-
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path, timeout=30):
-        super().__init__("localhost", timeout=timeout)
-        self._socket_path = socket_path
-    def connect(self):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(self._socket_path)
-        self.sock = sock
-
+{py_unix_http}
 val = open("answer").read().strip()
 if val == "reject":
-    print(json.dumps({"status": "invalid", "code": "bad_value", "feedback": "rejected value\ndetail line"}))
+    print(json.dumps({{"status": "invalid", "code": "bad_value", "feedback": "rejected value\ndetail line"}}))
 elif val == "crash":
     raise RuntimeError("judge boom")
 elif val == "probe-proxy":
@@ -57,19 +35,26 @@ elif val == "probe-proxy":
     body = resp.read().decode("utf-8", "replace")
     ok = (sock == "/run/smenos-proxy.sock") and (resp.status in (403, 404, 405))
     if ok:
-        print(json.dumps({"status": "valid", "score": float(resp.status), "feedback": f"proxy status={resp.status} body={body}"}))
+        print(json.dumps({{"status": "valid", "score": float(resp.status), "feedback": f"proxy status={{resp.status}} body={{body}}"}}))
     else:
-        print(json.dumps({"status": "invalid", "feedback": f"sock={sock} status={resp.status}"}))
+        print(json.dumps({{"status": "invalid", "feedback": f"sock={{sock}} status={{resp.status}}"}}))
 else:
-    print(json.dumps({"status": "valid", "score": float(val), "feedback": f"scored {val}"}))
+    print(json.dumps({{"status": "valid", "score": float(val), "feedback": f"scored {{val}}"}}))
 PY"#,
+        py_unix_http = PY_UNIX_HTTP_CONN,
+    );
+    write_json(
+        &pkg.join("manifest.json"),
+        &json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "sandbox": "bwrap",
+                "command": judge_cmd,
                 "time_limit_seconds": 30,
-                "memory_bytes": 134217728,
+                "memory_bytes": 134_217_728,
             },
-        })
-        .to_string(),
-    )
-    .expect("write manifest.json");
+        }),
+    );
 
     let base_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
@@ -258,31 +243,9 @@ PY"#,
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked upstream");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        for mut stream in listener.incoming().flatten() {
+            if read_http_request(&stream).is_none() {
                 continue;
-            }
-            let mut content_length = 0_usize;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, val)) = trimmed.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    content_length = val.trim().parse().unwrap_or(0);
-                }
-            }
-            if content_length > 0 {
-                let mut discard = vec![0_u8; content_length];
-                let _ = reader.read_exact(&mut discard);
             }
             let part1 = r#"{"score":99.5,"usage":{"input_tokens":1000,"output_tokens":500},"#;
             let part2 = r#""note":"chunked-ok"}"#;
@@ -293,9 +256,8 @@ PY"#,
                 part2.len(),
                 part2
             );
-            let mut writer = stream;
-            let _ = writer.write_all(resp.as_bytes());
-            let _ = writer.flush();
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
         }
     });
 
@@ -309,6 +271,23 @@ exit 1
         "judge-acct",
         &read(&cfg_dir.join("accounts/judge-acct/auth.json")),
     );
+    let chunked_cmd = format!(
+        r#"python3 - <<'PY'
+import http.client, json, os, socket
+{py_unix_http}
+conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
+conn.request(
+    "POST",
+    "/responses",
+    body=json.dumps({{"model": "gpt-5.4", "input": "score"}}),
+    headers={{"Content-Type": "application/json"}},
+)
+resp = conn.getresponse()
+data = json.loads(resp.read().decode("utf-8"))
+print(json.dumps({{"status": "valid", "score": data["score"], "feedback": data["note"]}}))
+PY"#,
+        py_unix_http = PY_UNIX_HTTP_CONN,
+    );
     let chunked_swarm = chunked_swarm
         .with(
             "judge_model",
@@ -321,35 +300,14 @@ exit 1
             }),
         )
         .with("judge_budget_dollars", json!(5.0))
-        .judge_json(json!({
-            "sandbox": "bwrap",
-            "command": r#"python3 - <<'PY'
-import http.client, json, os, socket
-
-class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path, timeout=30):
-        super().__init__("localhost", timeout=timeout)
-        self._socket_path = socket_path
-    def connect(self):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(self._socket_path)
-        self.sock = sock
-
-conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
-conn.request(
-    "POST",
-    "/responses",
-    body=json.dumps({"model": "gpt-5.4", "input": "score"}),
-    headers={"Content-Type": "application/json"},
-)
-resp = conn.getresponse()
-data = json.loads(resp.read().decode("utf-8"))
-print(json.dumps({"status": "valid", "score": data["score"], "feedback": data["note"]}))
-PY"#,
+        .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "higher" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 134217728,
+            "judge": {
+                "sandbox": "bwrap",
+                "command": chunked_cmd,
+                "time_limit_seconds": 30,
+                "memory_bytes": 134_217_728,
+            },
         }));
     chunked_swarm.ended("agents_ended");
     let r1 = chunked_swarm.result("1", 1);
@@ -361,8 +319,6 @@ PY"#,
         chunked_status.contains("judge_spend\t$0.0020 / $5.00\n"),
         "{chunked_status}"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -371,14 +327,7 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
         .join("../..")
         .canonicalize()
         .expect("repo root");
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("tests tmpdir")
-        .join(format!(
-            "md-config-extractor-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("md-config-extractor");
     let config_dir = root.join("smenos-config");
     let ensure_account = |account: &str, provider: &str| {
         let dir = config_dir.join("accounts").join(account);
@@ -677,21 +626,13 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
         manifest_blocks_checked >= 1,
         "expected at least 1 manifest block checked, got {manifest_blocks_checked}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_judge_model_enforces_account_auth_symlink_confinement() {
     use std::os::unix::fs::symlink;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("tests dir")
-        .join(format!(
-            "test-judge-bug157-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("test-judge-bug157");
     let pkg = root.join("pkg");
     let sub = root.join("sub");
     let cfg_dir = root.join("cfg");
@@ -803,19 +744,11 @@ fn test_judge_model_enforces_account_auth_symlink_confinement() {
         symdir_err.contains("symdir") && symdir_err.contains("is not a directory"),
         "expected symlinked account dir rejection, got: {symdir_err}"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_judge_blind_catalog_submission_isolated_from_baseline() {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("tests dir")
-        .join(format!(
-            "test-judge-bug090-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("test-judge-bug090");
     let pkg = root.join("pkg");
     let sub = root.join("sub");
     std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
@@ -880,21 +813,13 @@ fn test_judge_blind_catalog_submission_isolated_from_baseline() {
     let obs_json: Value = serde_json::from_slice(&obs_out.stdout).expect("parse obs json");
     assert_eq!(obs_json["status"], "invalid");
     assert_eq!(obs_json["code"], "duplicate_key");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn test_judge_sandbox_none_skips_bwrap_package_mask_checks() {
     use std::os::unix::fs::symlink;
 
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .canonicalize()
-        .expect("tests dir")
-        .join(format!(
-            "test-judge-bug089-{}-{}",
-            std::process::id(),
-            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
-        ));
+    let root = TempDir::new("test-judge-bug089");
     let pkg = root.join("pkg");
     let fake_git = root.join("external-git");
     std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
@@ -930,5 +855,4 @@ fn test_judge_sandbox_none_skips_bwrap_package_mask_checks() {
     );
     let val: Value = serde_json::from_slice(&out.stdout).expect("parse json");
     assert_eq!(val["valid"], true);
-    let _ = std::fs::remove_dir_all(&root);
 }

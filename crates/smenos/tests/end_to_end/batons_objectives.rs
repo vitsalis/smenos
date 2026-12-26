@@ -85,16 +85,18 @@ results > after_challenge
 exit 1
 "#,
     ])
-    .judge_json(json!({
+    .manifest_json(json!({
         "roles": {
             "constructor": "seed",
             "falsifier": "observe",
         },
-        "command": challenge_judge,
-        "sandbox": "bwrap",
         "objective": {"kind": "single-direction", "direction": "higher"},
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "command": challenge_judge,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }))
     .with("sandbox", json!("bwrap"));
     let falsifier_brief = swarm.brief("falsifier.md", falsifier_text.as_bytes());
@@ -157,8 +159,10 @@ n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
 "#])
-    .judge_json(json!({
-        "command": r#"python3 - <<'PY'
+    .manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "command": r#"python3 - <<'PY'
 import json, os
 pkg = os.environ.get("PACKAGE")
 run_env = os.environ.get("SMENOS_RUN")
@@ -174,9 +178,9 @@ if ok:
 else:
     print(json.dumps({"status": "invalid", "feedback": f"pkg={pkg} run={run_env} writable={writable}"}))
 PY"#,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     default_bwrap.ended("agents_ended");
     let r1 = default_bwrap.result("1", 1);

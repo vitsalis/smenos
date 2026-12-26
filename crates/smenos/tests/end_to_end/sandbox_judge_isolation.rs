@@ -115,15 +115,17 @@ esac
 "#,
     )
     .expect("write judge.sh");
-    let dir_swarm = dir_swarm.judge_json(json!({
-        "sandbox": "bwrap",
-        "command": "sh \"$PACKAGE/judge/judge.sh\"",
+    let dir_swarm = dir_swarm.manifest_json(json!({
         "objective": {
             "kind": "single-direction",
             "direction": "lower",
         },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "bwrap",
+            "command": "sh \"$PACKAGE/judge/judge.sh\"",
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
 
     let mut dchild = dir_swarm.spawn();
@@ -400,11 +402,6 @@ exit 1"#])
 
 #[test]
 fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
-
     let mismatch_swarm = Swarm::new(&["exit 0"])
         .with("provider", json!("anthropic"))
         .with("model", json!("claude-opus-4-6"))
@@ -439,12 +436,14 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
     assert!(schema_err.contains("JSON object"), "{schema_err}");
     assert!(!bad_schema_swarm.run.join("journal.jsonl").exists());
 
-    let jp_mismatch = Swarm::new(&["exit 0"]).judge_json(json!({
-        "sandbox": "bwrap",
-        "command": JUDGE,
+    let jp_mismatch = Swarm::new(&["exit 0"]).manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "bwrap",
+            "command": JUDGE,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     jp_mismatch.add_account(
         "jp-oai",
@@ -470,120 +469,48 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
     );
     assert!(!jp_mismatch.run.join("journal.jsonl").exists());
 
-    let upstream_hits = Arc::new(AtomicUsize::new(0));
-    let upstream_hits_bg = Arc::clone(&upstream_hits);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock upstream");
-    let port = listener.local_addr().expect("addr").port();
-    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_bg = Arc::clone(&seen_tokens);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                continue;
-            }
-            let mut content_length = 0_usize;
-            let mut auth_val = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((name, val)) = trimmed.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    } else if name.eq_ignore_ascii_case("authorization") {
-                        auth_val = val.trim().to_owned();
-                    }
-                }
-            }
-            if content_length > 0 {
-                let mut discard = vec![0_u8; content_length];
-                let _ = reader.read_exact(&mut discard);
-            }
-            upstream_hits_bg.fetch_add(1, Ordering::SeqCst);
-            seen_bg.lock().expect("lock").push(auth_val);
-            let body = "{}";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let mut writer = stream;
-            let _ = writer.write_all(resp.as_bytes());
-            let _ = writer.flush();
-        }
-    });
+    let (port, seen_reqs) =
+        spawn_http_server(|_req, _idx| (200, "application/json", "{}".to_owned()));
 
-    let agent_script = r#"
-python3 - <<'PY'
+    let agent_script = format!(
+        r#"python3 - <<'PY'
 import json, os, socket, time
-
+{py_unix_raw}
 def hit_proxy():
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-    chunks = []
-    while True:
-        data = s.recv(4096)
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
-
+    return unix_raw(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}")
 def wait_file(path):
     while not os.path.exists(path):
         time.sleep(0.02)
-
 open("stage1_ready", "w").close()
 wait_file("go_stage1")
 r_bad_schema = hit_proxy()
-
 open("stage2_ready", "w").close()
 wait_file("go_stage2")
 r_bad_provider = hit_proxy()
-
 open("stage3_ready", "w").close()
 wait_file("go_stage3")
 r_missing = hit_proxy()
-
 with open("proxy_redaction.json", "w") as f:
-    json.dump({
+    json.dump({{
         "bad_schema": r_bad_schema,
         "bad_provider": r_bad_provider,
         "missing": r_missing,
-    }, f)
+    }}, f)
 PY
 echo 1 > answer
 submit answer >/dev/null
 await judged 1
 idle
-"#;
+"#,
+        py_unix_raw = PY_UNIX_RAW,
+    );
 
-    let mut swarm = Swarm::new(&[agent_script])
+    let mut swarm = Swarm::new(&[&agent_script])
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")));
-    let cfg_dir = swarm.root.join("smenos-config");
-    std::fs::create_dir_all(cfg_dir.join("accounts/oai-good")).expect("mkdir oai-good");
-    let good_auth_path = cfg_dir.join("accounts/oai-good/auth.json");
-    std::fs::write(
-        &good_auth_path,
-        json!({"provider": "openai-responses", "api_key": "sk-oai-good"}).to_string(),
-    )
-    .expect("write oai-good");
-    std::fs::create_dir_all(cfg_dir.join("accounts/ant-wrong")).expect("mkdir ant-wrong");
-    std::fs::write(
-        cfg_dir.join("accounts/ant-wrong/auth.json"),
-        json!({"provider": "anthropic", "api_key": "sk-ant-wrong"}).to_string(),
-    )
-    .expect("write ant-wrong");
+    let cfg_dir = swarm.config_dir();
+    let good_auth_path = swarm.add_api_key_account("oai-good", "openai-responses", "sk-oai-good");
+    swarm.add_api_key_account("ant-wrong", "anthropic", "sk-ant-wrong");
     swarm
         .config
         .as_object_mut()
@@ -636,7 +563,7 @@ idle
     let _ = finished(child);
 
     assert_eq!(
-        upstream_hits.load(Ordering::SeqCst),
+        seen_reqs.lock().expect("lock seen").len(),
         0,
         "proxy must reject bad/mismatched credentials before contacting upstream"
     );
@@ -750,12 +677,14 @@ n=$(submit answer) || exit 2
 await judged "$n"
 exit 1
 "#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": r#"echo '{"status":"valid","score":1.7976931348623157e+308,"feedback":"huge"}'"#,
+    .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "higher" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": r#"echo '{"status":"valid","score":1.7976931348623157e+308,"feedback":"huge"}'"#,
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     fmt_swarm.ended("agents_ended");
     let mut journal_text = read(&fmt_swarm.run.join("journal.jsonl"));

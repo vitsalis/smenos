@@ -1,4 +1,7 @@
 use super::*;
+use std::io::Write;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 
 pub(crate) const STATE_WAIT: Duration = Duration::from_secs(60);
 pub(crate) const POLL_PAUSE: Duration = Duration::from_millis(10);
@@ -7,6 +10,7 @@ pub(crate) const BUILTIN_PROMPT: &str = include_str!("../../../agent/prompt.md")
 pub(crate) const MINUTES: f64 = 1.0;
 pub(crate) const BUDGET_DOLLARS: f64 = 10.0;
 pub(crate) const JUDGE_TIME_LIMIT_SECONDS: u64 = 60;
+pub(crate) const DEFAULT_MEMORY_BYTES: u64 = 67_108_864;
 pub(crate) const END_FACT: &str = "- Every agent is stopped when the run ends. Every submission whose files `submit` has copied by then and that was not retracted is still judged.\n";
 pub(crate) const JUDGE: &str = r#"n=$(cat answer); case "$n" in bad) echo '{"status":"invalid","feedback":"bad answer"}';; garbage) echo nonsense;; slow) sleep 100000;; where) echo "{\"status\":\"invalid\",\"feedback\":\"from $PACKAGE\"}";; gate) until [ -e "$PACKAGE/open" ]; do sleep 0.02; done; echo '{"status":"valid","score":1,"feedback":"ok"}';; hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"status\":\"valid\",\"score\":$3,\"feedback\":\"ok\"}";; limit\ *) set -f; set -- $n; if [ -e "$PACKAGE/judge-limit" ]; then if [ -n "${3:-}" ]; then until [ -e "$PACKAGE/$3" ]; do sleep 0.02; done; fi; python3 -c 'import os,socket; p=os.environ["SMENOS_PROXY_SOCKET"]; os.chdir(os.path.dirname(p)); s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect("./"+os.path.basename(p)); s.sendall(b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"); s.recv(4096); s.close()'; cat "$PACKAGE/judge-limit" >&2; exit 3; fi; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\"}";; fail) echo broken >&2; exit 7;; run) sub_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_id"])'); echo "{\"status\":\"invalid\",\"feedback\":\"run $(dirname "$SMENOS_BATON") $sub_id\"}";; withdraw\ *) set -f; set -- $n; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\",\"withdraws\":$3}";; refute\ *) set -f; set -- $n; echo "{\"status\":\"invalid\",\"feedback\":\"refuted\",\"withdraws\":$2}";; *) echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}";; esac"#;
 pub(crate) const FRONTIER_JUDGE: &str = r#"line=$(cat answer); case "$line" in hold\ *) rest=${line#hold }; gate=${rest%% *}; payload=${rest#* }; touch "$PACKAGE/started-$gate"; [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$gate"; until [ -e "$PACKAGE/open-$gate" ]; do sleep 0.02; done; printf '%s\n' "$payload";; *) printf '%s\n' "$line";; esac"#;
@@ -18,17 +22,167 @@ judged() { results | grep -q "^$1	"; }
 idle() { while :; do sleep 1; done; }
 case "$SMENOS_AGENT" in
 "#;
-pub(crate) const SCRIPT_HEAD_FATAL_EXIT1: &str = r#"#!/bin/sh
-session=$2
-cd "$session/work" || exit 9
-await() { until "$@" >/dev/null 2>&1; do sleep 0.02; done; }
-judged() { results | grep -q "^$1	"; }
-idle() { while :; do sleep 1; done; }
-trap 'rc=$?; if [ "$rc" -eq 1 ] && [ -d "$session" ]; then printf '\''{"event":"end","reason":"failed","fatal":true}\n'\'' >> "$session/journal.jsonl"; fi; exit "$rc"' EXIT
-case "$SMENOS_AGENT" in
+const FATAL_EXIT1_TRAP: &str = "trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$session\" ]; then printf '\\''{\"event\":\"end\",\"reason\":\"failed\",\"fatal\":true}\\n'\\'' >> \"$session/journal.jsonl\"; fi; exit \"$rc\"' EXIT\n";
+const FATAL_EXIT1_WITH_TOOL_TRAP: &str = "trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$session\" ]; then printf '\\''{\"event\":\"tool\",\"command\":\"true\",\"exit\":0}\\n{\"event\":\"end\",\"reason\":\"failed\",\"fatal\":true}\\n'\\'' >> \"$session/journal.jsonl\"; fi; exit \"$rc\"' EXIT\n";
+const INOTIFY_WAIT_FN: &str = r#"run_wait() {
+python3 - "$1" "$2" <<'PY'
+import ctypes, json, os, subprocess, sys
+mode, arg = sys.argv[1], sys.argv[2]
+def check():
+    if mode == "judged":
+        out = subprocess.check_output(["results"], text=True)
+        return any(line.startswith(arg + "\t") for line in out.splitlines())
+    if mode == "inbox_contains":
+        inbox = os.path.join(os.environ["SMENOS_SESSION"], "inbox")
+        if not os.path.isdir(inbox):
+            return False
+        for name in os.listdir(inbox):
+            p = os.path.join(inbox, name)
+            try:
+                if os.path.isfile(p) and arg in open(p, "r", encoding="utf-8", errors="replace").read():
+                    return True
+            except OSError:
+                pass
+        return False
+    if mode == "baton_measure":
+        try:
+            return float(json.load(open("/baton/record.json"))["measure"]) == float(arg)
+        except Exception:
+            return False
+    return False
+watch_dir = "/baton" if mode == "baton_measure" else os.path.join(os.environ["SMENOS_SESSION"], "inbox")
+if not check():
+    libc = ctypes.CDLL("libc.so.6")
+    fd = libc.inotify_init()
+    libc.inotify_add_watch(fd, watch_dir.encode(), 0x3FC)
+    while not check():
+        os.read(fd, 4096)
+    os.close(fd)
+PY
+}
 "#;
+pub(crate) const PY_UNIX_HTTP_CONN: &str = r#"class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+"#;
+pub(crate) const PY_UNIX_RAW: &str = r#"def unix_raw_bytes(payload, sock="/run/smenos-proxy.sock", timeout=5.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock)
+    try:
+        s.sendall(payload)
+    except OSError:
+        pass
+    chunks = []
+    while True:
+        try:
+            data = s.recv(4096)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    s.close()
+    return b"".join(chunks)
+
+def unix_raw(payload, sock="/run/smenos-proxy.sock", timeout=5.0):
+    return unix_raw_bytes(payload, sock, timeout).decode("utf-8", "replace")
+"#;
+pub(crate) const MODEL_CALL: &str = r#"echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl""#;
 
 pub(crate) static DIRECTORIES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn metered_judge_py(
+    stream: bool,
+    fixed_score: Option<f64>,
+    exit_on_402: bool,
+) -> String {
+    let score_stmt = match fixed_score {
+        Some(score) => format!("val = {score:?}"),
+        None => r#"val = float((pathlib.Path(os.environ["SMENOS_SUBMISSION"]) / "answer").read_text().strip())"#.to_owned(),
+    };
+    let body_dict = if stream {
+        r#"{"model": "gpt-5-judge", "stream": True, "input": "grade"}"#
+    } else {
+        r#"{"model": "gpt-5-judge", "input": "grade this"}"#
+    };
+    let status_check = if exit_on_402 {
+        "if b\"402\" in head:\n    sys.stderr.write(\"judge quota hit\\n\")\n    sys.exit(1)"
+    } else {
+        "assert b\"200 OK\" in head"
+    };
+    format!(
+        r#"import json, os, pathlib, socket, sys
+{PY_UNIX_RAW}
+_inp = json.loads(sys.stdin.read())
+{score_stmt}
+body = json.dumps({body_dict}).encode("utf-8")
+req = (
+    b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    + f"Content-Length: {{len(body)}}\r\nConnection: close\r\n\r\n".encode("ascii")
+    + body
+)
+raw = unix_raw_bytes(req, os.environ["SMENOS_PROXY_SOCKET"], 30.0)
+head = raw.split(b"\r\n", 1)[0]
+{status_check}
+print(json.dumps({{"status": "valid", "score": val, "feedback": "metered"}}))
+"#
+    )
+}
+
+pub(crate) fn restore_tree_permissions(root: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            restore_tree_permissions(&entry.path());
+        }
+    }
+}
+
+pub(crate) struct TempDir(pub(crate) PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        restore_tree_permissions(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .canonicalize()
+            .expect("the tests' directory")
+            .join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+            ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+        self.0.join(rel)
+    }
+}
 
 pub(crate) struct Swarm {
     pub(crate) root: PathBuf,
@@ -38,12 +192,19 @@ pub(crate) struct Swarm {
     pub(crate) judge_concurrency_val: u32,
     pub(crate) test_agent_program: Option<PathBuf>,
     pub(crate) test_continue_wait_seconds: Option<String>,
+    pub(crate) home_root: bool,
 }
 
 impl Drop for Swarm {
     fn drop(&mut self) {
+        restore_tree_permissions(&self.root);
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+pub(crate) fn pause_poll() {
+    let (_tx, rx) = mpsc::channel::<()>();
+    let _ = rx.recv_timeout(POLL_PAUSE);
 }
 
 fn poll_until(mut condition: impl FnMut() -> bool) -> bool {
@@ -55,7 +216,7 @@ fn poll_until(mut condition: impl FnMut() -> bool) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(POLL_PAUSE);
+        pause_poll();
     }
 }
 
@@ -79,6 +240,49 @@ pub(crate) fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+pub(crate) fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&read(path))
+        .unwrap_or_else(|error| panic!("parse json {}: {error}", path.display()))
+}
+
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|error| panic!("mkdir {}: {error}", parent.display()));
+    }
+    std::fs::write(path, bytes).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
+}
+
+pub(crate) fn write_json(path: &Path, value: &Value) {
+    write_bytes(path, value.to_string().as_bytes());
+}
+
+pub(crate) fn mkfifo(path: &Path) {
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap_or_else(|error| panic!("mkfifo {}: {error}", path.display()));
+    assert!(status.success(), "mkfifo failed for {}", path.display());
+}
+
+pub(crate) fn release_fifo_async(path: &Path) -> std::thread::JoinHandle<()> {
+    let target = path.to_path_buf();
+    std::thread::spawn(move || {
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&target) {
+            let _ = file.write_all(b"go\n");
+        }
+    })
+}
+
+pub(crate) fn bwrap_available() -> bool {
+    Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--unshare-pid", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success())
+}
+
 pub(crate) fn cpus() -> usize {
     std::thread::available_parallelism()
         .map(NonZeroUsize::get)
@@ -91,7 +295,8 @@ pub(crate) fn exited(child: &mut Child) -> ExitStatus {
         status = child.try_wait().expect("wait for swarm");
         status.is_some()
     }) {
-        child.kill().expect("kill swarm");
+        let _ = child.kill();
+        let _ = child.wait();
         panic!("swarm did not end");
     }
     status.expect("swarm exit status")
@@ -102,16 +307,28 @@ pub(crate) fn finished(mut child: Child) -> Output {
     child.wait_with_output().expect("read swarm's output")
 }
 
-pub(crate) fn signal(child: &Child, name: &str) {
+pub(crate) fn signal_pid(pid: u32, name: &str) {
     let status = Command::new("kill")
-        .args(["-s", name, &child.id().to_string()])
+        .args(["-s", name, &pid.to_string()])
         .status()
         .expect("run kill");
     assert!(status.success());
 }
 
+pub(crate) fn signal(child: &Child, name: &str) {
+    signal_pid(child.id(), name);
+}
+
+fn script_head_with_fatal_trap() -> String {
+    let marker = "case \"$SMENOS_AGENT\" in\n";
+    let prefix = SCRIPT_HEAD
+        .strip_suffix(marker)
+        .expect("SCRIPT_HEAD ends with case");
+    format!("{prefix}{FATAL_EXIT1_TRAP}{marker}")
+}
+
 impl Swarm {
-    pub(crate) fn new(agents: &[&str]) -> Self {
+    fn allocate(agents_len: usize, program: Option<PathBuf>, home_root: bool) -> Self {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
             .canonicalize()
             .expect("the tests' directory")
@@ -122,32 +339,13 @@ impl Swarm {
             ));
         let run = root.join("run");
         let package = root.join("package");
-        let openai_account = root.join("smenos-config/accounts/openai");
-        for directory in [&run, &package, &openai_account] {
+        for directory in [&run, &package] {
             std::fs::create_dir_all(directory).expect("create a directory");
         }
         std::fs::write(package.join("brief.md"), PROBLEM).expect("write the brief");
-        std::fs::write(
-            openai_account.join("auth.json"),
-            r#"{"provider":"openai-responses","api_key":"sk-test-default"}"#,
-        )
-        .expect("write the login");
-        let mut script = SCRIPT_HEAD_FATAL_EXIT1.to_owned();
-        for (index, body) in agents.iter().enumerate() {
-            script.push_str(&format!("{})\n{body}\n;;\n", index + 1));
-        }
-        script.push_str("esac\n");
-        let program = root.join("agent.sh");
-        std::fs::write(
-            &program,
-            script.replace("$ROOT", &root.display().to_string()),
-        )
-        .expect("write the agent");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("make the agent executable");
         let config = json!({
             "package": package,
-            "agents": agents.len(),
+            "agents": agents_len,
             "model": "model-under-test",
             "reasoning_effort": "high",
             "minutes": MINUTES,
@@ -157,33 +355,167 @@ impl Swarm {
             "api_base": "https://model.invalid",
             "bash_timeout_seconds": 60,
         });
-        Self {
+        let swarm = Self {
             root,
             run,
             package,
             config,
             judge_concurrency_val: 1,
-            test_agent_program: Some(program),
+            test_agent_program: program,
             test_continue_wait_seconds: Some("0".to_owned()),
+            home_root,
+        };
+        swarm.add_api_key_account("openai", "openai-responses", "sk-test-default");
+        swarm.judge(JUDGE_TIME_LIMIT_SECONDS, "lower")
+    }
+
+    pub(crate) fn new(agents: &[&str]) -> Self {
+        let mut swarm = Self::allocate(agents.len(), None, false);
+        let mut script = script_head_with_fatal_trap();
+        for (index, body) in agents.iter().enumerate() {
+            script.push_str(&format!("{})\n{body}\n;;\n", index + 1));
         }
-        .judge_time_limit(JUDGE_TIME_LIMIT_SECONDS)
+        script.push_str("esac\n");
+        let program = swarm.root.join("agent.sh");
+        write_bytes(
+            &program,
+            script
+                .replace("$ROOT", &swarm.root.display().to_string())
+                .as_bytes(),
+        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("make the agent executable");
+        swarm.test_agent_program = Some(program);
+        swarm
+    }
+
+    pub(crate) fn new_inotify(agents: &[&str], fatal_with_tool: bool) -> Self {
+        let agents_len = if agents.is_empty() { 1 } else { agents.len() };
+        let mut swarm = Self::allocate(agents_len, None, false)
+            .with("minutes", json!(10.0))
+            .with("budget_dollars", json!(50.0))
+            .with("api_base", json!("http://127.0.0.1:9"));
+        let program = swarm.write_inotify_script(agents, fatal_with_tool);
+        swarm.test_agent_program = Some(program);
+        swarm
+    }
+
+    pub(crate) fn bare() -> Self {
+        Self::allocate(1, None, true)
+            .with("minutes", json!(5.0))
+            .with("api_base", json!("http://127.0.0.1:9"))
+    }
+
+    pub(crate) fn config_dir(&self) -> PathBuf {
+        self.root.join("smenos-config")
+    }
+
+    pub(crate) fn write_inotify_script(&self, bodies: &[&str], fatal_with_tool: bool) -> PathBuf {
+        let trap_line = if fatal_with_tool {
+            FATAL_EXIT1_WITH_TOOL_TRAP
+        } else {
+            ""
+        };
+        let mut script = format!(
+            "#!/bin/sh\n\
+             session=$2\n\
+             export SMENOS_SESSION=\"$session\"\n\
+             cd \"$session/work\" || exit 9\n\
+             {INOTIFY_WAIT_FN}\
+             await_judged() {{ run_wait judged \"$1\"; }}\n\
+             await_inbox() {{ run_wait inbox_contains \"$1\"; }}\n\
+             await_baton_measure() {{ run_wait baton_measure \"$1\"; }}\n\
+             idle() {{ f=\"$session/work/.idle.$$\"; mkfifo \"$f\" && exec 9<>\"$f\" && read _ <&9; }}\n\
+             {trap_line}\
+             case \"$SMENOS_AGENT\" in\n",
+        );
+        for (idx, body) in bodies.iter().enumerate() {
+            script.push_str(&format!("{})\n{body}\n;;\n", idx + 1));
+        }
+        script.push_str("esac\n");
+        let path = self.root.join("agent.sh");
+        write_bytes(
+            &path,
+            script
+                .replace("$ROOT", &self.root.display().to_string())
+                .as_bytes(),
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod agent.sh");
+        path
+    }
+
+    pub(crate) fn run_inotify_scripted(&self, bodies: &[&str], fatal_with_tool: bool) -> Output {
+        let script = self.write_inotify_script(bodies, fatal_with_tool);
+        self.base_command()
+            .env("SMENOS_TEST_AGENT_PROGRAM", &script)
+            .arg("run")
+            .arg(&self.run)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run scripted smenos")
+    }
+
+    pub(crate) fn run_raw_scripted(&self, script_body: &str) -> Output {
+        let script_path = self.root.join("custom_agent.sh");
+        let full_script = format!(
+            "#!/bin/sh\nsession=$2\ncd \"$session/work\" || exit 9\n{}\n",
+            script_body.replace("$ROOT", &self.root.display().to_string())
+        );
+        write_bytes(&script_path, full_script.as_bytes());
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod custom_agent.sh");
+        self.base_command()
+            .env("SMENOS_TEST_AGENT_PROGRAM", &script_path)
+            .arg("run")
+            .arg(&self.run)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run smenos scripted")
+    }
+
+    pub(crate) fn run_builtin(&self) -> Output {
+        self.base_command()
+            .env_remove("SMENOS_TEST_AGENT_PROGRAM")
+            .arg("run")
+            .arg(&self.run)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run smenos builtin")
     }
 
     pub(crate) fn allow_restarts(self) -> Self {
-        if let Some(program) = &self.test_agent_program {
-            let current = read(program);
-            let updated = current.replacen(SCRIPT_HEAD_FATAL_EXIT1, SCRIPT_HEAD, 1);
-            std::fs::write(program, updated).expect("rewrite agent script without fatal trap");
-        }
+        let program = self
+            .test_agent_program
+            .as_ref()
+            .expect("allow_restarts requires scripted agent program");
+        let current = read(program);
+        let fatal_head = script_head_with_fatal_trap();
+        let rest = current
+            .strip_prefix(&fatal_head)
+            .expect("agent script starts with fatal trap header");
+        std::fs::write(program, format!("{SCRIPT_HEAD}{rest}"))
+            .expect("rewrite agent script without fatal trap");
         self
     }
 
     pub(crate) fn add_account(&self, name: &str, contents: &str) -> PathBuf {
-        let dir = self.root.join("smenos-config/accounts").join(name);
+        let dir = self.config_dir().join("accounts").join(name);
         std::fs::create_dir_all(&dir).expect("create account directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod account dir");
         let path = dir.join("auth.json");
         std::fs::write(&path, contents).expect("write account auth.json");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod auth.json");
         path
+    }
+
+    pub(crate) fn add_api_key_account(&self, name: &str, provider: &str, api_key: &str) -> PathBuf {
+        self.add_account(
+            name,
+            &json!({ "provider": provider, "api_key": api_key }).to_string(),
+        )
     }
 
     pub(crate) fn with_continue_wait(mut self, seconds: Option<u64>) -> Self {
@@ -191,29 +523,40 @@ impl Swarm {
         self
     }
 
-    pub(crate) fn judge_time_limit(self, seconds: u64) -> Self {
-        self.judge(seconds, "lower")
-    }
-
-    pub(crate) fn judge_direction(self, direction: &str) -> Self {
-        self.judge(JUDGE_TIME_LIMIT_SECONDS, direction)
+    fn with_judge_manifest(self, objective: Value, command: &str, seconds: u64) -> Self {
+        self.manifest_json(json!({
+            "objective": objective,
+            "judge": {
+                "sandbox": "none",
+                "command": command,
+                "time_limit_seconds": seconds,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+        }))
     }
 
     pub(crate) fn judge(self, seconds: u64, direction: &str) -> Self {
-        let concurrency = self.judge_concurrency_val;
-        self.manifest_json(json!({
-            "objective": {
-                "kind": "single-direction",
-                "direction": direction,
-            },
-            "judge": {
-                "sandbox": "none",
-                "command": JUDGE,
-                "concurrency": concurrency,
-                "time_limit_seconds": seconds,
-                "memory_bytes": 67108864,
-            },
-        }))
+        self.with_judge_manifest(
+            json!({ "kind": "single-direction", "direction": direction }),
+            JUDGE,
+            seconds,
+        )
+    }
+
+    pub(crate) fn judge_metrics(self, metrics: Value) -> Self {
+        self.with_judge_manifest(
+            json!({ "kind": "pareto-frontier", "metrics": metrics }),
+            FRONTIER_JUDGE,
+            JUDGE_TIME_LIMIT_SECONDS,
+        )
+    }
+
+    pub(crate) fn judge_collection(self) -> Self {
+        self.with_judge_manifest(
+            json!({ "kind": "catalog" }),
+            FRONTIER_JUDGE,
+            JUDGE_TIME_LIMIT_SECONDS,
+        )
     }
 
     pub(crate) fn manifest_json(self, mut value: Value) -> Self {
@@ -228,103 +571,38 @@ impl Swarm {
         self
     }
 
-    pub(crate) fn judge_json(self, value: Value) -> Self {
-        if let Some(obj) = value.as_object() {
-            if obj.contains_key("judge") && obj["judge"].is_object() {
-                return self.manifest_json(value);
-            }
-            let mut manifest = serde_json::Map::new();
-            let mut judge_map = serde_json::Map::new();
-            for (k, v) in obj {
-                if k == "objective" || k == "roles" || k == "requires" || k == "referee" {
-                    manifest.insert(k.clone(), v.clone());
-                } else {
-                    judge_map.insert(k.clone(), v.clone());
-                }
-            }
-            if self.judge_concurrency_val != 1 && !judge_map.contains_key("concurrency") {
-                judge_map.insert("concurrency".to_owned(), json!(self.judge_concurrency_val));
-            }
-            manifest.insert("judge".to_owned(), Value::Object(judge_map));
-            return self.manifest_json(Value::Object(manifest));
-        }
-        self.manifest_json(value)
-    }
-
     pub(crate) fn judge_concurrency(mut self, concurrency: u32) -> Self {
         self.judge_concurrency_val = concurrency;
         let path = self.package.join("manifest.json");
-        if path.is_file()
-            && let Ok(mut manifest) = serde_json::from_str::<Value>(&read(&path))
-            && let Some(judge_obj) = manifest.get_mut("judge").and_then(Value::as_object_mut)
-        {
-            judge_obj.insert("concurrency".to_owned(), json!(concurrency));
-            std::fs::write(&path, manifest.to_string()).expect("update manifest concurrency");
-        }
+        let mut manifest: Value = read_json(&path);
+        manifest
+            .get_mut("judge")
+            .and_then(Value::as_object_mut)
+            .expect("manifest judge object")
+            .insert("concurrency".to_owned(), json!(concurrency));
+        write_json(&path, &manifest);
         self
     }
 
     pub(crate) fn enable_judge_limit(self) -> Self {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge limit mock");
-        let port = listener.local_addr().expect("judge limit addr").port();
         let pkg = self.package.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let pkg = pkg.clone();
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                    let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let mut content_length = 0usize;
-                    loop {
-                        let mut line = String::new();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                            break;
-                        }
-                        let trimmed = line.trim_end_matches(['\r', '\n']);
-                        if trimmed.is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = trimmed.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            content_length = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    if content_length > 0 {
-                        let mut discard = vec![0u8; content_length];
-                        let _ = reader.read_exact(&mut discard);
-                    }
-                    let limit_file = pkg.join("judge-limit");
-                    let (status, reason, body) =
-                        if let Ok(raw) = std::fs::read_to_string(&limit_file) {
-                            let last = raw
-                                .lines()
-                                .rev()
-                                .map(str::trim)
-                                .find(|l| !l.is_empty())
-                                .unwrap_or("");
-                            let err_body = if last.is_empty() {
-                                String::new()
-                            } else {
-                                json!({"error": {"message": last}}).to_string()
-                            };
-                            (402, "Payment Required", err_body)
-                        } else {
-                            (200, "OK", "{}".to_owned())
-                        };
-                    let resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let mut writer = stream;
-                    let _ = writer.write_all(resp.as_bytes());
-                    let _ = writer.flush();
-                });
+        let (port, _seen) = spawn_concurrent_http_server(move |_req, _idx| {
+            let limit_file = pkg.join("judge-limit");
+            if let Ok(raw) = std::fs::read_to_string(&limit_file) {
+                let last = raw
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("");
+                let err_body = if last.is_empty() {
+                    String::new()
+                } else {
+                    json!({"error": {"message": last}}).to_string()
+                };
+                (402, "application/json", err_body)
+            } else {
+                (200, "application/json", "{}".to_owned())
             }
         });
         self.with(
@@ -336,39 +614,6 @@ impl Swarm {
             }),
         )
         .with("judge_budget_dollars", json!(10.0))
-    }
-
-    pub(crate) fn judge_metrics(self, metrics: Value) -> Self {
-        let concurrency = self.judge_concurrency_val;
-        self.manifest_json(json!({
-            "objective": {
-                "kind": "pareto-frontier",
-                "metrics": metrics,
-            },
-            "judge": {
-                "sandbox": "none",
-                "command": FRONTIER_JUDGE,
-                "concurrency": concurrency,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            },
-        }))
-    }
-
-    pub(crate) fn judge_collection(self) -> Self {
-        let concurrency = self.judge_concurrency_val;
-        self.manifest_json(json!({
-            "objective": {
-                "kind": "catalog",
-            },
-            "judge": {
-                "sandbox": "none",
-                "command": FRONTIER_JUDGE,
-                "concurrency": concurrency,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            },
-        }))
     }
 
     pub(crate) fn with(mut self, key: &str, value: Value) -> Self {
@@ -404,9 +649,12 @@ impl Swarm {
         path
     }
 
-    pub(crate) fn command(&self, name: &str) -> Command {
+    pub(crate) fn base_command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_smenos"));
-        command.env("SMENOS_CONFIG_DIR", self.root.join("smenos-config"));
+        command.env("SMENOS_CONFIG_DIR", self.config_dir());
+        if self.home_root {
+            command.env("HOME", &self.root);
+        }
         match &self.test_agent_program {
             Some(program) => {
                 command.env("SMENOS_TEST_AGENT_PROGRAM", program);
@@ -423,13 +671,25 @@ impl Swarm {
                 command.env_remove("SMENOS_TEST_CONTINUE_WAIT_SECONDS");
             }
         }
-        command.arg(name).arg(&self.run);
         command
     }
 
+    pub(crate) fn command_on(&self, name: &str, target_run: &Path) -> Command {
+        let mut command = self.base_command();
+        command.arg(name).arg(target_run);
+        command
+    }
+
+    pub(crate) fn command(&self, name: &str) -> Command {
+        self.command_on(name, &self.run)
+    }
+
     pub(crate) fn config_write(&self) {
-        std::fs::write(self.run.join("config.json"), self.config.to_string())
-            .expect("write the configuration");
+        write_json(&self.run.join("config.json"), &self.config);
+    }
+
+    pub(crate) fn write_config(&self, value: &Value) {
+        write_json(&self.run.join("config.json"), value);
     }
 
     pub(crate) fn start(&self, name: &str) -> Child {
@@ -452,14 +712,19 @@ impl Swarm {
         last
     }
 
-    pub(crate) fn continued(&self, reason: &str) {
-        let output = finished(self.start("continue"));
+    fn check_end_banner(&self, command: &str, reason: &str) -> Output {
+        let output = finished(self.start(command));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             format!("smenos: the run ended: {reason}\n"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        output
+    }
+
+    pub(crate) fn continued(&self, reason: &str) {
+        let output = self.check_end_banner("continue", reason);
         assert!(output.status.success());
         assert_eq!(self.last_end()["reason"], reason);
     }
@@ -512,25 +777,13 @@ impl Swarm {
     }
 
     pub(crate) fn ended(&self, reason: &str) {
-        let output = self.finish();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("smenos: the run ended: {reason}\n"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = self.check_end_banner("run", reason);
         assert!(output.status.success());
         assert_eq!(self.end()["reason"], reason);
     }
 
     pub(crate) fn ended_failed(&self, reason: &str) {
-        let output = self.finish();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("smenos: the run ended: {reason}\n"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let output = self.check_end_banner("run", reason);
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
@@ -555,6 +808,7 @@ impl Swarm {
         let complete = text.rfind('\n').map_or("", |end| &text[..end]);
         complete
             .lines()
+            .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str(line).expect("a journal event"))
             .collect()
     }
@@ -596,10 +850,7 @@ impl Swarm {
     }
 
     pub(crate) fn result(&self, author: &str, number: u64) -> Value {
-        let mut result: Value = serde_json::from_str(&read(
-            &self.run.join(format!("results/{author}/{number}.json")),
-        ))
-        .expect("a result");
+        let mut result = read_json(&self.run.join(format!("results/{author}/{number}.json")));
         result
             .as_object_mut()
             .expect("a result object")
@@ -620,6 +871,41 @@ impl Swarm {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).expect("a text table")
+    }
+
+    pub(crate) fn status_json_on(&self, target_run: &Path) -> Value {
+        let output = self
+            .command_on("status", target_run)
+            .arg("--json")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run status --json");
+        assert!(
+            output.status.success(),
+            "status --json failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("parse status --json")
+    }
+
+    pub(crate) fn status_json(&self) -> Value {
+        self.status_json_on(&self.run)
+    }
+
+    pub(crate) fn results_json(&self) -> Vec<Value> {
+        let output = self
+            .command("results")
+            .arg("--json")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run results --json");
+        assert!(
+            output.status.success(),
+            "results --json failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse results --json");
+        parsed.as_array().expect("results array").clone()
     }
 }
 
@@ -662,6 +948,12 @@ pub(crate) fn valid_withdrawing(
     val
 }
 
+pub(crate) fn withdrawn(number: u64, agent: Value, measure: f64, withdrawn_by: u64) -> Value {
+    let mut val = valid(number, agent, measure);
+    val["withdrawn_by"] = json!(withdrawn_by);
+    val
+}
+
 pub(crate) fn invalid_notes(result: &Value) -> &str {
     assert_eq!(result["verdict"], "invalid", "{result}");
     assert!(result.get("measure").is_none(), "{result}");
@@ -675,40 +967,23 @@ pub(crate) fn fault_notes(result: &Value, expected_fault: &str) -> String {
     result["feedback"].as_str().expect("feedback").to_owned()
 }
 
-pub(crate) const MODEL_CALL: &str = r#"echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl""#;
-
-pub(crate) fn withdrawn(number: u64, agent: Value, measure: f64, withdrawn_by: u64) -> Value {
-    let (leg, leg_number) = if agent.is_null() {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(1), json!(number))
-    };
-    json!({
-        "number": number,
-        "agent": agent,
-        "leg": leg,
-        "leg_number": leg_number,
-        "files": ["answer"],
-        "verdict": "valid",
-        "measure": measure,
-        "feedback": "ok",
-        "withdrawn_by": withdrawn_by,
-    })
-}
-
-pub(crate) fn record_file_names(swarm: &Swarm) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(swarm.run.join("record"))
-        .expect("read the record")
+pub(crate) fn dir_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
         .map(|entry| {
             entry
-                .expect("an entry")
+                .expect("a directory entry")
                 .file_name()
                 .into_string()
-                .expect("a name")
+                .expect("a UTF-8 name")
         })
         .collect();
     names.sort();
     names
+}
+
+pub(crate) fn record_file_names(swarm: &Swarm) -> Vec<String> {
+    dir_file_names(&swarm.run.join("record"))
 }
 
 pub(crate) fn exits(swarm: &Swarm) -> Vec<Value> {
@@ -720,16 +995,7 @@ pub(crate) fn exits(swarm: &Swarm) -> Vec<Value> {
 }
 
 pub(crate) fn inbox_names(swarm: &Swarm, agent: u32) -> Vec<String> {
-    std::fs::read_dir(swarm.run.join(format!("agents/{agent}/inbox")))
-        .expect("read the inbox")
-        .map(|entry| {
-            entry
-                .expect("an inbox entry")
-                .file_name()
-                .into_string()
-                .expect("a UTF-8 name")
-        })
-        .collect()
+    dir_file_names(&swarm.run.join(format!("agents/{agent}/inbox")))
 }
 
 pub(crate) fn valid_metrics_leg(
@@ -768,22 +1034,9 @@ pub(crate) fn withdrawn_metrics(
     notes: &str,
     withdrawn_by: u64,
 ) -> Value {
-    let (leg, leg_number) = if agent.is_null() {
-        (Value::Null, Value::Null)
-    } else {
-        (json!(1), json!(number))
-    };
-    json!({
-        "number": number,
-        "agent": agent,
-        "leg": leg,
-        "leg_number": leg_number,
-        "files": ["answer"],
-        "verdict": "valid",
-        "metrics": metrics,
-        "feedback": notes,
-        "withdrawn_by": withdrawn_by,
-    })
+    let mut val = valid_metrics(number, agent, metrics, notes);
+    val["withdrawn_by"] = json!(withdrawn_by);
+    val
 }
 
 pub(crate) fn with_short_socket_path<T>(socket_path: &Path, f: impl FnOnce(&Path) -> T) -> T {
@@ -795,16 +1048,11 @@ pub(crate) fn with_short_socket_path<T>(socket_path: &Path, f: impl FnOnce(&Path
         .expect("socket filename");
     let dir = std::fs::File::open(parent).expect("open socket parent");
     let fd_dir = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    if fd_dir.exists() {
-        f(&fd_dir.join(name))
-    } else {
-        f(socket_path)
-    }
+    f(&fd_dir.join(name))
 }
 
 pub(crate) fn control_roundtrip(socket_path: &Path, payload: &[u8]) -> Value {
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::{BufRead, BufReader};
     let mut stream = with_short_socket_path(socket_path, |path| {
         UnixStream::connect(path).expect("connect to control.sock")
     });
@@ -822,4 +1070,21 @@ pub(crate) fn control_roundtrip(socket_path: &Path, payload: &[u8]) -> Value {
         .expect("read control reply");
     serde_json::from_str(&line)
         .unwrap_or_else(|error| panic!("invalid JSON reply {line:?}: {error}"))
+}
+
+pub(crate) fn send_raw_unix_http(socket: &Path, request: &[u8]) -> (String, String) {
+    let mut stream = with_short_socket_path(socket, |path| {
+        UnixStream::connect(path).expect("connect proxy unix socket")
+    });
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    let _ = stream.write_all(request);
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read proxy response");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").expect("HTTP head/body split");
+    let status_line = head.lines().next().unwrap_or("").to_owned();
+    (status_line, body.to_owned())
 }

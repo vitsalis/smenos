@@ -2,72 +2,44 @@ use super::*;
 
 #[test]
 fn judge_json_rejects_invalid_objective_configurations() {
-    for (judge, expected) in [
+    for (objective, expected) in [
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": {} },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": {} }),
             "objective.metrics is empty; give at least one metric",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "": "lower" } }),
             "empty name",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "-": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "-": "lower" } }),
             "\"-\" is reserved",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap extra": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "gap extra": "lower" } }),
             "whitespace",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap\x1fx": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "gap\x1fx": "lower" } }),
             "control",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap=1": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "gap=1": "lower" } }),
             "'='",
         ),
         (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap,work": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
+            json!({ "kind": "pareto-frontier", "metrics": { "gap,work": "lower" } }),
             "','",
         ),
     ] {
-        let swarm = Swarm::new(&["exit 1"]).judge_json(judge);
+        let swarm = Swarm::new(&["exit 1"]).manifest_json(json!({
+            "objective": objective,
+            "judge": {
+                "command": FRONTIER_JUDGE,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+        }));
         let error = swarm.refused();
         assert!(error.contains(expected), "{error}");
         assert!(!swarm.run.join("journal.jsonl").exists());
@@ -126,15 +98,17 @@ do
     await judged "$n"
 done
 exit 1"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
+    .manifest_json(json!({
         "objective": {
             "kind": "single-direction",
             "direction": "lower",
         },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
+        "judge": {
+            "sandbox": "none",
+            "command": FRONTIER_JUDGE,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
     }));
     single.ended("agents_ended");
     assert!(!fault_notes(&single.result("1", 1), "invalid_output").is_empty());
@@ -951,16 +925,7 @@ exit 1"#])
     .judge_collection();
     swarm.ended("agents_ended");
 
-    let swarm = swarm.judge_json(json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
-            "kind": "single-direction",
-            "direction": "higher",
-        },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }));
+    let swarm = swarm.judge(JUDGE_TIME_LIMIT_SECONDS, "higher");
 
     let continue_err = swarm.refuses("continue", &[]);
     assert!(
@@ -979,13 +944,7 @@ submit answer > /dev/null
 await judged 1
 exit 1"#]);
     single.ended("agents_ended");
-    let single = single.judge_json(json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": { "kind": "catalog" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }));
+    let single = single.judge_collection();
     let single_continue_err = single.refuses("continue", &[]);
     assert!(
         single_continue_err.contains("does not match this package's catalog objective"),
