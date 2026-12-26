@@ -1,4 +1,7 @@
-use super::metering::{SlotUsageLedger, add_clamped_tokens, detect_non_2xx_usage_limit};
+use super::metering::{
+    SlotUsageLedger, add_clamped_tokens, detect_non_2xx_usage_limit, ensure_openrouter_stream_usage,
+};
+use super::{MAX_HEADER_BYTES, SHUTDOWN_POLL_SLICE, lock_or_recover, recover_poison};
 use crate::config::{Prices, Provider};
 use crate::spend::TokenCounts;
 use serde_json::{Value, json};
@@ -12,10 +15,8 @@ use std::time::{Duration, Instant};
 
 const MAX_RETAINED_JUDGE_INVOCATIONS: usize = 64;
 const BYTES_PER_CONSERVATIVE_TOKEN: u64 = 3;
-const IN_FLIGHT_POLL_SLICE: Duration = Duration::from_millis(200);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_BODY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 const PROXY_ERROR_HEADER: &str = "X-Smenos-Proxy-Error";
@@ -23,29 +24,22 @@ const JUDGE_PERSIST_METERING_ERROR: &str = "failed to persist authoritative judg
 pub(super) const HEADER_END: &[u8] = b"\r\n\r\n";
 
 fn budget_cap_reached(spent: f64, budget_dollars: f64) -> bool {
+    assert!(
+        budget_dollars.is_finite() && budget_dollars > 0.0,
+        "judge_budget_dollars must be finite and positive"
+    );
     if !spent.is_finite() || spent < 0.0 {
-        return true;
-    }
-    if !budget_dollars.is_finite() {
-        return budget_dollars <= 0.0;
-    }
-    if budget_dollars <= 0.0 {
         return true;
     }
     let tolerance = budget_dollars.max(spent) * (16.0 * f64::EPSILON);
     spent + tolerance >= budget_dollars
 }
 
-struct JudgeBudgetState {
-    budget_dollars: f64,
-    budget_exceeded: bool,
-}
-
 pub(super) struct SharedJudgeState {
     ledger: SlotUsageLedger,
     prices: Prices,
     expected_model: String,
-    budget: Mutex<JudgeBudgetState>,
+    budget_dollars: Mutex<f64>,
 }
 
 impl SharedJudgeState {
@@ -55,18 +49,15 @@ impl SharedJudgeState {
         expected_model: String,
         budget_dollars: f64,
     ) -> Self {
-        let initial_exceeded = match ledger.persisted_spent_dollars(&prices) {
-            Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
-            None => false,
-        };
+        assert!(
+            budget_dollars.is_finite() && budget_dollars > 0.0,
+            "judge_budget_dollars must be finite and positive"
+        );
         Self {
             ledger,
             prices,
             expected_model,
-            budget: Mutex::new(JudgeBudgetState {
-                budget_dollars,
-                budget_exceeded: initial_exceeded,
-            }),
+            budget_dollars: Mutex::new(budget_dollars),
         }
     }
 
@@ -86,13 +77,6 @@ impl SharedJudgeState {
         self.ledger.ensure_persisted()
     }
 
-    fn compute_budget_exceeded(&self, budget_dollars: f64) -> bool {
-        match self.ledger.persisted_spent_dollars(&self.prices) {
-            Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
-            None => false,
-        }
-    }
-
     pub(super) fn record_tokens(
         &self,
         delta: TokenCounts,
@@ -101,34 +85,24 @@ impl SharedJudgeState {
         if delta == TokenCounts::default() {
             return Ok(());
         }
-        let persist_result =
-            self.ledger
-                .record_priced_with_peak(0, delta, peak_context, &self.prices);
-        let mut guard = match self.budget.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.budget_exceeded = self.compute_budget_exceeded(guard.budget_dollars);
-        persist_result
+        self.ledger
+            .record_priced_with_peak(0, delta, peak_context, &self.prices)
     }
 
     pub(super) fn set_budget_dollars(&self, budget_dollars: f64) {
-        let mut guard = match self.budget.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard.budget_dollars = budget_dollars;
-        guard.budget_exceeded = self.compute_budget_exceeded(budget_dollars);
+        assert!(
+            budget_dollars.is_finite() && budget_dollars > 0.0,
+            "judge_budget_dollars must be finite and positive"
+        );
+        *lock_or_recover(&self.budget_dollars) = budget_dollars;
     }
 
     pub(super) fn is_budget_exceeded(&self) -> bool {
-        let mut guard = match self.budget.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let exceeded = self.compute_budget_exceeded(guard.budget_dollars);
-        guard.budget_exceeded = exceeded;
-        exceeded
+        let budget_dollars = *lock_or_recover(&self.budget_dollars);
+        match self.ledger.persisted_spent_dollars(&self.prices) {
+            Some(spent) => budget_cap_reached(spent.unwrap_or(f64::INFINITY), budget_dollars),
+            None => false,
+        }
     }
 }
 
@@ -170,10 +144,7 @@ pub(super) struct JudgeSlotInFlightGuard<'a> {
 impl Drop for JudgeSlotInFlightGuard<'_> {
     fn drop(&mut self) {
         let (lock, cvar) = self.gate;
-        let mut busy = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut busy = lock_or_recover(lock);
         *busy = false;
         cvar.notify_one();
     }
@@ -213,10 +184,7 @@ impl JudgeSlotState {
 
     fn notify_in_flight_waiters(&self) {
         let (lock, cvar) = &self.in_flight_gate;
-        let _guard = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _guard = lock_or_recover(lock);
         cvar.notify_all();
     }
 
@@ -255,10 +223,7 @@ impl JudgeSlotState {
     ) -> Result<JudgeSlotInFlightGuard<'_>, InFlightAcquireError> {
         let deadline = Instant::now().checked_add(timeout);
         let (lock, cvar) = &self.in_flight_gate;
-        let mut busy = match lock.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut busy = lock_or_recover(lock);
         if shutdown.load(Ordering::Relaxed) {
             return Err(InFlightAcquireError::Shutdown);
         }
@@ -280,14 +245,11 @@ impl JudgeSlotState {
                     if remaining.is_zero() {
                         return Err(InFlightAcquireError::Timeout);
                     }
-                    remaining.min(IN_FLIGHT_POLL_SLICE)
+                    remaining.min(SHUTDOWN_POLL_SLICE)
                 }
-                None => IN_FLIGHT_POLL_SLICE,
+                None => SHUTDOWN_POLL_SLICE,
             };
-            busy = match cvar.wait_timeout(busy, wait_for) {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            busy = recover_poison(cvar.wait_timeout(busy, wait_for)).0;
         }
         if shutdown.load(Ordering::Relaxed) {
             return Err(InFlightAcquireError::Shutdown);
@@ -304,10 +266,7 @@ impl JudgeSlotState {
     pub(super) fn begin_invocation(&self) -> u64 {
         let id = self.invocation_seq.fetch_add(1, Ordering::SeqCst) + 1;
         {
-            let mut map = match self.invocations.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut map = lock_or_recover(&self.invocations);
             map.insert(id, InvocationMeter::default());
             while map.len() > MAX_RETAINED_JUDGE_INVOCATIONS {
                 let _ = map.pop_first();
@@ -323,10 +282,7 @@ impl JudgeSlotState {
     }
 
     fn record_metering_error_if_absent(&self, invocation_id: u64, message: String) {
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_or_recover(&self.invocations);
         if let Some(meter) = map.get_mut(&invocation_id)
             && meter.metering_error.is_none()
         {
@@ -336,10 +292,7 @@ impl JudgeSlotState {
 
     pub(super) fn begin_upstream_request(&self, invocation_id: u64, request_bytes: u64) -> u64 {
         let req_id = self.request_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_or_recover(&self.invocations);
         let meter = map.entry(invocation_id).or_default();
         meter.active_requests.insert(
             req_id,
@@ -363,10 +316,7 @@ impl JudgeSlotState {
     }
 
     pub(super) fn abort_upstream_request(&self, invocation_id: u64, req_id: u64) {
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_or_recover(&self.invocations);
         if let Some(meter) = map.get_mut(&invocation_id) {
             let _ = meter.active_requests.remove(&req_id);
         }
@@ -381,25 +331,22 @@ impl JudgeSlotState {
     ) -> Result<(), ()> {
         let mut to_record: Option<(TokenCounts, u64)> = None;
         {
-            let mut map = match self.invocations.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut map = lock_or_recover(&self.invocations);
             if let Some(meter) = map.get_mut(&invocation_id) {
-                if let Some(req) = meter.active_requests.get_mut(&req_id) {
-                    req.response_bytes = req.response_bytes.saturating_add(chunk_bytes as u64);
-                    if let Some((d, peak)) = delta {
-                        req.committed = add_clamped_tokens(req.committed, d);
-                        let unpaid = req.committed.saturating_delta_from(req.paid_to_shared);
-                        if unpaid != TokenCounts::default() {
-                            req.paid_to_shared = add_clamped_tokens(req.paid_to_shared, unpaid);
-                            meter.tokens = add_clamped_tokens(meter.tokens, unpaid);
-                            to_record = Some((unpaid, peak));
-                        }
+                let Some(req) = meter.active_requests.get_mut(&req_id) else {
+                    unreachable!(
+                        "active judge request {req_id} missing for invocation {invocation_id}"
+                    );
+                };
+                req.response_bytes = req.response_bytes.saturating_add(chunk_bytes as u64);
+                if let Some((d, peak)) = delta {
+                    req.committed = add_clamped_tokens(req.committed, d);
+                    let unpaid = req.committed.saturating_delta_from(req.paid_to_shared);
+                    if unpaid != TokenCounts::default() {
+                        req.paid_to_shared = add_clamped_tokens(req.paid_to_shared, unpaid);
+                        meter.tokens = add_clamped_tokens(meter.tokens, unpaid);
+                        to_record = Some((unpaid, peak));
                     }
-                } else if let Some((d, peak)) = delta {
-                    meter.tokens = add_clamped_tokens(meter.tokens, d);
-                    to_record = Some((d, peak));
                 }
             } else if let Some((d, peak)) = delta {
                 to_record = Some((d, peak));
@@ -446,10 +393,7 @@ impl JudgeSlotState {
         };
         let mut fallback_record: Option<(TokenCounts, u64)> = None;
         {
-            let mut map = match self.invocations.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut map = lock_or_recover(&self.invocations);
             if let Some(meter) = map.get_mut(&invocation_id) {
                 if let Some(req) = meter.active_requests.remove(&req_id)
                     && is_2xx
@@ -490,17 +434,13 @@ impl JudgeSlotState {
             );
             persisted = false;
         }
-        let _ = self.shared.is_budget_exceeded();
         if persisted { Ok(()) } else { Err(()) }
     }
 
     fn settle_in_flight_for_invocation(&self, invocation_id: u64) {
         let mut to_record: Vec<(TokenCounts, u64)> = Vec::new();
         {
-            let mut map = match self.invocations.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut map = lock_or_recover(&self.invocations);
             if let Some(meter) = map.get_mut(&invocation_id) {
                 let mut saw_unmetered_in_flight = false;
                 for req in meter.active_requests.values_mut() {
@@ -536,30 +476,21 @@ impl JudgeSlotState {
 
     pub(super) fn take_invocation_quota_error(&self, invocation_id: u64) -> Option<String> {
         self.settle_in_flight_for_invocation(invocation_id);
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_or_recover(&self.invocations);
         map.get_mut(&invocation_id)
             .and_then(|meter| meter.quota_error.take())
     }
 
     pub(super) fn take_invocation_metering_error(&self, invocation_id: u64) -> Option<String> {
         self.settle_in_flight_for_invocation(invocation_id);
-        let mut map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_or_recover(&self.invocations);
         map.get_mut(&invocation_id)
             .and_then(|meter| meter.metering_error.take())
     }
 
     pub(super) fn invocation_tokens(&self, invocation_id: u64) -> TokenCounts {
         self.settle_in_flight_for_invocation(invocation_id);
-        let map = match self.invocations.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let map = lock_or_recover(&self.invocations);
         map.get(&invocation_id)
             .map_or_else(TokenCounts::default, |meter| meter.tokens)
     }
@@ -613,20 +544,7 @@ pub(super) fn validate_and_normalize_judge_request_body(
             return Err("judge proxy does not permit background requests".to_owned());
         }
     }
-    if provider == Provider::OpenRouter && obj.get("stream") == Some(&Value::Bool(true)) {
-        match obj.get_mut("stream_options") {
-            None | Some(Value::Null) => {
-                let mut opts = serde_json::Map::new();
-                opts.insert("include_usage".to_owned(), Value::Bool(true));
-                obj.insert("stream_options".to_owned(), Value::Object(opts));
-            }
-            Some(Value::Object(opts)) => {
-                opts.insert("include_usage".to_owned(), Value::Bool(true));
-            }
-            Some(_) => {
-                return Err("stream_options must be a JSON object".to_owned());
-            }
-        }
+    if ensure_openrouter_stream_usage(provider, obj).map_err(str::to_owned)? {
         needs_rewrite = true;
     }
     if needs_rewrite {
@@ -676,13 +594,6 @@ pub(super) struct ForwardHeaders<'a> {
     pub(super) framing: BodyFraming,
 }
 
-fn is_allowed_request_header(lower_name: &str) -> bool {
-    matches!(
-        lower_name,
-        "content-type" | "accept" | "session_id" | "anthropic-version" | "anthropic-beta"
-    )
-}
-
 pub(super) fn parse_forward_headers<'a>(headers: &[&'a str]) -> Result<ForwardHeaders<'a>, ()> {
     let mut forwarded = Vec::new();
     let mut content_length: Option<u64> = None;
@@ -713,7 +624,7 @@ pub(super) fn parse_forward_headers<'a>(headers: &[&'a str]) -> Result<ForwardHe
                 }
                 chunked = true;
             }
-            other if is_allowed_request_header(other) => {
+            "content-type" | "accept" | "session_id" | "anthropic-version" | "anthropic-beta" => {
                 forwarded.push((name, value));
             }
             _ => {}
@@ -854,11 +765,27 @@ pub(super) fn send_proxy_error(stream: &mut UnixStream, status: &str, kind: &str
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-struct DeadlineReader<'a> {
+pub(super) struct DeadlineReader<'a> {
     stream: &'a mut UnixStream,
     deadline: Option<Instant>,
     shutdown: &'a AtomicBool,
     judge_cancel: Option<(&'a JudgeSlotState, u64)>,
+}
+
+impl<'a> DeadlineReader<'a> {
+    pub(super) fn new(
+        stream: &'a mut UnixStream,
+        timeout: Duration,
+        shutdown: &'a AtomicBool,
+        judge_cancel: Option<(&'a JudgeSlotState, u64)>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline: Instant::now().checked_add(timeout),
+            shutdown,
+            judge_cancel,
+        }
+    }
 }
 
 impl Read for DeadlineReader<'_> {
@@ -874,47 +801,29 @@ impl Read for DeadlineReader<'_> {
                     "proxy shutting down",
                 ));
             }
-            if let Some(deadline) = self.deadline {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "request body timed out",
-                    ));
-                };
-                if remaining.is_zero() {
-                    return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "request body timed out",
-                    ));
-                };
-                let _ = self
-                    .stream
-                    .set_read_timeout(Some(remaining.min(IN_FLIGHT_POLL_SLICE)));
-            } else {
-                let _ = self.stream.set_read_timeout(Some(IN_FLIGHT_POLL_SLICE));
-            }
-            match self.stream.read(buf) {
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error)
-                    if error.kind() == ErrorKind::WouldBlock
-                        || error.kind() == ErrorKind::TimedOut =>
-                {
-                    if self.shutdown.load(Ordering::Relaxed)
-                        || self
-                            .judge_cancel
-                            .is_some_and(|(js, id)| !js.is_invocation_active(id))
-                    {
-                        return Err(std::io::Error::new(
-                            ErrorKind::ConnectionAborted,
-                            "proxy shutting down",
-                        ));
-                    }
-                    if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+            let poll_timeout = match self.deadline {
+                Some(deadline) => {
+                    let Some(remaining) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|remaining| !remaining.is_zero())
+                    else {
                         return Err(std::io::Error::new(
                             ErrorKind::TimedOut,
-                            "request body timed out",
+                            "request timed out",
                         ));
-                    }
+                    };
+                    remaining.min(SHUTDOWN_POLL_SLICE)
+                }
+                None => SHUTDOWN_POLL_SLICE,
+            };
+            let _ = self.stream.set_read_timeout(Some(poll_timeout));
+            match self.stream.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                    ) =>
+                {
                     continue;
                 }
                 other => return other,
@@ -995,13 +904,7 @@ pub(super) fn read_request_body(
     shutdown: &AtomicBool,
     judge_cancel: Option<(&JudgeSlotState, u64)>,
 ) -> Result<Vec<u8>, BodyReadError> {
-    let deadline = Instant::now().checked_add(timeout);
-    let reader = DeadlineReader {
-        stream: client,
-        deadline,
-        shutdown,
-        judge_cancel,
-    };
+    let reader = DeadlineReader::new(client, timeout, shutdown, judge_cancel);
     let mut chained = leftover.chain(reader);
     match framing {
         BodyFraming::None => Ok(Vec::new()),
@@ -1198,10 +1101,7 @@ mod tests {
         for _ in 0..80 {
             let _ = slot.begin_invocation();
         }
-        let map_len = match slot.invocations.lock() {
-            Ok(guard) => guard.len(),
-            Err(poisoned) => poisoned.into_inner().len(),
-        };
+        let map_len = lock_or_recover(&slot.invocations).len();
         assert!(map_len <= MAX_RETAINED_JUDGE_INVOCATIONS);
     }
 
