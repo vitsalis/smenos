@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 pub use session::{
     Config as SessionConfig, Credentials, EndReason, JournalEvent, JournalRecord, Provider,
-    RejectAction, TraceTurn, file_write_atomic, tool_output_message, unix_seconds, user_message,
+    RejectAction, TraceTurn, file_write_atomic, unix_seconds, user_message,
 };
-use session::{Session, Stop};
+use session::{Session, Stop, tool_output_message};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::process::ExitCode;
@@ -139,7 +139,7 @@ fn run(session: &mut Session) -> Result<(), Stop> {
         let calls = tool_calls.len();
         for (index, call) in tool_calls.iter().enumerate() {
             let output = tool_call(session, call, index + 1)?;
-            let message = session.tool_output_message(&call.id, &output);
+            let message = tool_output_message(session.config.provider, &call.id, &output);
             session.append(vec![message])?;
         }
         let text = model::reply_text(session.config.provider, &reply.items);
@@ -149,11 +149,14 @@ fn run(session: &mut Session) -> Result<(), Stop> {
             "an empty reply must not keep transcript items"
         );
         if let Some(details) = &reply.incomplete {
-            let message =
-                session.user_message(&format!("[agent] the model's reply was cut off: {details}"));
+            let message = user_message(
+                session.config.provider,
+                &format!("[agent] the model's reply was cut off: {details}"),
+            );
             session.append(vec![message])?;
         } else if empty {
-            let message = session.user_message(
+            let message = user_message(
+                session.config.provider,
                 "[agent] the model's reply had no text or tool call; continue with a command or a reply",
             );
             session.append(vec![message])?;
@@ -181,6 +184,20 @@ fn run(session: &mut Session) -> Result<(), Stop> {
     }
 }
 
+fn reject_non_fresh(session: &mut Session, refusals: &mut u64, reason: &str) -> Result<(), Stop> {
+    if *refusals >= session.config.refusals_max {
+        if session.config.refusals_max > 0 {
+            session.reset_after_rejection(reason)?;
+        }
+        return Err(Stop::Failed(format!(
+            "gave up after {} refused transcripts: {reason}",
+            session.config.refusals_max
+        )));
+    }
+    *refusals += 1;
+    session.rejected(reason)
+}
+
 fn model_call(
     session: &mut Session,
     http: &ureq::Agent,
@@ -197,8 +214,15 @@ fn model_call(
                     base_url: proxy::BASE_URL,
                 },
             ),
-            Credentials::AuthFile(auth_file) => auth::token(http, &session.config, auth_file)
-                .and_then(|token| model::call(http, session, Target::Direct { token: &token })),
+            Credentials::AuthFile(auth_file) => auth::resolve_token(
+                http,
+                session.config.provider,
+                None,
+                auth_file,
+                Some(Duration::from_secs(session.config.model_call_seconds_max)),
+            )
+            .map_err(Failure::from)
+            .and_then(|token| model::call(http, session, Target::Direct { token: &token })),
         };
         let failure = match attempt {
             Ok(reply) => return Ok(reply),
@@ -213,17 +237,7 @@ fn model_call(
                         "the model API rejected the request: {error}"
                     )));
                 }
-                if *refusals >= session.config.refusals_max {
-                    if session.config.refusals_max > 0 {
-                        session.reset_after_rejection(&error)?;
-                    }
-                    return Err(Stop::Failed(format!(
-                        "gave up after {} refused transcripts: {error}",
-                        session.config.refusals_max
-                    )));
-                }
-                *refusals += 1;
-                session.rejected(&error)?;
+                reject_non_fresh(session, refusals, &error)?;
                 continue;
             }
             Failure::Connection(reason) => (reason, session.config.retry_wait_seconds),
@@ -232,17 +246,7 @@ fn model_call(
                     session.usage_record(usage, retry.seconds)?;
                 }
                 if retry.kind == RetryKind::Refused && !session.is_fresh() {
-                    if *refusals >= session.config.refusals_max {
-                        if session.config.refusals_max > 0 {
-                            session.reset_after_rejection(&retry.reason)?;
-                        }
-                        return Err(Stop::Failed(format!(
-                            "gave up after {} refused transcripts: {}",
-                            session.config.refusals_max, retry.reason
-                        )));
-                    }
-                    *refusals += 1;
-                    session.rejected(&retry.reason)?;
+                    reject_non_fresh(session, refusals, &retry.reason)?;
                     continue;
                 }
                 if retries == session.config.retries {

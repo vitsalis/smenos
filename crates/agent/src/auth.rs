@@ -1,4 +1,6 @@
-use crate::session::{Config, Provider, file_write_atomic, unix_seconds};
+#[cfg(target_os = "linux")]
+use crate::session::O_NONBLOCK;
+use crate::session::{Provider, file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -8,16 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const AUTH_FILE_BYTES_MAX: u64 = 1024 * 1024;
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4_000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2_000_000;
-
 const REFRESH_WITHIN_SECONDS: u64 = 300;
 const REFRESH_TIMEOUT_MAX: Duration = Duration::from_secs(60);
 const PRIVATE_LOCK_MODE: u32 = 0o600;
-const DEFAULT_HTTP_PORT: u16 = 80;
-const DEFAULT_HTTPS_PORT: u16 = 443;
 pub const OPENAI_AUTH_BASE_DEFAULT: &str = "https://auth.openai.com";
 pub const OPENAI_REFRESH_RESOURCE: &str = "https://api.openai.com/v1";
 
@@ -48,7 +43,7 @@ fn is_loopback_ipv4_or_hostname(host: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 
-fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<bool, String> {
+fn validate_authority(authority: &str) -> Result<bool, String> {
     if authority.is_empty() {
         return Err("missing host".to_owned());
     }
@@ -62,11 +57,9 @@ fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<bool
         let ipv6: Ipv6Addr = ipv6_raw
             .parse()
             .map_err(|_| format!("invalid IPv6 host {ipv6_raw:?}"))?;
-        if suffix.is_empty() {
-            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
-        } else if let Some(port_raw) = suffix.strip_prefix(':') {
+        if let Some(port_raw) = suffix.strip_prefix(':') {
             let _ = parse_port(port_raw)?;
-        } else {
+        } else if !suffix.is_empty() {
             return Err(format!("unexpected text after IPv6 host: {suffix:?}"));
         }
         return Ok(ipv6 == Ipv6Addr::LOCALHOST);
@@ -82,10 +75,7 @@ fn validate_authority(authority: &str, default_port: Option<u16>) -> Result<bool
             let _ = parse_port(port_part)?;
             host_part
         }
-        None => {
-            let _ = default_port.ok_or_else(|| "missing port".to_owned())?;
-            authority
-        }
+        None => authority,
     };
     if !is_valid_hostname(host_raw) {
         return Err(format!("invalid host {host_raw:?}"));
@@ -100,9 +90,9 @@ pub fn validate_base_url(raw: &str) -> Result<(), String> {
     let Some((scheme_raw, rest)) = raw.split_once("://") else {
         return Err("URL must start with https:// (or http:// for loopback)".to_owned());
     };
-    let (is_http, default_port) = match scheme_raw.to_ascii_lowercase().as_str() {
-        "http" => (true, DEFAULT_HTTP_PORT),
-        "https" => (false, DEFAULT_HTTPS_PORT),
+    let is_http = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => true,
+        "https" => false,
         _ => {
             return Err(format!(
                 "unsupported URL scheme {scheme_raw:?}; use https (or http for loopback)"
@@ -114,7 +104,7 @@ pub fn validate_base_url(raw: &str) -> Result<(), String> {
     }
     let split_at = rest.find('/').unwrap_or(rest.len());
     let authority = &rest[..split_at];
-    let is_loopback = validate_authority(authority, Some(default_port))?;
+    let is_loopback = validate_authority(authority)?;
     if is_http && !is_loopback {
         return Err(
             "plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); use https://"
@@ -129,16 +119,6 @@ pub enum AuthError {
     Connection(String),
     Retry(String),
     Fatal(String),
-}
-
-impl AuthError {
-    pub fn into_message(self) -> String {
-        match self {
-            AuthError::Connection(message)
-            | AuthError::Retry(message)
-            | AuthError::Fatal(message) => message,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,15 +155,15 @@ impl AccountAuthStatus {
     }
 }
 
-pub struct OpenAiLogin {
-    pub fields: Map<String, Value>,
-    pub access_token: String,
-    pub refresh_token: String,
-    pub client_id: String,
-    pub expires_at: u64,
+struct OpenAiLogin {
+    fields: Map<String, Value>,
+    access_token: String,
+    refresh_token: String,
+    client_id: String,
+    expires_at: u64,
 }
 
-pub enum OpenAiCredential {
+enum OpenAiCredential {
     ApiKey(String),
     OAuth(OpenAiLogin),
 }
@@ -282,62 +262,37 @@ impl AuthValidationError {
     }
 }
 
-enum StaticTokenCheck<'a> {
-    Valid(&'a str),
-    Expired,
-    HasOAuth,
-    MissingToken,
-    BadExpiry,
-}
-
-fn check_static_token_fields<'a>(
-    fields: &'a Map<String, Value>,
-    key: &str,
-    now: u64,
-) -> StaticTokenCheck<'a> {
-    if has_oauth_fields(fields) {
-        return StaticTokenCheck::HasOAuth;
-    }
-    let Some(token) = fields
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| is_valid_bearer_token(value))
-    else {
-        return StaticTokenCheck::MissingToken;
-    };
-    match fields.get("expires_at") {
-        None | Some(Value::Null) => StaticTokenCheck::Valid(token),
-        Some(value) => match value.as_u64() {
-            Some(expires_at) if expires_at <= now => StaticTokenCheck::Expired,
-            Some(_) => StaticTokenCheck::Valid(token),
-            None => StaticTokenCheck::BadExpiry,
-        },
-    }
-}
-
 fn validate_static_token_fields_labeled(
     label: &str,
     fields: &Map<String, Value>,
-    key: &str,
     now: u64,
 ) -> Result<String, AuthValidationError> {
     let wrong = |what: &str| {
         AuthValidationError::Invalid(format!(
-            "{label} {what}; it must be a JSON object with a non-empty string {key} (and optional integer expires_at in unix seconds)"
+            "{label} {what}; it must be a JSON object with a non-empty string api_key (and optional integer expires_at in unix seconds)"
         ))
     };
-    match check_static_token_fields(fields, key, now) {
-        StaticTokenCheck::Valid(token) => Ok(token.to_owned()),
-        StaticTokenCheck::Expired => Err(AuthValidationError::Expired(format!(
-            "{label} has expired; sign in again"
-        ))),
-        StaticTokenCheck::HasOAuth => Err(AuthValidationError::Invalid(format!(
-            "{label} contains OAuth fields (access_token, refresh_token, client_id); this provider requires a static {key}"
-        ))),
-        StaticTokenCheck::MissingToken => {
-            Err(wrong(&format!("has no valid non-empty string {key}")))
-        }
-        StaticTokenCheck::BadExpiry => Err(wrong("has a non-integer expires_at")),
+    if has_oauth_fields(fields) {
+        return Err(AuthValidationError::Invalid(format!(
+            "{label} contains OAuth fields (access_token, refresh_token, client_id); this provider requires a static api_key"
+        )));
+    }
+    let Some(token) = fields
+        .get("api_key")
+        .and_then(Value::as_str)
+        .filter(|value| is_valid_bearer_token(value))
+    else {
+        return Err(wrong("has no valid non-empty string api_key"));
+    };
+    match fields.get("expires_at") {
+        None | Some(Value::Null) => Ok(token.to_owned()),
+        Some(value) => match value.as_u64() {
+            Some(expires_at) if expires_at <= now => Err(AuthValidationError::Expired(format!(
+                "{label} has expired; sign in again"
+            ))),
+            Some(_) => Ok(token.to_owned()),
+            None => Err(wrong("has a non-integer expires_at")),
+        },
     }
 }
 
@@ -405,17 +360,14 @@ fn parse_credential_fields(
         )));
     }
     match provider {
-        Provider::Anthropic | Provider::OpenRouter => {
-            validate_static_token_fields_labeled(label, fields, "api_key", now)
-                .map(OpenAiCredential::ApiKey)
+        Provider::OpenAiResponses if !has_api_key => {
+            parse_openai_oauth_fields(label, oauth_schema, fields.clone())
+                .map(OpenAiCredential::OAuth)
+                .map_err(AuthValidationError::Invalid)
         }
-        Provider::OpenAiResponses if has_api_key => {
-            validate_static_token_fields_labeled(label, fields, "api_key", now)
-                .map(OpenAiCredential::ApiKey)
+        Provider::Anthropic | Provider::OpenRouter | Provider::OpenAiResponses => {
+            validate_static_token_fields_labeled(label, fields, now).map(OpenAiCredential::ApiKey)
         }
-        Provider::OpenAiResponses => parse_openai_oauth_fields(label, oauth_schema, fields.clone())
-            .map(OpenAiCredential::OAuth)
-            .map_err(AuthValidationError::Invalid),
     }
 }
 
@@ -477,7 +429,7 @@ fn read_auth_object(
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NONBLOCK | O_CLOEXEC);
+    opts.custom_flags(O_NONBLOCK);
     let file = opts.open(path).map_err(read_err)?;
     let meta = file.metadata().map_err(read_err)?;
     if !meta.file_type().is_file() {
@@ -529,34 +481,9 @@ pub fn validate_auth_file_for_provider(path: &Path, provider: Provider) -> Resul
     read_credential_for_provider(path, provider, true).map(|_| ())
 }
 
-pub fn parse_oauth_token_response(
+fn parse_oauth_response(
     body: &str,
-    wrong_message: &str,
-) -> Result<(String, String, u64), String> {
-    let wrong = || wrong_message.to_owned();
-    let answer: Value = serde_json::from_str(body).map_err(|_| wrong())?;
-    let (Some(access_token), Some(refresh_token), Some(expires_in)) = (
-        answer["access_token"]
-            .as_str()
-            .filter(|value| is_valid_bearer_token(value)),
-        answer["refresh_token"]
-            .as_str()
-            .filter(|value| !value.is_empty()),
-        answer["expires_in"].as_u64().filter(|value| *value > 0),
-    ) else {
-        return Err(wrong());
-    };
-    let expires_at = unix_seconds().checked_add(expires_in).ok_or_else(wrong)?;
-    Ok((
-        access_token.to_owned(),
-        refresh_token.to_owned(),
-        expires_at,
-    ))
-}
-
-fn parse_oauth_refresh_response(
-    body: &str,
-    existing_refresh_token: &str,
+    existing_refresh_token: Option<&str>,
     wrong_message: &str,
 ) -> Result<(String, String, u64), String> {
     let wrong = || wrong_message.to_owned();
@@ -569,13 +496,20 @@ fn parse_oauth_refresh_response(
     ) else {
         return Err(wrong());
     };
-    let refresh_token = match answer.get("refresh_token") {
-        None | Some(Value::Null) => existing_refresh_token.to_owned(),
-        Some(Value::String(token)) if !token.is_empty() => token.clone(),
-        Some(_) => return Err(wrong()),
+    let refresh_token = match (answer.get("refresh_token"), existing_refresh_token) {
+        (Some(Value::String(token)), _) if !token.is_empty() => token.clone(),
+        (None | Some(Value::Null), Some(existing)) => existing.to_owned(),
+        _ => return Err(wrong()),
     };
     let expires_at = unix_seconds().checked_add(expires_in).ok_or_else(wrong)?;
     Ok((access_token.to_owned(), refresh_token, expires_at))
+}
+
+pub fn parse_oauth_token_response(
+    body: &str,
+    wrong_message: &str,
+) -> Result<(String, String, u64), String> {
+    parse_oauth_response(body, None, wrong_message)
 }
 
 fn fresh(login: &OpenAiLogin) -> bool {
@@ -620,7 +554,6 @@ fn resolve_token_inner(
         .fields
         .get("auth_base")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let resolved_auth_base = file_auth_base
         .as_deref()
@@ -675,21 +608,6 @@ pub fn resolve_token_for_proxy(
     timeout: Option<Duration>,
 ) -> Result<String, AuthError> {
     resolve_token_inner(http, provider, auth_base, auth_file, timeout, false)
-}
-
-pub(crate) fn token(
-    http: &ureq::Agent,
-    config: &Config,
-    auth_file: &Path,
-) -> Result<String, crate::model::Failure> {
-    resolve_token(
-        http,
-        config.provider,
-        None,
-        auth_file,
-        Some(Duration::from_secs(config.model_call_seconds_max)),
-    )
-    .map_err(crate::model::Failure::from)
 }
 
 fn refresh_openai(
@@ -747,7 +665,7 @@ fn refresh_openai(
     let body =
         String::from_utf8(body_bytes).map_err(|_| AuthError::Fatal(wrong_message.clone()))?;
     let (access_token, refresh_token, expires_at) =
-        parse_oauth_refresh_response(&body, &login.refresh_token, &wrong_message)
+        parse_oauth_response(&body, Some(&login.refresh_token), &wrong_message)
             .map_err(AuthError::Fatal)?;
     login
         .fields

@@ -48,9 +48,7 @@ const O_NOFOLLOW: i32 = 0o100_000;
 ))]
 const O_NOFOLLOW: i32 = 0o400_000;
 #[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4_000;
-#[cfg(target_os = "linux")]
-const O_CLOEXEC: i32 = 0o2_000_000;
+pub(crate) const O_NONBLOCK: i32 = 0o4_000;
 #[cfg(target_os = "linux")]
 const ELOOP: i32 = 40;
 const ROLLBACK_OUTPUT_STUB: &str = "[agent] the model API rejected the request after this command; its output was omitted from the transcript. Files are untouched; inspect selectively or take a different step.";
@@ -320,7 +318,7 @@ pub struct Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TranscriptPhase {
+enum TranscriptPhase {
     Fresh,
     RolledBack,
     Active { last_accepted_len: usize },
@@ -391,7 +389,7 @@ pub fn user_message(provider: Provider, text: &str) -> Value {
     }
 }
 
-pub fn tool_output_message(provider: Provider, call_id: &str, output: &str) -> Value {
+pub(crate) fn tool_output_message(provider: Provider, call_id: &str, output: &str) -> Value {
     match provider {
         Provider::OpenAiResponses => json!({
             "type": "function_call_output",
@@ -425,8 +423,6 @@ pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let candidate = parent.join(format!(".smenos-tmp-{pid}-{seq}"));
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true).mode(PRIVATE_MODE);
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -484,11 +480,19 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn open_regular_nofollow_for_read(path: &Path) -> Result<Option<File>, String> {
+fn remove_file_if_exists(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
+    }
+}
+
+fn open_regular_nofollow_for_read(path: &Path) -> Result<Option<(File, u64)>, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     let file = match opts.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -507,17 +511,13 @@ fn open_regular_nofollow_for_read(path: &Path) -> Result<Option<File>, String> {
     if !metadata.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    Ok(Some(file))
+    Ok(Some((file, metadata.len())))
 }
 
 fn file_read_optional_capped(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
-    let Some(file) = open_regular_nofollow_for_read(path)? else {
+    let Some((file, len)) = open_regular_nofollow_for_read(path)? else {
         return Ok(None);
     };
-    let len = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
-        .len();
     if len > limit {
         return Err(format!(
             "{} exceeds the {limit}-byte limit ({len} bytes)",
@@ -562,7 +562,7 @@ fn journal_open(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).append(true);
     #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     let mut journal = opts.open(path)?;
     let meta = journal.metadata()?;
     if !meta.file_type().is_file() {
@@ -905,14 +905,6 @@ impl Session {
         matches!(self.state.phase, TranscriptPhase::Fresh)
     }
 
-    pub fn user_message(&self, text: &str) -> Value {
-        user_message(self.config.provider, text)
-    }
-
-    pub fn tool_output_message(&self, call_id: &str, output: &str) -> Value {
-        tool_output_message(self.config.provider, call_id, output)
-    }
-
     pub fn items(&self) -> &[Value] {
         &self.items
     }
@@ -1032,25 +1024,14 @@ impl Session {
                     },
                 };
                 if should_remove {
-                    match std::fs::remove_file(&path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(format!("cannot remove {}: {error}", path.display()));
-                        }
-                    }
+                    remove_file_if_exists(&path)?;
                 }
             }
         }
-        match std::fs::remove_file(&claim_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("cannot remove {}: {error}", claim_path.display())),
-        }
+        remove_file_if_exists(&claim_path)
     }
 
     pub fn inbox_deliver(&mut self) -> Result<(), Stop> {
-        self.reconcile_inbox_claim().map_err(Stop::Failed)?;
         let inbox = self.directory.join(INBOX_DIRECTORY_NAME);
         let inbox_error = |error: std::io::Error| {
             Stop::Failed(format!("cannot read {}: {error}", inbox.display()))
@@ -1120,28 +1101,9 @@ impl Session {
             self.append(messages)?;
         }
         for path in &paths {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(Stop::Failed(format!(
-                        "cannot remove {}: {error}",
-                        path.display()
-                    )));
-                }
-            }
+            remove_file_if_exists(path).map_err(Stop::Failed)?;
         }
-        match std::fs::remove_file(&claim_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(Stop::Failed(format!(
-                    "cannot remove {}: {error}",
-                    claim_path.display()
-                )));
-            }
-        }
-        Ok(())
+        remove_file_if_exists(&claim_path).map_err(Stop::Failed)
     }
 
     fn trace(&mut self, reply: &Reply) -> Result<(), Stop> {
@@ -1176,48 +1138,12 @@ impl Session {
             })
     }
 
-    pub fn reply_accept(&mut self, reply: &Reply) -> Result<(), Stop> {
-        let last_accepted_len = self.items.len();
-        self.state.turns = self.state.turns.saturating_add(1);
-        self.trace(reply)?;
-        self.state.input_tokens = self
-            .state
-            .input_tokens
-            .saturating_add(reply.usage.input_tokens);
-        self.state.cached_input_tokens = self
-            .state
-            .cached_input_tokens
-            .saturating_add(reply.usage.cached_input_tokens);
-        self.state.cache_write_input_tokens = self
-            .state
-            .cache_write_input_tokens
-            .saturating_add(reply.usage.cache_write_input_tokens);
-        self.state.output_tokens = self
-            .state
-            .output_tokens
-            .saturating_add(reply.usage.output_tokens);
-        self.journal(JournalEvent::Model {
-            turn: self.state.turns,
-            input_tokens: reply.usage.input_tokens,
-            cached_input_tokens: reply.usage.cached_input_tokens,
-            cache_write_input_tokens: reply.usage.cache_write_input_tokens,
-            output_tokens: reply.usage.output_tokens,
-            seconds: reply.seconds,
-            incomplete: reply.incomplete.clone(),
-        })?;
-        let window = self.config.context_window_tokens;
-        if matches!(self.state.phase, TranscriptPhase::Fresh) && reply.usage.input_tokens > window {
-            self.save().map_err(Stop::Failed)?;
-            return Err(Stop::Failed(format!(
-                "the first request of the transcript had {} input tokens, over the window of {window}, and there is nothing to drop: raise context_window_tokens or shorten the task",
-                reply.usage.input_tokens
-            )));
-        }
-        self.state.phase = TranscriptPhase::Active { last_accepted_len };
-        self.append(reply.items.clone())
-    }
-
-    pub fn usage_record(&mut self, usage: Usage, seconds: f64) -> Result<(), Stop> {
+    fn record_model_usage(
+        &mut self,
+        usage: Usage,
+        seconds: f64,
+        incomplete: Option<Value>,
+    ) -> Result<(), Stop> {
         self.state.input_tokens = self.state.input_tokens.saturating_add(usage.input_tokens);
         self.state.cached_input_tokens = self
             .state
@@ -1235,8 +1161,29 @@ impl Session {
             cache_write_input_tokens: usage.cache_write_input_tokens,
             output_tokens: usage.output_tokens,
             seconds,
-            incomplete: None,
-        })?;
+            incomplete,
+        })
+    }
+
+    pub fn reply_accept(&mut self, reply: &Reply) -> Result<(), Stop> {
+        let last_accepted_len = self.items.len();
+        self.state.turns = self.state.turns.saturating_add(1);
+        self.trace(reply)?;
+        self.record_model_usage(reply.usage, reply.seconds, reply.incomplete.clone())?;
+        let window = self.config.context_window_tokens;
+        if matches!(self.state.phase, TranscriptPhase::Fresh) && reply.usage.input_tokens > window {
+            self.save().map_err(Stop::Failed)?;
+            return Err(Stop::Failed(format!(
+                "the first request of the transcript had {} input tokens, over the window of {window}, and there is nothing to drop: raise context_window_tokens or shorten the task",
+                reply.usage.input_tokens
+            )));
+        }
+        self.state.phase = TranscriptPhase::Active { last_accepted_len };
+        self.append(reply.items.clone())
+    }
+
+    pub fn usage_record(&mut self, usage: Usage, seconds: f64) -> Result<(), Stop> {
+        self.record_model_usage(usage, seconds, None)?;
         self.save().map_err(Stop::Failed)
     }
 
