@@ -398,12 +398,11 @@ fn strictly_dominates(
 fn crowding_distances(
     entries: &[(&Judged, &BTreeMap<String, f64>)],
     spec: &BTreeMap<String, MetricSpec>,
-) -> (Vec<f64>, Vec<bool>) {
+) -> Vec<f64> {
     let len = entries.len();
     let mut distance = vec![0.0_f64; len];
-    let mut protected = vec![false; len];
     if len == 0 {
-        return (distance, protected);
+        return distance;
     }
     let mut sorted: Vec<usize> = (0..len).collect();
     let mut vals: Vec<f64> = Vec::with_capacity(len);
@@ -424,7 +423,6 @@ fn crowding_distances(
             };
             primary.then_with(|| entries[a].0.number.cmp(&entries[b].0.number))
         });
-        protected[sorted[0]] = true;
         let first_val = vals[sorted[0]];
         let last_val = vals[sorted[len - 1]];
         let span = (first_val - last_val).abs();
@@ -464,7 +462,7 @@ fn crowding_distances(
             }
         }
     }
-    (distance, protected)
+    distance
 }
 
 fn thin_crowding(
@@ -475,16 +473,12 @@ fn thin_crowding(
     assert!(cap >= 1, "validated max_entries is at least 1");
     while entries.len() > cap {
         let len = entries.len();
-        let (distance, protected) = crowding_distances(entries, spec);
-        let any_unprotected = protected.iter().any(|&is_protected| !is_protected);
-        let Some(remove_idx) = (0..len)
-            .filter(|&idx| !any_unprotected || !protected[idx])
-            .min_by(|&a, &b| {
-                distance[a]
-                    .total_cmp(&distance[b])
-                    .then_with(|| entries[b].0.number.cmp(&entries[a].0.number))
-            })
-        else {
+        let distance = crowding_distances(entries, spec);
+        let Some(remove_idx) = (0..len).min_by(|&a, &b| {
+            distance[a]
+                .total_cmp(&distance[b])
+                .then_with(|| entries[b].0.number.cmp(&entries[a].0.number))
+        }) else {
             unreachable!("non-empty frontier has at least one removal candidate");
         };
         entries.remove(remove_idx);
@@ -511,7 +505,7 @@ pub fn frontier_by_crowding<'a>(
             (entry, metrics)
         })
         .collect();
-    let (distance, _) = crowding_distances(&with_metrics, spec);
+    let distance = crowding_distances(&with_metrics, spec);
     let mut indices: Vec<usize> = (0..active.len()).collect();
     indices.sort_by(|&a, &b| {
         distance[b]
@@ -821,8 +815,12 @@ fn select_best_finding<'a>(
     for entry in alive {
         let better = match (chosen, direction) {
             (None, _) => true,
-            (Some((_, held)), Direction::Higher) => entry.score > held,
-            (Some((_, held)), Direction::Lower) => entry.score < held,
+            (Some((held_res, held)), Direction::Higher) => {
+                entry.score > held || (entry.score == held && entry.result.number < held_res.number)
+            }
+            (Some((held_res, held)), Direction::Lower) => {
+                entry.score < held || (entry.score == held && entry.result.number < held_res.number)
+            }
         };
         if better {
             chosen = Some((entry.result, entry.score));
@@ -934,8 +932,9 @@ fn replay_catalog_iter<'a>(
             let enters = match (incumbent_by_key.get(item.key), rank) {
                 (None, _) => true,
                 (Some(_), None) => false,
-                (Some(&(_, held_score)), Some(spec)) => {
+                (Some(&(held_res, held_score)), Some(spec)) => {
                     improves_beyond(item.score, held_score, spec.direction, threshold)
+                        || (item.score == held_score && item.result.number < held_res.number)
                 }
             };
             if enters {
@@ -1264,5 +1263,90 @@ mod tests {
         assert_eq!(entries[127].id, 140);
         assert!(entries[0].feedback.len() <= REJECTED_FEEDBACK_BYTES_MAX);
         assert!(entries[0].feedback.ends_with("..."));
+    }
+
+    #[test]
+    fn thin_crowding_ignores_flat_axis_and_evicts_crowded_near_duplicate() {
+        let spec = BTreeMap::from([
+            ("m1".to_owned(), mk_spec(Direction::Higher, None)),
+            ("m2".to_owned(), mk_spec(Direction::Higher, None)),
+            ("m3".to_owned(), mk_spec(Direction::Higher, None)),
+        ]);
+        let entries = [
+            mk_metrics(1, &[("m1", 0.0), ("m2", 99.0), ("m3", 1.0)], None),
+            mk_metrics(2, &[("m1", 0.0), ("m2", 100.0), ("m3", 0.0)], None),
+            mk_metrics(3, &[("m1", 0.0), ("m2", 0.0), ("m3", 100.0)], None),
+            mk_metrics(4, &[("m1", 0.0), ("m2", 50.0), ("m3", 50.0)], None),
+        ];
+        let uncapped = Objective::ParetoFrontier {
+            metrics: spec.clone(),
+            max_entries: None,
+        };
+        let ranked: Vec<u64> = frontier_by_crowding(&entries, &uncapped)
+            .into_iter()
+            .map(|r| r.number)
+            .collect();
+        assert_eq!(ranked, vec![2, 3, 4, 1]);
+
+        let capped = Objective::ParetoFrontier {
+            metrics: spec,
+            max_entries: Some(3),
+        };
+        let kept: Vec<u64> = frontier(&entries, &capped)
+            .into_iter()
+            .map(|r| r.number)
+            .collect();
+        assert_eq!(kept, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn ranked_catalog_breaks_score_ties_by_lower_number_under_out_of_order_settlement() {
+        let with_seq = |mut j: Judged, seq: u64| -> Judged {
+            j.settled_seq = Some(seq);
+            j
+        };
+        for dir in [Direction::Higher, Direction::Lower] {
+            for min_delta in [None, Some(1.0)] {
+                let arrival = [
+                    with_seq(mk_finding(2, "k", Some(10.0), None), 1),
+                    with_seq(mk_finding(1, "k", Some(10.0), None), 2),
+                ];
+                let winners: Vec<u64> = replay_catalog(&arrival, Some(mk_spec(dir, min_delta)))
+                    .0
+                    .into_iter()
+                    .map(|r| r.number)
+                    .collect();
+                assert_eq!(
+                    winners,
+                    vec![1],
+                    "arrival tie failed for dir={dir:?} min_delta={min_delta:?}"
+                );
+
+                let better_score = match dir {
+                    Direction::Higher => 20.0,
+                    Direction::Lower => 2.0,
+                };
+                let worse_score = match dir {
+                    Direction::Higher => 5.0,
+                    Direction::Lower => 30.0,
+                };
+                let fallback = [
+                    with_seq(mk_finding(2, "k", Some(10.0), None), 1),
+                    with_seq(mk_finding(1, "k", Some(10.0), None), 2),
+                    with_seq(mk_finding(3, "k", Some(better_score), Some(4)), 3),
+                    with_seq(mk_finding(4, "k", Some(worse_score), None), 4),
+                ];
+                let fb_winners: Vec<u64> = replay_catalog(&fallback, Some(mk_spec(dir, min_delta)))
+                    .0
+                    .into_iter()
+                    .map(|r| r.number)
+                    .collect();
+                assert_eq!(
+                    fb_winners,
+                    vec![1],
+                    "fallback tie failed for dir={dir:?} min_delta={min_delta:?}"
+                );
+            }
+        }
     }
 }

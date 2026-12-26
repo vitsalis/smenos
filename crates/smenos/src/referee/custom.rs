@@ -418,17 +418,31 @@ impl CustomRefereeRun {
         (stdout_res, stderr_str)
     }
 
-    fn kill_cleanup(&mut self, override_resource: Option<&ResourceLimit>) {
+    fn kill_cleanup_result(
+        &mut self,
+        override_resource: Option<&ResourceLimit>,
+    ) -> Result<(), String> {
+        let mut wait_res = Ok(());
         if !self.reaped {
             if let Some(res) = override_resource.or(self.resource.as_ref()) {
                 res.kill_unit(&self.unit);
             }
             let _ = kill_process_group(self.child.id());
-            let _ = self.child.wait();
+            wait_res = self
+                .child
+                .wait()
+                .map(|_| ())
+                .map_err(|error| format!("cannot wait for custom referee: {error}"));
             self.reaped = true;
         }
         let _ = self.join_threads();
-        let _ = remove_dir_all_safe(&self.scratch);
+        let clean_res = remove_dir_all_safe(&self.scratch);
+        wait_res?;
+        clean_res
+    }
+
+    fn kill_cleanup(&mut self, override_resource: Option<&ResourceLimit>) {
+        let _ = self.kill_cleanup_result(override_resource);
     }
 
     pub fn kill(&mut self, resource: Option<&ResourceLimit>) {
@@ -454,9 +468,8 @@ impl CustomRefereeRun {
                 if let Some(res) = resource.or(self.resource.as_ref()) {
                     res.kill_unit(&self.unit);
                 }
-                let _ = kill_process_group(self.child.id());
                 let (stdout_res, stderr) = self.join_threads();
-                let _ = remove_dir_all_safe(&self.scratch);
+                remove_dir_all_safe(&self.scratch)?;
                 if !status.success() {
                     let how = status_description(status);
                     let detail = if stderr.is_empty() {
@@ -473,7 +486,7 @@ impl CustomRefereeRun {
             }
             None if self.deadline.is_none_or(|limit| Instant::now() < limit) => Ok(None),
             None => {
-                self.kill_cleanup(resource);
+                self.kill_cleanup_result(resource)?;
                 Ok(Some(CustomRefereeOutcome::TimedOut))
             }
         }
@@ -483,5 +496,175 @@ impl CustomRefereeRun {
 impl Drop for CustomRefereeRun {
     fn drop(&mut self) {
         self.kill_cleanup(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_referee_input() -> RefereeInput {
+        RefereeInput {
+            elapsed_seconds: 1,
+            remaining_seconds: 59,
+            spent_dollars: 0.0,
+            budget_dollars: 10.0,
+            stall_dollars: None,
+            dollars_since_last_move: 0.0,
+            seconds_since_last_move: None,
+            total_submissions: 0,
+            valid_submissions: 0,
+            active_baton_ids: Vec::new(),
+            agents: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn custom_referee_poll_propagates_scratch_cleanup_errors_on_exit_and_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "smenos-custom-ref-bug096-{}-{}",
+            std::process::id(),
+            REFEREE_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = remove_dir_all_safe(&root);
+        let pkg = root.join("pkg");
+        let run_dir = root.join("run");
+        let baton = root.join("baton");
+        for dir in [&pkg, &run_dir, &baton] {
+            if let Err(err) = directory_create(dir) {
+                panic!("mkdir {}: {err}", dir.display());
+            }
+        }
+        let input = sample_referee_input();
+
+        let mut fast = match CustomRefereeRun::start(CustomRefereeStartSpec {
+            command: r#"printf '{"actions":[]}\n'"#,
+            sandbox: SandboxMode::None,
+            bwrap: None,
+            package_directory: &pkg,
+            run_directory: &run_dir,
+            baton_directory: &baton,
+            input: &input,
+            time_limit_seconds: 30,
+            resource: None,
+        }) {
+            Ok(r) => r,
+            Err(err) => panic!("start fast custom referee: {err}"),
+        };
+        let real_fast_scratch = std::mem::replace(&mut fast.scratch, PathBuf::from("/"));
+        let fast_res = loop {
+            match fast.poll(None) {
+                Ok(None) => std::thread::yield_now(),
+                other => break other,
+            }
+        };
+        fast.scratch = real_fast_scratch;
+        let _ = remove_dir_all_safe(&fast.scratch);
+        match fast_res {
+            Err(err) => assert!(
+                err.contains("cannot remove root directory"),
+                "unexpected exit cleanup error: {err}"
+            ),
+            Ok(outcome) => panic!("expected scratch cleanup error on exit, got {outcome:?}"),
+        }
+
+        let mut slow = match CustomRefereeRun::start(CustomRefereeStartSpec {
+            command: r#"until [ -e "$PACKAGE/release" ]; do :; done"#,
+            sandbox: SandboxMode::None,
+            bwrap: None,
+            package_directory: &pkg,
+            run_directory: &run_dir,
+            baton_directory: &baton,
+            input: &input,
+            time_limit_seconds: 30,
+            resource: None,
+        }) {
+            Ok(r) => r,
+            Err(err) => panic!("start slow custom referee: {err}"),
+        };
+        slow.deadline = Instant::now().checked_sub(Duration::from_secs(1));
+        let real_slow_scratch = std::mem::replace(&mut slow.scratch, PathBuf::from("/"));
+        let timeout_res = slow.poll(None);
+        slow.scratch = real_slow_scratch;
+        let _ = file_write_atomic(&pkg.join("release"), b"");
+        let _ = remove_dir_all_safe(&slow.scratch);
+        let _ = remove_dir_all_safe(&root);
+        match timeout_res {
+            Err(err) => assert!(
+                err.contains("cannot remove root directory"),
+                "unexpected timeout cleanup error: {err}"
+            ),
+            Ok(outcome) => panic!("expected scratch cleanup error on timeout, got {outcome:?}"),
+        }
+    }
+
+    #[test]
+    fn custom_referee_poll_does_not_group_kill_after_reaping_exited_child() {
+        use crate::fs_safe::read_regular_nofollow;
+
+        let root = std::env::temp_dir().join(format!(
+            "smenos-custom-ref-noreap-kill-{}-{}",
+            std::process::id(),
+            REFEREE_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = remove_dir_all_safe(&root);
+        let pkg = root.join("pkg");
+        let run_dir = root.join("run");
+        let baton = root.join("baton");
+        for dir in [&pkg, &run_dir, &baton] {
+            if let Err(err) = directory_create(dir) {
+                panic!("mkdir {}: {err}", dir.display());
+            }
+        }
+        let input = sample_referee_input();
+        let cmd = r#"sh -c 'printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; until [ -e "$2" ]; do :; done; printf "survived\n" > "$3"' _ "$PACKAGE/grandchild.pid" "$PACKAGE/release" "$PACKAGE/after.txt" </dev/null >/dev/null 2>&1 &
+until [ -e "$PACKAGE/grandchild.pid" ]; do :; done
+printf '{"actions":[]}\n'
+"#;
+        let mut run = match CustomRefereeRun::start(CustomRefereeStartSpec {
+            command: cmd,
+            sandbox: SandboxMode::None,
+            bwrap: None,
+            package_directory: &pkg,
+            run_directory: &run_dir,
+            baton_directory: &baton,
+            input: &input,
+            time_limit_seconds: 30,
+            resource: None,
+        }) {
+            Ok(r) => r,
+            Err(err) => panic!("start custom referee: {err}"),
+        };
+        let outcome = loop {
+            match run.poll(None) {
+                Ok(Some(out)) => break out,
+                Ok(None) => std::thread::yield_now(),
+                Err(err) => panic!("poll custom referee: {err}"),
+            }
+        };
+        assert_eq!(
+            outcome,
+            CustomRefereeOutcome::Completed(RefereeOutput::default())
+        );
+        let gpid_bytes = match read_regular_nofollow(&pkg.join("grandchild.pid"), 64) {
+            Ok(bytes) => bytes,
+            Err(err) => panic!("read grandchild.pid: {err}"),
+        };
+        let gpid = String::from_utf8_lossy(&gpid_bytes).trim().to_owned();
+        if let Err(err) = file_write_atomic(&pkg.join("release"), b"go\n") {
+            panic!("write release marker: {err}");
+        }
+        let proc_dir = PathBuf::from(format!("/proc/{gpid}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_dir.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let after = read_regular_nofollow(&pkg.join("after.txt"), 64).ok();
+        let _ = remove_dir_all_safe(&root);
+        assert_eq!(
+            after.as_deref(),
+            Some(&b"survived\n"[..]),
+            "custom referee poll must not call kill_process_group using a reaped PID"
+        );
     }
 }

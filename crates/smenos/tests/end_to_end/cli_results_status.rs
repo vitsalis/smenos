@@ -750,3 +750,219 @@ exit 1
     );
     assert_eq!(cat_val["agents"][0]["standing"], 1);
 }
+
+#[test]
+fn status_and_results_reject_torn_unflushed_live_snapshots_and_keep_ended_and_crashed_consistent() {
+    let swarm = Swarm::new(&[r#"
+echo 10 > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#]);
+    swarm.ended("agents_ended");
+
+    let all_events = swarm.events();
+    let result_event = all_events
+        .iter()
+        .find(|ev| ev["event"] == "result")
+        .expect("result event")
+        .clone();
+    let end_event = all_events
+        .iter()
+        .find(|ev| ev["event"] == "end")
+        .expect("end event")
+        .clone();
+    let without_result_and_end: Vec<Value> = all_events
+        .iter()
+        .filter(|ev| ev["event"] != "result" && ev["event"] != "end")
+        .cloned()
+        .collect();
+
+    let write_events = |evs: &[Value]| {
+        let body: String = evs.iter().map(|ev| format!("{ev}\n")).collect();
+        std::fs::write(swarm.run.join("journal.jsonl"), body).expect("write journal");
+    };
+
+    write_events(&without_result_and_end);
+    let lock_file = std::fs::File::open(&swarm.run).expect("open run dir for lock");
+    lock_file.try_lock().expect("acquire exclusive run lock");
+
+    let torn_status = swarm.command("status").output().expect("torn live status");
+    assert_eq!(
+        torn_status.status.code(),
+        Some(1),
+        "live status must retry and reject unflushed result snapshot: stdout={} stderr={}",
+        String::from_utf8_lossy(&torn_status.stdout),
+        String::from_utf8_lossy(&torn_status.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&torn_status.stderr).contains("kept changing across"),
+        "{}",
+        String::from_utf8_lossy(&torn_status.stderr)
+    );
+
+    let torn_results = swarm
+        .command("results")
+        .output()
+        .expect("torn live results");
+    assert_eq!(
+        torn_results.status.code(),
+        Some(1),
+        "live results must retry and reject unflushed result snapshot: stdout={} stderr={}",
+        String::from_utf8_lossy(&torn_results.stdout),
+        String::from_utf8_lossy(&torn_results.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&torn_results.stderr).contains("kept changing across"),
+        "{}",
+        String::from_utf8_lossy(&torn_results.stderr)
+    );
+
+    let mut live_flushed = without_result_and_end.clone();
+    live_flushed.push(result_event);
+    write_events(&live_flushed);
+    let ok_live_status = swarm
+        .command("status")
+        .output()
+        .expect("flushed live status");
+    assert!(
+        ok_live_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_live_status.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_live_status.stdout).starts_with("run\trunning\n"),
+        "{}",
+        String::from_utf8_lossy(&ok_live_status.stdout)
+    );
+    let ok_live_results = swarm
+        .command("results")
+        .output()
+        .expect("flushed live results");
+    assert!(ok_live_results.status.success());
+
+    write_events(&without_result_and_end);
+    drop(lock_file);
+    let crashed_status = swarm.command("status").output().expect("crashed status");
+    assert!(
+        crashed_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&crashed_status.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&crashed_status.stdout).starts_with("run\tcrashed\n"),
+        "{}",
+        String::from_utf8_lossy(&crashed_status.stdout)
+    );
+    let crashed_results = swarm.command("results").output().expect("crashed results");
+    assert!(crashed_results.status.success());
+
+    let mut ended_without_result = without_result_and_end;
+    ended_without_result.push(end_event);
+    write_events(&ended_without_result);
+    let ended_status = swarm
+        .command("status")
+        .output()
+        .expect("ended without result event status");
+    assert!(
+        ended_status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended_status.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ended_status.stdout).starts_with("run\tended: agents_ended\n"),
+        "{}",
+        String::from_utf8_lossy(&ended_status.stdout)
+    );
+    let ended_results = swarm
+        .command("results")
+        .output()
+        .expect("ended without result event results");
+    assert!(ended_results.status.success());
+}
+
+#[test]
+fn status_rejects_shrunk_config_agents_and_keeps_unstarted_grown_slots_stopped() {
+    let swarm = Swarm::new(&[
+        "exit 1",
+        "exit 1",
+        r#"
+echo 5 > answer
+n=$(submit answer) || exit 2
+await judged "$n"
+exit 1
+"#,
+    ]);
+    swarm.ended("agents_ended");
+
+    let cfg_path = swarm.run.join("config.json");
+    let orig_cfg: Value = serde_json::from_str(&read(&cfg_path)).expect("read config");
+    let mut shrunk_cfg = orig_cfg.clone();
+    shrunk_cfg["agents"] = json!(1);
+    std::fs::write(&cfg_path, shrunk_cfg.to_string()).expect("write shrunk config");
+
+    for args in [vec![], vec!["--json"]] {
+        let mut cmd = swarm.command("status");
+        cmd.args(&args);
+        let out = cmd.output().expect("status with shrunk agents");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "shrunk config.agents must be rejected for args={args:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("agents is 1 but the run had 3") && err.contains("never shrink"),
+            "unexpected shrunk error: {err}"
+        );
+    }
+
+    let live_swarm = Swarm::new(&["idle", "idle"]);
+    let child = live_swarm.spawn();
+    wait_for("live 2-agent start event", || {
+        !live_swarm.events_named("start").is_empty()
+            && live_swarm.events_named("agent_start").len() == 2
+    });
+    let live_cfg_path = live_swarm.run.join("config.json");
+    let mut grown_cfg: Value =
+        serde_json::from_str(&read(&live_cfg_path)).expect("read live config");
+    grown_cfg["agents"] = json!(4);
+    std::fs::write(&live_cfg_path, grown_cfg.to_string()).expect("write grown config");
+
+    let grown_out = live_swarm
+        .command("status")
+        .arg("--json")
+        .output()
+        .expect("live status after growing config.agents");
+    assert!(
+        grown_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&grown_out.stderr)
+    );
+    let grown_val: Value = serde_json::from_slice(&grown_out.stdout).expect("parse grown status");
+    let agents = grown_val["agents"].as_array().expect("agents array");
+    assert_eq!(agents.len(), 4, "{grown_val}");
+    assert_eq!(agents[0]["state"], "running", "{grown_val}");
+    assert_eq!(agents[1]["state"], "running", "{grown_val}");
+    assert_eq!(
+        agents[2]["state"], "stopped",
+        "unstarted grown slot 3 must not appear running: {grown_val}"
+    );
+    assert!(
+        agents[2]["idle_seconds"].is_null(),
+        "unstarted grown slot 3 must have null idle_seconds: {grown_val}"
+    );
+    assert_eq!(
+        agents[3]["state"], "stopped",
+        "unstarted grown slot 4 must not appear running: {grown_val}"
+    );
+    assert!(
+        agents[3]["idle_seconds"].is_null(),
+        "unstarted grown slot 4 must have null idle_seconds: {grown_val}"
+    );
+
+    signal(&child, "TERM");
+    let _ = finished(child);
+}

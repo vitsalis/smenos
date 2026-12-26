@@ -359,17 +359,24 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
                 {
                     thoughts.push(text.to_owned());
                 }
+                continue;
             }
             Some("message") => {
                 if let Some(content) = item["content"].as_array() {
                     for part in content {
-                        if let Some(text) = part["text"].as_str()
+                        let text = part["text"].as_str().or_else(|| {
+                            (part["type"] == "refusal")
+                                .then(|| part["refusal"].as_str())
+                                .flatten()
+                        });
+                        if let Some(text) = text
                             && !text.trim().is_empty()
                         {
                             thoughts.push(text.to_owned());
                         }
                     }
                 }
+                continue;
             }
             Some("function_call") => {
                 let call_id = item["call_id"].as_str().unwrap_or_default().to_owned();
@@ -380,11 +387,30 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
                     format!("{name} {}", item["arguments"])
                 };
                 calls.push((call_id, cmd));
+                continue;
             }
             _ => {}
         }
 
         if item["role"] == "assistant" {
+            for key in ["reasoning", "reasoning_content"] {
+                if let Some(text) = item[key].as_str()
+                    && !text.trim().is_empty()
+                {
+                    thoughts.push(text.to_owned());
+                }
+            }
+            if let Some(details) = item["reasoning_details"].as_array() {
+                for detail in details {
+                    if let Some(text) = detail["text"]
+                        .as_str()
+                        .or_else(|| detail["summary"].as_str())
+                        && !text.trim().is_empty()
+                    {
+                        thoughts.push(text.to_owned());
+                    }
+                }
+            }
             if let Some(blocks) = item["content"].as_array() {
                 for block in blocks {
                     match block["type"].as_str() {
@@ -415,41 +441,21 @@ fn extract_entry_thoughts_and_calls(output_items: &[Value]) -> (String, Vec<(Str
                         _ => {}
                     }
                 }
-            } else {
-                for key in ["reasoning", "reasoning_content"] {
-                    if let Some(text) = item[key].as_str()
-                        && !text.trim().is_empty()
-                    {
-                        thoughts.push(text.to_owned());
-                    }
-                }
-                if let Some(details) = item["reasoning_details"].as_array() {
-                    for detail in details {
-                        if let Some(text) = detail["text"]
-                            .as_str()
-                            .or_else(|| detail["summary"].as_str())
-                            && !text.trim().is_empty()
-                        {
-                            thoughts.push(text.to_owned());
-                        }
-                    }
-                }
-                if let Some(text) = item["content"].as_str()
-                    && !text.trim().is_empty()
-                {
-                    thoughts.push(text.to_owned());
-                }
-                if let Some(tool_calls) = item["tool_calls"].as_array() {
-                    for call in tool_calls {
-                        let call_id = call["id"].as_str().unwrap_or_default().to_owned();
-                        let name = call["function"]["name"].as_str().unwrap_or("bash");
-                        let cmd = if name == "bash" {
-                            parse_bash_command_from_args(&call["function"]["arguments"])
-                        } else {
-                            format!("{name} {}", call["function"]["arguments"])
-                        };
-                        calls.push((call_id, cmd));
-                    }
+            } else if let Some(text) = item["content"].as_str()
+                && !text.trim().is_empty()
+            {
+                thoughts.push(text.to_owned());
+            }
+            if let Some(tool_calls) = item["tool_calls"].as_array() {
+                for call in tool_calls {
+                    let call_id = call["id"].as_str().unwrap_or_default().to_owned();
+                    let name = call["function"]["name"].as_str().unwrap_or("bash");
+                    let cmd = if name == "bash" {
+                        parse_bash_command_from_args(&call["function"]["arguments"])
+                    } else {
+                        format!("{name} {}", call["function"]["arguments"])
+                    };
+                    calls.push((call_id, cmd));
                 }
             }
         }
@@ -463,40 +469,52 @@ fn trace_entries_to_steps(entries: &[TraceTurn], agent_is_running: bool) -> Vec<
     }
     let mut steps: Vec<DigestStep> = Vec::new();
     let mut step_calls: Vec<(String, usize, bool, bool)> = Vec::new();
+    let mut epoch_start: usize = 0;
+    let mut prev_turn_call_start: usize = 0;
+    let mut prev_turn_number: Option<u64> = None;
     let total_entries = entries.len();
 
     for (entry_idx, entry) in entries.iter().enumerate() {
         let outputs = collect_input_tool_outputs(&entry.input);
-        if !outputs.is_empty() && !step_calls.is_empty() {
-            let unanswered_count = step_calls.iter().filter(|(_, _, ans, _)| !*ans).count();
-            if entry.afresh && outputs.len() > unanswered_count {
-                let mut replay_consumed = vec![false; step_calls.len()];
-                for (call_id, out_text) in outputs {
-                    if let Some((slot_idx, (_, step_idx, answered, _))) = step_calls
+        if entry.afresh {
+            if outputs.is_empty() {
+                epoch_start = step_calls.len();
+            } else if epoch_start < step_calls.len() {
+                let epoch_calls = &mut step_calls[epoch_start..];
+                let mut replay_consumed = vec![false; epoch_calls.len()];
+                for (call_id, out_text) in outputs.into_iter().rev() {
+                    if let Some((slot_idx, (_, step_idx, answered, _))) = epoch_calls
                         .iter_mut()
                         .enumerate()
-                        .find(|(idx, (id, _, _, _))| !replay_consumed[*idx] && id == &call_id)
+                        .rfind(|(idx, (id, _, _, _))| !replay_consumed[*idx] && id == &call_id)
                     {
                         replay_consumed[slot_idx] = true;
-                        *answered = true;
-                        steps[*step_idx].output = out_text;
+                        if !*answered {
+                            *answered = true;
+                            steps[*step_idx].output = out_text;
+                        }
                     }
                 }
-            } else {
-                for (call_id, out_text) in outputs {
-                    if let Some((_, step_idx, answered, _)) = step_calls
-                        .iter_mut()
-                        .find(|(id, _, ans, _)| !*ans && id == &call_id)
-                    {
-                        *answered = true;
-                        steps[*step_idx].output = out_text;
-                    }
+            }
+        } else if !outputs.is_empty()
+            && prev_turn_number.is_some_and(|prev| prev.checked_add(1) == Some(entry.turn))
+            && prev_turn_call_start < step_calls.len()
+        {
+            for (call_id, out_text) in outputs {
+                if let Some((_, step_idx, answered, _)) = step_calls[prev_turn_call_start..]
+                    .iter_mut()
+                    .find(|(id, _, ans, _)| !*ans && id == &call_id)
+                {
+                    *answered = true;
+                    steps[*step_idx].output = out_text;
                 }
             }
         }
 
         let at = entry.at;
         let (thought, calls) = extract_entry_thoughts_and_calls(&entry.output);
+        prev_turn_call_start = step_calls.len();
+        prev_turn_number = Some(entry.turn);
         if calls.is_empty() {
             if !thought.trim().is_empty() {
                 steps.push(DigestStep {
@@ -771,7 +789,9 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
         all_results,
     } = input;
     let steps = read_leg_trace_steps(trace_path, leg_trace_start_offset, agent_is_running);
-    let mut leg_evals: Vec<&Judged> = all_results
+    let blind_view = is_blind.then(|| results::blind_visible_results(all_results, agent));
+    let source: &[Judged] = blind_view.as_deref().unwrap_or(all_results);
+    let mut leg_evals: Vec<&Judged> = source
         .iter()
         .filter(|r| r.agent() == Some(agent) && r.leg() == Some(current_leg))
         .collect();
@@ -786,7 +806,7 @@ pub fn build_leg_digest(input: LegDigestInput<'_>) -> String {
         .min()
         .unwrap_or(leg_start_at);
 
-    let milestones = compute_milestones(all_results, agent, current_leg, is_blind, objective);
+    let milestones = compute_milestones(source, agent, current_leg, is_blind, objective);
 
     let mut sections = Vec::new();
     sections.push(format!(
@@ -1198,5 +1218,279 @@ mod tests {
         assert!(has_nonzero_exit("[killed after 10.0 s]"));
         assert!(has_nonzero_exit("[signal 9, 0.5 s]"));
         assert_eq!(select_earlier_step_indices(&steps, 5), vec![0, 2, 4, 5, 7]);
+    }
+
+    #[test]
+    fn extract_entry_handles_openai_message_refusal_and_openrouter_array_content() {
+        let openai_msg = vec![json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "hello once" },
+                { "type": "refusal", "refusal": "cannot comply" }
+            ]
+        })];
+        let (thought, calls) = extract_entry_thoughts_and_calls(&openai_msg);
+        assert_eq!(thought, "hello once cannot comply");
+        assert!(calls.is_empty());
+
+        let openrouter_arr = vec![json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "checking now" }],
+            "reasoning": "deep thought",
+            "reasoning_details": [{ "summary": "extra rationale" }],
+            "tool_calls": [{
+                "id": "call_arr_1",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"ls -la\"}"
+                }
+            }]
+        })];
+        let (or_thought, or_calls) = extract_entry_thoughts_and_calls(&openrouter_arr);
+        assert!(or_thought.contains("checking now"), "{or_thought}");
+        assert!(or_thought.contains("deep thought"), "{or_thought}");
+        assert!(or_thought.contains("extra rationale"), "{or_thought}");
+        assert_eq!(
+            or_calls,
+            vec![("call_arr_1".to_owned(), "ls -la".to_owned())]
+        );
+    }
+
+    #[test]
+    fn trace_entries_pair_reused_call_ids_across_overflow_reset_and_tail_truncation() {
+        let usage = agent::model::Usage::default();
+        let mk_out = |text: &str, cmd: &str| {
+            json!({
+                "role": "assistant",
+                "content": text,
+                "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": format!("{{\"command\":{cmd:?}}}")}}]
+            })
+        };
+        let mk_res = |out: &str| json!({"role": "tool", "tool_call_id": "call_0", "content": out});
+
+        let pre_out = mk_out("pre overflow", "echo pre");
+        let post1_out = mk_out("post 1", "echo post1");
+        let post2_out = mk_out("post 2", "echo post2");
+        let post3_out = mk_out("post 3", "echo post3");
+        let overflow_turns = vec![
+            TraceTurn {
+                turn: 1,
+                at: 100,
+                afresh: true,
+                input: vec![json!({"role": "user", "content": "task"})],
+                output: vec![pre_out],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 2,
+                at: 110,
+                afresh: true,
+                input: vec![
+                    json!({"role": "user", "content": "task"}),
+                    json!({"role": "user", "content": "[agent] context overflow reset"}),
+                ],
+                output: vec![post1_out.clone()],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 3,
+                at: 120,
+                afresh: false,
+                input: vec![post1_out.clone(), mk_res("post1_output")],
+                output: vec![post2_out.clone()],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 4,
+                at: 130,
+                afresh: true,
+                input: vec![
+                    json!({"role": "user", "content": "task"}),
+                    post1_out,
+                    mk_res("post1_output"),
+                    post2_out,
+                    mk_res("post2_output"),
+                ],
+                output: vec![post3_out],
+                usage,
+                incomplete: None,
+            },
+        ];
+        let overflow_steps = trace_entries_to_steps(&overflow_turns, true);
+        assert_eq!(overflow_steps.len(), 4);
+        assert_eq!(overflow_steps[0].output, "[no output traced]");
+        assert_eq!(overflow_steps[1].output, "post1_output");
+        assert_eq!(overflow_steps[2].output, "post2_output");
+        assert_eq!(overflow_steps[3].output, "[currently running]");
+
+        let t10_out = mk_out("turn 10", "echo t10");
+        let t11_out = mk_out("turn 11", "echo t11");
+        let t12_out = mk_out("turn 12", "echo t12");
+        let truncated_turns = vec![
+            TraceTurn {
+                turn: 10,
+                at: 200,
+                afresh: false,
+                input: vec![mk_res("t9_output")],
+                output: vec![t10_out.clone()],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 11,
+                at: 210,
+                afresh: false,
+                input: vec![t10_out.clone(), mk_res("t10_output")],
+                output: vec![t11_out.clone()],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 12,
+                at: 220,
+                afresh: true,
+                input: vec![
+                    mk_res("t1_output"),
+                    mk_res("t2_output"),
+                    mk_res("t9_output"),
+                    t10_out,
+                    mk_res("t10_output"),
+                    t11_out,
+                    mk_res("t11_output"),
+                ],
+                output: vec![t12_out],
+                usage,
+                incomplete: None,
+            },
+        ];
+        let trunc_steps = trace_entries_to_steps(&truncated_turns, true);
+        assert_eq!(trunc_steps.len(), 3);
+        assert_eq!(trunc_steps[0].output, "t10_output");
+        assert_eq!(trunc_steps[1].output, "t11_output");
+        assert_eq!(trunc_steps[2].output, "[currently running]");
+
+        let max_turns = vec![
+            TraceTurn {
+                turn: u64::MAX,
+                at: 300,
+                afresh: true,
+                input: vec![],
+                output: vec![mk_out("max turn", "echo max")],
+                usage,
+                incomplete: None,
+            },
+            TraceTurn {
+                turn: 0,
+                at: 301,
+                afresh: false,
+                input: vec![mk_res("wrapped_output")],
+                output: vec![mk_out("next", "echo next")],
+                usage,
+                incomplete: None,
+            },
+        ];
+        let max_steps = trace_entries_to_steps(&max_turns, false);
+        assert_eq!(max_steps.len(), 2);
+        assert_eq!(max_steps[0].output, "[no output traced]");
+    }
+
+    #[test]
+    fn blind_leg_digest_ignores_peer_withdrawals_in_evals_and_milestones() {
+        use crate::results::SubmissionAuthor;
+
+        let objective = Objective::SingleDirection {
+            direction: Direction::Higher,
+            min_delta: None,
+        };
+        let results = vec![
+            Judged {
+                number: 1,
+                author: Some(SubmissionAuthor {
+                    agent: 1,
+                    leg: 1,
+                    leg_number: 1,
+                }),
+                at: 100,
+                settled_seq: Some(1),
+                judge_spend_dollars: None,
+                baton: None,
+                files: vec!["a".to_owned()],
+                verdict: Verdict::Valid {
+                    score: Score::Measure { measure: 100.0 },
+                    withdraws: Vec::new(),
+                    withdrawn_by: Some(2),
+                    feedback: "first best".to_owned(),
+                    summary: None,
+                },
+            },
+            Judged {
+                number: 2,
+                author: Some(SubmissionAuthor {
+                    agent: 2,
+                    leg: 1,
+                    leg_number: 1,
+                }),
+                at: 110,
+                settled_seq: Some(2),
+                judge_spend_dollars: None,
+                baton: None,
+                files: vec!["a".to_owned()],
+                verdict: Verdict::Valid {
+                    score: Score::Measure { measure: 50.0 },
+                    withdraws: vec![1],
+                    withdrawn_by: None,
+                    feedback: "peer withdrew 1".to_owned(),
+                    summary: None,
+                },
+            },
+            Judged {
+                number: 3,
+                author: Some(SubmissionAuthor {
+                    agent: 1,
+                    leg: 1,
+                    leg_number: 2,
+                }),
+                at: 120,
+                settled_seq: Some(3),
+                judge_spend_dollars: None,
+                baton: None,
+                files: vec!["a".to_owned()],
+                verdict: Verdict::Valid {
+                    score: Score::Measure { measure: 60.0 },
+                    withdraws: Vec::new(),
+                    withdrawn_by: None,
+                    feedback: "worse candidate".to_owned(),
+                    summary: None,
+                },
+            },
+        ];
+        let digest = build_leg_digest(LegDigestInput {
+            trace_path: Path::new("/nonexistent/trace.jsonl"),
+            leg_trace_start_offset: 0,
+            leg_start_at: 100,
+            agent_is_running: false,
+            agent: 1,
+            current_leg: 1,
+            is_blind: true,
+            objective: &objective,
+            all_results: &results,
+        });
+        assert!(
+            digest.contains("submission #1: valid (measure=100) [NEW BEST]"),
+            "blind digest leaked peer withdrawal onto submission #1:\n{digest}"
+        );
+        assert!(
+            !digest.contains("withdrawn"),
+            "blind digest must not expose peer withdrawal:\n{digest}"
+        );
+        assert!(
+            digest.contains("submission #2: valid (measure=60) feedback="),
+            "worse submission #2 must not be falsely tagged [NEW BEST]:\n{digest}"
+        );
     }
 }

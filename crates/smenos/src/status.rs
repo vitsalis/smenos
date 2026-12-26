@@ -20,10 +20,12 @@ use crate::supervise::canonicalize_run_cli;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
+use std::time::Duration;
 
 const SECONDS_PER_MINUTE: u64 = 60;
 const OUTPUT_NOT_SHOWN: &str = "-";
 const OUTPUT_EMPTY: &str = "none";
+const SNAPSHOT_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Default)]
 enum OutputDisplay {
@@ -249,6 +251,42 @@ struct StatusSnapshot {
     journal_errors: Vec<Option<String>>,
 }
 
+fn validate_started_agents(
+    journal_path: &Path,
+    events: &[JournalRecord],
+    config_agents: u32,
+) -> Result<u32, String> {
+    let mut latest_agents: Option<u32> = None;
+    let mut max_agents: u32 = 0;
+    for rec in events {
+        if let RunEvent::Start { agents, .. } = rec.event {
+            if agents == 0 {
+                return Err(format!(
+                    "{} has a start event with 0 agents",
+                    journal_path.display()
+                ));
+            }
+            if agents < max_agents {
+                return Err(format!(
+                    "{} has a start event with {agents} agents after an earlier part had {max_agents}; agents may grow, never shrink",
+                    journal_path.display()
+                ));
+            }
+            max_agents = agents;
+            latest_agents = Some(agents);
+        }
+    }
+    let Some(started_agents) = latest_agents else {
+        return Err(format!("{} has no start event", journal_path.display()));
+    };
+    if config_agents < started_agents {
+        return Err(format!(
+            "agents is {config_agents} but the run had {started_agents}; the results and the spend of every agent stay in the run, so agents may grow, never shrink: set it to {started_agents} or more"
+        ));
+    }
+    Ok(started_agents)
+}
+
 fn has_unflushed_result_event(judged: &[Judged], events: &[JournalRecord]) -> bool {
     let seen: HashSet<u64> = events
         .iter()
@@ -260,23 +298,29 @@ fn has_unflushed_result_event(judged: &[Judged], events: &[JournalRecord]) -> bo
     judged.iter().any(|res| !seen.contains(&res.number))
 }
 
-fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String> {
-    assert!(agents >= 1, "validated agents is at least one");
-    let max_attempts = (agents as usize).saturating_add(1).saturating_mul(8);
-    let mut last_snapshot: Option<StatusSnapshot> = None;
-    for _ in 0..max_attempts {
-        let (mut bytes_before, mut events) = read_events_streaming(run)?;
-        let mut supervisor_alive = true;
-        if let Some((_, None)) = part_last(&events)
-            && let Some(shared_lock) = try_shared_lock(run)?
-        {
-            (bytes_before, events) = read_events_streaming(run)?;
-            drop(shared_lock);
-            supervisor_alive = false;
+fn consistent_snapshot(run: &Path, config_agents: u32) -> Result<StatusSnapshot, String> {
+    assert!(config_agents >= 1, "validated agents is at least one");
+    let journal_path = run.join(JOURNAL_FILE_NAME);
+    let max_attempts = (config_agents as usize).saturating_add(1).saturating_mul(8);
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            std::thread::sleep(SNAPSHOT_RETRY_PAUSE);
         }
-        let expected_legs = expected_agent_legs(agents, &events);
-        let mut journals = Vec::with_capacity(agents as usize);
-        let mut journal_errors = Vec::with_capacity(agents as usize);
+        let (mut bytes_before, mut events) = read_events_streaming(run)?;
+        let mut _shared_lock = None;
+        let mut supervisor_alive = false;
+        if let Some((_, None)) = part_last(&events) {
+            if let Some(shared_lock) = try_shared_lock(run)? {
+                (bytes_before, events) = read_events_streaming(run)?;
+                _shared_lock = Some(shared_lock);
+            } else {
+                supervisor_alive = true;
+            }
+        }
+        let _started_agents = validate_started_agents(&journal_path, &events, config_agents)?;
+        let expected_legs = expected_agent_legs(config_agents, &events);
+        let mut journals = Vec::with_capacity(config_agents as usize);
+        let mut journal_errors = Vec::with_capacity(config_agents as usize);
         let mut leg_changed = false;
         for (index, &expected_leg) in expected_legs.iter().enumerate() {
             let number = index as u32 + 1;
@@ -304,36 +348,25 @@ fn consistent_snapshot(run: &Path, agents: u32) -> Result<StatusSnapshot, String
             continue;
         }
         let mut judged = results::read_all(run)?;
-        let (bytes_after, events_after) = read_events_streaming(run)?;
-        if bytes_after == bytes_before {
-            if supervisor_alive && has_unflushed_result_event(&judged, &events) {
-                let (_, reread_events) = read_events_streaming(run)?;
-                events = reread_events;
-            }
-            results::hydrate_from_events(&mut judged, &events);
-            return Ok(StatusSnapshot {
-                events,
-                supervisor_alive,
-                judged,
-                journals,
-                journal_errors,
-            });
+        let (bytes_after, _) = read_events_streaming(run)?;
+        if bytes_after != bytes_before {
+            continue;
         }
-        results::hydrate_from_events(&mut judged, &events_after);
-        last_snapshot = Some(StatusSnapshot {
-            events: events_after,
+        if supervisor_alive && has_unflushed_result_event(&judged, &events) {
+            continue;
+        }
+        results::hydrate_from_events(&mut judged, &events);
+        return Ok(StatusSnapshot {
+            events,
             supervisor_alive,
             judged,
             journals,
             journal_errors,
         });
     }
-    if let Some(snapshot) = last_snapshot {
-        return Ok(snapshot);
-    }
     Err(format!(
         "{} kept changing across {max_attempts} concurrent status reads; run `smenos status {}` again",
-        run.join(JOURNAL_FILE_NAME).display(),
+        journal_path.display(),
         run.display()
     ))
 }
@@ -342,32 +375,31 @@ pub(crate) fn read_results_snapshot(
     run: &Path,
 ) -> Result<(Vec<JournalRecord>, bool, Vec<Judged>), String> {
     let max_attempts = 32_usize;
-    let mut last_snapshot: Option<(Vec<JournalRecord>, bool, Vec<Judged>)> = None;
-    for _ in 0..max_attempts {
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            std::thread::sleep(SNAPSHOT_RETRY_PAUSE);
+        }
         let (mut bytes_before, mut events) = read_events_streaming(run)?;
-        let mut supervisor_alive = true;
-        if let Some((_, None)) = part_last(&events)
-            && let Some(shared_lock) = try_shared_lock(run)?
-        {
-            (bytes_before, events) = read_events_streaming(run)?;
-            drop(shared_lock);
-            supervisor_alive = false;
+        let mut _shared_lock = None;
+        let mut supervisor_alive = false;
+        if let Some((_, None)) = part_last(&events) {
+            if let Some(shared_lock) = try_shared_lock(run)? {
+                (bytes_before, events) = read_events_streaming(run)?;
+                _shared_lock = Some(shared_lock);
+            } else {
+                supervisor_alive = true;
+            }
         }
         let mut judged = results::read_all(run)?;
-        let (bytes_after, events_after) = read_events_streaming(run)?;
-        if bytes_after == bytes_before {
-            if supervisor_alive && has_unflushed_result_event(&judged, &events) {
-                let (_, reread_events) = read_events_streaming(run)?;
-                events = reread_events;
-            }
-            results::hydrate_from_events(&mut judged, &events);
-            return Ok((events, supervisor_alive, judged));
+        let (bytes_after, _) = read_events_streaming(run)?;
+        if bytes_after != bytes_before {
+            continue;
         }
-        results::hydrate_from_events(&mut judged, &events_after);
-        last_snapshot = Some((events_after, supervisor_alive, judged));
-    }
-    if let Some(snapshot) = last_snapshot {
-        return Ok(snapshot);
+        if supervisor_alive && has_unflushed_result_event(&judged, &events) {
+            continue;
+        }
+        results::hydrate_from_events(&mut judged, &events);
+        return Ok((events, supervisor_alive, judged));
     }
     Err(format!(
         "{} kept changing across {max_attempts} concurrent reads; run `smenos results {}` again",
@@ -504,21 +536,26 @@ fn print_with_format(run: &Path, json_mode: bool) -> Result<(), String> {
     for rec in &events {
         match &rec.event {
             RunEvent::Start {
+                agents: part_agents,
                 names,
                 drain,
                 agent_epochs,
                 ..
             } => {
                 for (index, row) in rows.iter_mut().enumerate() {
-                    row.name = names.get(index).cloned().flatten();
-                    row.restarts = 0;
-                    row.restart_ats.clear();
-                    row.last_start_at = None;
-                    row.state = if *drain {
-                        AgentState::NotStarted
+                    if (index as u32) < *part_agents {
+                        row.name = names.get(index).cloned().flatten();
+                        row.restarts = 0;
+                        row.restart_ats.clear();
+                        row.last_start_at = None;
+                        row.state = if *drain {
+                            AgentState::NotStarted
+                        } else {
+                            AgentState::Running
+                        };
                     } else {
-                        AgentState::Running
-                    };
+                        row.state = AgentState::NotStarted;
+                    }
                 }
                 for epoch in agent_epochs {
                     if let Some(row) = epoch

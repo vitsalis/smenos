@@ -3,8 +3,8 @@ use super::{
     Outcome, SUBMISSION_STAGE_NAME, duplicate_finding_for_mode, withdraws_wrong,
 };
 use crate::auth::{
-    default_account_for_provider, login_command_hint, resolve_account_auth_file,
-    validate_account_name,
+    default_account_for_provider, resolve_account_auth_file, validate_account_name,
+    validate_and_canonicalize_account_auth,
 };
 use crate::cli::{TEST_JUDGE_USAGE, parse_provider_shorthand, split_flag, take_flag_value};
 use crate::config::{
@@ -14,7 +14,7 @@ use crate::config::{
     files_copy, files_regular, resolve_cli_path,
 };
 use crate::fs_safe::{
-    copy_workspace_tree_nofollow, is_real_dir_nofollow, is_regular_file, open_dir_nofollow,
+    copy_workspace_tree_nofollow, is_real_dir_nofollow, open_dir_nofollow, path_exists_nofollow,
     remove_dir_all_safe, validate_filename,
 };
 use crate::proxy::Proxy;
@@ -25,7 +25,6 @@ use crate::sandbox::{
 };
 use crate::spend::TokenCounts;
 use crate::status::{collapse_single_line, format_measure, format_sub_cent_dollars};
-use agent::auth::validate_auth_file_for_provider;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -87,7 +86,7 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
                         suffix,
                         "free" | "extended" | "thinking" | "nitro" | "floor" | "online" | "exacto"
                     )
-                    && !resolve_account_auth_file(suffix).is_ok_and(|p| is_regular_file(&p));
+                    && !resolve_account_auth_file(suffix).is_ok_and(|p| path_exists_nofollow(&p));
                 if is_variant_tag {
                     (rest, None)
                 } else {
@@ -111,19 +110,7 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
         None => default_account_for_provider(provider).to_owned(),
     };
     let auth_file = resolve_account_auth_file(&account)?;
-    if !is_regular_file(&auth_file) {
-        return Err(format!(
-            "account {account:?} for --model is not signed in ({}); run `{}`",
-            auth_file.display(),
-            login_command_hint(provider, &account)
-        ));
-    }
-    validate_auth_file_for_provider(&auth_file, provider).map_err(|error| {
-        format!(
-            "account {account:?} for --model failed validation: {error}; run `{}`",
-            login_command_hint(provider, &account)
-        )
-    })?;
+    let auth_file = validate_and_canonicalize_account_auth(&auth_file, &account, provider)?;
     let cap_prices_raw = match provider {
         Provider::Anthropic => Prices {
             input: 5.0,
@@ -220,6 +207,29 @@ fn try_create_scratch_under(
     None
 }
 
+fn create_test_judge_scratch_from(
+    candidates: &[(PathBuf, bool)],
+    package_dir: &Path,
+    bwrap: Option<&Bwrap>,
+) -> Result<ScratchGuard, String> {
+    for (base, create_base) in candidates {
+        if let Some(guard) = try_create_scratch_under(base, package_dir, bwrap, *create_base) {
+            return Ok(guard);
+        }
+    }
+    if bwrap.is_some() {
+        Err(
+            "cannot create a temporary scratch directory outside /tmp for the \"bwrap\" judge sandbox; set XDG_RUNTIME_DIR or XDG_CACHE_HOME to a writable directory outside /tmp"
+                .to_owned(),
+        )
+    } else {
+        Err(
+            "cannot create a temporary scratch directory for test-judge; set TMPDIR, XDG_RUNTIME_DIR, or XDG_CACHE_HOME to a writable directory"
+                .to_owned(),
+        )
+    }
+}
+
 fn create_test_judge_scratch(
     package_dir: &Path,
     bwrap: Option<&Bwrap>,
@@ -247,15 +257,7 @@ fn create_test_judge_scratch(
     if bwrap.is_none() {
         candidates.push((std::env::temp_dir(), false));
     }
-    for (base, create_base) in candidates {
-        if let Some(guard) = try_create_scratch_under(&base, package_dir, bwrap, create_base) {
-            return Ok(guard);
-        }
-    }
-    Err(
-        "cannot create a temporary scratch directory outside /tmp for the \"bwrap\" judge sandbox; set XDG_RUNTIME_DIR or XDG_CACHE_HOME to a writable directory outside /tmp"
-            .to_owned(),
-    )
+    create_test_judge_scratch_from(&candidates, package_dir, bwrap)
 }
 
 fn prepare_empty_baton_dir(baton_dir: &Path, objective: &Objective) -> Result<(), String> {
@@ -321,6 +323,7 @@ fn check_submission_filenames(
 fn settle_test_judgment(
     results: &[Judged],
     number: u64,
+    author: Option<u32>,
     baton_mode: BatonMode,
     objective: &Objective,
     judgment: Judgment,
@@ -335,9 +338,18 @@ fn settle_test_judgment(
         }
         if matches!(objective, Objective::Catalog { rank: None })
             && let Score::Finding { key, .. } = score
-            && let Some(existing) = results::duplicate_key(results.iter(), key, withdraws)
         {
-            return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
+            let existing = if baton_mode == BatonMode::Blind {
+                author.and_then(|agent| {
+                    let visible = results::blind_visible_results(results, agent);
+                    results::duplicate_key(visible.iter(), key, withdraws)
+                })
+            } else {
+                results::duplicate_key(results.iter(), key, withdraws)
+            };
+            if let Some(existing) = existing {
+                return duplicate_finding_for_mode(key, existing, baton_mode, spend_dollars);
+            }
         }
     }
     judgment
@@ -460,6 +472,7 @@ fn evaluate_package_baseline_for_submission(
     let settled = settle_test_judgment(
         &[],
         0,
+        None,
         BatonMode::Observe,
         &package.manifest.objective,
         raw_judgment,
@@ -864,7 +877,9 @@ fn test_judge_cli_with_interrupt(
     }
 
     let package = Package::read(&package_path)?;
-    let _ = package_binds_for_judge(&package.directory)?;
+    if package.manifest.judge.needs_bwrap() {
+        let _ = package_binds_for_judge(&package.directory)?;
+    }
 
     let (user_submission_dir, testing_package_baseline) = match submission_raw {
         Some(raw) => {
@@ -1041,6 +1056,7 @@ fn test_judge_cli_with_interrupt(
             prior,
         )
     };
+    let sub_author = input.agent;
     let mut outcome = Judging::start(
         &scratch.path,
         &package,
@@ -1055,6 +1071,7 @@ fn test_judge_cli_with_interrupt(
         outcome = Outcome::Settled(settle_test_judgment(
             &prior_results,
             sub_number,
+            sub_author,
             baton_mode,
             &package.manifest.objective,
             judgment,
@@ -1081,4 +1098,40 @@ fn test_judge_cli_with_interrupt(
         metered_tokens,
     );
     Ok(matched_expectation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_test_judge_scratch_error_matches_sandbox_mode() {
+        let missing = PathBuf::from("/nonexistent/smenos-test-judge-scratch-missing");
+        let pkg = PathBuf::from("/nonexistent/pkg");
+        let candidates = [(missing, false)];
+
+        let none_err = match create_test_judge_scratch_from(&candidates, &pkg, None) {
+            Ok(_) => panic!("expected scratch error with nonexistent candidates"),
+            Err(err) => err,
+        };
+        assert!(
+            !none_err.contains("bwrap") && !none_err.contains("outside /tmp"),
+            "sandbox=none scratch error must not cite bwrap or outside /tmp: {none_err}"
+        );
+        assert!(
+            none_err.contains("TMPDIR"),
+            "sandbox=none scratch error should suggest TMPDIR: {none_err}"
+        );
+
+        if let Ok(bwrap) = Bwrap::find() {
+            let bwrap_err = match create_test_judge_scratch_from(&candidates, &pkg, Some(&bwrap)) {
+                Ok(_) => panic!("expected bwrap scratch error with nonexistent candidates"),
+                Err(err) => err,
+            };
+            assert!(
+                bwrap_err.contains("bwrap") && bwrap_err.contains("outside /tmp"),
+                "sandbox=bwrap scratch error must cite bwrap and outside /tmp: {bwrap_err}"
+            );
+        }
+    }
 }
