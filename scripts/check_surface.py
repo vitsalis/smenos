@@ -3,14 +3,13 @@ import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from check_policy import lex_rust, list_repo_files
+from check_policy import default_root, lex_rust, list_repo_files
 
 CONST_STR_RE = re.compile(
     r'(?:pub\s+)?const\s+([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
@@ -24,11 +23,10 @@ CONCAT_USAGE_RE = re.compile(
     re.S,
 )
 CONCAT_PART_RE = re.compile(r'"((?:\\.|[^"\\])*)"|([a-z0-9_]+)\!\(\)')
-COMMAND_ARM_RE = re.compile(r"if\s+command\s*==\s*([A-Z0-9_]+)")
+COMMAND_ARM_RE = re.compile(r"\bcommand\s*==\s*([A-Z0-9_]+)")
 ENV_LITERAL_RE = re.compile(r"\b(SMENOS_[A-Z0-9_]*)\b")
 LINK_DEF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
 FENCE_RE = re.compile(r"^(```+|~~~+)\s*([A-Za-z0-9_-]*)\s*$")
-PLACEHOLDER_RE = re.compile(r"<[A-Za-z0-9_.-]+>")
 MAX_PROSE_COLUMNS = 80
 EXPECTED_EVENT_COUNT = 21
 TEST_HOOK_ALLOWED_FILES = {
@@ -38,13 +36,6 @@ TEST_HOOK_ALLOWED_FILES = {
 
 
 def _extract_usage_text(source: str) -> str | None:
-    direct = re.search(
-        r'(?:pub\s+)?const\s+USAGE\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
-        source,
-        re.S,
-    )
-    if direct:
-        return direct.group(1).replace("\\n", "\n")
     concat_match = CONCAT_USAGE_RE.search(source)
     if not concat_match:
         return None
@@ -68,8 +59,9 @@ def check_cli_subcommands(root: Path) -> list[str]:
     main_rs = (root / "crates" / "smenos" / "src" / "main.rs").read_text(
         encoding="utf-8"
     )
-    cli_path = root / "crates" / "smenos" / "src" / "cli.rs"
-    cli_rs = cli_path.read_text(encoding="utf-8") if cli_path.is_file() else ""
+    cli_rs = (root / "crates" / "smenos" / "src" / "cli.rs").read_text(
+        encoding="utf-8"
+    )
     config_rs = (root / "crates" / "smenos" / "src" / "config.rs").read_text(
         encoding="utf-8"
     )
@@ -79,7 +71,7 @@ def check_cli_subcommands(root: Path) -> list[str]:
     consts.update(dict(CONST_STR_RE.findall(cli_rs)))
     consts.update(dict(CONST_STR_RE.findall(main_rs)))
 
-    usage_text = _extract_usage_text(cli_rs) or _extract_usage_text(main_rs)
+    usage_text = _extract_usage_text(cli_rs)
     if usage_text is None:
         return ["crates/smenos/src/cli.rs: could not locate USAGE constant"]
 
@@ -94,11 +86,12 @@ def check_cli_subcommands(root: Path) -> list[str]:
 
     for cmd in sorted(subcommands):
         needle = f"smenos {cmd}"
-        if needle not in usage_text:
+        pattern = re.compile(rf"\b{re.escape(needle)}(?![A-Za-z0-9_-])")
+        if not pattern.search(usage_text):
             errors.append(
                 f"crates/smenos/src/cli.rs: subcommand {cmd!r} missing from USAGE"
             )
-        if needle not in config_md:
+        if not pattern.search(config_md):
             errors.append(
                 f"docs/configuration.md: subcommand `{needle}` is not documented"
             )
@@ -342,14 +335,16 @@ def check_journal_events(root: Path) -> list[str]:
     return errors
 
 
-def _extract_struct_fields(config_rs: str, struct_name: str) -> set[str]:
+def _extract_struct_fields(
+    source: str, struct_name: str, source_name: str
+) -> set[str]:
     pattern = re.compile(
         rf"(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+{re.escape(struct_name)}\s*\{{([^}}]*)\}}",
         re.S,
     )
-    match = pattern.search(config_rs)
+    match = pattern.search(source)
     if not match:
-        raise ValueError(f"missing struct {struct_name} in config.rs")
+        raise ValueError(f"missing struct {struct_name} in {source_name}")
     fields = set()
     for line in match.group(1).splitlines():
         stripped = line.strip()
@@ -363,14 +358,14 @@ def _extract_struct_fields(config_rs: str, struct_name: str) -> set[str]:
     return fields
 
 
-def _extract_objective_fields(config_rs: str) -> dict[str, set[str]]:
+def _extract_objective_fields(manifest_rs: str) -> dict[str, set[str]]:
     match = re.search(
         r"enum\s+RawObjective\s*\{(.*?)\n\}",
-        config_rs,
+        manifest_rs,
         re.S,
     )
     if not match:
-        raise ValueError("missing enum RawObjective in config.rs")
+        raise ValueError("missing enum RawObjective in config/manifest.rs")
     body = match.group(1)
     variants = {}
     for v_name, v_body in re.findall(r"([A-Za-z0-9]+)\s*\{([^}]*)\}", body, re.S):
@@ -414,37 +409,41 @@ def _strip_jsonc_comments(raw: str) -> str:
             continue
         out.append(ch)
         i += 1
-    cleaned = "".join(out)
-    cleaned = PLACEHOLDER_RE.sub('"placeholder"', cleaned)
-    return cleaned
+    return "".join(out)
 
 
-def _extract_fenced_json_blocks(text: str) -> list[tuple[int, str, str]]:
+def _split_markdown_fences(
+    text: str,
+) -> tuple[list[tuple[int, str]], list[tuple[int, str, str]]]:
+    prose = []
     blocks = []
-    lines = text.splitlines()
     in_fence = False
     fence_marker = ""
     fence_lang = ""
     fence_start = 0
     buf = []
-    for lineno, line in enumerate(lines, 1):
+    for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not in_fence:
             m = FENCE_RE.match(stripped)
             if m:
                 in_fence = True
-                fence_marker = m.group(1)[0] * len(m.group(1))
+                fence_marker = m.group(1)
                 fence_lang = m.group(2)
                 fence_start = lineno
                 buf = []
+            else:
+                prose.append((lineno, line))
         else:
-            if stripped.startswith(fence_marker) and stripped.strip(fence_marker[0]) == "":
-                if fence_lang in ("json", "jsonc"):
-                    blocks.append((fence_start, fence_lang, "\n".join(buf)))
+            if (
+                stripped.startswith(fence_marker)
+                and stripped.strip(fence_marker[0]) == ""
+            ):
+                blocks.append((fence_start, fence_lang, "\n".join(buf)))
                 in_fence = False
             else:
                 buf.append(line)
-    return blocks
+    return prose, blocks
 
 
 def _validate_keys(
@@ -462,24 +461,35 @@ def check_doc_json_blocks(root: Path) -> list[str]:
     config_rs = (root / "crates" / "smenos" / "src" / "config.rs").read_text(
         encoding="utf-8"
     )
-    manifest_rs_path = (
+    manifest_rs = (
         root / "crates" / "smenos" / "src" / "config" / "manifest.rs"
-    )
-    if manifest_rs_path.is_file():
-        config_sources = config_rs + "\n" + manifest_rs_path.read_text(encoding="utf-8")
-    else:
-        config_sources = config_rs
+    ).read_text(encoding="utf-8")
     schemas = {
-        "config": _extract_struct_fields(config_sources, "RawConfig"),
-        "agent_spec": _extract_struct_fields(config_sources, "RawAgentSpec"),
-        "prices": _extract_struct_fields(config_sources, "Prices"),
-        "model_spec": _extract_struct_fields(config_sources, "RawModelSpecObj"),
-        "manifest": _extract_struct_fields(config_sources, "RawManifest"),
-        "requires": _extract_struct_fields(config_sources, "Requires"),
-        "judge": _extract_struct_fields(config_sources, "RawJudge"),
-        "metric_spec": _extract_struct_fields(config_sources, "RawMetricSpecObj"),
-        "objectives": _extract_objective_fields(config_sources),
-        "referee_kind": {"kind", "check_every_turns"},
+        "config": _extract_struct_fields(config_rs, "RawConfig", "config.rs"),
+        "agent_spec": _extract_struct_fields(
+            config_rs, "RawAgentSpec", "config.rs"
+        ),
+        "prices": _extract_struct_fields(config_rs, "Prices", "config.rs"),
+        "model_spec": _extract_struct_fields(
+            config_rs, "RawModelSpecObj", "config.rs"
+        ),
+        "manifest": _extract_struct_fields(
+            manifest_rs, "RawManifest", "config/manifest.rs"
+        ),
+        "requires": _extract_struct_fields(
+            manifest_rs, "Requires", "config/manifest.rs"
+        ),
+        "judge": _extract_struct_fields(
+            manifest_rs, "RawJudge", "config/manifest.rs"
+        ),
+        "metric_spec": _extract_struct_fields(
+            manifest_rs, "RawMetricSpecObj", "config/manifest.rs"
+        ),
+        "objectives": _extract_objective_fields(manifest_rs),
+        "referee_kinds": {
+            "relay": {"kind"},
+            "plateau": {"kind", "check_every_turns"},
+        },
         "referee_cmd": {
             "command",
             "sandbox",
@@ -499,14 +509,49 @@ def check_doc_json_blocks(root: Path) -> list[str]:
     if skills_dir.is_dir():
         targets.extend(sorted(skills_dir.glob("*/SKILL.md")))
 
-    def validate_referee_obj(rel: str, lineno: int, label: str, obj: dict):
-        if "command" in obj:
+    def validate_referee_value(rel: str, lineno: int, label: str, val):
+        if isinstance(val, str):
+            if val not in schemas["referee_kinds"]:
+                errors.append(
+                    f"{rel}:{lineno}: unknown {label} {val!r} in JSON example"
+                )
+            return
+        if not isinstance(val, dict):
+            errors.append(
+                f"{rel}:{lineno}: invalid {label} {val!r} in JSON example"
+            )
+            return
+        has_kind = "kind" in val
+        has_command = "command" in val
+        if has_kind and has_command:
+            errors.append(
+                f"{rel}:{lineno}: {label} cannot specify both 'kind' and 'command'"
+            )
+            return
+        if not has_kind and not has_command:
+            errors.append(
+                f"{rel}:{lineno}: {label} must specify either 'kind' or 'command'"
+            )
+            return
+        if has_kind:
+            kind = val.get("kind")
+            if kind not in schemas["referee_kinds"]:
+                errors.append(
+                    f"{rel}:{lineno}: unknown {label} kind {kind!r} in JSON example"
+                )
+                return
             errors.extend(
-                _validate_keys(rel, lineno, label, obj, schemas["referee_cmd"])
+                _validate_keys(
+                    rel,
+                    lineno,
+                    f"{label}({kind})",
+                    val,
+                    schemas["referee_kinds"][kind],
+                )
             )
         else:
             errors.extend(
-                _validate_keys(rel, lineno, label, obj, schemas["referee_kind"])
+                _validate_keys(rel, lineno, label, val, schemas["referee_cmd"])
             )
 
     def validate_objective_obj(rel: str, lineno: int, obj: dict):
@@ -551,7 +596,10 @@ def check_doc_json_blocks(root: Path) -> list[str]:
     for path in targets:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        for lineno, lang, raw_block in _extract_fenced_json_blocks(text):
+        _, blocks = _split_markdown_fences(text)
+        for lineno, lang, raw_block in blocks:
+            if lang not in ("json", "jsonc"):
+                continue
             source = (
                 _strip_jsonc_comments(raw_block) if lang == "jsonc" else raw_block
             )
@@ -595,8 +643,8 @@ def check_doc_json_blocks(root: Path) -> list[str]:
                     )
                 if isinstance(parsed.get("objective"), dict):
                     validate_objective_obj(rel, lineno, parsed["objective"])
-                if isinstance(parsed.get("referee"), dict):
-                    validate_referee_obj(
+                if "referee" in parsed:
+                    validate_referee_value(
                         rel, lineno, "manifest.json referee", parsed["referee"]
                     )
             elif any(
@@ -609,8 +657,6 @@ def check_doc_json_blocks(root: Path) -> list[str]:
                     "judge_budget_dollars",
                     "leg_dollars",
                     "stall_dollars",
-                    "judge_proxy",
-                    "relay",
                 )
             ):
                 errors.extend(
@@ -649,8 +695,8 @@ def check_doc_json_blocks(root: Path) -> list[str]:
                                     schemas["prices"],
                                 )
                             )
-                if isinstance(parsed.get("referee"), dict):
-                    validate_referee_obj(
+                if "referee" in parsed and parsed["referee"] is not None:
+                    validate_referee_value(
                         rel, lineno, "config.json referee", parsed["referee"]
                     )
                 if isinstance(parsed.get("agents"), list):
@@ -689,27 +735,9 @@ def check_markdown_line_lengths(
         full = root / rel
         if not full.is_file() or full.is_symlink():
             continue
-        lines = full.read_text(encoding="utf-8").splitlines()
-        in_fence = False
-        fence_char = ""
-        fence_len = 0
-        for lineno, line in enumerate(lines, 1):
+        prose, _ = _split_markdown_fences(full.read_text(encoding="utf-8"))
+        for lineno, line in prose:
             stripped = line.strip()
-            if not in_fence:
-                m = FENCE_RE.match(stripped)
-                if m:
-                    in_fence = True
-                    fence_char = m.group(1)[0]
-                    fence_len = len(m.group(1))
-                    continue
-            else:
-                if (
-                    stripped.startswith(fence_char * fence_len)
-                    and stripped.strip(fence_char) == ""
-                ):
-                    in_fence = False
-                continue
-
             if stripped.startswith("|") and stripped.endswith("|"):
                 continue
             if stripped.startswith("<"):
@@ -733,21 +761,11 @@ def check_surface(root: Path, files: list[str] | None = None) -> list[str]:
     return errors
 
 
-def _default_root() -> Path:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(proc.stdout.strip())
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="check_surface.py")
     parser.add_argument("--root", type=Path, default=None)
     args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
+    root = args.root.resolve() if args.root is not None else default_root()
     errors = check_surface(root)
     if errors:
         for err in errors:

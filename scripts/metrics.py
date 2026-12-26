@@ -8,6 +8,12 @@ import subprocess
 import sys
 import tomllib
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from check_policy import default_root
+
 
 def collect_lock_metrics(lock_path: Path) -> tuple[int, dict[str, int]]:
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
@@ -98,8 +104,9 @@ def check_metrics(
                     f"Cargo.lock duplicate crate {name!r} has {count} versions, exceeding baseline {limit}"
                 )
 
+    check_binary = release or binary_path is not None
     binary_bytes = None
-    if release:
+    if check_binary:
         target_bin = (
             binary_path
             if binary_path is not None
@@ -133,23 +140,13 @@ def check_metrics(
             duplicates=duplicates,
             max_duplicates=max_duplicates,
             binary_bytes=binary_bytes,
-            max_binary_bytes=max_binary_bytes if release else None,
+            max_binary_bytes=max_binary_bytes if check_binary else None,
         )
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         with summary_path.open("a", encoding="utf-8") as handle:
             handle.write(md)
 
     return errors
-
-
-def _default_root() -> Path:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(proc.stdout.strip())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--summary", type=Path, default=None)
     args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
+    root = args.root.resolve() if args.root is not None else default_root()
     baseline = (
         args.baseline.resolve()
         if args.baseline is not None

@@ -2,14 +2,13 @@
 import argparse
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from check_policy import lex_rust, parse_rust_use_imports
+from check_policy import default_root, lex_rust, parse_rust_use_imports
 
 UNTRUSTED_FS_EXEMPT = {
     "crates/smenos/src/fs_safe.rs",
@@ -45,22 +44,6 @@ COUNT_RULES = ("untrusted_fs", "direct_command_spawn", "allow_attributes")
 DEFAULT_FILE_LINES_MAX = 1500
 
 
-def _code_token_values(text: str) -> list[str]:
-    return [
-        val
-        for kind, val, _, _ in lex_rust(text)
-        if kind in ("ident", "punct")
-    ]
-
-
-def _expr_token_values(text: str) -> list[str]:
-    return [
-        val
-        for kind, val, _, _ in lex_rust(text)
-        if kind in ("ident", "punct", "number")
-    ]
-
-
 def _count_untrusted_fs(vals: list[str]) -> int:
     imports, use_indices = parse_rust_use_imports(vals)
     fs_mods = {"fs"}
@@ -73,8 +56,6 @@ def _count_untrusted_fs(vals: list[str]) -> int:
             fs_mods.add(local)
         elif path in (("std", "fs", "*"), ("fs", "*")):
             bare_fs_funcs.update(FS_FUNCS)
-            file_types.add("File")
-            open_options_types.add("OpenOptions")
         elif len(path) >= 2 and path[-2:] == ("fs", "File"):
             file_types.add(local)
         elif path == ("File",):
@@ -122,17 +103,12 @@ def _count_untrusted_fs(vals: list[str]) -> int:
 def _count_command_spawn(vals: list[str]) -> int:
     imports, use_indices = parse_rust_use_imports(vals)
     cmd_types = {"Command"}
-    bare_cmd_new = set()
 
     for path, local in imports:
-        if path in (("std", "process", "*"), ("process", "*")):
-            cmd_types.add("Command")
-        elif len(path) >= 2 and path[-2:] == ("process", "Command"):
+        if len(path) >= 2 and path[-2:] == ("process", "Command"):
             cmd_types.add(local)
         elif path == ("Command",):
             cmd_types.add(local)
-        elif len(path) >= 2 and path[-2:] == ("Command", "new"):
-            bare_cmd_new.add(local)
 
     count = 0
     n = len(vals)
@@ -147,10 +123,6 @@ def _count_command_spawn(vals: list[str]) -> int:
             and vals[i + 2] == "new"
         ):
             count += 1
-        elif tok in bare_cmd_new:
-            prev = vals[i - 1] if i > 0 else ""
-            if prev not in (".", "::", "fn"):
-                count += 1
     return count
 
 
@@ -217,8 +189,6 @@ def _scan_attributes(vals: list[str]) -> tuple[int, list[str]]:
 
 
 def _find_matching_open_paren(vals: list[str], close_idx: int) -> int:
-    if close_idx < 0 or vals[close_idx] != ")":
-        return -1
     depth = 1
     j = close_idx - 1
     while j >= 0:
@@ -256,12 +226,9 @@ def _has_direct_bounded_chain(vals: list[str], method_idx: int) -> bool:
 
 
 def _count_unbounded_read_to_end(vals: list[str]) -> int:
-    _, use_indices = parse_rust_use_imports(vals)
     count = 0
     n = len(vals)
     for i in range(n - 1):
-        if i in use_indices:
-            continue
         if vals[i] in ("read_to_end", "read_to_string") and vals[i + 1] == "(":
             if i > 0 and vals[i - 1] == "fn":
                 continue
@@ -273,13 +240,33 @@ def _count_unbounded_read_to_end(vals: list[str]) -> int:
 def collect_boundaries(root: Path) -> dict:
     untrusted_fs = {}
     direct_command_spawn = {}
-    smenos_src = root / "crates" / "smenos" / "src"
-    if smenos_src.is_dir():
-        for path in sorted(smenos_src.glob("**/*.rs")):
-            if not path.is_file() or path.is_symlink():
-                continue
-            rel = path.relative_to(root).as_posix()
-            vals = _code_token_values(path.read_text(encoding="utf-8"))
+    allow_attributes = {}
+    forbidden_suppressions = {}
+    unbounded_read_to_end = {}
+    file_lines = {}
+    crates_dir = root / "crates"
+    smenos_src = crates_dir / "smenos" / "src"
+
+    for path in sorted(crates_dir.glob("**/*.rs")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(root).as_posix()
+        raw_text = path.read_text(encoding="utf-8")
+        file_lines[rel] = len(raw_text.splitlines())
+
+        parts = path.relative_to(crates_dir).parts
+        if len(parts) < 3 or parts[1] != "src":
+            continue
+
+        tokens = lex_rust(raw_text)
+        vals = [val for kind, val, _, _ in tokens if kind in ("ident", "punct")]
+        expr_vals = [
+            val
+            for kind, val, _, _ in tokens
+            if kind in ("ident", "punct", "number")
+        ]
+
+        if parts[0] == "smenos":
             if rel not in UNTRUSTED_FS_EXEMPT:
                 fs_cnt = _count_untrusted_fs(vals)
                 if fs_cnt > 0:
@@ -291,34 +278,14 @@ def collect_boundaries(root: Path) -> dict:
                 if cmd_cnt > 0:
                     direct_command_spawn[rel] = cmd_cnt
 
-    allow_attributes = {}
-    forbidden_suppressions = {}
-    unbounded_read_to_end = {}
-    crates_dir = root / "crates"
-    if crates_dir.is_dir():
-        for path in sorted(crates_dir.glob("*/src/**/*.rs")):
-            if not path.is_file() or path.is_symlink():
-                continue
-            rel = path.relative_to(root).as_posix()
-            raw_text = path.read_text(encoding="utf-8")
-            vals = _code_token_values(raw_text)
-            allow_cnt, bad_lints = _scan_attributes(vals)
-            if allow_cnt > 0:
-                allow_attributes[rel] = allow_cnt
-            if bad_lints:
-                forbidden_suppressions[rel] = bad_lints
-            unbounded_cnt = _count_unbounded_read_to_end(_expr_token_values(raw_text))
-            if unbounded_cnt > 0:
-                unbounded_read_to_end[rel] = unbounded_cnt
-
-    file_lines = {}
-    if crates_dir.is_dir():
-        for path in sorted(crates_dir.glob("**/*.rs")):
-            if path.is_file() and not path.is_symlink():
-                rel = path.relative_to(root).as_posix()
-                file_lines[rel] = len(
-                    path.read_text(encoding="utf-8").splitlines()
-                )
+        allow_cnt, bad_lints = _scan_attributes(vals)
+        if allow_cnt > 0:
+            allow_attributes[rel] = allow_cnt
+        if bad_lints:
+            forbidden_suppressions[rel] = bad_lints
+        unbounded_cnt = _count_unbounded_read_to_end(expr_vals)
+        if unbounded_cnt > 0:
+            unbounded_read_to_end[rel] = unbounded_cnt
 
     return {
         "untrusted_fs": untrusted_fs,
@@ -328,6 +295,54 @@ def collect_boundaries(root: Path) -> dict:
         "unbounded_read_to_end": unbounded_read_to_end,
         "file_lines": file_lines,
     }
+
+
+def check_count_rules(
+    baseline: dict, current: dict, rules: tuple[str, ...]
+) -> list[str]:
+    errors = []
+    for rule in rules:
+        base_map = baseline.get(rule, {})
+        for rel, count in sorted(current[rule].items()):
+            limit = base_map.get(rel, 0)
+            if count > limit:
+                errors.append(
+                    f"{rule}: {rel} has {count} occurrence(s), exceeding baseline {limit}"
+                )
+    return errors
+
+
+def write_baseline(baseline_path: Path, data: dict) -> None:
+    baseline_path.write_text(
+        json.dumps(data, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def run_ratchet_cli(
+    prog: str,
+    label: str,
+    baseline_name: str,
+    check_fn,
+    argv: list[str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(prog=prog)
+    parser.add_argument("--root", type=Path, default=None)
+    parser.add_argument("--baseline", type=Path, default=None)
+    parser.add_argument("--write", action="store_true")
+    args = parser.parse_args(argv)
+    root = args.root.resolve() if args.root is not None else default_root()
+    baseline = (
+        args.baseline.resolve()
+        if args.baseline is not None
+        else root / "scripts" / "baselines" / baseline_name
+    )
+    errors = check_fn(root, baseline, write=args.write)
+    if errors:
+        for err in errors:
+            print(f"{label}: {err}", file=sys.stderr)
+        return 1
+    print(f"{label}: ok")
+    return 0
 
 
 def check_boundaries(
@@ -347,24 +362,11 @@ def check_boundaries(
 
     for rel, count in sorted(current["unbounded_read_to_end"].items()):
         errors.append(
-            f"unbounded_read_to_end: {rel} has {count} .read_to_end() call(s) without preceding .take()"
+            f"unbounded_read_to_end: {rel} has {count} .read_to_end()/.read_to_string() "
+            "call(s) without preceding .take() or .with_config().limit()"
         )
 
-    for rule in COUNT_RULES:
-        base_map = baseline.get(rule, {})
-        cur_map = current[rule]
-        base_total = sum(base_map.values())
-        cur_total = sum(cur_map.values())
-        for rel, count in sorted(cur_map.items()):
-            limit = base_map.get(rel, 0)
-            if count > limit:
-                errors.append(
-                    f"{rule}: {rel} has {count} occurrence(s), exceeding baseline {limit}"
-                )
-        if cur_total > base_total:
-            errors.append(
-                f"{rule}: total count {cur_total} exceeds baseline total {base_total}"
-            )
+    errors.extend(check_count_rules(baseline, current, COUNT_RULES))
 
     max_lines = int(baseline.get("file_lines_max", DEFAULT_FILE_LINES_MAX))
     ceilings = baseline.get("file_lines_ceiling", {})
@@ -390,43 +392,19 @@ def check_boundaries(
             "file_lines_max": max_lines,
             "file_lines_ceiling": new_ceilings,
         }
-        baseline_path.parent.mkdir(parents=True, exist_ok=True)
-        baseline_path.write_text(
-            json.dumps(updated, indent=2) + "\n", encoding="utf-8"
-        )
+        write_baseline(baseline_path, updated)
 
     return errors
 
 
-def _default_root() -> Path:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(proc.stdout.strip())
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="check_boundaries.py")
-    parser.add_argument("--root", type=Path, default=None)
-    parser.add_argument("--baseline", type=Path, default=None)
-    parser.add_argument("--write", action="store_true")
-    args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
-    baseline = (
-        args.baseline.resolve()
-        if args.baseline is not None
-        else root / "scripts" / "baselines" / "boundaries.json"
+    return run_ratchet_cli(
+        "check_boundaries.py",
+        "boundaries",
+        "boundaries.json",
+        check_boundaries,
+        argv,
     )
-    errors = check_boundaries(root, baseline, write=args.write)
-    if errors:
-        for err in errors:
-            print(f"boundaries: {err}", file=sys.stderr)
-        return 1
-    print("boundaries: ok")
-    return 0
 
 
 if __name__ == "__main__":

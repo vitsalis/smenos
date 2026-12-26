@@ -25,13 +25,14 @@ EXACT_PIN_RE = re.compile(
 )
 LEGACY_ENV_RE = re.compile(rb"SWARM_|AGENT_SESSION")
 LEGACY_EXEMPT_PREFIXES = (
-    "scripts/check_policy.sh",
     "scripts/check_policy.py",
     "scripts/tests/",
 )
 SHELL_COMMENT_BOUNDARY_CHARS = (" ", "\t", ";", "&", "|", "(", ")", "`")
 SHELL_WORD_STOP_CHARS = set(" \t\r\n;&|<>()")
-YAML_QUOTE_PREFIX_CHARS = (" ", "\t", ":", "[", "{", ",")
+YAML_BLOCK_HEADER_RE = re.compile(
+    r"^(?:[+-]([1-9])?|([1-9])[+-]?)?(?:[ \t]+(#.*))?[ \t]*$"
+)
 
 
 def _advance_pos(chunk: str, line: int, line_start: int, chunk_start: int):
@@ -98,32 +99,27 @@ def lex_rust(text: str):
             tokens.append(("comment", text[start:i], start_line, start_col))
             continue
 
-        prev_is_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+        p_end = -1
+        if text.startswith(("br", "cr"), i):
+            p_end = i + 2
+        elif ch == "r":
+            p_end = i + 1
+        if p_end != -1:
+            j = p_end
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - p_end
+                closing = '"' + ("#" * hashes)
+                close_idx = text.find(closing, j + 1)
+                end = n if close_idx == -1 else close_idx + len(closing)
+                chunk = text[i:end]
+                tokens.append(("string", chunk, line, col))
+                line, line_start = _advance_pos(chunk, line, line_start, i)
+                i = end
+                continue
 
-        if not prev_is_ident:
-            p_end = -1
-            if text.startswith(("br", "cr"), i):
-                p_end = i + 2
-            elif ch == "r":
-                p_end = i + 1
-            if p_end != -1:
-                j = p_end
-                while j < n and text[j] == "#":
-                    j += 1
-                if j < n and text[j] == '"':
-                    hashes = j - p_end
-                    closing = '"' + ("#" * hashes)
-                    close_idx = text.find(closing, j + 1)
-                    end = n if close_idx == -1 else close_idx + len(closing)
-                    chunk = text[i:end]
-                    tokens.append(("string", chunk, line, col))
-                    line, line_start = _advance_pos(chunk, line, line_start, i)
-                    i = end
-                    continue
-
-        if ch == '"' or (
-            not prev_is_ident and text.startswith(('b"', 'c"'), i)
-        ):
+        if ch == '"' or text.startswith(('b"', 'c"'), i):
             start = i
             start_line = line
             start_col = col
@@ -146,7 +142,7 @@ def lex_rust(text: str):
             tokens.append(("string", text[start:i], start_line, start_col))
             continue
 
-        if ch == "'" or (not prev_is_ident and text.startswith("b'", i)):
+        if ch == "'" or text.startswith("b'", i):
             q = i + 1 if ch == "'" else i + 2
             if q < n and text[q] == "\\":
                 end = q + 2 if q + 1 < n else n
@@ -175,8 +171,7 @@ def lex_rust(text: str):
                 continue
 
         if (
-            not prev_is_ident
-            and text.startswith("r#", i)
+            text.startswith("r#", i)
             and i + 2 < n
             and (text[i + 2].isalpha() or text[i + 2] == "_")
         ):
@@ -197,8 +192,41 @@ def lex_rust(text: str):
 
         if ch.isdigit():
             j = i + 1
-            while j < n and (text[j].isalnum() or text[j] in ("_", ".")):
+            if ch == "0" and j < n and text[j] in ("x", "X", "o", "O", "b", "B"):
                 j += 1
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+            else:
+                while j < n and (text[j].isdigit() or text[j] == "_"):
+                    j += 1
+                trailing_dot = False
+                if j < n and text[j] == ".":
+                    if j + 1 < n and text[j + 1].isdigit():
+                        j += 1
+                        while j < n and (text[j].isdigit() or text[j] == "_"):
+                            j += 1
+                    elif j + 1 == n or not (
+                        text[j + 1] == "."
+                        or text[j + 1].isalpha()
+                        or text[j + 1] == "_"
+                    ):
+                        j += 1
+                        trailing_dot = True
+                if not trailing_dot:
+                    if j < n and text[j] in ("e", "E"):
+                        k = j + 1
+                        if k < n and text[k] in ("+", "-"):
+                            k += 1
+                        if k < n and (text[k].isdigit() or text[k] == "_"):
+                            j = k + 1
+                            while j < n and (
+                                text[j].isdigit() or text[j] == "_"
+                            ):
+                                j += 1
+                    if j < n and (text[j].isalpha() or text[j] == "_"):
+                        j += 1
+                        while j < n and (text[j].isalnum() or text[j] == "_"):
+                            j += 1
             tokens.append(("number", text[i:j], line, col))
             i = j
             continue
@@ -215,9 +243,7 @@ def lex_rust(text: str):
 
 
 def _is_rust_ident(val: str) -> bool:
-    return bool(val) and (
-        val[0].isalpha() or val[0] == "_" or val.startswith("r#")
-    )
+    return bool(val) and (val[0].isalpha() or val[0] == "_")
 
 
 def parse_rust_use_imports(
@@ -274,7 +300,14 @@ def parse_rust_use_imports(
 
     i = 0
     while i < n:
-        if code_vals[i] == "use":
+        if (
+            code_vals[i] == "use"
+            and i + 1 < n
+            and (
+                code_vals[i + 1] in ("::", "*", "{")
+                or _is_rust_ident(code_vals[i + 1])
+            )
+        ):
             brace_depth = 0
             j = i + 1
             while j < n:
@@ -444,12 +477,38 @@ def _consume_heredocs(
     return i, cur_line
 
 
-def scan_shell_comments(
-    text: str, allow_shebang: bool = True
-) -> list[tuple[int, int]]:
-    if not allow_shebang:
-        return scan_makefile_comments(text)
+def _step_char(text: str, pos: int, line: int, col: int) -> tuple[int, int, int]:
+    if text[pos] == "\n":
+        return pos + 1, line + 1, 1
+    return pos + 1, line, col + 1
 
+
+def _scan_double_quoted(
+    text: str, pos: int, line: int, col: int
+) -> tuple[int, int, int]:
+    n = len(text)
+    pos += 1
+    col += 1
+    while pos < n:
+        if text[pos] == "\\":
+            pos, line, col = _step_char(text, pos, line, col)
+            if pos < n:
+                pos, line, col = _step_char(text, pos, line, col)
+        elif text[pos] == '"':
+            return pos + 1, line, col + 1
+        else:
+            pos, line, col = _step_char(text, pos, line, col)
+    return pos, line, col
+
+
+def _skip_comment_line(text: str, pos: int, line: int) -> tuple[int, int, int]:
+    nl = text.find("\n", pos)
+    if nl == -1:
+        return len(text), line, 1
+    return nl + 1, line + 1, 1
+
+
+def scan_shell_comments(text: str) -> list[tuple[int, int]]:
     hits = []
     n = len(text)
     i = 0
@@ -465,7 +524,6 @@ def scan_shell_comments(
         col = 1
 
     stack = []
-    arith_depth = 0
     pending_heredocs = []
 
     while i < n:
@@ -475,47 +533,32 @@ def scan_shell_comments(
         if ctx == "sq":
             if ch == "'":
                 stack.pop()
-            if ch == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
-            continue
-
-        if ctx == "ansi_sq":
-            if ch == "\\" and i + 1 < n:
-                if text[i + 1] == "\n":
-                    line += 1
-                    col = 1
-                else:
-                    col += 2
-                i += 2
-                continue
-            if ch == "'":
-                stack.pop()
-            if ch == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
+            i, line, col = _step_char(text, i, line, col)
             continue
 
         if ch == "\\":
-            if i + 1 < n:
-                if text[i + 1] == "\n":
-                    line += 1
-                    col = 1
-                else:
-                    col += 2
-                i += 2
-            else:
-                col += 1
-                i += 1
+            i, line, col = _step_char(text, i, line, col)
+            if i < n:
+                i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if ctx == "ansi_sq":
+            if ch == "'":
+                stack.pop()
+            i, line, col = _step_char(text, i, line, col)
             continue
 
         if ctx == "dq":
+            if text.startswith("$((", i):
+                stack.extend(("arith", "arith"))
+                col += 3
+                i += 3
+                continue
+            if text.startswith("$(", i):
+                stack.append("cmdsub")
+                col += 2
+                i += 2
+                continue
             if text.startswith("${", i):
                 stack.append("brace")
                 col += 2
@@ -523,65 +566,25 @@ def scan_shell_comments(
                 continue
             if ch == '"':
                 stack.pop()
-            if ch == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
+            i, line, col = _step_char(text, i, line, col)
             continue
 
-        if ctx == "brace":
-            if text.startswith("$'", i):
-                stack.append("ansi_sq")
+        if ctx == "arith":
+            if text.startswith("$((", i):
+                stack.extend(("arith", "arith"))
+                col += 3
+                i += 3
+                continue
+            if text.startswith("$(", i):
+                stack.append("cmdsub")
                 col += 2
                 i += 2
                 continue
-            if ch == "'":
-                stack.append("sq")
-                col += 1
-                i += 1
-                continue
-            if ch == '"':
-                stack.append("dq")
-                col += 1
-                i += 1
-                continue
-            if ch == "{":
-                stack.append("brace")
-                col += 1
-                i += 1
-                continue
-            if ch == "}":
-                stack.pop()
-                col += 1
-                i += 1
-                continue
-            if ch == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
-            continue
-
-        if text.startswith("$((", i):
-            arith_depth += 2
-            col += 3
-            i += 3
-            continue
-
-        if arith_depth > 0:
             if ch == "(":
-                arith_depth += 1
+                stack.append("arith")
             elif ch == ")":
-                arith_depth = max(0, arith_depth - 1)
-            if ch == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
+                stack.pop()
+            i, line, col = _step_char(text, i, line, col)
             continue
 
         if text.startswith("$'", i):
@@ -602,13 +605,56 @@ def scan_shell_comments(
             i += 1
             continue
 
+        if text.startswith("$((", i):
+            stack.extend(("arith", "arith"))
+            col += 3
+            i += 3
+            continue
+
+        if text.startswith("$(", i):
+            stack.append("cmdsub")
+            col += 2
+            i += 2
+            continue
+
         if text.startswith("${", i):
             stack.append("brace")
             col += 2
             i += 2
             continue
 
-        if text.startswith("<<", i) and not text.startswith("<<<", i):
+        if ctx == "brace":
+            if ch == "{":
+                stack.append("brace")
+            elif ch == "}":
+                stack.pop()
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if text.startswith("((", i):
+            stack.extend(("arith", "arith"))
+            col += 2
+            i += 2
+            continue
+
+        if ch == "(" and ctx in ("cmdsub", "paren"):
+            stack.append("paren")
+            col += 1
+            i += 1
+            continue
+
+        if ch == ")" and ctx in ("cmdsub", "paren"):
+            stack.pop()
+            col += 1
+            i += 1
+            continue
+
+        if text.startswith("<<<", i):
+            col += 3
+            i += 3
+            continue
+
+        if text.startswith("<<", i):
             parsed = _parse_heredoc_op(text, i)
             if parsed is not None:
                 delim, strip_tabs, next_i = parsed
@@ -624,12 +670,7 @@ def scan_shell_comments(
                 nl = text.find("\n", i)
                 if nl == -1:
                     break
-                i = nl + 1
-                line += 1
-                col = 1
-                if pending_heredocs:
-                    i, line = _consume_heredocs(text, i, line, pending_heredocs)
-                    pending_heredocs = []
+                i = nl
                 continue
 
         if ch == "\n":
@@ -719,37 +760,65 @@ def scan_makefile_comments(text: str) -> list[tuple[int, int]]:
         is_recipe = chars[0][0] == "\t"
         m = len(chars)
         j = 0
+        cmd_start = 0
+        if is_recipe:
+            j = 1
+            while j < m and chars[j][0] in (" ", "\t", "@", "-", "+"):
+                j += 1
+            cmd_start = j
         while j < m:
             ch, ln, cl = chars[j]
             if ch == "\\" and j + 1 < m:
                 j += 2
                 continue
-            if (
-                is_recipe
-                and ch == "$"
-                and j + 1 < m
-                and chars[j + 1][0] == "{"
-            ):
-                close_brace = _find_matching_brace_on_line(chars, j)
-                if close_brace is not None:
-                    j = close_brace + 1
-                    continue
-            if ch in ("'", '"'):
-                close_q = _find_matching_quote_on_line(chars, j, ch)
-                if close_q is not None:
-                    j = close_q + 1
-                    continue
+            if is_recipe:
+                if ch == "$" and j + 1 < m and chars[j + 1][0] == "{":
+                    close_brace = _find_matching_brace_on_line(chars, j)
+                    if close_brace is not None:
+                        j = close_brace + 1
+                        continue
+                if ch in ("'", '"'):
+                    close_q = _find_matching_quote_on_line(chars, j, ch)
+                    if close_q is not None:
+                        j = close_q + 1
+                        continue
             if ch == "#":
                 if not is_recipe:
                     hits.append((ln, cl))
                     break
-                prev_ch = chars[j - 1][0] if j > 0 else ""
-                if j == 0 or prev_ch in SHELL_COMMENT_BOUNDARY_CHARS:
+                if (
+                    j == cmd_start
+                    or chars[j - 1][0] in SHELL_COMMENT_BOUNDARY_CHARS
+                ):
                     hits.append((ln, cl))
                     break
             j += 1
 
     return hits
+
+
+def _scan_toml_multiline(
+    text: str, pos: int, line: int, col: int, quote: str
+) -> tuple[int, int, int]:
+    n = len(text)
+    delim = quote * 3
+    allow_escape = quote == '"'
+    pos += 3
+    col += 3
+    while pos < n:
+        if allow_escape and text[pos] == "\\":
+            pos, line, col = _step_char(text, pos, line, col)
+            if pos < n:
+                pos, line, col = _step_char(text, pos, line, col)
+        elif text.startswith(delim, pos):
+            q = 0
+            while pos + q < n and text[pos + q] == quote:
+                q += 1
+            consume = min(q, 5)
+            return pos + consume, line, col + consume
+        else:
+            pos, line, col = _step_char(text, pos, line, col)
+    return pos, line, col
 
 
 def scan_toml_comments(text: str) -> list[tuple[int, int]]:
@@ -759,61 +828,17 @@ def scan_toml_comments(text: str) -> list[tuple[int, int]]:
     line = 1
     col = 1
 
-    def step_char(pos: int, ln: int, cl: int):
-        if text[pos] == "\n":
-            return pos + 1, ln + 1, 1
-        return pos + 1, ln, cl + 1
-
     while i < n:
         if text.startswith('"""', i):
-            i += 3
-            col += 3
-            while i < n:
-                if text[i] == "\\":
-                    i, line, col = step_char(i, line, col)
-                    if i < n:
-                        i, line, col = step_char(i, line, col)
-                elif text.startswith('"""', i):
-                    q = 0
-                    while i + q < n and text[i + q] == '"':
-                        q += 1
-                    consume = min(q, 5)
-                    i += consume
-                    col += consume
-                    break
-                else:
-                    i, line, col = step_char(i, line, col)
+            i, line, col = _scan_toml_multiline(text, i, line, col, '"')
             continue
 
         if text.startswith("'''", i):
-            i += 3
-            col += 3
-            while i < n:
-                if text.startswith("'''", i):
-                    q = 0
-                    while i + q < n and text[i + q] == "'":
-                        q += 1
-                    consume = min(q, 5)
-                    i += consume
-                    col += consume
-                    break
-                i, line, col = step_char(i, line, col)
+            i, line, col = _scan_toml_multiline(text, i, line, col, "'")
             continue
 
         if text[i] == '"':
-            i += 1
-            col += 1
-            while i < n:
-                if text[i] == "\\":
-                    i, line, col = step_char(i, line, col)
-                    if i < n:
-                        i, line, col = step_char(i, line, col)
-                elif text[i] == '"':
-                    i += 1
-                    col += 1
-                    break
-                else:
-                    i, line, col = step_char(i, line, col)
+            i, line, col = _scan_double_quoted(text, i, line, col)
             continue
 
         if text[i] == "'":
@@ -824,20 +849,15 @@ def scan_toml_comments(text: str) -> list[tuple[int, int]]:
                     i += 1
                     col += 1
                     break
-                i, line, col = step_char(i, line, col)
+                i, line, col = _step_char(text, i, line, col)
             continue
 
         if text[i] == "#":
             hits.append((line, col))
-            nl = text.find("\n", i)
-            if nl == -1:
-                break
-            i = nl + 1
-            line += 1
-            col = 1
+            i, line, col = _skip_comment_line(text, i, line)
             continue
 
-        i, line, col = step_char(i, line, col)
+        i, line, col = _step_char(text, i, line, col)
 
     return hits
 
@@ -848,34 +868,100 @@ def scan_yaml_comments(text: str) -> list[tuple[int, int]]:
     i = 0
     line = 1
     col = 1
-
-    def step_char(pos: int, ln: int, cl: int):
-        if text[pos] == "\n":
-            return pos + 1, ln + 1, 1
-        return pos + 1, ln, cl + 1
+    flow_depth = 0
+    at_value_start = True
+    line_had_token = False
+    node_indent = -1
 
     while i < n:
         ch = text[i]
         prev_ch = text[i - 1] if col > 1 and i > 0 else ""
-        can_open_quote = col == 1 or prev_ch in YAML_QUOTE_PREFIX_CHARS
 
-        if ch == '"' and can_open_quote:
-            i += 1
-            col += 1
-            while i < n:
-                if text[i] == "\\":
-                    i, line, col = step_char(i, line, col)
-                    if i < n:
-                        i, line, col = step_char(i, line, col)
-                elif text[i] == '"':
-                    i += 1
-                    col += 1
-                    break
-                else:
-                    i, line, col = step_char(i, line, col)
+        if ch in (" ", "\t", "\r"):
+            i, line, col = _step_char(text, i, line, col)
             continue
 
-        if ch == "'" and can_open_quote:
+        if ch == "\n":
+            i, line, col = _step_char(text, i, line, col)
+            if flow_depth == 0:
+                at_value_start = True
+                line_had_token = False
+                node_indent = -1
+            continue
+
+        if ch == "#" and (col == 1 or prev_ch in (" ", "\t")):
+            hits.append((line, col))
+            i, line, col = _skip_comment_line(text, i, line)
+            if flow_depth == 0:
+                at_value_start = True
+                line_had_token = False
+                node_indent = -1
+            continue
+
+        if at_value_start and flow_depth == 0 and ch in ("|", ">"):
+            nl = text.find("\n", i)
+            eol = n if nl == -1 else nl
+            rest = text[i + 1 : eol].rstrip("\r")
+            header = YAML_BLOCK_HEADER_RE.match(rest)
+            if header is not None:
+                if header.group(3) is not None:
+                    hits.append((line, col + 1 + rest.index("#")))
+                if nl == -1:
+                    break
+                parent_indent = node_indent if node_indent >= 0 else col - 2
+                explicit = header.group(1) or header.group(2)
+                content_indent = (
+                    (parent_indent if parent_indent >= 0 else 0) + int(explicit)
+                    if explicit is not None
+                    else None
+                )
+                i = nl + 1
+                line += 1
+                col = 1
+                while i < n:
+                    next_nl = text.find("\n", i)
+                    line_end = n if next_nl == -1 else next_nl
+                    raw_line = text[i:line_end].rstrip("\r")
+                    indent = len(raw_line) - len(raw_line.lstrip(" "))
+                    if indent < len(raw_line):
+                        if content_indent is None:
+                            if indent <= parent_indent:
+                                break
+                            content_indent = indent
+                        elif indent < content_indent:
+                            break
+                    if next_nl == -1:
+                        i = n
+                    else:
+                        i = next_nl + 1
+                        line += 1
+                        col = 1
+                at_value_start = True
+                line_had_token = False
+                node_indent = -1
+                continue
+
+        if (
+            at_value_start
+            and flow_depth == 0
+            and ch in ("-", "?")
+            and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n"))
+        ):
+            if node_indent == -1:
+                node_indent = col - 1
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if flow_depth == 0 and not line_had_token:
+            node_indent = col - 1
+            line_had_token = True
+
+        if at_value_start and ch == '"':
+            i, line, col = _scan_double_quoted(text, i, line, col)
+            at_value_start = False
+            continue
+
+        if at_value_start and ch == "'":
             i += 1
             col += 1
             while i < n:
@@ -887,28 +973,45 @@ def scan_yaml_comments(text: str) -> list[tuple[int, int]]:
                     col += 1
                     break
                 else:
-                    i, line, col = step_char(i, line, col)
+                    i, line, col = _step_char(text, i, line, col)
+            at_value_start = False
             continue
 
-        if ch == "#" and (col == 1 or prev_ch in (" ", "\t")):
-            hits.append((line, col))
-            nl = text.find("\n", i)
-            if nl == -1:
-                break
-            i = nl + 1
-            line += 1
-            col = 1
+        if at_value_start and ch in ("&", "!"):
+            while i < n and text[i] not in (" ", "\t", "\r", "\n", ",", "]", "}"):
+                i, line, col = _step_char(text, i, line, col)
             continue
 
-        i, line, col = step_char(i, line, col)
+        if ch in ("[", "{") and (at_value_start or flow_depth > 0):
+            flow_depth += 1
+            at_value_start = True
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if ch in ("]", "}") and flow_depth > 0:
+            flow_depth -= 1
+            at_value_start = False
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if ch == "," and flow_depth > 0:
+            at_value_start = True
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        if ch == ":" and (
+            flow_depth > 0
+            or i + 1 == n
+            or text[i + 1] in (" ", "\t", "\r", "\n")
+        ):
+            at_value_start = True
+            i, line, col = _step_char(text, i, line, col)
+            continue
+
+        at_value_start = False
+        i, line, col = _step_char(text, i, line, col)
 
     return hits
-
-
-def scan_toml_yaml_comments(text: str, is_toml: bool) -> list[tuple[int, int]]:
-    if is_toml:
-        return scan_toml_comments(text)
-    return scan_yaml_comments(text)
 
 
 def list_repo_files(root: Path) -> list[str]:
@@ -1007,8 +1110,15 @@ def _check_forbidden_cargo_tables(rel: str, data: dict) -> list[str]:
     return errors
 
 
-def check_cargo_pins(root: Path, rel_paths: list[str]) -> list[str]:
+def check_cargo_pins(
+    root: Path,
+    rel_paths: list[str],
+    parsed_tomls: dict[str, dict] | None = None,
+    invalid_tomls: set[str] | None = None,
+) -> list[str]:
     errors = []
+    parsed = parsed_tomls or {}
+    invalid = invalid_tomls or set()
     root_toml = root / "Cargo.toml"
     member_set = {
         rel
@@ -1016,44 +1126,59 @@ def check_cargo_pins(root: Path, rel_paths: list[str]) -> list[str]:
         if rel != "Cargo.toml" and rel.endswith("/Cargo.toml")
     }
 
-    if root_toml.is_file():
-        try:
-            data = tomllib.loads(root_toml.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            return [f"Cargo.toml: invalid TOML: {exc}"]
-        errors.extend(_check_forbidden_cargo_tables("Cargo.toml", data))
-        ws_deps = data.get("workspace", {}).get("dependencies", {})
-        for name, spec in sorted(ws_deps.items()):
-            errors.extend(_validate_workspace_dep("Cargo.toml", name, spec))
-        for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
-            for name, spec in sorted(data.get(sec, {}).items()):
+    if root_toml.is_file() and "Cargo.toml" not in invalid:
+        data = parsed.get("Cargo.toml")
+        if data is None:
+            try:
+                data = tomllib.loads(root_toml.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                errors.append(f"Cargo.toml: invalid TOML: {exc}")
+                data = None
+        if data is not None:
+            errors.extend(_check_forbidden_cargo_tables("Cargo.toml", data))
+            ws_deps = data.get("workspace", {}).get("dependencies", {})
+            for name, spec in sorted(ws_deps.items()):
                 errors.extend(_validate_workspace_dep("Cargo.toml", name, spec))
-        for target_name, target_cfg in sorted(data.get("target", {}).items()):
-            if isinstance(target_cfg, dict):
-                for sec in (
-                    "dependencies",
-                    "dev-dependencies",
-                    "build-dependencies",
-                ):
-                    for name, spec in sorted(target_cfg.get(sec, {}).items()):
-                        errors.extend(
-                            _validate_workspace_dep(
-                                f"Cargo.toml [target.{target_name}.{sec}]",
-                                name,
-                                spec,
+            for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                for name, spec in sorted(data.get(sec, {}).items()):
+                    errors.extend(
+                        _validate_workspace_dep("Cargo.toml", name, spec)
+                    )
+            for target_name, target_cfg in sorted(
+                data.get("target", {}).items()
+            ):
+                if isinstance(target_cfg, dict):
+                    for sec in (
+                        "dependencies",
+                        "dev-dependencies",
+                        "build-dependencies",
+                    ):
+                        for name, spec in sorted(
+                            target_cfg.get(sec, {}).items()
+                        ):
+                            errors.extend(
+                                _validate_workspace_dep(
+                                    f"Cargo.toml [target.{target_name}.{sec}]",
+                                    name,
+                                    spec,
+                                )
                             )
-                        )
-        for member in data.get("workspace", {}).get("members", []):
-            candidate = f"{member}/Cargo.toml"
-            if (root / candidate).is_file():
-                member_set.add(candidate)
+            for member in data.get("workspace", {}).get("members", []):
+                candidate = f"{member}/Cargo.toml"
+                candidate_path = root / candidate
+                if candidate_path.is_file() and not candidate_path.is_symlink():
+                    member_set.add(candidate)
 
     for rel in sorted(member_set):
-        try:
-            data = tomllib.loads((root / rel).read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
-            errors.append(f"{rel}: invalid TOML: {exc}")
+        if rel in invalid:
             continue
+        data = parsed.get(rel)
+        if data is None:
+            try:
+                data = tomllib.loads((root / rel).read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                errors.append(f"{rel}: invalid TOML: {exc}")
+                continue
         errors.extend(_check_forbidden_cargo_tables(rel, data))
         for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
             if sec in data:
@@ -1120,15 +1245,15 @@ def check_shell_syntax(root: Path, shell_files: list[str]) -> list[str]:
     return errors
 
 
-def check_repo(root: Path, files: list[str] | None = None) -> list[str]:
-    rel_paths = list_repo_files(root) if files is None else sorted(files)
+def check_repo(root: Path) -> list[str]:
+    rel_paths = list_repo_files(root)
     errors = []
     shell_files = []
+    parsed_tomls = {}
+    invalid_tomls = set()
 
     for rel in rel_paths:
         full = root / rel
-        if not (os.path.isfile(full) and not os.path.islink(full)):
-            continue
         name = Path(rel).name
         if rel.endswith(".rs"):
             text = full.read_text(encoding="utf-8")
@@ -1142,7 +1267,7 @@ def check_repo(root: Path, files: list[str] | None = None) -> list[str]:
         elif rel.endswith(".sh"):
             shell_files.append(rel)
             text = full.read_text(encoding="utf-8")
-            for line, col in scan_shell_comments(text, allow_shebang=True):
+            for line, col in scan_shell_comments(text):
                 errors.append(
                     f"{rel}:{line}:{col}: comments are not allowed in shell scripts"
                 )
@@ -1159,8 +1284,9 @@ def check_repo(root: Path, files: list[str] | None = None) -> list[str]:
                     f"{rel}:{line}:{col}: comments are not allowed in TOML configuration"
                 )
             try:
-                tomllib.loads(text)
+                parsed_tomls[rel] = tomllib.loads(text)
             except tomllib.TOMLDecodeError as exc:
+                invalid_tomls.add(rel)
                 errors.append(f"{rel}: invalid TOML: {exc}")
         elif rel.endswith((".yml", ".yaml")):
             text = full.read_text(encoding="utf-8")
@@ -1172,11 +1298,18 @@ def check_repo(root: Path, files: list[str] | None = None) -> list[str]:
     errors.extend(check_shell_syntax(root, shell_files))
     errors.extend(check_doc_paths(rel_paths))
     errors.extend(check_legacy_env(root, rel_paths))
-    errors.extend(check_cargo_pins(root, rel_paths))
+    errors.extend(
+        check_cargo_pins(
+            root,
+            rel_paths,
+            parsed_tomls=parsed_tomls,
+            invalid_tomls=invalid_tomls,
+        )
+    )
     return errors
 
 
-def _default_root() -> Path:
+def default_root() -> Path:
     proc = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
         check=True,
@@ -1190,7 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="check_policy.py")
     parser.add_argument("--root", type=Path, default=None)
     args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
+    root = args.root.resolve() if args.root is not None else default_root()
     errors = check_repo(root)
     if errors:
         for err in errors:

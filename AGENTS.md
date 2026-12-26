@@ -13,7 +13,8 @@ it behaves and how to run it; the code is the reference for everything else.
 
 ```
 cargo build --release --locked   # builds target/release/smenos
-make check                       # before pushing: policy, fmt, clippy
+make lint                        # policy, boundaries, surface, fmt, clippy
+make check                       # static gates + diff-scoped tests
 make ci                          # everything CI runs
 ```
 
