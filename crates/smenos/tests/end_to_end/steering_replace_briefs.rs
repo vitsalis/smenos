@@ -1,5 +1,35 @@
 use super::*;
 
+#[track_caller]
+fn stop_run(swarm: &Swarm, child: Child) {
+    let stop_out = swarm.command("stop").output().expect("stop run");
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[track_caller]
+fn stop_and_continue_two_agents(swarm: &Swarm, child: Child) -> Child {
+    stop_run(swarm, child);
+    std::fs::remove_file(swarm.work(1, "ready")).expect("clear a1 ready");
+    std::fs::remove_file(swarm.work(2, "ready")).expect("clear a2 ready");
+    let cont_child = swarm.start_existing("continue");
+    wait_for("continued run started both steered agents", || {
+        swarm.work(1, "ready").exists()
+            && swarm.work(2, "ready").exists()
+            && swarm.events_named("start").len() == 2
+    });
+    cont_child
+}
+
 #[test]
 fn swarm_replace_live_and_offline_purges_session_readonly_files_without_replaced_dir_and_freezes_spend()
  {
@@ -14,7 +44,7 @@ if [ ! -e "$PACKAGE/part1-live-replaced" ]; then
   chmod 0500 ro_dir/nested ro_dir
   echo 12 > answer
   n=$(submit answer)
-  until results | grep -q "^$n	"; do sleep 0.02; done
+  await judged "$n"
   echo '{"trace":"session-1"}'
   printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":500000,"output_tokens":250000}\n' "$(date +%s)" >> "$session/journal.jsonl"
   touch a1-session1-ready
@@ -218,48 +248,34 @@ idle
         ]),
     );
 
+    let alt_brief_str = alt_brief.to_str().expect("alt_brief");
     for subcmd in ["modify", "replace"] {
-        let both_1 = swarm
-            .command(subcmd)
-            .args([
-                "1",
-                "--brief",
-                alt_brief.to_str().expect("alt_brief"),
-                "--no-brief",
-            ])
-            .output()
-            .expect("brief then no-brief");
-        assert!(!both_1.status.success());
-        let err_1 = String::from_utf8_lossy(&both_1.stderr);
-        assert!(
-            err_1.contains("cannot combine --brief and --no-brief"),
-            "subcmd={subcmd} err={err_1}"
-        );
-
-        let dup = swarm
-            .command(subcmd)
-            .args(["1", "--no-brief", "--no-brief"])
-            .output()
-            .expect("duplicate no-brief");
-        assert!(!dup.status.success());
-        assert!(
-            String::from_utf8_lossy(&dup.stderr).contains("--no-brief was given more than once"),
-            "{}",
-            String::from_utf8_lossy(&dup.stderr)
-        );
-
-        let inline_val = swarm
-            .command(subcmd)
-            .args(["1", "--no-brief=true"])
-            .output()
-            .expect("inline value on no-brief");
-        assert!(!inline_val.status.success());
-        assert!(
-            String::from_utf8_lossy(&inline_val.stderr)
-                .contains("--no-brief does not take a value"),
-            "{}",
-            String::from_utf8_lossy(&inline_val.stderr)
-        );
+        for (args, expected_err) in [
+            (
+                vec!["1", "--brief", alt_brief_str, "--no-brief"],
+                "cannot combine --brief and --no-brief",
+            ),
+            (
+                vec!["1", "--no-brief", "--no-brief"],
+                "--no-brief was given more than once",
+            ),
+            (
+                vec!["1", "--no-brief=true"],
+                "--no-brief does not take a value",
+            ),
+        ] {
+            let out = swarm
+                .command(subcmd)
+                .args(&args)
+                .output()
+                .expect("invalid --no-brief args");
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains(expected_err),
+                "subcmd={subcmd} args={args:?} err={err}"
+            );
+        }
     }
 
     let mut child = swarm.spawn();
@@ -484,7 +500,6 @@ idle
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(10.0))
-        .judge_concurrency(1)
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", openai_api.port)),
@@ -594,7 +609,7 @@ idle
         .command("extend")
         .args(["--budget-dollars", "25"])
         .output()
-        .expect("extend budget and concurrency");
+        .expect("extend budget");
     assert!(
         ext_out.status.success(),
         "{}",
@@ -612,37 +627,13 @@ idle
     assert_eq!(persisted["agents"][1]["model"], json!("gpt-tuned"));
     assert_eq!(persisted["agents"][1]["brief"], json!("focus/lens-a.md"));
 
-    let stop_out = swarm.command("stop").output().expect("stop steered run");
-    assert!(
-        stop_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop_out.stderr)
-    );
-    assert!(finished(child).status.success());
-
-    std::fs::remove_file(swarm.work(1, "ready")).expect("clear a1 ready");
-    std::fs::remove_file(swarm.work(2, "ready")).expect("clear a2 ready");
-
-    let cont_child = swarm
-        .command("continue")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("continue steered run without manual config edits");
-    wait_for("continued run started both steered agents", || {
-        swarm.work(1, "ready").exists()
-            && swarm.work(2, "ready").exists()
-            && swarm.events_named("start").len() == 2
-    });
+    let cont_child = stop_and_continue_two_agents(&swarm, child);
     assert_eq!(read(&swarm.work(1, "probe_provider")), "anthropic");
     assert_eq!(read(&swarm.work(1, "probe_model")), "claude-opus-5-5");
     assert!(read(&swarm.work(2, "seen_task")).contains("Focus on boundary cases."));
     assert!(read(&swarm.work(2, "seen_cfg")).contains("gpt-tuned"));
 
-    let stop2 = swarm.command("stop").output().expect("stop continued run");
-    assert!(stop2.status.success());
-    assert!(finished(cont_child).status.success());
+    stop_run(&swarm, cont_child);
 }
 
 #[test]
@@ -692,9 +683,7 @@ fn malformed_auth_base_in_auth_json_is_refused_by_run_and_marked_invalid_by_auth
         );
     }
 
-    let valid_swarm = Swarm::new(&["exit 1"])
-        .with("sandbox", json!("bwrap"))
-        .with("account", json!("good-oauth"));
+    let valid_swarm = Swarm::new(&["exit 1"]);
     valid_swarm.add_account(
         "good-oauth",
         &json!({
@@ -873,25 +862,7 @@ idle
         serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config.json");
     assert_eq!(persisted["agents"][0], json!({}));
 
-    let stop_out = swarm.command("stop").output().expect("stop run");
-    assert!(stop_out.status.success());
-    assert!(finished(child).status.success());
-
-    std::fs::remove_file(swarm.work(1, "ready")).expect("clear a1 ready");
-    std::fs::remove_file(swarm.work(2, "ready")).expect("clear a2 ready");
-
-    let cont_child = swarm
-        .command("continue")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("continue after provider round-trip");
-    wait_for("continued run ready after provider round-trip", || {
-        swarm.work(1, "ready").exists()
-            && swarm.work(2, "ready").exists()
-            && swarm.events_named("start").len() == 2
-    });
+    let cont_child = stop_and_continue_two_agents(&swarm, child);
     let continued_cfg: Value =
         serde_json::from_str(&read(&swarm.work(1, "seen_cfg"))).expect("continued seen_cfg");
     assert_eq!(continued_cfg["provider"], json!("openai-responses"));
@@ -906,9 +877,7 @@ idle
         Some("Bearer sk-openai-main-top")
     );
 
-    let stop2 = swarm.command("stop").output().expect("stop continued run");
-    assert!(stop2.status.success());
-    assert!(finished(cont_child).status.success());
+    stop_run(&swarm, cont_child);
 }
 
 #[test]
@@ -925,10 +894,6 @@ idle
         .with("model", json!("gpt-top"))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(10.0));
-    swarm.add_account(
-        "openai",
-        &json!({ "provider": "openai-responses", "api_key": "sk-openai-top" }).to_string(),
-    );
     swarm.add_account(
         "anthropic",
         &json!({ "provider": "anthropic", "api_key": "sk-ant-1" }).to_string(),
@@ -991,32 +956,12 @@ idle
         json!({ "input": 3.0, "cached_input": 0.3, "output": 15.0 })
     );
 
-    let stop_out = swarm.command("stop").output().expect("stop run");
-    assert!(stop_out.status.success());
-    assert!(finished(child).status.success());
-
-    std::fs::remove_file(swarm.work(1, "ready")).expect("clear a1 ready");
-    std::fs::remove_file(swarm.work(2, "ready")).expect("clear a2 ready");
-
-    let cont_child = swarm
-        .command("continue")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("continue after same-provider replace");
-    wait_for("continued run ready", || {
-        swarm.work(1, "ready").exists()
-            && swarm.work(2, "ready").exists()
-            && swarm.events_named("start").len() == 2
-    });
+    let cont_child = stop_and_continue_two_agents(&swarm, child);
 
     let continued_cfg: Value =
         serde_json::from_str(&read(&swarm.work(2, "seen_cfg"))).expect("continued agent 2 cfg");
     assert_eq!(continued_cfg["provider"], json!("anthropic"));
     assert_eq!(continued_cfg["model"], json!("claude-4"));
 
-    let stop2 = swarm.command("stop").output().expect("stop continued run");
-    assert!(stop2.status.success());
-    assert!(finished(cont_child).status.success());
+    stop_run(&swarm, cont_child);
 }

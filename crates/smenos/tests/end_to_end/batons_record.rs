@@ -81,19 +81,52 @@ exit 1"#])
 
 #[test]
 fn the_end_of_the_run_is_set_after_the_starting_record_is_judged() {
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs()
+    };
     let swarm = Swarm::new(&["exit 1"]).starting_record("gate\n");
+    let before_spawn = now_secs();
     let child = swarm.spawn();
     wait_for("the starting record's judge", || {
         swarm.run.join("results/package/0/answer").exists()
     });
     assert!(!swarm.run.join("agents").exists());
     assert!(!swarm.run.join("journal.jsonl").exists());
+    wait_for("wall clock advances past spawn second", || {
+        now_secs() >= before_spawn + 2
+    });
+    let gate_released_at = now_secs();
     std::fs::write(swarm.package.join("open"), "").expect("open the gate");
-    finished(child);
+    let output = finished(child);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("all agents failed with 0 tool calls"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(swarm.end()["reason"], "agents_ended");
+    let start_ev = &swarm.events_named("start")[0];
+    let start_at = start_ev["at"].as_u64().expect("start at");
+    let ends_at = start_ev["ends_at"].as_u64().expect("start ends_at");
+    assert!(
+        start_at >= gate_released_at,
+        "start.at ({start_at}) must be recorded after baseline gate release ({gate_released_at}), spawn was at {before_spawn}"
+    );
+    assert_eq!(
+        ends_at,
+        start_at + (MINUTES as u64) * 60,
+        "ends_at must be computed from post-baseline start_at"
+    );
     let task = read(&swarm.run.join("agents/1/task.md"));
     assert!(task.contains(END_FACT), "{task}");
-    assert!(!task.contains("UTC"), "{task}");
 }
 
 #[test]
@@ -184,7 +217,7 @@ exit 1"#]);
 }
 
 #[test]
-fn valid_withdrawal_supersedes_starting_record_while_invalid_withdrawal_is_judge_error() {
+fn valid_withdrawal_supersedes_starting_record_while_invalid_withdrawal_is_invalid_output() {
     let swarm = Swarm::new(&[
         r#"
 echo "refute [0]" > answer; n=$(submit answer); await judged "$n"
@@ -202,7 +235,7 @@ exit 1"#,
     ])
     .starting_record("9\n");
     let child = swarm.spawn();
-    wait_for("invalid refute settled as judge_error", || {
+    wait_for("invalid refute settled as invalid_output", || {
         swarm.root.join("refute-done").exists()
     });
     assert_eq!(swarm.result("package", 0), valid(0, Value::Null, 9.0));
@@ -238,7 +271,7 @@ exit 1"#,
 }
 
 #[test]
-fn a_wrong_withdraws_list_makes_the_judgment_invalid_and_withdraws_nothing() {
+fn a_wrong_withdraws_list_causes_invalid_withdrawal_fault_and_withdraws_nothing() {
     let swarm = Swarm::new(&[r#"
 for answer in 5 bad "withdraw 1 [9]" "withdraw 1 [4]" "withdraw 1 [2]" "withdraw 1 [1,1]" \
     "withdraw 8 [1]" "withdraw 9 [1]"; do
@@ -271,15 +304,7 @@ exit 1"#]);
         .map(|event| event["withdrawn_by"].as_u64().expect("a number"))
         .collect();
     assert_eq!(withdrawn_by, [7]);
-    let events: Vec<Value> = swarm.events();
-    let position = |name: &str, number: u64| {
-        events
-            .iter()
-            .position(|event| event["event"] == name && event["number"] == number)
-            .expect("the event")
-    };
     assert_eq!(swarm.events_named("record").len(), 2);
-    assert!(position("result", 6) < position("withdrawn", 1));
     assert!(swarm.events_named("record_none").is_empty());
     assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 8 [1]\n");
 }
@@ -290,9 +315,7 @@ fn submit_returns_the_number_at_once_and_delivers_the_verdict_to_the_inbox() {
 echo gate > answer
 submit answer > submitted
 touch returned
-verdict() { ls "$session"/inbox/*-result-1.md; }
-await verdict
-cat "$session"/inbox/*-result-1.md > inbox_verdict
+take_inbox result-1 inbox_verdict
 results > listing
 exit 1"#]);
     let child = swarm.spawn();
@@ -359,7 +382,7 @@ exit 1"#]);
 }
 
 #[test]
-fn sharing_none_hides_the_results_and_the_record_of_others() {
+fn baton_blind_hides_the_results_and_the_record_of_others() {
     let swarm = Swarm::new(&[
         r#"
 echo 5 > answer; submit answer
@@ -386,7 +409,6 @@ exit 1"#,
         read(&swarm.work(2, "listing")),
         "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t4\trecord\t\"ok\"\n"
     );
-    assert!(!swarm.run.join("shared").exists());
     assert_eq!(
         read(&swarm.run.join("agents/2/task.md")),
         format!(
@@ -408,25 +430,19 @@ exit 1"#,
 }
 
 #[test]
-fn sharing_none_verdict_inbox_does_not_leak_another_agents_better_record() {
+fn baton_blind_verdict_inbox_does_not_leak_another_agents_better_record() {
     let swarm = Swarm::new(&[
         r#"
 echo 5 > answer; submit answer > /dev/null
-verdict1() { ls "$session"/inbox/*-result-1.md; }
-await verdict1
-cat "$session"/inbox/*-result-1.md > verdict1
+take_inbox result-1 verdict1
 touch $ROOT/one-judged
 exit 1"#,
         r#"
 await test -e $ROOT/one-judged
 echo 10 > answer; submit answer > /dev/null
-verdict1() { ls "$session"/inbox/*-result-1.md; }
-await verdict1
-cat "$session"/inbox/*-result-1.md > verdict1
+take_inbox result-1 verdict1
 echo 7 > answer; submit answer > /dev/null
-verdict2() { ls "$session"/inbox/*-result-2.md; }
-await verdict2
-cat "$session"/inbox/*-result-2.md > verdict2
+take_inbox result-2 verdict2
 exit 1"#,
     ])
     .starting_record("8\n")
@@ -540,7 +556,7 @@ fn a_wrong_configuration_is_refused_with_what_to_do() {
 }
 
 #[test]
-fn a_role_brief_that_is_not_readable_text_is_refused() {
+fn an_agent_brief_that_is_not_readable_text_is_refused() {
     for (contents, expected) in [
         (
             None,

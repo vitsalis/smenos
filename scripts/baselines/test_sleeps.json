@@ -1,7 +1,6 @@
 {
   "thread_sleep": {
-    "crates/agent/tests/end_to_end/harness.rs": 1,
-    "crates/smenos/tests/end_to_end/harness.rs": 1
+    "crates/agent/tests/end_to_end/harness.rs": 1
   },
   "shell_sleep": {
     "crates/agent/tests/end_to_end/bash_inbox.rs": 2,
@@ -9,17 +8,11 @@
     "crates/smenos/src/referee.rs": 1,
     "crates/smenos/tests/end_to_end/cli_auth_scaffold.rs": 3,
     "crates/smenos/tests/end_to_end/cli_results_status.rs": 1,
-    "crates/smenos/tests/end_to_end/continue_parts.rs": 1,
     "crates/smenos/tests/end_to_end/drain_verdicts.rs": 4,
-    "crates/smenos/tests/end_to_end/harness.rs": 9,
-    "crates/smenos/tests/end_to_end/judge_sandbox.rs": 2,
+    "crates/smenos/tests/end_to_end/harness.rs": 7,
     "crates/smenos/tests/end_to_end/lifecycle_restarts.rs": 1,
     "crates/smenos/tests/end_to_end/relay_recovery.rs": 1,
-    "crates/smenos/tests/end_to_end/relay_reset.rs": 13,
-    "crates/smenos/tests/end_to_end/sandbox_proxy.rs": 1,
-    "crates/smenos/tests/end_to_end/spend_quiesce.rs": 2,
-    "crates/smenos/tests/end_to_end/spool_hardening.rs": 1,
-    "crates/smenos/tests/end_to_end/steering_replace_briefs.rs": 1
+    "crates/smenos/tests/end_to_end/relay_reset.rs": 7
   },
   "sub_3s_minutes": {}
 }

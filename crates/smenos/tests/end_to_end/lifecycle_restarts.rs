@@ -271,11 +271,13 @@ fn a_second_supervisor_and_a_second_run_are_refused() {
     signal(&child, "TERM");
     finished(child);
     swarm.wait_end("interrupted");
-    wait_for("the supervisor's exit", || {
-        swarm.refused().contains(
+    let already_ran = swarm.refused();
+    assert!(
+        already_ran.contains(
             "already ran; continue it with `smenos continue`, or start a new run in a new directory",
-        )
-    });
+        ),
+        "{already_ran}"
+    );
     assert_eq!(swarm.events_named("start").len(), 1);
 }
 
@@ -511,7 +513,13 @@ exit 5"#])
     .with_continue_wait(Some(1));
 
     let child = rapid.spawn();
-    wait_for("start 2 ready", || rapid.root.join("start2-ready").exists());
+    wait_for("start 2 ready", || {
+        rapid.root.join("start2-ready").exists()
+            && rapid
+                .events_named("agent_start")
+                .iter()
+                .any(|event| event["agent"] == 1 && event["start"] == 2)
+    });
     let live_status = rapid.status();
     assert!(
         live_status.ends_with(

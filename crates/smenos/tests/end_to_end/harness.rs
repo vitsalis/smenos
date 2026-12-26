@@ -19,6 +19,8 @@ session=$2
 cd "$session/work" || exit 9
 await() { until "$@" >/dev/null 2>&1; do sleep 0.02; done; }
 judged() { results | grep -q "^$1	"; }
+has_inbox() { ls "$session"/inbox/*-"$1".md; }
+take_inbox() { await has_inbox "$1"; cat "$session"/inbox/*-"$1".md > "$2"; }
 idle() { while :; do sleep 1; done; }
 case "$SMENOS_AGENT" in
 "#;
@@ -26,7 +28,7 @@ const FATAL_EXIT1_TRAP: &str = "trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$ses
 const FATAL_EXIT1_WITH_TOOL_TRAP: &str = "trap 'rc=$?; if [ \"$rc\" -eq 1 ] && [ -d \"$session\" ]; then printf '\\''{\"event\":\"tool\",\"command\":\"true\",\"exit\":0}\\n{\"event\":\"end\",\"reason\":\"failed\",\"fatal\":true}\\n'\\'' >> \"$session/journal.jsonl\"; fi; exit \"$rc\"' EXIT\n";
 const INOTIFY_WAIT_FN: &str = r#"run_wait() {
 python3 - "$1" "$2" <<'PY'
-import ctypes, json, os, subprocess, sys
+import ctypes, json, os, select, subprocess, sys, time
 mode, arg = sys.argv[1], sys.argv[2]
 def check():
     if mode == "judged":
@@ -39,25 +41,52 @@ def check():
         for name in os.listdir(inbox):
             p = os.path.join(inbox, name)
             try:
-                if os.path.isfile(p) and arg in open(p, "r", encoding="utf-8", errors="replace").read():
-                    return True
+                if os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                        if arg in fh.read():
+                            return True
             except OSError:
                 pass
         return False
+    if mode == "inbox_suffix":
+        inbox = os.path.join(os.environ["SMENOS_SESSION"], "inbox")
+        if not os.path.isdir(inbox):
+            return False
+        return any(name.endswith(arg) for name in os.listdir(inbox))
     if mode == "baton_measure":
         try:
-            return float(json.load(open("/baton/record.json"))["measure"]) == float(arg)
+            with open("/baton/record.json", "r", encoding="utf-8") as fh:
+                return float(json.load(fh)["measure"]) == float(arg)
         except Exception:
             return False
-    return False
+    raise ValueError(f"unknown wait mode: {mode}")
 watch_dir = "/baton" if mode == "baton_measure" else os.path.join(os.environ["SMENOS_SESSION"], "inbox")
 if not check():
-    libc = ctypes.CDLL("libc.so.6")
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.inotify_init.argtypes = []
+    libc.inotify_init.restype = ctypes.c_int
+    libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    libc.inotify_add_watch.restype = ctypes.c_int
     fd = libc.inotify_init()
-    libc.inotify_add_watch(fd, watch_dir.encode(), 0x3FC)
-    while not check():
-        os.read(fd, 4096)
-    os.close(fd)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), "inotify_init")
+    try:
+        wd = libc.inotify_add_watch(fd, watch_dir.encode(), 0x3CE)
+        if wd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), watch_dir)
+        deadline = time.monotonic() + 60.0
+        while not check():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
+            os.read(fd, 4096)
+    finally:
+        os.close(fd)
 PY
 }
 "#;
@@ -303,8 +332,32 @@ pub(crate) fn exited(child: &mut Child) -> ExitStatus {
 }
 
 pub(crate) fn finished(mut child: Child) -> Output {
-    exited(&mut child);
-    child.wait_with_output().expect("read swarm's output")
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).expect("read child stdout");
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).expect("read child stderr");
+            buf
+        })
+    });
+    let status = exited(&mut child);
+    let stdout = stdout_handle
+        .map(|handle| handle.join().expect("join child stdout reader"))
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .map(|handle| handle.join().expect("join child stderr reader"))
+        .unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 pub(crate) fn signal_pid(pid: u32, name: &str) {
@@ -425,6 +478,7 @@ impl Swarm {
              await_judged() {{ run_wait judged \"$1\"; }}\n\
              await_inbox() {{ run_wait inbox_contains \"$1\"; }}\n\
              await_baton_measure() {{ run_wait baton_measure \"$1\"; }}\n\
+             sub_json() {{ printf '%s\\n' \"$2\" > \"$1\"; n=$(submit \"$1\"); await_judged \"$n\"; }}\n\
              idle() {{ f=\"$session/work/.idle.$$\"; mkfifo \"$f\" && exec 9<>\"$f\" && read _ <&9; }}\n\
              {trap_line}\
              case \"$SMENOS_AGENT\" in\n",
@@ -692,14 +746,18 @@ impl Swarm {
         write_json(&self.run.join("config.json"), value);
     }
 
-    pub(crate) fn start(&self, name: &str) -> Child {
-        self.config_write();
+    pub(crate) fn start_existing(&self, name: &str) -> Child {
         self.command(name)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("start swarm")
+    }
+
+    pub(crate) fn start(&self, name: &str) -> Child {
+        self.config_write();
+        self.start_existing(name)
     }
 
     pub(crate) fn spawn(&self) -> Child {
@@ -726,6 +784,25 @@ impl Swarm {
     pub(crate) fn continued(&self, reason: &str) {
         let output = self.check_end_banner("continue", reason);
         assert!(output.status.success());
+        assert_eq!(self.last_end()["reason"], reason);
+    }
+
+    pub(crate) fn drain_ended(&self, args: &[&str], reason: &str) {
+        let output = self
+            .command("drain")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run drain");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("smenos: the run ended: {reason}\n")
+        );
         assert_eq!(self.last_end()["reason"], reason);
     }
 

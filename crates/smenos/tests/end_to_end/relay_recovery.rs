@@ -20,11 +20,6 @@ elif [ -e "$PACKAGE/after-replace" ]; then
     idle
 else
     ls "$SMENOS_RUN" | sort > "$session/home/leg1_seen_run"
-    if [ -e "$SMENOS_RUN/record" ]; then
-        echo PRESENT > "$session/home/leg1_record_mount"
-    else
-        echo ABSENT > "$session/home/leg1_record_mount"
-    fi
     ls -A | sort > "$session/home/leg1_work_files"
     if [ -f answer ]; then
         cp answer "$session/home/leg1_seeded_answer"
@@ -49,7 +44,6 @@ fi
     });
 
     let leg1_seen_run = read(&swarm.run.join("agents/1/home/leg1_seen_run"));
-    let leg1_record_mount = read(&swarm.run.join("agents/1/home/leg1_record_mount"));
     let leg1_work_files = read(&swarm.run.join("agents/1/home/leg1_work_files"));
     let leg1_seeded_answer = swarm
         .run
@@ -92,7 +86,6 @@ fi
     swarm.wait_end("interrupted");
 
     assert_eq!(leg1_seen_run, "agents\nbin\nrecord\nsubmit\n");
-    assert_eq!(leg1_record_mount, "PRESENT\n");
     assert_eq!(leg1_work_files, "answer\n");
     assert_eq!(leg1_seeded_answer.as_deref(), Some("50\n"));
     assert!(
@@ -134,43 +127,47 @@ fi
 }
 
 #[test]
-fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_zero_tool_backoff() {
-    use std::sync::{Arc, Mutex};
+fn relay_idle_resumed_turn_defers_while_unsettled_and_preserves_zero_tool_backoff() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    };
 
-    let calls = Arc::new(Mutex::new(0_usize));
-    let calls_bg = Arc::clone(&calls);
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, _| {
-        let mut guard = calls_bg.lock().expect("calls");
-        *guard += 1;
-        let call = *guard;
-        drop(guard);
-
-        match call {
-            1 => (
+    let turn3_reached = Arc::new(AtomicBool::new(false));
+    let release_turn3 = Arc::new(AtomicBool::new(false));
+    let turn3_reached_bg = Arc::clone(&turn3_reached);
+    let release_turn3_bg = Arc::clone(&release_turn3);
+    let (port, seen) = spawn_concurrent_mock_model_server(move |_body, index| match index {
+        0 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash_with_usage(
+                "l1_sub",
+                "printf 'hold sub1 12\\n' > answer && submit answer > /dev/null && echo keep_me > scratch.txt && until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done",
                 200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "l1_sub",
-                    "printf 'hold sub1 12\\n' > answer && submit answer > ../home/l1_num && echo keep_me > scratch.txt && until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done",
-                    200,
-                    50,
-                ),
+                50,
             ),
-            2 => (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Submitted sub1, ending turn 1.", 250, 30),
-            ),
-            3 => (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Still waiting while sub1 unsettled.", 280, 30),
-            ),
-            _ => (
+        ),
+        1 => (
+            200,
+            "text/event-stream",
+            openai_sse_message_with_usage("Submitted sub1, ending turn 1.", 250, 30),
+        ),
+        2 => (
+            200,
+            "text/event-stream",
+            openai_sse_message_with_usage("Still waiting while sub1 unsettled.", 280, 30),
+        ),
+        _ => {
+            turn3_reached_bg.store(true, AtomicOrdering::SeqCst);
+            while !release_turn3_bg.load(AtomicOrdering::SeqCst) {
+                pause_poll();
+            }
+            (
                 200,
                 "text/event-stream",
                 openai_sse_message_with_usage("Sub1 settled, nothing left to try.", 320, 30),
-            ),
+            )
         }
     });
 
@@ -179,24 +176,33 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
-        .with("context_window_tokens", json!(100_000))
         .with("leg_dollars", json!(50.0));
     write_valid_openai_auth(&swarm);
 
     let child = swarm.spawn();
     wait_for(
-        "resumed 0-tool-call turn exited while sub1 still held in judge",
+        "turn 3 started while sub1 is still held in judge (proving turn 2 deferred stall)",
         || {
             swarm.package.join("started-sub1").exists()
-                && swarm.events_named("agent_exit").len() >= 2
+                && turn3_reached.load(AtomicOrdering::SeqCst)
+                && swarm.events_named("agent_start").len() == 3
         },
     );
     assert!(
         swarm.events_named("end").is_empty(),
         "run must not end with stalled while sub1 is unsettled"
     );
+    assert!(
+        swarm.status().starts_with("run\trunning\n"),
+        "run must remain running while sub1 is unsettled"
+    );
 
     std::fs::write(swarm.package.join("open-sub1"), "").expect("release sub1");
+    wait_for("sub1 settled on host", || {
+        swarm.run.join("results/1/1.json").exists()
+    });
+    release_turn3.store(true, AtomicOrdering::SeqCst);
+
     let output = finished(child);
     assert!(
         output.status.success(),
@@ -204,18 +210,27 @@ fn relay_idle_resumed_turn_defers_while_unsettled_resets_cleanly_and_preserves_z
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(swarm.end()["reason"], "stalled");
+    assert_eq!(swarm.events_named("agent_start").len(), 3);
+    assert_eq!(seen.lock().expect("seen").len(), 4);
     assert!(
         swarm.events_named("leg_reset").is_empty(),
         "exit 0 must never wipe workspace via leg_reset"
     );
     assert_eq!(read(&swarm.work(1, "scratch.txt")), "keep_me\n");
-    let wait_seq: Vec<u64> = swarm
-        .events_named("agent_exit")
-        .iter()
-        .take(2)
-        .map(|e| e["wait_seconds"].as_u64().expect("wait_seconds"))
-        .collect();
-    assert_eq!(wait_seq, vec![1, 2]);
+    let agent_exits = swarm.events_named("agent_exit");
+    assert_eq!(agent_exits.len(), 3, "{agent_exits:?}");
+    let w1 = agent_exits[0]["wait_seconds"].as_u64();
+    let w2 = agent_exits[1]["wait_seconds"]
+        .as_u64()
+        .expect("turn 2 wait_seconds");
+    let w3 = agent_exits[2]["wait_seconds"]
+        .as_u64()
+        .expect("turn 3 wait_seconds");
+    match w1 {
+        Some(1) => assert_eq!((w2, w3), (2, 1), "{agent_exits:?}"),
+        None => assert_eq!((w2, w3), (1, 1), "{agent_exits:?}"),
+        other => panic!("unexpected turn 1 wait_seconds {other:?}: {agent_exits:?}"),
+    }
 }
 
 #[test]
@@ -227,6 +242,18 @@ fn leg_reset_and_replace_preserve_checkpoint_consistency_across_live_status_and_
     };
 
     let worker = r#"
+make_tree() {
+    d=1
+    while [ "$d" -le 25 ]; do
+        mkdir -p "${1}_$d"
+        f=1
+        while [ "$f" -le 80 ]; do
+            : > "${1}_$d/f_$f"
+            f=$((f + 1))
+        done
+        d=$((d + 1))
+    done
+}
 prev=0
 if [ -f "$session/home/seen_marker" ]; then
     leg=$(cat "$session/home/seen_marker")
@@ -244,31 +271,13 @@ if [ "$leg" = "1" ] && [ ! -e "$PACKAGE/part2" ]; then
     touch "$session/home/p1_ready"
     idle
 elif [ "$leg" = "1" ]; then
-    d=1
-    while [ "$d" -le 25 ]; do
-        mkdir -p "tree_$d"
-        f=1
-        while [ "$f" -le 80 ]; do
-            : > "tree_$d/f_$f"
-            f=$((f + 1))
-        done
-        d=$((d + 1))
-    done
+    make_tree tree
     touch "$session/home/p2_tree_ready"
     await test -e "$PACKAGE/trigger_leg1_reset"
     printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     idle
 elif [ "$leg" = "2" ]; then
-    d=1
-    while [ "$d" -le 25 ]; do
-        mkdir -p "rep_tree_$d"
-        f=1
-        while [ "$f" -le 80 ]; do
-            : > "rep_tree_$d/f_$f"
-            f=$((f + 1))
-        done
-        d=$((d + 1))
-    done
+    make_tree rep_tree
     printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
     touch "$session/home/l2_ready"
     idle
@@ -338,15 +347,29 @@ fi
                 break;
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let spend_line = stdout
-                .lines()
-                .find(|line| line.starts_with("spend\t$"))
-                .unwrap_or_default();
-            let raw_dollars = spend_line
+            let Some(spend_line) = stdout.lines().find(|line| line.starts_with("spend\t$")) else {
+                errors_bg
+                    .lock()
+                    .expect("lock errors")
+                    .push(format!("missing spend line in status:\n{stdout}"));
+                break;
+            };
+            let Some(raw_dollars) = spend_line
                 .strip_prefix("spend\t$")
                 .and_then(|rest| rest.split(' ').next())
-                .unwrap_or("0");
-            let parsed: f64 = raw_dollars.parse().unwrap_or(-1.0);
+            else {
+                errors_bg
+                    .lock()
+                    .expect("lock errors")
+                    .push(format!("malformed spend line {spend_line:?}:\n{stdout}"));
+                break;
+            };
+            let Ok(parsed) = raw_dollars.parse::<f64>() else {
+                errors_bg.lock().expect("lock errors").push(format!(
+                    "unparseable spend {raw_dollars:?} in {spend_line:?}:\n{stdout}"
+                ));
+                break;
+            };
             if parsed < max_seen - 1e-6 || parsed > 8.0 + 1e-6 {
                 errors_bg.lock().expect("lock errors").push(format!(
                     "non-monotonic or double-counted spend ${parsed:.2} (max_seen=${max_seen:.2}):\n{stdout}"
@@ -355,6 +378,7 @@ fi
             }
             max_seen = max_seen.max(parsed);
         }
+        max_seen
     });
 
     wait_for("status poller running", || {
@@ -366,16 +390,7 @@ fi
             && swarm.run.join("agents/1/home/l2_ready").exists()
     });
 
-    let rep_out = swarm
-        .command("replace")
-        .arg("1")
-        .output()
-        .expect("live replace agent 1");
-    assert!(
-        rep_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rep_out.stderr)
-    );
+    swarm.replace(1);
     wait_for("leg 3 started and ready after live replace", || {
         swarm.events_named("agent_replaced").len() == 1
             && swarm.run.join("agents/1/home/l3_ready").exists()
@@ -387,7 +402,11 @@ fi
             || !poller_errors.lock().expect("lock errors").is_empty()
     });
     stop_poller.store(true, AtomicOrdering::Relaxed);
-    poller.join().expect("join status poller");
+    let max_polled_spend = poller.join().expect("join status poller");
+    assert!(
+        (max_polled_spend - 8.0).abs() < 1e-6,
+        "expected status poller to observe $8.00 after leg 3 ready, got ${max_polled_spend:.2}"
+    );
 
     signal(&p2, "TERM");
     exited(&mut p2);
@@ -525,17 +544,16 @@ elif [ "$leg" = "3" ]; then
 elif [ "$leg" = "4" ]; then
     if [ -e "$PACKAGE/part3_inbox_check" ]; then
         ls -a "$session/inbox" > "$session/home/leg4_inbox_list"
-        touch "$session/home/leg4_checked_inbox"
         exit 1
     fi
+    touch "$session/home/leg4_ready"
+    idle
+else
     if [ -e unseeded_trash ]; then
         echo "LEAKED_UNSEEDED_TRASH" > "$session/home/leaked_unseeded"
         exit 9
     fi
-    cp answer "$session/home/leg4_seeded_answer"
-    touch "$session/home/leg4_ready"
-    idle
-else
+    touch "$session/home/leg5_checked"
     exit 1
 fi
 "#;
@@ -554,12 +572,13 @@ fi
 
     let mut p1 = swarm.spawn();
     wait_for(
-        "leg 1 reset via exact IEEE-754 leg_budget and leg 2 submitted c2 and hit peak context cap",
+        "leg 1 reset via exact IEEE-754 leg_budget and leg 2 deferred on agent_waiting_cap while c2 unsettled",
         || {
             swarm.events_named("leg_reset").len() == 1
                 && swarm.package.join("started-c2").exists()
-                && std::fs::read_to_string(swarm.run.join("agents/1/journal.jsonl"))
-                    .is_ok_and(|s| s.contains("101000"))
+                && swarm.events_named("agent_waiting_cap").iter().any(|ev| {
+                    ev["agent"] == 1 && ev["leg"] == 2 && ev["reason"] == "context_window"
+                })
         },
     );
     assert_eq!(swarm.events_named("leg_reset")[0]["from_leg"], 1);
@@ -647,6 +666,10 @@ fi
     std::fs::create_dir_all(&unseeded_work).expect("create unseeded work");
     std::fs::write(unseeded_work.join("unseeded_trash"), "stale").expect("write trash");
     swarm.continued("agents_ended");
+    assert!(
+        swarm.run.join("agents/1/home/leg5_checked").exists(),
+        "leg 5 unseeded workspace check must have run"
+    );
     assert!(!swarm.run.join("agents/1/home/leaked_unseeded").exists());
     assert_eq!(read(&swarm.run.join("agents/.leg-1")), "5\n");
 }

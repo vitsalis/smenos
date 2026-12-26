@@ -50,12 +50,20 @@ exit 1"#])
 #[test]
 fn judge_sandbox_bwrap_isolates_network_fs_env_and_kills_grandchildren_on_timeout() {
     let host_server = MockHttpServer::start("host-only", false);
+    let gc_marker = format!(
+        "smenos-bwrap-gc-{}-{}",
+        std::process::id(),
+        DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+    );
     let judge_cmd = format!(
         r#"
 mode=$(cat answer)
 if [ "$mode" = "timeout" ]; then
-    nohup sleep 60 >/dev/null 2>&1 &
-    sleep 60
+    mkfifo /tmp/ready.fifo /tmp/gc.fifo /tmp/main.fifo
+    setsid sh -c 'printf ok > /tmp/ready.fifo; exec 3<>/tmp/gc.fifo; read _ <&3' "{gc_marker}" </dev/null &
+    read _ < /tmp/ready.fifo
+    exec 4<>/tmp/main.fifo
+    read _ <&4
     exit 0
 fi
 python3 - <<'PY'
@@ -165,13 +173,48 @@ exit 1"#])
     );
     assert!(!swarm.run.join("judge/1").exists());
     assert!(!swarm.run.join("judge/2").exists());
+    let surviving_gc = std::fs::read_dir("/proc")
+        .expect("read /proc")
+        .flatten()
+        .any(|entry| {
+            std::fs::read(entry.path().join("cmdline"))
+                .ok()
+                .is_some_and(|cmd| String::from_utf8_lossy(&cmd).contains(&gc_marker))
+        });
+    assert!(
+        !surviving_gc,
+        "bwrap judge grandchild {gc_marker} survived timeout"
+    );
 }
 
 #[test]
 fn judge_adversarial_deep_dirs_setsid_cleanup_env_scrub_and_aborted_record_recovery() {
     let stage_cmd = r#"
+set -e
 mode=$(cat answer)
 case "$mode" in
+    deep-chmod)
+        python3 - <<'PY'
+import os
+os.chdir("/tmp")
+for i in range(180):
+    d = f"sub_{i:03d}_" + "a" * 22
+    os.mkdir(d)
+    os.chdir(d)
+os.chmod(".", 0)
+PY
+        echo '{"status":"valid","score":1,"feedback":"deep-chmod-180"}'
+        ;;
+    deep-emfile)
+        python3 - <<'PY'
+import os
+os.chdir("/tmp")
+for i in range(1500):
+    os.mkdir("d")
+    os.chdir("d")
+PY
+        echo '{"status":"valid","score":2,"feedback":"deep-emfile-1500"}'
+        ;;
     setsid-timeout)
         python3 - <<'PY'
 import os, subprocess, time
@@ -198,6 +241,33 @@ PY
         ;;
 esac
 "#;
+
+    let bwrap_deep = Swarm::new(&[r#"
+echo deep-chmod > answer
+submit answer > /dev/null
+await judged 1
+echo deep-emfile > answer
+submit answer > /dev/null
+await judged 2
+exit 1"#])
+    .manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "command": stage_cmd,
+            "sandbox": "bwrap",
+            "time_limit_seconds": 10,
+            "memory_bytes": 134_217_728,
+        },
+    }));
+    bwrap_deep.ended("agents_ended");
+    let d1 = bwrap_deep.result("1", 1);
+    assert_eq!(d1["verdict"], "valid", "{d1}");
+    assert_eq!(d1["feedback"], "deep-chmod-180", "{d1}");
+    let d2 = bwrap_deep.result("1", 2);
+    assert_eq!(d2["verdict"], "valid", "{d2}");
+    assert_eq!(d2["feedback"], "deep-emfile-1500", "{d2}");
+    assert!(!bwrap_deep.run.join("judge/1").exists());
+    assert!(!bwrap_deep.run.join("judge/2").exists());
 
     let none_judge = Swarm::new(&[r#"
 echo env-check > answer

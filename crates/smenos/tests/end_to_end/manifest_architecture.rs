@@ -405,17 +405,12 @@ fn ranked_catalog_min_delta_supersession_and_withdrawal_fallback() {
     write_run_config(&ws, json!({}));
 
     let body = r#"
-sub() {
-    printf '%s\n' "$1" > finding.json
-    n=$(submit finding.json)
-    await_judged "$n"
-}
-sub '{"status":"valid","key":"k1","score":10.0,"feedback":"initial"}'
-sub '{"status":"valid","key":"k1","score":10.8,"feedback":"within_delta"}'
+sub_json finding.json '{"status":"valid","key":"k1","score":10.0,"feedback":"initial"}'
+sub_json finding.json '{"status":"valid","key":"k1","score":10.8,"feedback":"within_delta"}'
 cp "$SMENOS_BATON/catalog.json" snap_after_2.json
-sub '{"status":"valid","key":"k1","score":12.5,"feedback":"supersedes_k1"}'
+sub_json finding.json '{"status":"valid","key":"k1","score":12.5,"feedback":"supersedes_k1"}'
 cp "$SMENOS_BATON/catalog.json" snap_after_3.json
-sub '{"status":"valid","key":"k2","score":5.0,"withdraws":[3],"feedback":"withdraw_3_add_k2"}'
+sub_json finding.json '{"status":"valid","key":"k2","score":5.0,"withdraws":[3],"feedback":"withdraw_3_add_k2"}'
 exit 1
 "#;
 
@@ -498,15 +493,10 @@ test ! -e verdict.json || exit 53
 ! grep -q "/baton" "$session/task.md" || exit 54
 grep -q "Work independently." "$session/task.md" || exit 55
 
-sub() {
-    printf '%s\n' "$1" > verdict.json
-    n=$(submit verdict.json)
-    await_judged "$n"
-}
-sub '{"status":"invalid","code":"blind_code","feedback":"SECRET_BLIND_REJECT_99"}'
-sub '{"status":"valid","score":100.0,"feedback":"blind_100"}'
+sub_json verdict.json '{"status":"invalid","code":"blind_code","feedback":"SECRET_BLIND_REJECT_99"}'
+sub_json verdict.json '{"status":"valid","score":100.0,"feedback":"blind_100"}'
 results > blind_results_after_2.txt
-sub '{"status":"valid","score":600.0,"feedback":"blind_600"}'
+sub_json verdict.json '{"status":"valid","score":600.0,"feedback":"blind_600"}'
 cat "$session/inbox"/*.md > blind_inbox_all.txt
 exit 1
 "#;
@@ -516,13 +506,8 @@ test "${SMENOS_BATON:-}" = "/baton" || exit 61
 test -f /baton/record.json || exit 62
 grep -q "Inspect baton state." "$session/task.md" || exit 63
 
-sub() {
-    printf '%s\n' "$1" > verdict.json
-    n=$(submit verdict.json)
-    await_judged "$n"
-}
-sub '{"status":"invalid","code":"obs_code","feedback":"PUBLIC_OBS_REJECT_11"}'
-sub '{"status":"valid","score":50.0,"feedback":"obs_50"}'
+sub_json verdict.json '{"status":"invalid","code":"obs_code","feedback":"PUBLIC_OBS_REJECT_11"}'
+sub_json verdict.json '{"status":"valid","score":50.0,"feedback":"obs_50"}'
 results > obs_results_after_2.txt
 await_baton_measure 600.0
 cp /baton/rejected.json obs_seen_rejected.json

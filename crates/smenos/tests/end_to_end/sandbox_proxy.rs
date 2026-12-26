@@ -16,7 +16,7 @@ fn under_bwrap_network_is_isolated_and_proxy_enforces_allowlist_and_cleans_up() 
     let agent_script = format!(
         r#"
 python3 - <<'PY'
-import json, socket, os
+import json, socket, time, os
 
 allowed_port = {allowed_port}
 auth_port = {auth_port}
@@ -58,7 +58,7 @@ with open("/proc/self/mountinfo") as f:
             mount_dir = os.path.basename(os.path.dirname(parts[3]))
             break
 
-auth_visible = os.path.exists(os.environ.get("ROOT", "") + "/auth/auth.json")
+auth_visible = os.path.exists("$ROOT/smenos-config/accounts/openai/auth.json")
 
 allowed_post = unix_raw(
     (
@@ -263,7 +263,7 @@ fn under_bwrap_mixed_provider_roles_enforce_per_agent_proxy_allowlists() {
 
     let probe = format!(
         r#"python3 - <<'PY'
-import json, socket
+import json, socket, time
 {py_unix_raw}
 def post_path(path):
     raw = unix_raw(f"POST {{path}} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer spoofed-token\r\nx-api-key: spoofed-key\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n".encode() + b"{{}}")
@@ -397,7 +397,7 @@ fn under_bwrap_proxy_hardening_headers_chunking_concurrency_redirects_and_auth_e
     let agent1_script = format!(
         r#"
 python3 - <<'PY'
-import json, socket
+import json, socket, time
 
 {py_unix_raw}
 
@@ -443,22 +443,21 @@ for _ in range(64):
     h.sendall(b"POST /responses")
     holders.append(h)
 
-overflow_status = ""
-for _ in range(20):
-    resp = unix_raw(b"POST /responses HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
-    overflow_status = status_line(resp)
-    if "503" in overflow_status:
-        break
+overflow_status = status_line(
+    unix_raw(b"POST /responses HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+)
 
 for h in holders:
     h.close()
 
 recovered_status = ""
-for _ in range(50):
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline:
     resp = unix_raw(b"POST /responses HTTP/1.1\r\nContent-Length: 2\r\n\r\nok")
     recovered_status = status_line(resp)
     if "200" in recovered_status:
         break
+    time.sleep(0.01)
 
 with open("report1.json", "w") as f:
     json.dump({{
@@ -483,7 +482,7 @@ exit 1
 
     let agent2_script = format!(
         r#"python3 - <<'PY'
-import json, socket
+import json, socket, time
 {py_unix_raw}
 redirect_resp = unix_raw(b"POST /messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{{}}")
 with open("report2.json", "w") as f:
@@ -638,9 +637,6 @@ exit 1
 
 #[test]
 fn native_allow_host_network_config_validation() {
-    let base = Swarm::new(&["exit 1"]);
-    let brief = base.brief("scout.md", b"Scout work.\n");
-
     let top_with_none = Swarm::new(&["exit 1"])
         .with("sandbox", json!("none"))
         .with("allow_host_network", json!(true));
@@ -651,7 +647,9 @@ fn native_allow_host_network_config_validation() {
     );
     assert!(!top_with_none.run.join("journal.jsonl").exists());
 
-    let role_with_none = Swarm::new(&["exit 1"]).with("sandbox", json!("none")).with(
+    let role_with_none = Swarm::new(&["exit 1"]).with("sandbox", json!("none"));
+    let brief = role_with_none.brief("scout.md", b"Scout work.\n");
+    let role_with_none = role_with_none.with(
         "agents",
         json!([{
             "name": "scout",
@@ -686,19 +684,62 @@ fn native_allow_host_network_config_validation() {
     assert_eq!(cfg.get("allow_host_network"), None);
 }
 
-#[test]
-fn under_bwrap_native_allow_host_network_preserves_proxy_hides_auth_and_isolates_siblings_and_judge()
- {
+fn spawn_loopback_banner_server() -> u16 {
     use std::io::Write;
     use std::net::TcpListener;
 
     let loopback = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let loopback_port = loopback.local_addr().expect("loopback addr").port();
+    let port = loopback.local_addr().expect("loopback addr").port();
     std::thread::spawn(move || {
         for mut stream in loopback.incoming().flatten() {
             let _ = stream.write_all(b"loopback-ok\n");
         }
     });
+    port
+}
+
+const PY_TRY_LOOPBACK: &str = r#"def try_loopback(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    try:
+        s.connect(("127.0.0.1", port))
+        data = s.recv(64).decode("utf-8", "replace").strip()
+        s.close()
+        return f"ok:{data}"
+    except OSError as e:
+        s.close()
+        return f"err:{e.errno}"
+"#;
+
+fn assert_net_report(swarm: &Swarm, agent: u32, expect_loopback: bool) -> Value {
+    let report: Value =
+        serde_json::from_str(&read(&swarm.work(agent, "report.json"))).expect("report");
+    if expect_loopback {
+        assert_eq!(report["loopback"], "ok:loopback-ok", "{report}");
+    } else {
+        assert!(
+            report["loopback"]
+                .as_str()
+                .expect("str")
+                .starts_with("err:"),
+            "{report}"
+        );
+    }
+    assert!(
+        report["proxy_post"]
+            .as_str()
+            .expect("str")
+            .starts_with("HTTP/1.1 200 OK"),
+        "{report}"
+    );
+    assert_eq!(report["auth_visible"], false, "{report}");
+    report
+}
+
+#[test]
+fn under_bwrap_native_allow_host_network_preserves_proxy_hides_auth_and_isolates_siblings_and_judge()
+ {
+    let loopback_port = spawn_loopback_banner_server();
 
     let api_server = MockHttpServer::start("proxy-ok", false);
     let test_pid = std::process::id();
@@ -708,7 +749,7 @@ fn under_bwrap_native_allow_host_network_preserves_proxy_hides_auth_and_isolates
             r#"
 echo 7 > answer
 num=$(submit answer)
-until results | grep -q "^$num	"; do sleep 0.02; done
+await judged "$num"
 "#
         } else {
             ""
@@ -718,17 +759,7 @@ until results | grep -q "^$num	"; do sleep 0.02; done
 python3 - <<'PY'
 import json, os, socket
 
-def try_loopback():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(2.0)
-    try:
-        s.connect(("127.0.0.1", {loopback_port}))
-        data = s.recv(64).decode("utf-8", "replace").strip()
-        s.close()
-        return f"ok:{{data}}"
-    except OSError as e:
-        s.close()
-        return f"err:{{e.errno}}"
+{py_try_loopback}
 
 {py_unix_raw}
 
@@ -757,7 +788,7 @@ proxy_post = unix_raw(
 proxy_get = unix_raw(b"GET /responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
 
 report = {{
-    "loopback": try_loopback(),
+    "loopback": try_loopback({loopback_port}),
     "proxy_post": proxy_post,
     "proxy_get": proxy_get,
     "auth_visible": os.path.exists("$ROOT/smenos-config/accounts/openai/auth.json"),
@@ -779,13 +810,14 @@ exit 0
             loopback_port = loopback_port,
             test_pid = test_pid,
             submit_block = submit_block,
+            py_try_loopback = PY_TRY_LOOPBACK,
             py_unix_raw = PY_UNIX_RAW,
         )
     };
 
     let judge_cmd = format!(
         r#"python3 - <<'PY'
-import json, socket
+import json, socket, time
 net_ok = False
 try:
     s = socket.create_connection(("127.0.0.1", {loopback_port}), timeout=1.0)
@@ -832,7 +864,6 @@ PY"#
         }))
         .with("sandbox", json!("bwrap"))
         .with("allow_host_network", json!(true))
-        .with("minutes", json!(1.0))
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", api_server.port)),
@@ -866,16 +897,7 @@ PY"#
         assert_eq!(cfg.get("allow_host_network"), None);
     }
 
-    let report_a1: Value =
-        serde_json::from_str(&read(&swarm_a.work(1, "report.json"))).expect("report a1");
-    assert_eq!(report_a1["loopback"], "ok:loopback-ok", "{report_a1}");
-    assert!(
-        report_a1["proxy_post"]
-            .as_str()
-            .expect("str")
-            .starts_with("HTTP/1.1 200 OK"),
-        "{report_a1}"
-    );
+    let report_a1 = assert_net_report(&swarm_a, 1, true);
     assert!(
         report_a1["proxy_get"]
             .as_str()
@@ -883,7 +905,6 @@ PY"#
             .starts_with("HTTP/1.1 403 Forbidden"),
         "{report_a1}"
     );
-    assert_eq!(report_a1["auth_visible"], false, "{report_a1}");
     assert_eq!(report_a1["host_secret_visible"], false, "{report_a1}");
     assert_eq!(report_a1["sees_journal"], false, "{report_a1}");
     assert_eq!(report_a1["sees_traces"], false, "{report_a1}");
@@ -893,23 +914,7 @@ PY"#
     assert_eq!(report_a1["package_write"], "blocked", "{report_a1}");
     assert_eq!(report_a1["sees_test_pid"], false, "{report_a1}");
 
-    let report_a2: Value =
-        serde_json::from_str(&read(&swarm_a.work(2, "report.json"))).expect("report a2");
-    assert!(
-        report_a2["loopback"]
-            .as_str()
-            .expect("str")
-            .starts_with("err:"),
-        "{report_a2}"
-    );
-    assert!(
-        report_a2["proxy_post"]
-            .as_str()
-            .expect("str")
-            .starts_with("HTTP/1.1 200 OK"),
-        "{report_a2}"
-    );
-    assert_eq!(report_a2["auth_visible"], false, "{report_a2}");
+    let _ = assert_net_report(&swarm_a, 2, false);
 
     let judged = swarm_a.result("1", 1);
     assert_eq!(judged["verdict"], "valid", "{judged}");
@@ -925,23 +930,10 @@ PY"#
     }
 
     let swarm_b = Swarm::new(&[&script_no_submit, &script_no_submit]);
-    swarm_b.add_account(
-        "openai",
-        &json!({
-            "access_token": "host-only-secret-b",
-            "refresh_token": "host-refresh-b",
-            "client_id": "client-b",
-            "expires_at": 4102444800_u64,
-        })
-        .to_string(),
-    );
-    std::fs::write(swarm_b.root.join("host-secret.txt"), "do-not-expose\n")
-        .expect("write secret_b");
     let brief_b1 = swarm_b.brief("optin.md", b"Role opting into host network.\n");
     let brief_b2 = swarm_b.brief("default.md", b"Role with default isolated network.\n");
     let swarm_b = swarm_b
         .with("sandbox", json!("bwrap"))
-        .with("minutes", json!(1.0))
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", api_server.port)),
@@ -964,49 +956,13 @@ PY"#
         );
     swarm_b.ended("agents_finished");
 
-    let report_b1: Value =
-        serde_json::from_str(&read(&swarm_b.work(1, "report.json"))).expect("report b1");
-    assert_eq!(report_b1["loopback"], "ok:loopback-ok", "{report_b1}");
-    assert!(
-        report_b1["proxy_post"]
-            .as_str()
-            .expect("str")
-            .starts_with("HTTP/1.1 200 OK"),
-        "{report_b1}"
-    );
-    assert_eq!(report_b1["auth_visible"], false, "{report_b1}");
-
-    let report_b2: Value =
-        serde_json::from_str(&read(&swarm_b.work(2, "report.json"))).expect("report b2");
-    assert!(
-        report_b2["loopback"]
-            .as_str()
-            .expect("str")
-            .starts_with("err:"),
-        "{report_b2}"
-    );
-    assert!(
-        report_b2["proxy_post"]
-            .as_str()
-            .expect("str")
-            .starts_with("HTTP/1.1 200 OK"),
-        "{report_b2}"
-    );
-    assert_eq!(report_b2["auth_visible"], false, "{report_b2}");
+    let _ = assert_net_report(&swarm_b, 1, true);
+    let _ = assert_net_report(&swarm_b, 2, false);
 }
 
 #[test]
 fn real_agent_under_bwrap_allow_host_network_opens_no_tcp_listener_and_uses_unix_proxy() {
-    use std::io::Write;
-    use std::net::TcpListener;
-
-    let loopback = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    let loopback_port = loopback.local_addr().expect("loopback addr").port();
-    std::thread::spawn(move || {
-        for mut stream in loopback.incoming().flatten() {
-            let _ = stream.write_all(b"loopback-ok\n");
-        }
-    });
+    let loopback_port = spawn_loopback_banner_server();
 
     let swarm = Swarm::new(&["exit 1"]);
     let auth_path = swarm.add_account(
@@ -1024,17 +980,7 @@ fn real_agent_under_bwrap_allow_host_network_opens_no_tcp_listener_and_uses_unix
         r#"python3 - <<'PY'
 import glob, json, os, socket
 
-def try_loopback():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(2.0)
-    try:
-        s.connect(("127.0.0.1", {loopback_port}))
-        data = s.recv(64).decode("utf-8", "replace").strip()
-        s.close()
-        return f"ok:{{data}}"
-    except OSError as e:
-        s.close()
-        return f"err:{{e.errno}}"
+{py_try_loopback}
 
 sandbox_inodes = set()
 for link in glob.glob("/proc/[0-9]*/fd/*"):
@@ -1063,7 +1009,7 @@ for table in ("/proc/net/tcp", "/proc/net/tcp6"):
                     tcp_listeners.append(entry)
 
 report = {{
-    "loopback": try_loopback(),
+    "loopback": try_loopback({loopback_port}),
     "tcp_listeners": tcp_listeners,
     "tcp_sockets": tcp_sockets,
     "auth_visible": os.path.exists({auth_path:?}),
@@ -1074,6 +1020,7 @@ print("probe-complete")
 PY"#,
         loopback_port = loopback_port,
         auth_path = auth_path.display().to_string(),
+        py_try_loopback = PY_TRY_LOOPBACK,
     );
 
     let sse_turn_1 = openai_sse_bash_with_usage("call_1", &probe_cmd, 100, 15);
@@ -1093,7 +1040,6 @@ PY"#,
         .built_in_agent()
         .with("sandbox", json!("bwrap"))
         .with("allow_host_network", json!(true))
-        .with("minutes", json!(1.0))
         .with("api_base", json!(format!("{}/v1", mock_model.base_url)))
         .with("bash_timeout_seconds", json!(30))
         .with("context_window_tokens", json!(100000));

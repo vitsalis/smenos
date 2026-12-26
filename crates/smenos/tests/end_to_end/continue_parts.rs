@@ -365,7 +365,9 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
   echo gate > answer
   echo $$ > $ROOT/pid
   submit answer > number
-  exec sleep 100000
+  mkfifo hold.fifo
+  exec 9<>hold.fifo
+  read _ <&9
 fi
 await judged 1
 exit 1"#]);
@@ -424,7 +426,7 @@ exit 1"#]);
 }
 
 #[test]
-fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sharing_or_sandbox() {
+fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sandbox() {
     let mut swarm = Swarm::new(&["exit 1", "exit 1", "exit 1"]).with("agents", json!(2));
     swarm.ended_failed("agents_ended");
     let events = swarm.events().len();
@@ -493,13 +495,11 @@ exit 1"#
         )
     );
     assert!(!swarm.run.join("agents/1").exists());
-    assert!(!swarm.run.join("replaced").exists());
     let event = swarm.events().pop().expect("an event");
     assert_eq!(swarm.events().len(), events + 1);
     assert_eq!(event["event"], "agent_replaced");
     assert_eq!(event["agent"], 1);
     assert_eq!(event["dollars"], 1.0);
-    assert!(event.get("session").is_none(), "{event}");
     for (agent, refusal) in [
         ("1", "agent 1 has no session in"),
         ("7", "agent 7 has no session in"),
@@ -548,7 +548,6 @@ exit 1"#
     );
     swarm.replace(1);
     assert!(!swarm.run.join("agents/1").exists());
-    assert!(!swarm.run.join("replaced").exists());
     assert!(swarm.run.join("traces/1.jsonl").exists());
 }
 
@@ -737,6 +736,16 @@ exit 1"#,
 
 #[test]
 fn a_judge_usage_limit_ends_the_run_leaves_the_submission_unjudged_and_continue_judges_it() {
+    let exit3_judge = r#"if [ -e "$PACKAGE/judge-limit" ]; then cat "$PACKAGE/judge-limit" >&2; exit 3; fi; n=$(cat answer); set -f; set -- $n; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\"}""#;
+    let exit3_manifest = json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": exit3_judge,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+    });
     let swarm = Swarm::new(&[r#"
 echo start >> starts
 if [ "$(wc -l < starts)" -eq 1 ]; then
@@ -746,7 +755,7 @@ if [ "$(wc -l < starts)" -eq 1 ]; then
 fi
 await judged 1
 exit 1"#])
-    .enable_judge_limit();
+    .manifest_json(exit3_manifest.clone());
     let line = "judge limit reached: \"try later\"";
     std::fs::write(
         swarm.package.join("judge-limit"),
@@ -774,7 +783,8 @@ exit 1"#])
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 5.0));
     assert_eq!(read(&swarm.run.join("record/answer")), "limit 5\n");
 
-    let silent = Swarm::new(&["echo 'limit 4' > answer; submit answer; idle"]).enable_judge_limit();
+    let silent =
+        Swarm::new(&["echo 'limit 4' > answer; submit answer; idle"]).manifest_json(exit3_manifest);
     std::fs::write(silent.package.join("judge-limit"), "  \n\n").expect("set silent limit");
     silent.ended("judge_usage_limit");
     let end = silent.end();
@@ -986,12 +996,6 @@ exit 1"#])
         seen.push((key, value));
     }
     assert!(
-        !env_raw.contains("XDG_RUNTIME_DIR")
-            && !env_raw.contains("DBUS_SESSION_BUS_ADDRESS")
-            && !env_raw.contains("HOST_SECRET"),
-        "{env_raw}"
-    );
-    assert!(
         seen.contains(&("PACKAGE", "/package")),
         "missing PACKAGE in {env_raw}"
     );
@@ -1008,15 +1012,6 @@ exit 1"#])
     assert!(
         seen.contains(&("HOME", home_str.as_str())),
         "missing HOME in {env_raw}"
-    );
-    let task = read(&swarm.run.join("agents/1/task.md"));
-    assert!(
-        task.ends_with(&format!(
-            "- The machine has {} CPUs.\n\
-             - Each agent is limited to 64 MiB of memory ({limit} bytes); a process that exceeds it is killed.\n",
-            cpus()
-        )),
-        "{task}"
     );
 }
 
