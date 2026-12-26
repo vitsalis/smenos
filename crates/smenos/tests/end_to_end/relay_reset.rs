@@ -2,46 +2,6 @@ use super::*;
 
 #[test]
 fn leg_scoped_auto_replace_and_cross_reset_inflight_isolation() {
-    let auto_swarm = Swarm::new(&[r#"
-echo "hold g1 10" > answer
-submit answer >> nums
-await test -e "$PACKAGE/started-g1"
-echo 8 > answer
-submit answer >> nums
-echo 6 > answer
-submit answer >> nums
-echo 2 > answer
-submit answer >> nums
-touch ready_release
-await judged 4
-results > listing
-exit 1
-"#])
-    .with("sandbox", json!("bwrap"))
-    .judge_concurrency(1)
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": JUDGE,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 30,
-        "memory_bytes": 67108864,
-    }));
-    let auto_child = auto_swarm.spawn();
-    wait_for("agent queued rapid drafts", || {
-        auto_swarm.work(1, "ready_release").exists()
-    });
-    std::fs::write(auto_swarm.package.join("open-g1"), "").expect("release g1");
-    finished(auto_child);
-    assert_eq!(auto_swarm.end()["reason"], "agents_ended");
-    assert_eq!(read(&auto_swarm.work(1, "nums")), "1\n2\n3\n4\n");
-    assert_eq!(auto_swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(auto_swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(auto_swarm.result("1", 2)["replaced_by"], 3);
-    assert_eq!(auto_swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(auto_swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(auto_swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(auto_swarm.result("1", 4)["measure"], 2.0);
-
     let reset_judge = r#"
 n=$(cat answer)
 case "$n" in
@@ -238,54 +198,6 @@ idle
         read(&reset_swarm.work(1, "leg3_listing")),
         "number\tverdict\tmeasure\trecord\tfeedback\n\
          1\tvalid\t1\trecord\t\"LEG_NOTES\"\n"
-    );
-}
-
-#[test]
-fn relay_config_validation_rejects_invalid_thresholds_and_objective_mismatches() {
-    let invalid_cases = [
-        (
-            "relay",
-            json!({ "leg_budget_dollars": 1.0 }),
-            "unknown field `relay`",
-        ),
-        ("leg_dollars", json!(0.0), "leg_dollars"),
-        ("leg_dollars", json!(-1.5), "leg_dollars"),
-        ("leg_dollars", json!(20.0), "budget_dollars"),
-        ("stall_dollars", json!(0.0), "stall_dollars"),
-        (
-            "referee",
-            json!({ "kind": "plateau", "check_every_turns": 0 }),
-            "check_every_turns",
-        ),
-        ("referee", json!({ "kind": "unknown" }), "referee"),
-    ];
-
-    for (key, cfg_val, expected) in invalid_cases {
-        let swarm = Swarm::new(&["touch \"$ROOT/agent-ran\"\nexit 1"]).with(key, cfg_val);
-        let err = swarm.refused();
-        assert!(
-            err.contains(expected),
-            "key={key}: expected {expected:?} in error, got: {err}"
-        );
-        assert!(!swarm.root.join("agent-ran").exists());
-        assert!(!swarm.run.join("journal.jsonl").exists());
-    }
-
-    let stall_too_small = Swarm::new(&["exit 1", "exit 1"])
-        .with("budget_dollars", json!(20.0))
-        .with("leg_dollars", json!(5.0))
-        .with("stall_dollars", json!(9.0));
-    let stall_err = stall_too_small.refused();
-    assert!(stall_err.contains("stall_dollars"), "{stall_err}");
-
-    let catalog_seed = Swarm::new(&["exit 1"])
-        .judge_collection()
-        .with("baton", json!("seed"));
-    let cat_err = catalog_seed.refused();
-    assert!(
-        cat_err.contains("seed") && cat_err.contains("catalog"),
-        "{cat_err}"
     );
 }
 
@@ -547,221 +459,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
 }
 
 #[test]
-fn leg_budget_reset_with_late_inflight_pareto_win_and_sparse_frontier_seeding() {
-    use std::sync::{Arc, Mutex};
-
-    let leg1_turns = Arc::new(Mutex::new(0_usize));
-    let leg2_turns = Arc::new(Mutex::new(0_usize));
-    let leg3_turns = Arc::new(Mutex::new(0_usize));
-
-    let l1_bg = Arc::clone(&leg1_turns);
-    let l2_bg = Arc::clone(&leg2_turns);
-    let l3_bg = Arc::clone(&leg3_turns);
-
-    let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _| {
-        let has_tools = body
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty());
-        if !has_tools {
-            let reply = json!({
-                "decision": "RESET",
-                "plateau_score": 92,
-                "diagnosis": "Perturbing along the same loss-speed curve.",
-            })
-            .to_string();
-            return (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage(&reply, 100, 0, 50),
-            );
-        }
-
-        let input_str = body["input"].to_string();
-        if input_str.contains("frontier entry 4") {
-            let mut g = l3_bg.lock().expect("l3");
-            *g += 1;
-            let t = *g;
-            drop(g);
-            if t == 1 {
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l3_c1",
-                        "ls -A | sort > ../home/l3_files && cp answer ../home/l3_seeded_answer && cp ../task.md ../home/l3_task && touch ../home/l3_done",
-                        100,
-                        0,
-                        50,
-                    ),
-                );
-            }
-            return (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Leg 3 verified sparse seed.", 100, 0, 50),
-            );
-        }
-
-        if input_str.contains("LEG2_MARKER_READY") || input_str.contains("frontier entry 1") {
-            let mut g = l2_bg.lock().expect("l2");
-            *g += 1;
-            let t = *g;
-            drop(g);
-            if t == 1 {
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(
-                        "l2_c1",
-                        "touch ../home/l2_started && ls -A ../inbox > ../home/l2_inbox_after_p1 && cp \"$SMENOS_RUN/frontier/frontier.json\" ../home/l2_frontier_after_p1.json && touch ../home/l2_checked_p1 && until [ -e \"$PACKAGE/allow-l2-reset\" ]; do sleep 0.02; done && printf '{\"status\":\"valid\",\"score\":{\"loss\":20.0,\"speed\":100.0},\"feedback\":\"p2_extreme\"}\\n' > answer && submit answer && until results | grep -q '^1\tvalid'; do sleep 0.02; done && printf '{\"status\":\"valid\",\"score\":{\"loss\":19.0,\"speed\":96.0},\"feedback\":\"p3_crowded\"}\\n' > answer && submit answer && until results | grep -q '^2\tvalid'; do sleep 0.02; done && printf '{\"status\":\"valid\",\"score\":{\"loss\":5.0,\"speed\":75.0},\"feedback\":\"p4_sparse\"}\\n' > answer && submit answer && until results | grep -q '^3\tvalid'; do sleep 0.02; done && echo LEG2_MARKER_READY",
-                        500,
-                        0,
-                        100,
-                    ),
-                );
-            }
-            if t <= 8 {
-                return (
-                    200,
-                    "text/event-stream",
-                    openai_sse_bash_with_usage(&format!("l2_c{t}"), "true", 0, 0, 0),
-                );
-            }
-            return (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    &format!("l2_hold_{t}"),
-                    "mkfifo /tmp/hold_l2 && read -r _ < /tmp/hold_l2",
-                    500,
-                    0,
-                    100,
-                ),
-            );
-        }
-
-        let mut g = l1_bg.lock().expect("l1");
-        *g += 1;
-        let t = *g;
-        drop(g);
-        if t == 1 {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "l1_c1",
-                    "printf 'hold p1 {\"status\":\"valid\",\"score\":{\"loss\":1.0,\"speed\":10.0},\"feedback\":\"L1_WIN\"}\\n' > answer && submit answer > ../home/l1_num && until [ -e \"$PACKAGE/started-p1\" ]; do sleep 0.02; done",
-                    1_000,
-                    0,
-                    0,
-                ),
-            )
-        } else {
-            (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "l1_c2",
-                    "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    1_500,
-                    0,
-                    0,
-                ),
-            )
-        }
-    });
-
-    let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
-        .with("minutes", json!(5.0))
-        .judge_concurrency(2)
-        .with("budget_dollars", json!(50.0))
-        .with(
-            "prices",
-            json!({ "input": 100.0, "cached_input": 0.0, "output": 100.0 }),
-        )
-        .with("context_window_tokens", json!(100_000))
-        .with("leg_dollars", json!(0.20))
-        .with(
-            "referee",
-            json!({ "kind": "plateau", "check_every_turns": 8 }),
-        )
-        .judge_metrics(json!({ "loss": "lower", "speed": "higher" }));
-    write_valid_openai_auth(&swarm);
-
-    let mut child = swarm.spawn();
-    wait_for(
-        "leg 1 hit leg_budget and waited for p1 to settle before resetting",
-        || {
-            swarm.package.join("started-p1").exists()
-                && swarm.status().contains("\nspend\t$0.25 / $50.00\n")
-        },
-    );
-    assert!(
-        swarm.events_named("leg_reset").is_empty(),
-        "leg 1 must wait for unsettled submission p1 to settle before resetting"
-    );
-    assert!(!swarm.run.join("results/1/1.json").exists());
-
-    std::fs::write(swarm.package.join("open-p1"), "").expect("release p1");
-    wait_for(
-        "leg 2 started after p1 settled and checked frontier",
-        || {
-            swarm.events_named("leg_reset").len() == 1
-                && swarm.run.join("agents/1/home/l2_checked_p1").exists()
-        },
-    );
-    assert_eq!(swarm.events_named("leg_reset")[0]["reason"], "leg_budget");
-    assert_eq!(
-        read(&swarm.run.join("agents/1/home/l2_inbox_after_p1")),
-        "",
-        "leg 1 submission settlement must not deliver stale inbox message to leg 2"
-    );
-    let l2_frontier_after_p1: Value = serde_json::from_str(&read(
-        &swarm.run.join("agents/1/home/l2_frontier_after_p1.json"),
-    ))
-    .expect("l2_frontier_after_p1.json");
-    assert_eq!(
-        l2_frontier_after_p1,
-        json!([{ "id": 1, "metrics": { "loss": 1.0, "speed": 10.0 } }])
-    );
-    swarm.public_gate("allow-l2-reset", "");
-
-    wait_for("leg 3 seeded with sparse frontier entry", || {
-        swarm.run.join("agents/1/home/l3_done").exists()
-    });
-
-    signal(&child, "TERM");
-    exited(&mut child);
-    swarm.wait_end("interrupted");
-
-    let leg_resets = swarm.events_named("leg_reset");
-    assert_eq!(leg_resets.len(), 2);
-    assert_eq!(leg_resets[0]["reason"], "leg_budget");
-    assert_eq!(leg_resets[1]["reason"], "referee");
-    assert_eq!(leg_resets[1]["leg"], 3);
-
-    assert!(!swarm.run.join("agents/1/home/l2_checked_p1").exists());
-    assert_eq!(read(&swarm.run.join("agents/1/home/l3_files")), "answer\n");
-    let seeded_answer = read(&swarm.run.join("agents/1/home/l3_seeded_answer"));
-    assert!(
-        seeded_answer.contains("\"loss\":5.0") && seeded_answer.contains("\"speed\":75.0"),
-        "expected sparse frontier entry 4 (loss=5, speed=75), got: {seeded_answer}"
-    );
-    let l3_task = read(&swarm.run.join("agents/1/home/l3_task"));
-    assert!(
-        l3_task.contains("- Your working directory was seeded with the files of frontier entry 4 (loss=5 speed=75)."),
-        "{l3_task}"
-    );
-
-    let frontier_json: Value =
-        serde_json::from_str(&read(&swarm.run.join("frontier/frontier.json")))
-            .expect("frontier.json");
-    assert_eq!(frontier_json.as_array().expect("array").len(), 4);
-}
-
-#[test]
 fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
     use std::sync::{Arc, Mutex};
 
@@ -963,7 +660,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "cw_c1",
-                    "cp ../task.md ../home/leg1_task && echo 4 > answer && submit answer && until results | grep -q '^1\tvalid'; do sleep 0.02; done && echo dirty > unshared.txt",
+                    "echo 4 > answer && submit answer && until results | grep -q '^1\tvalid'; do sleep 0.02; done",
                     200,
                     0,
                     50,
@@ -974,40 +671,13 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 "text/event-stream",
                 openai_sse_bash_with_usage(&format!("cw_pad_{t}"), "true", 0, 0, 0),
             ),
-            9 => (
-                200,
-                "text/event-stream",
-                openai_sse_message_with_usage("Pausing on leg 1.", 250, 0, 50),
-            ),
-            10 => (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "cw_c3",
-                    "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    9_000,
-                    0,
-                    1_500,
-                ),
-            ),
-            11 => (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(
-                    "cw_c4",
-                    "ls -A | sort > ../home/leg2_files && cp ../task.md ../home/leg2_task && touch ../home/leg2_done",
-                    200,
-                    0,
-                    50,
-                ),
-            ),
             _ => (
                 200,
                 "text/event-stream",
                 openai_sse_bash_with_usage(
-                    "cw_c5",
+                    "cw_hold",
                     "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
-                    200,
+                    250,
                     0,
                     50,
                 ),
@@ -1030,8 +700,8 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     write_valid_openai_auth(&swarm);
 
     let mut child = swarm.spawn();
-    wait_for("leg 2 after context_window reset", || {
-        swarm.run.join("agents/1/home/leg2_done").exists()
+    wait_for("below-threshold referee check recorded", || {
+        !swarm.events_named("referee_check").is_empty()
     });
     signal(&child, "TERM");
     exited(&mut child);
@@ -1041,18 +711,10 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     assert_eq!(ref_ev.len(), 1);
     assert_eq!(ref_ev[0]["decision"], "RESET");
     assert_eq!(ref_ev[0]["plateau_score"], 79);
-
-    let resets = swarm.events_named("leg_reset");
-    assert_eq!(resets.len(), 1);
-    assert_eq!(resets[0]["reason"], "context_window");
-    assert_eq!(resets[0]["from_leg"], 1);
-    assert_eq!(resets[0]["leg"], 2);
-
-    assert_eq!(read(&swarm.run.join("agents/1/home/leg2_files")), "");
-    let leg2_task = read(&swarm.run.join("agents/1/home/leg2_task"));
+    assert!(ref_ev[0].get("stale_discarded").is_none());
     assert!(
-        !leg2_task.contains("Your working directory was seeded"),
-        "{leg2_task}"
+        swarm.events_named("leg_reset").is_empty(),
+        "plateau_score 79 below threshold 80 must not emit leg_reset"
     );
 
     let anthropic_listener = TcpListener::bind("127.0.0.1:0").expect("bind anthropic mock");

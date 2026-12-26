@@ -38,15 +38,25 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - run: |
-          sudo apt-get update && sudo apt-get install --yes bubblewrap apparmor-profiles
-          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap
-          sudo apparmor_parser -r /etc/apparmor.d/bwrap
-          bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --unshare-pid --unshare-net -- /bin/true
-          systemd-run --user --scope --quiet --collect /bin/true
-      - run: cargo test --workspace --locked
+          (
+            set -e
+            if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+              DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 sudo -E apt-get update -qq -o Dir::Etc::sourcelist=sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Languages=none -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
+            else
+              DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 sudo -E apt-get update -qq -o Acquire::Languages=none -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false
+            fi
+            DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 sudo -E apt-get install --yes --no-install-recommends -qq bubblewrap
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+            sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --unshare-pid --unshare-net -- /bin/true
+            systemd-run --user --scope --quiet --collect /bin/true
+          ) &
+          bwrap_pid=$!
+          rustup toolchain install
+          wait "$bwrap_pid"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: RUST_TEST_THREADS=$(( $(nproc) * 2 )) cargo test --workspace --locked
 
   metrics:
     if: github.event_name == 'push' || github.event.pull_request.draft == false
@@ -60,12 +70,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ hashFiles('Cargo.toml') }}
       - run: cargo build --release --locked
       - run: python3 -B scripts/metrics.py --release --summary "$GITHUB_STEP_SUMMARY"
 
   ci:
     needs: [static, e2e, metrics]
-    if: always() && (github.event_name == 'push' || github.event.pull_request.draft == false)
+    if: always() && !cancelled() && (github.event_name == 'push' || github.event.pull_request.draft == false)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:

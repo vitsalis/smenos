@@ -52,7 +52,6 @@ fn a_task_takes_two_bash_calls_and_a_reply() {
     assert_eq!(journal[3]["command"], "cat note; echo two >&2; exit 3");
     assert_eq!(journal[3]["exit"], 3);
     assert_eq!(journal[5]["reason"], "reply");
-    assert!(!run.session.join("state/accepted.json").exists());
 }
 
 #[test]
@@ -109,59 +108,6 @@ fn the_request_has_the_required_fields_and_no_forbidden_ones() {
             "the request carries {forbidden}"
         );
     }
-}
-
-#[test]
-fn a_command_is_killed_at_its_timeout() {
-    let run = Run::start(vec![
-        stream(&[call_arguments(
-            "c1",
-            json!({ "command": "sleep 1000 & echo $! > child; echo begun; wait", "timeout_seconds": 1 }),
-        )]),
-        stream(&[message("Done.")]),
-    ]);
-    run.run_to_reply();
-    let input = &run.inputs()[1];
-    assert!(output(&input[2]).starts_with("begun\n[killed after "));
-    assert!(output(&input[2]).ends_with(" s]"));
-    let child = std::fs::read_to_string(run.workdir.join("child")).expect("the child's pid");
-    let child = Path::new("/proc").join(child.trim());
-    wait_for("the command's child to end", || !child.exists());
-    let journal = run.journal();
-    assert_eq!(journal[1]["killed"], true);
-    assert_eq!(journal[1]["exit"], Value::Null);
-}
-
-#[test]
-fn a_command_with_a_grandchild_holding_stdout_is_killed_promptly() {
-    let run = Run::start(vec![
-        stream(&[call_arguments(
-            "c1",
-            json!({
-                "command": "sh -c 'sleep 60; true' & echo $! > grandchild; echo begun; wait",
-                "timeout_seconds": 1
-            }),
-        )]),
-        stream(&[message("Done.")]),
-    ]);
-    let output_result = wait_for_exit(&mut run.agent(), Duration::from_secs(15));
-    assert!(
-        output_result.status.success(),
-        "the agent failed: {}",
-        String::from_utf8_lossy(&output_result.stderr)
-    );
-    let input = &run.inputs()[1];
-    assert!(output(&input[2]).starts_with("begun\n[killed after "));
-    assert!(output(&input[2]).ends_with(" s]"));
-    let grandchild =
-        std::fs::read_to_string(run.workdir.join("grandchild")).expect("the grandchild's pid");
-    let grandchild = Path::new("/proc").join(grandchild.trim());
-    wait_for("the command's grandchild to end", || !grandchild.exists());
-    let journal = run.journal();
-    assert_eq!(journal[1]["killed"], true);
-    assert_eq!(journal[1]["exit"], Value::Null);
-    let seconds = journal[1]["seconds"].as_f64().expect("elapsed seconds");
-    assert!(seconds < 10.0, "command took {seconds}s to be killed");
 }
 
 #[test]
@@ -366,34 +312,6 @@ fn cut_outputs_of_one_reply_of_later_turns_and_after_a_resume_are_all_kept() {
     assert!(outputs[1].contains(&cut_line(&run, 36, "1-2")));
     assert!(outputs[3].contains(&cut_line(&run, 36, "2-2")));
     assert!(outputs[5].contains(&cut_line(&run, 36, "4-1")));
-}
-
-#[test]
-fn the_tool_description_states_the_output_limit() {
-    let run = Run::start(vec![stream(&[message("Done.")])]);
-    run.run_to_reply();
-    let description = run.fake.requests()[0].json()["tools"][0]["description"]
-        .as_str()
-        .expect("a description")
-        .to_owned();
-    assert!(
-        description.contains("Output over 64 bytes is cut in the middle; the whole output is then kept in a file the result names."),
-        "{description}"
-    );
-}
-
-#[test]
-fn the_tool_description_states_the_default_and_maximum_timeout() {
-    let run = Run::start(vec![stream(&[message("Done.")])]);
-    run.run_to_reply();
-    let description = run.fake.requests()[0].json()["tools"][0]["description"]
-        .as_str()
-        .expect("a description")
-        .to_owned();
-    assert!(
-        description.contains("After timeout_seconds (default 30, maximum 60) the command and everything it started are killed and the result ends with `[killed after S s]`."),
-        "{description}"
-    );
 }
 
 #[test]

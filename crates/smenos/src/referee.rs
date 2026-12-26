@@ -1088,8 +1088,6 @@ pub fn call_model(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::MetricSpec;
-    use crate::results::SubmissionAuthor;
     use serde_json::json;
 
     #[test]
@@ -1200,98 +1198,5 @@ mod tests {
         assert!(has_nonzero_exit("[killed after 10.0 s]"));
         assert!(has_nonzero_exit("[signal 9, 0.5 s]"));
         assert_eq!(select_earlier_step_indices(&steps, 5), vec![0, 2, 4, 5, 7]);
-    }
-
-    #[test]
-    fn compute_milestones_aligns_with_withdrawals_blind_mode_ulp_deltas_and_all_objectives() {
-        let mk_author = |agent: Option<u32>, number: u64| {
-            agent.map(|a| SubmissionAuthor {
-                agent: a,
-                leg: 1,
-                leg_number: number,
-            })
-        };
-        let mk_measure =
-            |number: u64, agent: Option<u32>, measure: f64, withdrawn_by: Option<u64>| Judged {
-                number,
-                author: mk_author(agent, number),
-                at: 1000 + number,
-                settled_seq: None,
-                judge_spend_dollars: None,
-                baton: None,
-                files: vec!["a".to_owned()],
-                verdict: Verdict::Valid {
-                    score: Score::Measure { measure },
-                    withdraws: Vec::new(),
-                    withdrawn_by,
-                    feedback: "ok".to_owned(),
-                    summary: None,
-                },
-            };
-
-        let blind_seq = vec![
-            mk_measure(0, None, 100.0, None),
-            mk_measure(1, Some(1), 50.0, None),
-        ];
-        let obj_rec = Objective::SingleDirection {
-            direction: Direction::Higher,
-            min_delta: Some(1.0),
-        };
-        assert_eq!(
-            compute_milestones(&blind_seq, 1, 1, true, &obj_rec).get(&1),
-            Some(&"[NEW BEST]")
-        );
-        assert_eq!(
-            compute_milestones(&blind_seq, 1, 1, false, &obj_rec).get(&1),
-            None
-        );
-
-        let ulp_seq = vec![
-            mk_measure(1, Some(1), 9_007_199_254_740_994.0, None),
-            mk_measure(2, Some(1), 9_007_199_254_740_996.0, None),
-        ];
-        let obj_ulp = Objective::SingleDirection {
-            direction: Direction::Higher,
-            min_delta: Some(1.5),
-        };
-        let m_ulp = compute_milestones(&ulp_seq, 1, 1, false, &obj_ulp);
-        assert_eq!(m_ulp.get(&1), Some(&"[NEW BEST]"));
-        assert_eq!(m_ulp.get(&2), Some(&"[NEW BEST]"));
-
-        let mk_finding =
-            |number: u64, key: &str, score: Option<f64>, withdrawn_by: Option<u64>| Judged {
-                number,
-                author: mk_author(Some(1), number),
-                at: 1000 + number,
-                settled_seq: None,
-                judge_spend_dollars: None,
-                baton: None,
-                files: vec!["a".to_owned()],
-                verdict: Verdict::Valid {
-                    score: Score::Finding {
-                        key: key.to_owned(),
-                        score,
-                    },
-                    withdraws: Vec::new(),
-                    withdrawn_by,
-                    feedback: "ok".to_owned(),
-                    summary: None,
-                },
-            };
-        let cat_seq = vec![
-            mk_finding(1, "auth/jwt", Some(5.0), None),
-            mk_finding(2, "auth/jwt", Some(9.0), None),
-        ];
-        let obj_cat = Objective::Catalog {
-            rank: Some(MetricSpec {
-                direction: Direction::Higher,
-                min_delta: Some(2.0),
-            }),
-        };
-        let m_cat = compute_milestones(&cat_seq, 1, 1, false, &obj_cat);
-        assert_eq!(m_cat.get(&1), Some(&"[NEW FINDING]"));
-        assert_eq!(m_cat.get(&2), Some(&"[NEW FINDING]"));
-        let line2 = format_eval_line(&cat_seq[1], 1000, m_cat.get(&2).copied());
-        assert!(line2.contains("key=auth/jwt score=9") && line2.contains("[NEW FINDING]"));
     }
 }

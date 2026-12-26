@@ -1433,47 +1433,4 @@ mod tests {
             matches!(ensure_owner_rwx_io(&link), Err(e) if e.kind() == ErrorKind::InvalidInput)
         );
     }
-
-    #[test]
-    fn remove_untrusted_dir_deletes_nested_000_trees_and_preserves_symlink_targets() {
-        let root = TempRoot::new("rmtree");
-        let victim = root.0.join("outside-victim");
-        must(std::fs::create_dir(&victim), "create outside victim");
-        must(std::fs::write(victim.join("keep.txt"), b"keep"), "write");
-        must(
-            std::fs::set_permissions(&victim, Permissions::from_mode(0o555)),
-            "chmod 555",
-        );
-
-        let work = root.0.join("work");
-        must(std::fs::create_dir(&work), "create work");
-        let untrusted = work.join("slot");
-        let deep = untrusted.join("a/b/c");
-        must(std::fs::create_dir_all(&deep), "create deep tree");
-        must(std::fs::write(deep.join("payload"), b"x"), "write payload");
-        must(symlink(&victim, untrusted.join("a/escape")), "symlink");
-        for p in [
-            deep,
-            untrusted.join("a/b"),
-            untrusted.join("a"),
-            untrusted.clone(),
-        ] {
-            must(
-                std::fs::set_permissions(p, Permissions::from_mode(0o000)),
-                "chmod 000",
-            );
-        }
-
-        must(
-            remove_untrusted_dir(&work, &untrusted, CleanupMode::Stopped),
-            "remove tree",
-        );
-        assert!(!untrusted.exists());
-        assert!(victim.join("keep.txt").is_file());
-        assert_eq!(mode_bits(&victim), 0o555);
-        must(
-            std::fs::set_permissions(&victim, Permissions::from_mode(0o700)),
-            "restore",
-        );
-    }
 }

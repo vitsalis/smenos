@@ -18,7 +18,6 @@ pub enum Answer {
         body: String,
     },
     Stall(Vec<Value>),
-    RawStall(String),
     Hangup,
     Silence,
 }
@@ -124,7 +123,7 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
             }
             text
         }
-        Answer::RawStream(body) | Answer::RawStall(body) => {
+        Answer::RawStream(body) => {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
             )
@@ -161,7 +160,7 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
         }
     };
     stream.write_all(text.as_bytes()).expect("write the answer");
-    if matches!(answer, Answer::Stall(_) | Answer::RawStall(_)) {
+    if matches!(answer, Answer::Stall(_)) {
         let _ = stream.read_to_end(&mut Vec::new());
     }
 }

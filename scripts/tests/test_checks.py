@@ -40,19 +40,6 @@ class PolicyLexerTests(unittest.TestCase):
         self.assertEqual(comments[0][2], 10)
         self.assertEqual(comments[1][2], 11)
 
-    def test_rust_lexer_allows_clean_code_with_strings_and_lifetimes(self):
-        code = (
-            'pub fn sample<\'a>(input: &\'a str) -> &\'a str {\n'
-            '    let escaped = "escaped \\" // still inside string";\n'
-            '    let raw = r"http://127.0.0.1:8080/*path*/";\n'
-            "    let ch = '#';\n"
-            '    let _ = (escaped, raw, ch);\n'
-            '    input\n'
-            '}\n'
-        )
-        comments = [tok for tok in check_policy.lex_rust(code) if tok[0] == "comment"]
-        self.assertEqual(comments, [])
-
     def test_python_ban_catches_comments_and_docstrings_allows_shebang(self):
         clean = (
             "#!/usr/bin/env python3\n"

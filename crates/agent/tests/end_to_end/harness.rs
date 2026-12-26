@@ -26,8 +26,6 @@ pub(crate) const LOCKED_STATUS: i32 = 4;
 
 pub(crate) const REFUSING_API_BASE: &str = "http://127.0.0.1:1";
 
-pub(crate) const KILLS_WHILE_JOURNALING: usize = 20;
-
 pub(crate) const WINDOW_TOKENS: u64 = 4000;
 
 pub(crate) const NEAR_WINDOW_INPUT_TOKENS: u64 = 3990;

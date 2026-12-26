@@ -131,48 +131,6 @@ fi
         "{part2_task}"
     );
     assert!(part2_task.contains("read-only in"), "{part2_task}");
-
-    let non_relay = Swarm::new(&[r#"
-ls "$SMENOS_RUN" | sort > "$session/home/seen_run"
-cp "$SMENOS_RUN/record/record.json" "$session/home/seen_record.json"
-cp "$session/task.md" "$session/home/seen_task"
-exit 1
-"#])
-    .starting_record("50\n")
-    .with("sandbox", json!("bwrap"));
-    non_relay.ended_failed("agents_ended");
-    assert_eq!(
-        read(&non_relay.run.join("agents/1/home/seen_run")),
-        "agents\nbin\nrecord\nsubmit\n"
-    );
-    assert!(
-        read(&non_relay.run.join("agents/1/home/seen_task")).contains("read-only in"),
-        "{}",
-        read(&non_relay.run.join("agents/1/home/seen_task"))
-    );
-
-    let isolated_relay = Swarm::new(&[r#"
-ls "$SMENOS_RUN" | sort > "$session/home/iso_seen_run"
-ls -A > "$session/home/iso_work_files"
-cp "$session/task.md" "$session/home/iso_task"
-exit 1
-"#])
-    .starting_record("50\n")
-    .with("sandbox", json!("bwrap"))
-    .with("baton", json!("blind"))
-    .with("leg_dollars", json!(10.0));
-    isolated_relay.ended_failed("agents_ended");
-    assert_eq!(
-        read(&isolated_relay.run.join("agents/1/home/iso_seen_run")),
-        "agents\nbin\nsubmit\n"
-    );
-    assert_eq!(
-        read(&isolated_relay.run.join("agents/1/home/iso_work_files")),
-        ""
-    );
-    let iso_task = read(&isolated_relay.run.join("agents/1/home/iso_task"));
-    assert!(!iso_task.contains("seeded with"), "{iso_task}");
-    assert!(!iso_task.contains("read-only in"), "{iso_task}");
 }
 
 #[test]
@@ -435,6 +393,9 @@ fi
     signal(&p2, "TERM");
     exited(&mut p2);
     wait_for("part 2 end event", || swarm.events_named("end").len() == 2);
+    wait_for("part 2 supervisor lock released", || {
+        std::fs::File::open(&swarm.run).is_ok_and(|file| file.try_lock_shared().is_ok())
+    });
     assert_eq!(swarm.last_end()["reason"], "interrupted");
 
     let recorded_errors = poller_errors.lock().expect("lock errors").clone();

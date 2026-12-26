@@ -6,8 +6,6 @@ use crate::fs_safe::{
     copy_regular_file, create_dir_all_regular, open_dir_nofollow, read_dir_at, read_regular_capped,
     symlink_metadata_nofollow,
 };
-#[cfg(test)]
-use manifest::Manifest;
 pub use manifest::{BatonMode, Judge, MetricSpec, Objective, Package, RefereeSpec, Requires};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;

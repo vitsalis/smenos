@@ -26,7 +26,5 @@ todo = "deny"
 unimplemented = "deny"
 
 [profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
+opt-level = "s"
 strip = "symbols"

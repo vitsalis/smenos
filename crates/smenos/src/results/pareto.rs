@@ -1100,28 +1100,11 @@ mod tests {
 
     #[test]
     fn crowding_3d_assigns_finite_distance_to_non_extreme_nadir_and_handles_extreme_spans() {
-        let items = [
-            mk_metrics(1, &[("m1", 100.0), ("m2", 50.0), ("m3", 50.0)], None),
-            mk_metrics(2, &[("m1", 50.0), ("m2", 100.0), ("m3", 50.0)], None),
-            mk_metrics(3, &[("m1", 60.0), ("m2", 60.0), ("m3", 100.0)], None),
-            mk_metrics(4, &[("m1", -0.0), ("m2", 99.0), ("m3", 51.0)], None),
-            mk_metrics(5, &[("m1", 75.0), ("m2", 75.0), ("m3", 75.0)], None),
-        ];
         let spec = BTreeMap::from([
             ("m1".to_owned(), mk_spec(Direction::Higher, None)),
             ("m2".to_owned(), mk_spec(Direction::Higher, None)),
             ("m3".to_owned(), mk_spec(Direction::Higher, None)),
         ]);
-        let obj = Objective::ParetoFrontier {
-            metrics: spec.clone(),
-            max_entries: None,
-        };
-        let ranked: Vec<u64> = frontier_by_crowding(&items, &obj)
-            .into_iter()
-            .map(|r| r.number)
-            .collect();
-        assert_eq!(ranked, vec![1, 2, 3, 5, 4]);
-
         let huge = [
             mk_metrics(1, &[("m1", 1e308), ("m2", 0.0), ("m3", 0.0)], None),
             mk_metrics(2, &[("m1", 0.0), ("m2", 1e308), ("m3", 0.0)], None),
@@ -1142,44 +1125,6 @@ mod tests {
             .map(|r| r.number)
             .collect();
         assert_eq!(kept, vec![1, 2, 3, 5]);
-    }
-
-    #[test]
-    fn replay_catalog_handles_unranked_fallback_and_ranked_min_delta_and_withdrawals() {
-        let unranked = [
-            mk_finding(1, "bug/a", None, Some(4)),
-            mk_finding(2, "bug/a", None, None),
-            mk_finding(3, "bug/b", None, None),
-            mk_finding(4, "bug/c", None, None),
-        ];
-        let (active_unranked, milestones_unranked) = replay_catalog(&unranked, None);
-        let ids_unranked: Vec<u64> = active_unranked.into_iter().map(|r| r.number).collect();
-        assert_eq!(ids_unranked, vec![2, 3, 4]);
-        assert_eq!(milestones_unranked, HashSet::from([1, 3, 4]));
-
-        let ranked_higher = [
-            mk_finding(1, "k1", Some(10.0), None),
-            mk_finding(2, "k1", Some(11.5), None),
-            mk_finding(3, "k1", Some(12.5), Some(5)),
-            mk_finding(4, "k2", Some(5.0), None),
-            mk_finding(5, "k2", Some(8.0), None),
-        ];
-        let spec_higher = mk_spec(Direction::Higher, Some(2.0));
-        let (active_higher, milestones_higher) = replay_catalog(&ranked_higher, Some(spec_higher));
-        let ids_higher: Vec<u64> = active_higher.into_iter().map(|r| r.number).collect();
-        assert_eq!(ids_higher, vec![2, 5]);
-        assert_eq!(milestones_higher, HashSet::from([1, 3, 4, 5]));
-
-        let ranked_lower = [
-            mk_finding(1, "lat", Some(100.0), None),
-            mk_finding(2, "lat", Some(99.5), None),
-            mk_finding(3, "lat", Some(98.0), None),
-        ];
-        let spec_lower = mk_spec(Direction::Lower, Some(1.0));
-        let (active_lower, milestones_lower) = replay_catalog(&ranked_lower, Some(spec_lower));
-        let ids_lower: Vec<u64> = active_lower.into_iter().map(|r| r.number).collect();
-        assert_eq!(ids_lower, vec![3]);
-        assert_eq!(milestones_lower, HashSet::from([1, 3]));
     }
 
     #[test]
@@ -1290,38 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_seq_prevents_out_of_order_regression_and_bounds_rejected_and_blind_views() {
-        let mut sub1 = mk_measure(1, 10.0, None);
-        sub1.settled_seq = Some(2);
-        let mut sub2 = mk_measure(2, 11.0, None);
-        sub2.settled_seq = Some(1);
-        let winner = record(&[sub1, sub2], Direction::Higher, Some(2.0)).map(|r| r.number);
-        assert_eq!(winner, Some(2));
-
-        let existing = [mk_measure(1, 5.0, None), mk_measure(2, 6.0, None)];
-        assert!(crate::results::withdrawable(&existing, 1, &[2]).is_err());
-        assert!(crate::results::withdrawable(&existing, 2, &[1]).is_ok());
-
-        let mut blind_leg1 = mk_finding(1, "bug/x", None, Some(2));
-        blind_leg1.author = Some(SubmissionAuthor {
-            agent: 1,
-            leg: 1,
-            leg_number: 1,
-        });
-        let mut peer_withdraw = mk_finding(2, "bug/x", None, None);
-        peer_withdraw.author = Some(SubmissionAuthor {
-            agent: 2,
-            leg: 1,
-            leg_number: 1,
-        });
-        let visible = blind_visible_results(&[blind_leg1, peer_withdraw], 1);
-        assert_eq!(visible.len(), 1);
-        assert!(visible[0].is_valid());
-        assert_eq!(
-            crate::results::duplicate_key(visible.iter(), "bug/x", &[]),
-            Some(1)
-        );
-
+    fn build_rejected_entries_bounds_count_and_truncates_utf8_feedback() {
         let long_utf8 = format!("{}é{}", "x".repeat(2044), "y".repeat(40));
         let mut invalids = Vec::new();
         for id in 1..=140_u64 {

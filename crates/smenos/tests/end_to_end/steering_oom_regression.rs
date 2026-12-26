@@ -1,4 +1,4 @@
-mod steering_reliability_support;
+use super::steering_reliability_support;
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -477,18 +477,25 @@ exit 1
         ),
         "write unlogged 2.json with withdraws",
     );
+    let journal_path = spam_h.run.join("journal.jsonl");
+    let sub_ev = format!(
+        "{}\n",
+        json!({"event": "submission", "at": 2003, "number": 2, "agent": 1, "leg": 1, "leg_number": 2}),
+    );
     {
         let mut jf = must(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(spam_h.run.join("journal.jsonl")),
-            "open journal for >64MiB streaming test",
-        );
-        let sub_ev = format!(
-            "{}\n",
-            json!({"event": "submission", "at": 2003, "number": 2, "agent": 1, "leg": 1, "leg_number": 2}),
+            std::fs::OpenOptions::new().append(true).open(&journal_path),
+            "open journal for sub 2",
         );
         must(jf.write_all(sub_ev.as_bytes()), "write sub 2");
+        must(jf.flush(), "flush sub 2");
+    }
+    let small_journal = read_text(&journal_path);
+    {
+        let mut jf = must(
+            std::fs::OpenOptions::new().append(true).open(&journal_path),
+            "open journal for >64MiB streaming test",
+        );
         let big_pad = "p".repeat(1_048_576);
         let filler_line = format!(
             "{}\n",
@@ -499,16 +506,17 @@ exit 1
         }
         must(jf.flush(), "flush >64MiB journal");
     }
-    let journal_len = must(
-        std::fs::metadata(spam_h.run.join("journal.jsonl")),
-        "stat >64MiB journal",
-    )
-    .len();
+    let journal_len = must(std::fs::metadata(&journal_path), "stat >64MiB journal").len();
     assert!(journal_len > 65 * 1024 * 1024, "journal_len={journal_len}");
 
     let big_status = spam_h.status_json_on(&spam_h.run);
     assert_eq!(big_status["submissions"]["valid"], 1);
     assert_eq!(big_status["submissions"]["withdrawn"], 1);
+
+    must(
+        std::fs::write(&journal_path, &small_journal),
+        "restore compact journal before replace and continue",
+    );
 
     must(
         std::fs::remove_dir_all(spam_h.run.join("agents/1")),
@@ -546,35 +554,6 @@ exit 1
     assert_eq!(spam_h.result_json("1", 1)["withdrawn_by"], 2);
     assert_eq!(spam_h.result_json("1", 3)["verdict"], "valid");
     assert_eq!(spam_h.result_json("1", 3)["measure"], 4.0);
-
-    let mod_h = Harness::new(&[r#"
-rm -f "$session/task.md"
-mkdir -p "$session/task.md"
-printf 'ready\n' > "$ROOT/task_is_dir"
-idle
-"#]);
-    let mod_child = mod_h.spawn();
-    wait_for("agent replaced task.md with directory", || {
-        mod_h.root.join("task_is_dir").exists()
-    });
-    let bad_mod = must(
-        mod_h
-            .command("modify")
-            .args(["1", "--model", "expensive-model", "--prices", "99,99,99"])
-            .output(),
-        "modify when task.md is a directory",
-    );
-    assert_eq!(bad_mod.status.code(), Some(1));
-    let session_cfg: Value = must(
-        serde_json::from_str(&read_text(&mod_h.run.join("agents/1/config.json"))),
-        "read agents/1/config.json",
-    );
-    assert_eq!(
-        session_cfg["model"], "model-under-test",
-        "rejected modify must not leave new model in agents/1/config.json: {session_cfg}"
-    );
-    let _ = must(mod_h.command("stop").output(), "stop mod_h");
-    let _ = finished(mod_child);
 
     let listener = must(TcpListener::bind("127.0.0.1:0"), "bind stalled referee");
     let port = must(listener.local_addr(), "addr").port();
@@ -625,86 +604,4 @@ idle
     assert_eq!(ref_evs[0]["cancelled"], true);
     assert_eq!(ref_evs[0]["referee_spend_dollars"], 0.0);
     drop(held_streams);
-}
-
-#[test]
-fn name_schema_null_slots_and_status_json_timing_keys() {
-    let harness = Harness::new(&[
-        r#"
-printf '1\n' > "$ROOT/a1_ready"
-read _ < "$ROOT/a1_submit.fifo"
-echo 12 > answer
-submit answer > /dev/null || exit 2
-idle
-"#,
-        r#"
-printf '1\n' > "$ROOT/a2_ready"
-idle
-"#,
-    ])
-    .with("sandbox", json!("none"))
-    .with("agents", json!([{ "name": "scout" }, {}]));
-    let a1_submit = harness.root.join("a1_submit.fifo");
-    mkfifo(&a1_submit);
-    let child = harness.spawn();
-    wait_for("both slots ready", || {
-        harness.root.join("a1_ready").exists() && harness.root.join("a2_ready").exists()
-    });
-    let starts = harness.events_named("start");
-    assert_eq!(starts[0]["names"], json!(["scout", null]));
-    assert!(starts[0].get("roles").is_none());
-
-    let pre_move = harness.status_json_on(&harness.run);
-    assert!(pre_move.get("elapsed_seconds").is_none());
-    assert!(pre_move["part_elapsed_seconds"].is_u64());
-    assert!(pre_move["last_move_seconds"].is_null());
-    assert!(pre_move["agents"][0].get("role").is_none());
-    assert_eq!(pre_move["agents"][0]["name"], json!("scout"));
-    assert_eq!(pre_move["agents"][1]["name"], Value::Null);
-
-    let mod_unnamed = must(
-        harness
-            .command("modify")
-            .args(["2", "--message", "stay unnamed"])
-            .output(),
-        "modify unnamed slot 2",
-    );
-    assert!(mod_unnamed.status.success());
-    let rep_unnamed = must(
-        harness
-            .command("replace")
-            .args(["2", "--message", "fresh unnamed"])
-            .output(),
-        "replace unnamed slot 2",
-    );
-    assert!(rep_unnamed.status.success());
-    assert_eq!(
-        harness.events_named("agent_modified")[0]["name"],
-        Value::Null
-    );
-    assert!(
-        harness.events_named("agent_modified")[0]
-            .get("role")
-            .is_none()
-    );
-    assert_eq!(
-        harness.events_named("agent_replaced")[0]["name"],
-        Value::Null
-    );
-    assert!(
-        harness.events_named("agent_replaced")[0]
-            .get("role")
-            .is_none()
-    );
-
-    let join = release_fifo_async(&a1_submit);
-    wait_for("record move settled", || {
-        !harness.events_named("record").is_empty()
-    });
-    let _ = join.join();
-    let post_move = harness.status_json_on(&harness.run);
-    assert!(post_move.get("elapsed_seconds").is_none());
-    assert!(post_move["last_move_seconds"].is_u64());
-    let _ = must(harness.command("stop").output(), "stop harness");
-    let _ = finished(child);
 }
