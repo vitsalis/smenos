@@ -1,9 +1,54 @@
 use super::*;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+#[track_caller]
+fn stop_and_finish(swarm: &Swarm, child: Child) {
+    let stop_out = swarm.command("stop").output().expect("stop swarm");
+    assert!(
+        stop_out.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "supervisor teardown failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[track_caller]
+fn wait_while_alive(description: &str, child: &mut Child, cond: impl Fn() -> bool) {
+    let deadline = Instant::now() + STATE_WAIT;
+    while !cond() {
+        if let Some(st) = child.try_wait().expect("poll child") {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_end(&mut stdout);
+            }
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_end(&mut stderr);
+            }
+            panic!(
+                "child exited early ({st}) waiting for {description}: stdout={} stderr={}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for {description}");
+        }
+        pause_poll();
+    }
+}
 
 #[test]
 fn per_agent_session_fault_isolation_recreates_missing_dirs_and_contains_tampering() {
@@ -54,7 +99,6 @@ idle
 "#],
         false,
     )
-    .with("sandbox", json!("none"))
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
@@ -127,7 +171,7 @@ idle
         "2nd back-to-back stop must pause queued judge dispatches"
     );
 
-    let drain_out = finished(harness.start("drain"));
+    let drain_out = finished(harness.start_existing("drain"));
     assert!(
         drain_out.status.success(),
         "drain failed: {}",
@@ -154,8 +198,7 @@ printf 'ready\n' > "$ROOT/q_ready"
 idle
 "#],
         false,
-    )
-    .with("sandbox", json!("none"));
+    );
     let q_child = q_harness.spawn();
     wait_for("q_harness agent ready", || {
         q_harness.root.join("q_ready").exists()
@@ -181,9 +224,20 @@ idle
     let mod_val: Value = serde_json::from_str(mod_rep.trim()).expect("parse modify");
     assert_eq!(stop_val["status"], "stopped");
     assert_eq!(mod_val["status"], "error");
-    let _ = finished(q_child);
+    assert!(
+        mod_val["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("already ending")),
+        "expected already ending error on queued modify, got: {mod_val}"
+    );
+    let q_out = finished(q_child);
+    assert!(
+        q_out.status.success(),
+        "q_harness stop failed: {}",
+        String::from_utf8_lossy(&q_out.stderr)
+    );
     let persisted_cfg = read_json(&q_harness.run.join("config.json"));
-    assert_eq!(persisted_cfg["model"], "model-under-test");
+    assert_eq!(persisted_cfg["agents"], json!(1));
 }
 
 #[test]
@@ -198,10 +252,13 @@ if [ ! -f "$ROOT/part2_mode" ]; then
 fi
 echo 11 > answer
 submit answer > /dev/null || exit 2
+until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
+printf '1\n' > "$ROOT/p2_a1_done"
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
 exit 1
 "#,
             r#"
+until [ -f "$ROOT/p2_a1_done" ]; do :; done
 echo 7 > answer
 submit answer > /dev/null || exit 2
 printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
@@ -283,18 +340,11 @@ fi
 printf 'a1_running_on_c\n' > "$ROOT/a1_on_c"
 idle
 "#,
-            r#"
-printf 'a2_started\n' > "$ROOT/a2_started"
-idle
-"#,
-            r#"
-printf 'a3_started\n' > "$ROOT/a3_started"
-idle
-"#,
+            "idle",
+            "idle",
         ],
         false,
-    )
-    .with("sandbox", json!("none"));
+    );
     q_swarm.add_api_key_account("acct-a", "openai-responses", "sk-a");
     q_swarm.add_api_key_account("acct-b", "openai-responses", "sk-b");
     q_swarm.add_api_key_account("acct-c", "openai-responses", "sk-c");
@@ -348,32 +398,10 @@ idle
         after_rep2["agents"][1]["state"], "quiesced (usage_limit)",
         "slot 2 on still-quiesced acct-a must remain quiesced: {after_rep2}"
     );
-    let _ = q_swarm.command("stop").output().expect("stop q_swarm");
-    let _ = finished(q_child);
+    stop_and_finish(&q_swarm, q_child);
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock referee");
     let port = listener.local_addr().expect("local_addr").port();
-    let ref_arrived = Arc::new(Mutex::new(false));
-    let ref_arrived_clone = Arc::clone(&ref_arrived);
-    let ref_gate = q_swarm.root.join("ref_http_gate.fifo");
-    mkfifo(&ref_gate);
-    let ref_gate_thread = ref_gate.clone();
-    std::thread::spawn(move || {
-        if let Some(Ok(mut stream)) = listener.incoming().next() {
-            let _ = read_http_json_body(&stream);
-            *ref_arrived_clone.lock().expect("lock arrived") = true;
-            let mut fifo = std::fs::File::open(&ref_gate_thread).expect("open ref_http_gate.fifo");
-            let mut buf = [0_u8; 8];
-            let _ = fifo.read(&mut buf);
-            write_openai_sse_response(
-                &mut stream,
-                r#"{"decision":"RESET","plateau_score":95,"diagnosis":"stale reset"}"#,
-                100_000,
-                10_000,
-            );
-        }
-    });
-
     let mod_harness = Swarm::new_inotify(
         &[r#"
 count_file="$session/home/turn_count"
@@ -396,7 +424,6 @@ idle
 "#],
         false,
     )
-    .with("sandbox", json!("none"))
     .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
     .with(
         "prices",
@@ -407,23 +434,48 @@ idle
         "referee",
         json!({ "kind": "plateau", "check_every_turns": 8 }),
     )
-    .with_continue_wait(Some(30));
+    .with_continue_wait(Some(120));
     let brief_path = mod_harness.brief("focus.md", b"Initial focus brief.\n");
     let mod_harness = mod_harness.with(
         "agents",
         json!([{ "name": "explorer", "brief": "../focus.md" }]),
     );
 
+    let ref_arrived = Arc::new(AtomicBool::new(false));
+    let ref_arrived_clone = Arc::clone(&ref_arrived);
+    let ref_gate = mod_harness.root.join("ref_http_gate.fifo");
+    mkfifo(&ref_gate);
+    let ref_gate_thread = ref_gate.clone();
+    std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = read_http_json_body(&stream);
+            ref_arrived_clone.store(true, Ordering::SeqCst);
+            let mut fifo = std::fs::File::open(&ref_gate_thread).expect("open ref_http_gate.fifo");
+            let mut buf = [0_u8; 8];
+            let _ = fifo.read(&mut buf);
+            write_openai_sse_response(
+                &mut stream,
+                r#"{"decision":"RESET","plateau_score":95,"diagnosis":"stale reset"}"#,
+                100_000,
+                10_000,
+            );
+        }
+    });
+
     let mod_child = mod_harness.spawn();
     wait_for(
         "plateau referee request in flight while WaitingContinue",
         || {
-            *ref_arrived.lock().expect("lock arrived")
-                && !mod_harness.events_named("agent_exit").is_empty()
+            ref_arrived.load(Ordering::SeqCst)
+                && mod_harness
+                    .events_named("agent_exit")
+                    .iter()
+                    .any(|e| e["then"] == "continue")
         },
     );
 
     std::fs::write(&brief_path, "Updated focus brief.\n").expect("update brief");
+    let wake_started = Instant::now();
     let mod_out = mod_harness
         .command("modify")
         .args([
@@ -444,6 +496,11 @@ idle
     wait_for(
         "agent woke from WaitingContinue before referee HTTP finished",
         || mod_harness.root.join("woke_up").exists(),
+    );
+    assert!(
+        wake_started.elapsed() < Duration::from_secs(15),
+        "modify must wake WaitingContinue immediately instead of waiting 120s: {:?}",
+        wake_started.elapsed()
     );
     assert!(read(&mod_harness.work(1, "got_message.txt")).contains("pivot strategy now"));
     assert!(mod_harness.work(1, "marker.txt").exists());
@@ -466,29 +523,20 @@ idle
         .unwrap_or(0.0);
     assert!((billed - 0.30).abs() < 1e-9, "expected $0.30, got {billed}");
 
-    let _ = mod_harness
-        .command("stop")
-        .output()
-        .expect("stop mod_harness");
-    let _ = finished(mod_child);
+    stop_and_finish(&mod_harness, mod_child);
 }
 
 #[test]
 fn withdrawal_crash_recovery_and_concurrent_judge_usage_limit_spend_preservation() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge limit srv");
     let addr = listener.local_addr().expect("addr");
-    let stop_srv = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_srv);
     std::thread::spawn(move || {
-        for (idx, incoming) in listener.incoming().enumerate() {
-            if stop_clone.load(Ordering::SeqCst) {
-                break;
-            }
+        for incoming in listener.incoming() {
             let Ok(mut stream) = incoming else {
                 break;
             };
-            let _ = read_http_json_body(&stream);
-            if idx == 0 {
+            let parsed = read_http_json_body(&stream);
+            if parsed.as_ref().and_then(|v| v["input"].as_str()) == Some("sub1-metered") {
                 write_openai_sse_response(&mut stream, "ok", 25_000, 5_000);
             } else {
                 let err_body = json!({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "judge quota hit"}}).to_string();
@@ -501,12 +549,10 @@ fn withdrawal_crash_recovery_and_concurrent_judge_usage_limit_spend_preservation
         &[
             r#"
 echo 10 > answer; submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
-printf '1\n' > "$ROOT/s1_settled"
 idle
 "#,
             r#"
-until [ -f "$ROOT/s1_settled" ]; do :; done
+read _ < "$ROOT/go_a2.fifo"
 echo 5 > answer; submit answer > /dev/null || exit 2
 idle
 "#,
@@ -527,7 +573,7 @@ idle
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
             "sandbox": "bwrap",
-            "concurrency": 1,
+            "concurrency": 2,
             "command": "python3 \"$PACKAGE/judge/eval.py\"",
             "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
             "memory_bytes": 134_217_728,
@@ -535,14 +581,51 @@ idle
         "referee": "relay",
     }));
 
-    write_bytes(
-        &spend_h.package.join("judge/eval.py"),
-        metered_judge_py(true, None, true).as_bytes(),
+    let eval_py = format!(
+        r#"import json, os, pathlib, socket, sys
+{PY_UNIX_RAW}
+_inp = json.loads(sys.stdin.read())
+val = int((pathlib.Path(os.environ["SMENOS_SUBMISSION"]) / "answer").read_text().strip())
+tag = "sub1-metered" if val == 10 else "sub2-limit"
+body = json.dumps({{"model": "gpt-5-judge", "stream": True, "input": tag}}).encode("utf-8")
+req = (
+    b"POST /responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    + f"Content-Length: {{len(body)}}\r\nConnection: close\r\n\r\n".encode("ascii")
+    + body
+)
+raw = unix_raw_bytes(req, os.environ["SMENOS_PROXY_SOCKET"], 30.0)
+head = raw.split(b"\r\n", 1)[0]
+if b"402" in head:
+    sys.stderr.write("judge quota hit\n")
+    sys.exit(1)
+assert b"200 OK" in head
+if val == 10:
+    r_fd, w_fd = os.pipe()
+    os.read(r_fd, 1)
+print(json.dumps({{"status": "valid", "score": val, "feedback": "metered"}}))
+"#
     );
+    write_bytes(&spend_h.package.join("judge/eval.py"), eval_py.as_bytes());
+    let go_a2 = spend_h.root.join("go_a2.fifo");
+    mkfifo(&go_a2);
 
-    let sp_out = finished(spend_h.spawn());
-    stop_srv.store(true, Ordering::SeqCst);
-    assert!(sp_out.status.success());
+    let sp_child = spend_h.spawn();
+    wait_for("sub 1 metered while still in-flight", || {
+        spend_h.run.join("journal.jsonl").exists()
+            && spend_h.status_json()["judge_spend_dollars"]
+                .as_f64()
+                .unwrap_or(0.0)
+                >= 0.35 - 1e-9
+            && spend_h.events_named("result").is_empty()
+    });
+    let join_a2 = release_fifo_async(&go_a2);
+    let sp_out = finished(sp_child);
+    let _ = join_a2.join();
+    assert!(
+        sp_out.status.success(),
+        "spend_h failed: {}",
+        String::from_utf8_lossy(&sp_out.stderr)
+    );
     assert_eq!(
         spend_h
             .events_named("end")
@@ -550,20 +633,27 @@ idle
             .and_then(|e| e["reason"].as_str()),
         Some("judge_usage_limit")
     );
+    assert!(
+        spend_h.events_named("result").is_empty(),
+        "sub 1 must remain unsettled when killed by concurrent sub 2 judge_usage_limit: {:?}",
+        spend_h.events_named("result")
+    );
     let st_json = spend_h.status_json();
     let j_spend = st_json["judge_spend_dollars"].as_f64().unwrap_or(0.0);
     assert!(
         (j_spend - 0.35).abs() < 1e-9,
-        "expected $0.35 (25k*$10 + 5k*$20) preserved on judge_usage_limit, got {j_spend}"
+        "expected unsettled $0.35 (25k*$10 + 5k*$20) preserved on judge_usage_limit, got {j_spend}"
     );
-    let r2_out = spend_h
-        .command("results")
-        .args(["--id", "2", "--json"])
-        .output()
-        .expect("results --id 2 --json");
-    assert!(r2_out.status.success());
-    let r2_val: Value = serde_json::from_slice(&r2_out.stdout).expect("parse r2");
-    assert_eq!(r2_val["status"], "pending");
+    for id in ["1", "2"] {
+        let r_out = spend_h
+            .command("results")
+            .args(["--id", id, "--json"])
+            .output()
+            .expect("results --id --json");
+        assert!(r_out.status.success());
+        let r_val: Value = serde_json::from_slice(&r_out.stdout).expect("parse result");
+        assert_eq!(r_val["status"], "pending", "sub {id} must remain pending");
+    }
 }
 
 #[test]
@@ -573,9 +663,60 @@ fn referee_malformed_and_fatal_billing_effort_clamping_stale_discard_and_waiting
     let seen_efforts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let efforts_clone = Arc::clone(&seen_efforts);
 
-    let sync_dir = TempDir::new("ref-sync");
-    let req2_in_flight = sync_dir.join("req2_arrived");
-    let req2_release = sync_dir.join("req2_release.fifo");
+    let harness = Swarm::new_inotify(
+        &[r#"
+emit_eight() {
+    i=1
+    while [ "$i" -le 8 ]; do
+        printf '{"event":"tool","command":"true","at":1000}\n' >> "$session/journal.jsonl"
+        i=$((i + 1))
+    done
+}
+if [ ! -f "$ROOT/leg1_ran" ]; then
+    printf '1\n' > "$ROOT/leg1_ran"
+    emit_eight
+    read _ < "$ROOT/after_malformed.fifo"
+    emit_eight
+    read _ < "$ROOT/submit_during_ref2.fifo"
+    echo 15 > answer
+    submit answer > /dev/null || exit 2
+    read _ < "$ROOT/after_sub_settled.fifo"
+    emit_eight
+    idle
+fi
+if [ ! -f "$ROOT/leg2_once" ]; then
+    printf '1\n' > "$ROOT/leg2_once"
+    emit_eight
+    idle
+fi
+idle
+"#],
+        false,
+    )
+    .with("reasoning_effort", json!("low"))
+    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
+    .with(
+        "prices",
+        json!({ "input": 10.0, "cached_input": 1.0, "output": 20.0 }),
+    )
+    .with("leg_dollars", json!(25.0))
+    .with(
+        "referee",
+        json!({ "kind": "plateau", "check_every_turns": 8 }),
+    )
+    .manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+        "referee": "relay",
+    }));
+
+    let req2_in_flight = harness.root.join("req2_arrived");
+    let req2_release = harness.root.join("req2_release.fifo");
     mkfifo(&req2_release);
     let req2_arrived_t = req2_in_flight.clone();
     let req2_release_t = req2_release.clone();
@@ -624,59 +765,6 @@ fn referee_malformed_and_fatal_billing_effort_clamping_stale_discard_and_waiting
             }
         }
     });
-
-    let harness = Swarm::new_inotify(
-        &[r#"
-emit_eight() {
-    i=1
-    while [ "$i" -le 8 ]; do
-        printf '{"event":"tool","command":"true","at":1000}\n' >> "$session/journal.jsonl"
-        i=$((i + 1))
-    done
-}
-if [ ! -f "$ROOT/leg1_ran" ]; then
-    printf '1\n' > "$ROOT/leg1_ran"
-    emit_eight
-    read _ < "$ROOT/after_malformed.fifo"
-    emit_eight
-    read _ < "$ROOT/submit_during_ref2.fifo"
-    echo 15 > answer
-    submit answer > /dev/null || exit 2
-    read _ < "$ROOT/after_sub_settled.fifo"
-    emit_eight
-    idle
-fi
-if [ ! -f "$ROOT/leg2_once" ]; then
-    printf '1\n' > "$ROOT/leg2_once"
-    emit_eight
-    idle
-fi
-idle
-"#],
-        false,
-    )
-    .with("sandbox", json!("none"))
-    .with("reasoning_effort", json!("low"))
-    .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-    .with(
-        "prices",
-        json!({ "input": 10.0, "cached_input": 1.0, "output": 20.0 }),
-    )
-    .with("leg_dollars", json!(25.0))
-    .with(
-        "referee",
-        json!({ "kind": "plateau", "check_every_turns": 8 }),
-    )
-    .manifest_json(json!({
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "judge": {
-            "sandbox": "none",
-            "command": r#"printf '1\n' > "$PACKAGE/../judge_holding"; read _ < "$PACKAGE/../judge_open.fifo"; n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        },
-        "referee": "relay",
-    }));
 
     let after_malformed = harness.root.join("after_malformed.fifo");
     let submit_during_ref2 = harness.root.join("submit_during_ref2.fifo");
@@ -729,31 +817,21 @@ idle
         harness.run.join("results/1/1.json").exists()
     });
     let j_after_sub = release_fifo_async(&after_sub_settled);
-    while !(harness.events_named("leg_reset").len() == 1
-        && harness.events_named("referee_check").len() >= 4)
-    {
-        if let Some(st) = child.try_wait().expect("poll referee child") {
-            let out = child.wait_with_output().expect("read referee child");
-            panic!(
-                "referee child exited early ({st}): stdout={} stderr={} events={:?}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
-                harness.events()
-            );
-        }
-        pause_poll();
-    }
+    wait_while_alive("leg_reset and 4th fatal referee_check", &mut child, || {
+        harness.events_named("leg_reset").len() == 1
+            && harness.events_named("referee_check").len() >= 4
+    });
     assert_eq!(harness.events_named("leg_reset")[0]["reason"], "referee");
     let rc3 = &harness.events_named("referee_check")[3];
     assert_eq!(rc3["status"], "fatal_error");
+    assert_eq!(rc3["referee_spend_dollars"], 0.0);
 
     let _ = j_am.join();
     let _ = j_sub.join();
     let _ = j_ref2.join();
     let _ = j_jopen.join();
     let _ = j_after_sub.join();
-    let _ = harness.command("stop").output().expect("stop harness");
-    let _ = finished(child);
+    stop_and_finish(&harness, child);
 
     let cap_h = Swarm::new_inotify(
         &[r#"
@@ -767,7 +845,6 @@ idle
 "#],
         false,
     )
-    .with("sandbox", json!("none"))
     .with(
         "prices",
         json!({ "input": 2.0, "cached_input": 0.0, "output": 2.0 }),
@@ -801,8 +878,7 @@ idle
         !cap_h.events_named("leg_reset").is_empty()
     });
     let _ = j_cap.join();
-    let _ = cap_h.command("stop").output().expect("stop cap_h");
-    let _ = finished(cap_child);
+    stop_and_finish(&cap_h, cap_child);
 }
 
 #[test]
@@ -811,28 +887,27 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     let cfg_dir = root.join("cfg");
     std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
 
-    let run_cli = |args: &[&str], label: &str| {
-        Command::new(env!("CARGO_BIN_EXE_smenos"))
-            .env("SMENOS_CONFIG_DIR", &cfg_dir)
-            .args(args)
-            .output()
-            .expect(label)
+    let cli_cmd = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_smenos"));
+        cmd.env("SMENOS_CONFIG_DIR", &cfg_dir);
+        cmd
     };
+    let run_cli = |args: &[&OsStr], label: &str| cli_cmd().args(args).output().expect(label);
 
     let cat_pkg = root.join("cat-pkg");
     let init_pkg_out = run_cli(
         &[
-            "init-package",
-            cat_pkg.to_str().unwrap_or(""),
-            "--objective",
-            "catalog",
+            OsStr::new("init-package"),
+            cat_pkg.as_os_str(),
+            OsStr::new("--objective"),
+            OsStr::new("catalog"),
         ],
         "init-package catalog",
     );
     assert!(init_pkg_out.status.success());
 
     let no_rec_out = run_cli(
-        &["test-judge", cat_pkg.to_str().unwrap_or("")],
+        &[OsStr::new("test-judge"), cat_pkg.as_os_str()],
         "test-judge missing baseline/",
     );
     assert_eq!(no_rec_out.status.code(), Some(1));
@@ -842,11 +917,27 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
         "expected missing-baseline diagnostic: {no_rec_err}"
     );
 
-    for (idx, bad_payload) in [
-        json!({"key": "bug\u{0007}bell", "summary": "ok"}),
-        json!({"key": "bug\u{007f}del", "summary": "ok"}),
-        json!({"key": "bug\u{0085}nel", "summary": "ok"}),
-        json!({"key": "clean/key", "summary": "nul\u{0000}byte"}),
+    for (idx, (bad_payload, expected_feedback)) in [
+        (
+            json!({"key": "bug\u{0007}bell", "summary": "ok"}),
+            "control characters",
+        ),
+        (
+            json!({"key": "bug\u{007f}del", "summary": "ok"}),
+            "control characters",
+        ),
+        (
+            json!({"key": "bug\u{0085}nel", "summary": "ok"}),
+            "control characters",
+        ),
+        (
+            json!({"key": "auth/bypass", "summary": "nul\u{0000}byte"}),
+            "NUL",
+        ),
+        (
+            json!({"key": "unknown/key", "summary": "ok"}),
+            "unknown key",
+        ),
     ]
     .iter()
     .enumerate()
@@ -855,16 +946,23 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
         write_json(&sub_dir.join("finding.json"), bad_payload);
         let tj = run_cli(
             &[
-                "test-judge",
-                cat_pkg.to_str().unwrap_or(""),
-                sub_dir.to_str().unwrap_or(""),
-                "--json",
+                OsStr::new("test-judge"),
+                cat_pkg.as_os_str(),
+                sub_dir.as_os_str(),
+                OsStr::new("--json"),
             ],
             "test-judge bad catalog payload",
         );
         assert_eq!(tj.status.code(), Some(1), "payload {idx} should fail");
         let parsed: Value = serde_json::from_slice(&tj.stdout).expect("parse tj json");
         assert_eq!(parsed["valid"], false);
+        assert_eq!(parsed["status"], "invalid");
+        assert!(
+            parsed["feedback"]
+                .as_str()
+                .is_some_and(|fb| fb.contains(expected_feedback)),
+            "payload {idx}: expected {expected_feedback:?} in feedback, got: {parsed}"
+        );
     }
 
     let good_sub = root.join("good-cat");
@@ -874,58 +972,76 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     );
     let good_tj = run_cli(
         &[
-            "test-judge",
-            cat_pkg.to_str().unwrap_or(""),
-            good_sub.to_str().unwrap_or(""),
-            "--json",
+            OsStr::new("test-judge"),
+            cat_pkg.as_os_str(),
+            good_sub.as_os_str(),
+            OsStr::new("--json"),
         ],
         "test-judge good catalog payload",
     );
     assert!(good_tj.status.success());
+    let good_val: Value = serde_json::from_slice(&good_tj.stdout).expect("parse good tj");
+    assert_eq!(good_val["valid"], true);
+    assert_eq!(good_val["status"], "valid");
+    assert_eq!(good_val["key"], "auth/bypass");
 
+    let run_no_prices = root.join("run-no-prices");
     let no_prices_init = run_cli(
         &[
-            "init",
-            root.join("run-no-prices").to_str().unwrap_or(""),
-            "--package",
-            cat_pkg.to_str().unwrap_or(""),
-            "--model",
-            "custom-gpt",
+            OsStr::new("init"),
+            run_no_prices.as_os_str(),
+            OsStr::new("--package"),
+            cat_pkg.as_os_str(),
+            OsStr::new("--model"),
+            OsStr::new("custom-gpt"),
         ],
         "init --model without --prices",
     );
     assert_eq!(no_prices_init.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&no_prices_init.stderr).contains("--prices"));
 
+    let run_with_prices = root.join("run-with-prices");
     let with_prices_init = run_cli(
         &[
-            "init",
-            root.join("run-with-prices").to_str().unwrap_or(""),
-            "--package",
-            cat_pkg.to_str().unwrap_or(""),
-            "--model",
-            "custom-gpt",
-            "--prices",
-            "2.0,0.2,8.0",
+            OsStr::new("init"),
+            run_with_prices.as_os_str(),
+            OsStr::new("--package"),
+            cat_pkg.as_os_str(),
+            OsStr::new("--model"),
+            OsStr::new("custom-gpt"),
+            OsStr::new("--prices"),
+            OsStr::new("2.0,0.2,8.0"),
         ],
         "init --model with --prices",
     );
     assert!(with_prices_init.status.success());
+    let init_cfg = read_json(&run_with_prices.join("config.json"));
+    assert_eq!(init_cfg["model"], "custom-gpt");
+    assert_eq!(
+        init_cfg["prices"],
+        json!({"input": 2.0, "cached_input": 0.2, "output": 8.0})
+    );
 
     let broken_pkg = root.join("broken-pkg");
+    let run_broken = root.join("run-broken");
     write_bytes(&broken_pkg.join("brief.md"), b"Brief.\n");
     write_bytes(&broken_pkg.join("manifest.json"), b"{not-json");
     let broken_init = run_cli(
         &[
-            "init",
-            root.join("run-broken").to_str().unwrap_or(""),
-            "--package",
-            broken_pkg.to_str().unwrap_or(""),
+            OsStr::new("init"),
+            run_broken.as_os_str(),
+            OsStr::new("--package"),
+            broken_pkg.as_os_str(),
         ],
         "init on broken package",
     );
     assert_eq!(broken_init.status.code(), Some(1));
-    assert!(!root.join("run-broken/config.json").exists());
+    assert!(
+        String::from_utf8_lossy(&broken_init.stderr).contains("manifest.json"),
+        "{}",
+        String::from_utf8_lossy(&broken_init.stderr)
+    );
+    assert!(!run_broken.join("config.json").exists());
 
     let parity_pkg = root.join("parity-pkg");
     let parity_sub = root.join("parity-sub");
@@ -949,10 +1065,10 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     );
     let w0_absent = run_cli(
         &[
-            "test-judge",
-            parity_pkg.to_str().unwrap_or(""),
-            parity_sub.to_str().unwrap_or(""),
-            "--json",
+            OsStr::new("test-judge"),
+            parity_pkg.as_os_str(),
+            parity_sub.as_os_str(),
+            OsStr::new("--json"),
         ],
         "test-judge withdraw [0] without baseline/",
     );
@@ -966,10 +1082,10 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     );
     let w0_present = run_cli(
         &[
-            "test-judge",
-            parity_pkg.to_str().unwrap_or(""),
-            parity_sub.to_str().unwrap_or(""),
-            "--json",
+            OsStr::new("test-judge"),
+            parity_pkg.as_os_str(),
+            parity_sub.as_os_str(),
+            OsStr::new("--json"),
         ],
         "test-judge withdraw [0] with baseline/",
     );
@@ -1005,25 +1121,18 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
             }
         }),
     );
-    let mut tj_child = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args(["test-judge", sig_pkg.to_str().unwrap_or("")])
+    let mut tj_child = cli_cmd()
+        .args([OsStr::new("test-judge"), sig_pkg.as_os_str()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn test-judge for SIGTERM");
-    while !(root.join("judge_pwd").exists() && root.join("judge_pid").exists()) {
-        if let Some(st) = tj_child.try_wait().expect("poll tj_child") {
-            let out = tj_child.wait_with_output().expect("read tj_child");
-            panic!(
-                "tj_child exited early ({st}): stdout={} stderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        pause_poll();
-    }
+    wait_while_alive(
+        "test-judge wrote judge_pwd and judge_pid",
+        &mut tj_child,
+        || root.join("judge_pwd").exists() && root.join("judge_pid").exists(),
+    );
     let work_pwd = PathBuf::from(read(&root.join("judge_pwd")).trim());
     let scratch_dir = work_pwd
         .ancestors()
@@ -1063,9 +1172,7 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
             }
         }),
     );
-    let bad_rec_h = Swarm::new_inotify(&["exit 0"], false)
-        .with("package", json!(bad_base_pkg))
-        .with("sandbox", json!("none"));
+    let bad_rec_h = Swarm::new_inotify(&["exit 0"], false).with("package", json!(bad_base_pkg));
     bad_rec_h.config_write();
     let failed_start = bad_rec_h
         .command("run")
@@ -1073,6 +1180,11 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
         .output()
         .expect("run with bad starting baseline");
     assert_eq!(failed_start.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&failed_start.stderr).contains("bad seed"),
+        "{}",
+        String::from_utf8_lossy(&failed_start.stderr)
+    );
     assert!(
         !bad_rec_h.run.join("results/package/0").exists(),
         "failed starting baseline check must clean results/package/0"

@@ -1,14 +1,13 @@
 use super::*;
 
 #[test]
-fn test_judge_command_bwrap_preflight_proxy_and_chunked_unix_http() {
+fn test_judge_command_bwrap_proxy_and_chunked_unix_http() {
     use std::io::Write;
     use std::net::TcpListener;
 
     let root = TempDir::new("test-judge");
     let pkg = root.join("pkg");
     let cfg_dir = root.join("cfg");
-    std::fs::create_dir_all(pkg.join("judge")).expect("mkdir judge");
     std::fs::create_dir_all(pkg.join("baseline")).expect("mkdir baseline");
     std::fs::create_dir_all(cfg_dir.join("accounts/judge-acct")).expect("mkdir account");
     std::fs::write(
@@ -56,11 +55,18 @@ PY"#,
         }),
     );
 
-    let base_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args(["test-judge", pkg.to_str().expect("utf8")])
-        .output()
-        .expect("test-judge default baseline");
+    let run_test_judge = |target_pkg: &Path, sub: Option<&Path>, extra: &[&str], label: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_smenos"));
+        cmd.env("SMENOS_CONFIG_DIR", &cfg_dir)
+            .arg("test-judge")
+            .arg(target_pkg);
+        if let Some(sub_dir) = sub {
+            cmd.arg(sub_dir);
+        }
+        cmd.args(extra).output().expect(label)
+    };
+
+    let base_out = run_test_judge(&pkg, None, &[], "test-judge default baseline");
     assert_eq!(
         base_out.status.code(),
         Some(0),
@@ -76,16 +82,12 @@ PY"#,
     let sub_reject = root.join("sub-reject");
     std::fs::create_dir_all(&sub_reject).expect("mkdir sub-reject");
     std::fs::write(sub_reject.join("answer"), "reject\n").expect("write reject");
-    let rej_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_reject.to_str().expect("utf8"),
-            "--json",
-        ])
-        .output()
-        .expect("test-judge reject --json");
+    let rej_out = run_test_judge(
+        &pkg,
+        Some(&sub_reject),
+        &["--json"],
+        "test-judge reject --json",
+    );
     assert_eq!(rej_out.status.code(), Some(1));
     assert_eq!(String::from_utf8_lossy(&rej_out.stderr), "");
     let rej_json: Value = serde_json::from_slice(&rej_out.stdout).expect("parse reject json");
@@ -97,16 +99,12 @@ PY"#,
     let sub_crash = root.join("sub-crash");
     std::fs::create_dir_all(&sub_crash).expect("mkdir sub-crash");
     std::fs::write(sub_crash.join("answer"), "crash\n").expect("write crash");
-    let crash_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_crash.to_str().expect("utf8"),
-            "--json",
-        ])
-        .output()
-        .expect("test-judge crash --json");
+    let crash_out = run_test_judge(
+        &pkg,
+        Some(&sub_crash),
+        &["--json"],
+        "test-judge crash --json",
+    );
     assert_eq!(crash_out.status.code(), Some(1));
     let crash_json: Value = serde_json::from_slice(&crash_out.stdout).expect("parse crash json");
     assert_eq!(crash_json["judge"], "judge_fault");
@@ -115,18 +113,12 @@ PY"#,
     let sub_proxy = root.join("sub-proxy");
     std::fs::create_dir_all(&sub_proxy).expect("mkdir sub-proxy");
     std::fs::write(sub_proxy.join("answer"), "probe-proxy\n").expect("write probe-proxy");
-    let proxy_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_proxy.to_str().expect("utf8"),
-            "--model",
-            "openai:gpt-5:judge-acct",
-            "--json",
-        ])
-        .output()
-        .expect("test-judge --model");
+    let proxy_out = run_test_judge(
+        &pkg,
+        Some(&sub_proxy),
+        &["--model", "openai:gpt-5:judge-acct", "--json"],
+        "test-judge --model",
+    );
     assert_eq!(
         proxy_out.status.code(),
         Some(0),
@@ -137,17 +129,12 @@ PY"#,
     let proxy_json: Value = serde_json::from_slice(&proxy_out.stdout).expect("parse proxy json");
     assert_eq!(proxy_json["valid"], true);
 
-    let bad_acct_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_proxy.to_str().expect("utf8"),
-            "--model",
-            "openai:gpt-5:missing-acct",
-        ])
-        .output()
-        .expect("test-judge missing acct");
+    let bad_acct_out = run_test_judge(
+        &pkg,
+        Some(&sub_proxy),
+        &["--model", "openai:gpt-5:missing-acct"],
+        "test-judge missing acct",
+    );
     assert_eq!(bad_acct_out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&bad_acct_out.stderr).contains("missing-acct"),
@@ -173,16 +160,12 @@ PY"#,
         .to_string(),
     )
     .expect("write pkg-none manifest.json");
-    let none_proxy_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg_none.to_str().expect("utf8"),
-            "--model",
-            "openai:gpt-5:missing-acct",
-        ])
-        .output()
-        .expect("test-judge sandbox none --model");
+    let none_proxy_out = run_test_judge(
+        &pkg_none,
+        None,
+        &["--model", "openai:gpt-5:missing-acct"],
+        "test-judge sandbox none --model",
+    );
     assert_eq!(none_proxy_out.status.code(), Some(1));
     let none_proxy_err = String::from_utf8_lossy(&none_proxy_out.stderr);
     assert!(
@@ -202,7 +185,8 @@ PY"#,
         .env_remove("XDG_RUNTIME_DIR")
         .env("XDG_CACHE_HOME", &forbidden_tmp_cache)
         .env("HOME", &pkg)
-        .args(["test-judge", pkg.to_str().expect("utf8")])
+        .arg("test-judge")
+        .arg(&pkg)
         .output()
         .expect("test-judge forbidden scratch base");
     assert_eq!(
@@ -224,15 +208,12 @@ PY"#,
     let sub_reserved = root.join("sub-reserved");
     std::fs::create_dir_all(&sub_reserved).expect("mkdir sub-reserved");
     std::fs::write(sub_reserved.join("record.json"), "{}\n").expect("write record.json");
-    let res_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .args([
-            "test-judge",
-            pkg.to_str().expect("utf8"),
-            sub_reserved.to_str().expect("utf8"),
-        ])
-        .output()
-        .expect("test-judge reserved record.json");
+    let res_out = run_test_judge(
+        &pkg,
+        Some(&sub_reserved),
+        &[],
+        "test-judge reserved record.json",
+    );
     assert_eq!(res_out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&res_out.stderr).contains("record.json"),
@@ -322,7 +303,7 @@ PY"#,
 }
 
 #[test]
-fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
+fn markdown_docs_config_and_manifest_blocks_parse_cleanly() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -371,7 +352,7 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
             let cleaned = if lang == "jsonc" {
                 strip_jsonc_comments(&raw_body)
             } else {
-                raw_body.clone()
+                raw_body
             };
             let parsed: Value = serde_json::from_str(&cleaned).unwrap_or_else(|error| {
                 panic!(
@@ -391,24 +372,9 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
             let run_dir = workspace.join("runs/run-1");
             let package_dir = workspace.join("my-problem");
             std::fs::create_dir_all(&run_dir).expect("mkdir run_dir");
-            std::fs::create_dir_all(package_dir.join("judge")).expect("mkdir package judge");
             std::fs::create_dir_all(package_dir.join("public")).expect("mkdir package public");
             std::fs::write(package_dir.join("brief.md"), "Solve the problem.\n")
                 .expect("write brief.md");
-            std::fs::write(
-                package_dir.join("judge/score.py"),
-                "print('{\"status\":\"valid\",\"score\":1}')\n",
-            )
-            .expect("write score.py");
-            for focus_root in [&run_dir, &workspace] {
-                std::fs::create_dir_all(focus_root.join("focus")).expect("mkdir focus");
-                std::fs::write(focus_root.join("focus/lens-a.md"), "Lens A brief.\n")
-                    .expect("write lens-a");
-                std::fs::write(focus_root.join("focus/lens-b.md"), "Lens B brief.\n")
-                    .expect("write lens-b");
-                std::fs::write(focus_root.join("brief.md"), "General brief.\n")
-                    .expect("write brief");
-            }
 
             if obj.contains_key("package") && obj.contains_key("agents") {
                 let pkg_str = obj["package"].as_str().unwrap_or_else(|| {
@@ -429,15 +395,9 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
                 roles_map.insert("worker".to_owned(), json!("seed"));
                 if let Some(agents_arr) = obj["agents"].as_array() {
                     for entry in agents_arr {
-                        for key in ["name", "role"] {
-                            if let Some(rname) = entry.get(key).and_then(Value::as_str) {
-                                roles_map.insert(rname.to_owned(), json!("seed"));
-                            }
+                        if let Some(rname) = entry.get("role").and_then(Value::as_str) {
+                            roles_map.insert(rname.to_owned(), json!("seed"));
                         }
-                    }
-                } else if let Some(agents_obj) = obj["agents"].as_object() {
-                    for rname in agents_obj.keys() {
-                        roles_map.insert(rname.clone(), json!("seed"));
                     }
                 }
                 let judge_sandbox = if obj.contains_key("judge_model") {
@@ -566,36 +526,9 @@ fn markdown_docs_config_and_judge_blocks_parse_cleanly() {
                     std::fs::create_dir_all(package_dir.join("roles")).expect("mkdir pkg roles");
                     for rname in roles_obj.keys() {
                         let role_md = package_dir.join("roles").join(format!("{rname}.md"));
-                        if !role_md.exists() {
-                            std::fs::write(role_md, format!("Role {rname}.\n"))
-                                .expect("write role md");
-                        }
+                        std::fs::write(role_md, format!("Role {rname}.\n")).expect("write role md");
                     }
                 }
-                let first_role = obj
-                    .get("roles")
-                    .and_then(Value::as_object)
-                    .and_then(|m| m.keys().next())
-                    .cloned();
-                let agents_val = match first_role {
-                    Some(ref rname) if rname != "worker" => json!([{ "name": rname, "count": 1 }]),
-                    _ => json!(1),
-                };
-                let mut minimal_run = json!({
-                    "package": "../../my-problem",
-                    "agents": agents_val,
-                    "model": "gpt-5.4",
-                    "minutes": 1.0,
-                    "budget_dollars": 25.0,
-                    "sandbox": "bwrap",
-                    "context_window_tokens": 1_000_000,
-                    "prices": { "input": 2.5, "cached_input": 0.25, "output": 15.0 },
-                });
-                if obj["judge"].get("sandbox").and_then(Value::as_str) == Some("none") {
-                    minimal_run["sandbox"] = json!("none");
-                }
-                std::fs::write(run_dir.join("config.json"), minimal_run.to_string())
-                    .expect("write minimal run config for manifest block");
 
                 let check_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
                     .env("SMENOS_CONFIG_DIR", &config_dir)

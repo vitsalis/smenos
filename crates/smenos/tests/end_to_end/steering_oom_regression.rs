@@ -2,7 +2,7 @@ use super::*;
 use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::fs::symlink;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn dev_zero_symlinks_and_multi_mib_output_are_isolated_across_run_status_agent_and_continue() {
@@ -113,7 +113,7 @@ exit 1
             .contains("session fault")
     );
     std::fs::write(harness.root.join("part2_clean"), "1\n").expect("mark part2_clean");
-    let cont_clean = finished(harness.start("continue"));
+    let cont_clean = finished(harness.start_existing("continue"));
     assert!(
         cont_clean.status.success(),
         "continue after replace failed: {}",
@@ -143,7 +143,11 @@ exit 1
                 "context_window_tokens": 128000,
                 "bash_timeout_seconds": 10,
                 "bash_timeout_seconds_max": 30,
-                "bash_output_bytes_max": 4096
+                "bash_output_bytes_max": 4096,
+                "model_call_seconds_max": 30,
+                "retries": 1,
+                "retry_wait_seconds": 1,
+                "refusals_max": 2
             }),
         );
         write_bytes(&sess.join("prompt.md"), b"Prompt.\n");
@@ -157,10 +161,15 @@ exit 1
             .stdin(Stdio::null())
             .output()
             .expect("smenos agent run on /dev/zero symlink");
+        let agent_err = String::from_utf8_lossy(&agent_out.stderr);
         assert_eq!(
             agent_out.status.code(),
             Some(1),
-            "expected agent run to reject /dev/zero at {target_file}"
+            "expected agent run to reject /dev/zero at {target_file}, stderr: {agent_err}"
+        );
+        assert!(
+            !agent_err.contains("missing field") && agent_err.contains(target_file),
+            "expected {target_file} symlink/non-regular rejection, got: {agent_err}"
         );
     }
 }
@@ -170,13 +179,8 @@ fn host_metered_judge_spend_counts_once_across_status_results_extend_and_continu
  {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge server");
     let addr = listener.local_addr().expect("judge addr");
-    let stop_srv = Arc::new(AtomicBool::new(false));
-    let stop_clone = Arc::clone(&stop_srv);
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
-            if stop_clone.load(Ordering::SeqCst) {
-                break;
-            }
             let Ok(mut stream) = incoming else {
                 break;
             };
@@ -272,7 +276,7 @@ exit 1
     assert!((r1_json["spend_dollars"].as_f64().unwrap_or(0.0) - 0.70).abs() < 1e-9);
 
     std::fs::write(harness.root.join("part2_noop"), "1\n").expect("mark part2_noop");
-    let out2 = finished(harness.start("continue"));
+    let out2 = finished(harness.start_existing("continue"));
     assert!(
         out2.status.success(),
         "part 2 continue failed: {}",
@@ -284,7 +288,7 @@ exit 1
         (spend2 - 0.70).abs() < 1e-9,
         "expected judge_spend_dollars to stay $0.70 after continue, got {spend2}"
     );
-    stop_srv.store(true, Ordering::SeqCst);
+    assert_eq!(st2["judge_budget_dollars"], json!(5.0));
 
     let tj_dir = TempDir::new("tj-null-stdin");
     let tj_pkg = tj_dir.join("pkg");
@@ -441,7 +445,7 @@ exit 1
 
     symlink("/dev/zero", spam_h.run.join("agents/1")).expect("replace agents/1 with symlink");
     std::fs::write(spam_h.root.join("after_nondir_replace"), "1\n").expect("enable part 2");
-    let cont_big = finished(spam_h.start("continue"));
+    let cont_big = finished(spam_h.start_existing("continue"));
     assert!(
         cont_big.status.success(),
         "continue on >64MiB journal failed: {}",
@@ -455,12 +459,9 @@ exit 1
     let port = listener.local_addr().expect("addr").port();
     let held_streams = Arc::new(Mutex::new(Vec::new()));
     let held_clone = Arc::clone(&held_streams);
-    let ref_connected = Arc::new(Mutex::new(false));
-    let ref_conn_clone = Arc::clone(&ref_connected);
     std::thread::spawn(move || {
         if let Some(Ok(stream)) = listener.incoming().next() {
             let _ = read_http_json_body(&stream);
-            *ref_conn_clone.lock().expect("lock connected") = true;
             held_clone.lock().expect("lock held").push(stream);
         }
     });
@@ -477,14 +478,13 @@ idle
         false,
     )
     .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
-    .with("leg_dollars", json!(10.0))
     .with(
         "referee",
         json!({ "kind": "plateau", "check_every_turns": 8 }),
     );
     let stall_child = stall_h.spawn();
     wait_for("stalled referee request connected", || {
-        *ref_connected.lock().expect("lock connected")
+        !held_streams.lock().expect("lock held").is_empty()
     });
     let stop_started = Instant::now();
     let s1_out = stall_h

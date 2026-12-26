@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Write;
 use std::os::unix::fs::symlink;
 
 const JUDGE_DEFAULT: &str =
@@ -76,7 +75,7 @@ exit 1
         "S1 EXPLOIT SUCCEEDED: worker escaped bwrap via $SMENOS_SESSION/tmp symlink to /"
     );
     assert!(
-        output.status.code() == Some(0) || output.status.code() == Some(1),
+        output.status.success(),
         "unexpected exit: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -97,6 +96,13 @@ exit 1
 
     let replace_harness = redteam_swarm(
         &[r#"
+if [ -e /package/replaced_phase ]; then
+    if [ -e /tmp/persist_attempt ]; then
+        echo leaked > leaked_tmp
+    fi
+    touch leg2_checked
+    idle
+fi
 echo before_replace > /tmp/persist_attempt
 touch ready
 idle
@@ -111,20 +117,22 @@ idle
         read(&replace_harness.run.join("agent-tmp/1/persist_attempt")),
         "before_replace\n"
     );
-    let replace_out = replace_harness
-        .command("replace")
-        .arg("1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run live smenos replace");
-    assert!(
-        replace_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&replace_out.stderr)
-    );
-    wait_for("replaced agent ready", || {
-        replace_harness.work(1, "ready").exists()
+    replace_harness.public_gate("replaced_phase", "");
+    replace_harness.replace(1);
+    wait_for("replaced agent checked clean /tmp", || {
+        replace_harness.work(1, "leg2_checked").exists()
     });
+    assert!(
+        !replace_harness.work(1, "leaked_tmp").exists(),
+        "/tmp/persist_attempt survived smenos replace"
+    );
+    assert!(
+        !replace_harness
+            .run
+            .join("agent-tmp/1/persist_attempt")
+            .exists(),
+        "host agent-tmp/1/persist_attempt survived smenos replace"
+    );
     let stop_out = replace_harness
         .command("stop")
         .stdin(Stdio::null())
@@ -677,7 +685,7 @@ exit 1
         assert_eq!(hl_out.status.code(), Some(1));
         let hl_err = String::from_utf8_lossy(&hl_out.stderr);
         assert!(
-            hl_err.contains("hardlinked") || hl_err.contains("hardlink"),
+            hl_err.contains("hardlink"),
             "expected cross-tree hardlink rejection for {tree} -> {forbidden_dir}, got: {hl_err}"
         );
     }
@@ -723,6 +731,11 @@ exit 1
             Some(1),
             "expected reserved path {reserved} to be rejected by init-package"
         );
+        let init_err = String::from_utf8_lossy(&init_out.stderr);
+        assert!(
+            init_err.contains("reserves"),
+            "expected bwrap reserved-path rejection for {reserved}, got: {init_err}"
+        );
     }
 }
 
@@ -752,10 +765,6 @@ fn parse_scope_pid_and_tag(cgroup_text: &str, role: &str) -> Option<(u32, String
 fn redteam_s5_systemd_scope_random_tag_tasks_max_systemctl_probe_and_stalled_kill_timeout() {
     let judge_cgroup_cmd = r#"
 cg=$(cat /proc/self/cgroup)
-mkfifo "$PACKAGE/release_judge.fifo"
-exec 9<>"$PACKAGE/release_judge.fifo"
-touch "$PACKAGE/judge_in_scope"
-read _ <&9
 printf '{"status":"valid","score":1,"feedback":"%s"}\n' "$(printf '%s' "$cg" | tr '\n' ' ')"
 "#;
 
@@ -780,9 +789,8 @@ idle
     );
 
     let child = harness.spawn();
-    wait_for("agent and judge active in scopes", || {
-        harness.work(1, "agent_in_scope").exists()
-            && harness.package.join("judge_in_scope").exists()
+    wait_for("agent active in scope and submission 1 judged", || {
+        harness.work(1, "agent_in_scope").exists() && harness.run.join("results/1/1.json").exists()
     });
 
     let agent_cgroup = read(&harness.work(1, "agent_cgroup.txt"));
@@ -798,14 +806,6 @@ idle
         "expected smenos-agent-<pid>-<16hex>-<seq>.scope, got: {agent_cgroup}"
     );
 
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(harness.package.join("release_judge.fifo"))
-        .and_then(|mut fifo| fifo.write_all(b"go\n"))
-        .expect("release judge fifo");
-    wait_for("submission 1 judged", || {
-        harness.run.join("results/1/1.json").exists()
-    });
     let stop_first = harness
         .command("stop")
         .stdin(Stdio::null())
@@ -906,10 +906,10 @@ idle
         String::from_utf8_lossy(&stop_out.stderr)
     );
     let _ = exited(&mut stalled_child);
-    wait_for("stalled run journal end event", || {
-        stalled.run.join("journal.jsonl").exists()
-            && read(&stalled.run.join("journal.jsonl")).contains("\"event\":\"end\"")
-    });
+    assert!(
+        read(&stalled.run.join("journal.jsonl")).contains("\"event\":\"end\""),
+        "stalled run journal must contain end event"
+    );
     let stop_elapsed = stop_started.elapsed();
     assert!(
         stop_elapsed >= Duration::from_secs(4) && stop_elapsed < Duration::from_secs(15),

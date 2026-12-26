@@ -244,7 +244,6 @@ case "$count" in
     ;;
 4)
     cat "$session"/inbox/*-continue.md > continue_4
-    ls "$session"/inbox > inbox_4
     rm -f "$session"/inbox/*.md
     touch "$ROOT/agent1_woken"
     exit 0
@@ -307,14 +306,14 @@ esac
     assert_eq!(read(&swarm.work(1, "continue_3")), expected_backoff_msg);
     assert_eq!(read(&swarm.work(1, "continue_4")), "The run continues.\n");
 
-    let finish_while_waiting = Swarm::new(&["echo start >> starts\nexit 0"])
+    let finish_while_waiting = Swarm::new(&["exit 0"])
         .with("minutes", json!(2.005))
         .with_continue_wait(None);
     finish_while_waiting.ended("agents_finished");
     assert_eq!(
         finish_while_waiting.events_named("agent_start").len(),
         1,
-        "agent must transition to finished instead of respawning after continue_minutes_min"
+        "agent must transition to finished instead of respawning once remaining time falls below DEFAULT_CONTINUE_MINUTES_MIN"
     );
     let default_exits = finish_while_waiting.events_named("agent_exit");
     assert_eq!(default_exits.len(), 1, "{default_exits:?}");
@@ -339,32 +338,18 @@ fn status_reports_agent_idle_and_stall_visibility() {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock after epoch")
         .as_secs();
-    let stalled_epochs = json!([
-        {
-            "agent": 1,
-            "model": "model-under-test",
-            "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-        },
-        {
-            "agent": 2,
-            "model": "model-under-test",
-            "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-        },
-        {
-            "agent": 3,
-            "model": "model-under-test",
-            "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-        },
-    ]);
+    let stalled_epochs: Vec<Value> = (1..=3)
+        .map(|agent| {
+            json!({
+                "agent": agent,
+                "model": "model-under-test",
+                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+            })
+        })
+        .collect();
     let journal = [
         json!({
             "event": "start",
@@ -400,7 +385,8 @@ fn status_reports_agent_idle_and_stall_visibility() {
         ),
     )
     .expect("write agent 2 journal");
-    let _ = std::fs::remove_file(stalled.run.join("agents/3/journal.jsonl"));
+    std::fs::remove_file(stalled.run.join("agents/3/journal.jsonl"))
+        .expect("remove agent 3 journal");
 
     let _stalled_lock = std::fs::File::open(&stalled.run).expect("open stalled run");
     _stalled_lock

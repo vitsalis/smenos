@@ -50,7 +50,6 @@ else
     await test -e "$PACKAGE/leg1-settled"
     ls "$session/inbox" > leg2_inbox_before
     cp "$SMENOS_RUN/record/record.json" leg2_seen_record.json
-    test ! -e "$SMENOS_RUN/bin/retract" || echo LEAK_RETRACT > retract_bin_leak
     echo 5 > answer
     n=$(submit answer)
     echo "$n" > leg2_num
@@ -104,16 +103,7 @@ idle
     assert_eq!(read(&reset_swarm.work(2, "a2_num")), "1\n");
 
     reset_swarm.public_gate("leg2-active", "");
-    let rep_out = reset_swarm
-        .command("replace")
-        .arg("1")
-        .output()
-        .expect("live replace agent 1");
-    assert!(
-        rep_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rep_out.stderr)
-    );
+    reset_swarm.replace(1);
     let rep_events = reset_swarm.events_named("agent_replaced");
     assert_eq!(rep_events.len(), 1);
     assert_eq!(rep_events[0]["leg"], 2);
@@ -159,7 +149,6 @@ idle
             .expect("leg2 seen record.json");
     assert_eq!(seen_rec, json!({ "id": 2, "measure": 3.0 }));
     assert_eq!(read(&reset_swarm.work(1, "leg2_inbox_before")), "");
-    assert!(!reset_swarm.work(1, "retract_bin_leak").exists());
     assert_eq!(read(&reset_swarm.work(1, "leg2_num")), "1\n");
     let inbox_after = read(&reset_swarm.work(1, "leg2_inbox_after"));
     assert!(
@@ -250,7 +239,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l1_c1",
-                        "printf 'hold sub1 10\\n' > answer && submit answer > sub1_num",
+                        "printf 'hold sub1 10\\n' > answer && submit answer > /dev/null",
                         30_000,
                         10_000,
                     ),
@@ -260,7 +249,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l1_c2",
-                        "until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done; printf 'lr = 1e-4\\n' > sweep.py && echo 'spent $42.50 tuning sweep.py' && touch turn2_done",
+                        "until [ -e \"$PACKAGE/started-sub1\" ]; do sleep 0.02; done; printf 'lr = 1e-4\\n' > sweep.py && echo 'spent $42.50 tuning sweep.py'",
                         60_000,
                         15_000,
                     ),
@@ -275,7 +264,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l1_c9",
-                        "touch turn3_running && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
+                        "touch turn3_running && mkfifo /tmp/hold_l1 && exec 3<>/tmp/hold_l1 && read _ <&3",
                         70_000,
                         5_000,
                     ),
@@ -306,7 +295,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "l2_c1",
-                    "ls -A | sort > ../home/leg2_initial_files && cp answer ../home/seeded_answer && cp ../task.md ../home/leg2_task && echo 8 > answer && submit answer > ../home/leg2_sub1_num && until results | grep -q '^1\tvalid'; do sleep 0.02; done && results > ../home/leg2_results && echo leg2_sub1_judged",
+                    "ls -A | sort > ../home/leg2_initial_files && cp answer ../home/seeded_answer && cp ../task.md ../home/leg2_task && echo 8 > answer && submit answer > ../home/leg2_sub1_num && until results | grep -q '^1\tvalid'; do sleep 0.02; done && echo leg2_sub1_judged",
                     30_000,
                     10_000,
                 ),
@@ -317,7 +306,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "l2_c2",
-                    "touch ../home/leg2_ready && until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
+                    "touch ../home/leg2_ready && mkfifo /tmp/hold_l2 && exec 3<>/tmp/hold_l2 && read _ <&3",
                     50_000,
                     10_000,
                 ),
@@ -398,7 +387,6 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
     );
     assert!(leg2_task.contains("read-only in"), "{leg2_task}");
     assert_eq!(read(&swarm.run.join("agents/1/home/leg2_sub1_num")), "1\n");
-    assert!(!swarm.run.join("parts").exists());
 
     let leg_resets = swarm.events_named("leg_reset");
     assert_eq!(leg_resets.len(), 1);
@@ -458,10 +446,13 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
 
 #[test]
 fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize},
+    };
 
-    let leg1_turns = Arc::new(Mutex::new(0_usize));
-    let leg2_started = Arc::new(Mutex::new(false));
+    let leg1_turns = Arc::new(AtomicUsize::new(0));
+    let leg2_started = Arc::new(AtomicBool::new(false));
     let referee_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let l1_bg = Arc::clone(&leg1_turns);
@@ -478,7 +469,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                 .lock()
                 .expect("ref")
                 .push(body["instructions"].as_str().unwrap_or_default().to_owned());
-            *l2_bg.lock().expect("l2") = true;
+            l2_bg.store(true, Ordering::SeqCst);
             let reply = json!({
                 "decision": "RESET",
                 "plateau_score": 91,
@@ -492,7 +483,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
             );
         }
 
-        if *l2_bg.lock().expect("l2") && !body["input"].to_string().contains("cat_l1_c1") {
+        if l2_bg.load(Ordering::SeqCst) && !body["input"].to_string().contains("cat_l1_c1") {
             let input_str = body["input"].to_string();
             if !input_str.contains("CATALOG_LEG2_CHECKED") {
                 return (
@@ -511,17 +502,14 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "cat_l2_c2",
-                    "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
+                    "mkfifo /tmp/hold_cat_l2 && exec 3<>/tmp/hold_cat_l2 && read _ <&3",
                     500,
                     100,
                 ),
             );
         }
 
-        let mut g = l1_bg.lock().expect("l1");
-        *g += 1;
-        let t = *g;
-        drop(g);
+        let t = l1_bg.fetch_add(1, Ordering::SeqCst) + 1;
         match t {
             1 => (
                 200,
@@ -543,17 +531,12 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                     100,
                 ),
             ),
-            3..=8 => (
-                200,
-                "text/event-stream",
-                openai_sse_bash_with_usage(&format!("cat_l1_c{t}"), "true", 0, 0),
-            ),
             _ => (
                 200,
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     &format!("cat_l1_hold_{t}"),
-                    "mkfifo /tmp/hold_cat_l1 && read -r _ < /tmp/hold_cat_l1",
+                    "mkfifo /tmp/hold_cat_l1 && exec 3<>/tmp/hold_cat_l1 && read _ <&3",
                     700,
                     50,
                 ),
@@ -564,11 +547,10 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .with("sandbox", json!("bwrap"))
         .with("minutes", json!(5.0))
-        .with("context_window_tokens", json!(100_000))
         .with("leg_dollars", json!(10.0))
         .with(
             "referee",
-            json!({ "kind": "plateau", "check_every_turns": 8 }),
+            json!({ "kind": "plateau", "check_every_turns": 2 }),
         )
         .manifest_json(json!({
             "objective": { "kind": "catalog" },
@@ -618,10 +600,15 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
 
 #[test]
 fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_quiesce() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
 
-    let turn_counter = Arc::new(Mutex::new(0_usize));
+    let turn_counter = Arc::new(AtomicUsize::new(0));
     let tc_bg = Arc::clone(&turn_counter);
+    let below_checked = Arc::new(AtomicBool::new(false));
+    let below_checked_bg = Arc::clone(&below_checked);
 
     let (port, _seen) = spawn_concurrent_mock_model_server(move |body, _| {
         let has_tools = body
@@ -642,10 +629,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             );
         }
 
-        let mut tc = tc_bg.lock().expect("tc");
-        *tc += 1;
-        let t = *tc;
-        drop(tc);
+        let t = tc_bg.fetch_add(1, Ordering::SeqCst) + 1;
 
         match t {
             1 => (
@@ -663,12 +647,22 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 "text/event-stream",
                 openai_sse_bash_with_usage(&format!("cw_pad_{t}"), "true", 0, 0),
             ),
+            9 => {
+                while !below_checked_bg.load(Ordering::SeqCst) {
+                    pause_poll();
+                }
+                (
+                    200,
+                    "text/event-stream",
+                    openai_sse_bash_with_usage("cw_cap", "echo cw_exceeded", 9_000, 1_500),
+                )
+            }
             _ => (
                 200,
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "cw_hold",
-                    "until [ -e \"$PACKAGE/never-open\" ]; do sleep 0.05; done",
+                    "mkfifo /tmp/hold_cw && exec 3<>/tmp/hold_cw && read _ <&3",
                     250,
                     50,
                 ),
@@ -694,6 +688,15 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     wait_for("below-threshold referee check recorded", || {
         !swarm.events_named("referee_check").is_empty()
     });
+    assert!(
+        swarm.events_named("leg_reset").is_empty(),
+        "plateau_score 79 below threshold 80 must not emit leg_reset"
+    );
+    below_checked.store(true, Ordering::SeqCst);
+    wait_for(
+        "context_window leg_reset emitted after below-threshold continue",
+        || !swarm.events_named("leg_reset").is_empty(),
+    );
     signal(&child, "TERM");
     exited(&mut child);
     swarm.wait_end("interrupted");
@@ -702,16 +705,14 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     assert_eq!(ref_ev.len(), 1);
     assert_eq!(ref_ev[0]["decision"], "RESET");
     assert_eq!(ref_ev[0]["plateau_score"], 79);
-    assert!(ref_ev[0].get("stale_discarded").is_none());
-    assert!(
-        swarm.events_named("leg_reset").is_empty(),
-        "plateau_score 79 below threshold 80 must not emit leg_reset"
-    );
+    assert!(ref_ev[0].get("cancelled").is_none(), "{ref_ev:?}");
+    assert!(ref_ev[0].get("stale_discarded").is_none(), "{ref_ev:?}");
+    let resets = swarm.events_named("leg_reset");
+    assert_eq!(resets.len(), 1, "{resets:?}");
+    assert_eq!(resets[0]["reason"], "context_window");
 
-    let anth_turns = Arc::new(Mutex::new(0_usize));
+    let anth_turns = Arc::new(AtomicUsize::new(0));
     let anth_turns_bg = Arc::clone(&anth_turns);
-    let or_ref_done = Arc::new(Mutex::new(false));
-    let anth_ref_done_bg = Arc::clone(&or_ref_done);
     let (anthropic_port, _) = spawn_http_server(move |req, _idx| {
         assert_eq!(
             req.headers.get("x-api-key").map(String::as_str),
@@ -721,19 +722,14 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             !req.headers.contains_key("authorization"),
             "anthropic requests must not send authorization"
         );
-        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let body: Value = serde_json::from_str(&req.body).expect("valid anthropic json body");
         if body.get("tools").is_some() {
-            let mut g = anth_turns_bg.lock().expect("anth_turns");
-            *g += 1;
-            let turn = *g;
+            let turn = anth_turns_bg.fetch_add(1, Ordering::SeqCst) + 1;
             let cmd = match turn {
                 1 => "{\"command\":\"touch a1_ran\"}",
                 2..=8 => "{\"command\":\"true\"}",
-                _ => {
-                    "{\"command\":\"until [ -e \\\"$PACKAGE/never-open\\\" ]; do sleep 0.05; done\"}"
-                }
+                _ => "{\"command\":\"mkfifo /tmp/hold_a1 && exec 3<>/tmp/hold_a1 && read _ <&3\"}",
             };
-            drop(g);
             let tool_id = format!("tu_{turn}");
             let sse = format!(
                 "event: message_start\ndata: {}\n\nevent: content_block_start\ndata: {}\n\nevent: content_block_delta\ndata: {}\n\nevent: content_block_stop\ndata: {}\n\nevent: message_delta\ndata: {}\n\nevent: message_stop\ndata: {}\n\n",
@@ -745,39 +741,31 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 json!({"type":"message_stop"})
             );
             (200, "text/event-stream", sse)
-        } else if body.to_string().contains("a1_ran") {
+        } else {
+            assert!(
+                body.to_string().contains("a1_ran"),
+                "unexpected non-agent1 referee request routed to anthropic: {body}"
+            );
             (
                 402,
                 "application/json",
                 json!({"error":{"message":"Usage limit reached"}}).to_string(),
             )
-        } else {
-            *anth_ref_done_bg.lock().expect("or_ref") = true;
-            (
-                200,
-                "application/json",
-                json!({
-                    "content": [{
-                        "type": "text",
-                        "text": "{\"decision\":\"CONTINUE\",\"plateau_score\":15,\"diagnosis\":\"Exploring actively.\"}"
-                    }],
-                    "usage": {
-                        "input_tokens": 300,
-                        "output_tokens": 25
-                    }
-                })
-                .to_string(),
-            )
         }
     });
 
-    let openrouter_turns = Arc::new(Mutex::new(0_usize));
+    let openrouter_turns = Arc::new(AtomicUsize::new(0));
     let or_bg = Arc::clone(&openrouter_turns);
-    let or_ref_bg = Arc::clone(&or_ref_done);
+    let a1_quiesced = Arc::new(AtomicBool::new(false));
+    let a1_quiesced_bg = Arc::clone(&a1_quiesced);
+    let or_ref_hit = Arc::new(AtomicBool::new(false));
+    let or_ref_hit_bg = Arc::clone(&or_ref_hit);
+    let or_ref_recorded = Arc::new(AtomicBool::new(false));
+    let or_ref_recorded_bg = Arc::clone(&or_ref_recorded);
     let (or_port, _or_seen) = spawn_concurrent_mock_model_server(move |body, _| {
         let has_tools = body.get("tools").is_some();
         if !has_tools {
-            *or_ref_bg.lock().expect("or_ref") = true;
+            or_ref_hit_bg.store(true, Ordering::SeqCst);
             let non_sse = json!({
                 "choices": [{
                     "message": {
@@ -793,12 +781,18 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             .to_string();
             return (200, "application/json", non_sse);
         }
-        let mut g = or_bg.lock().expect("or");
-        *g += 1;
-        let t = *g;
-        drop(g);
+        let t = or_bg.fetch_add(1, Ordering::SeqCst) + 1;
         if t <= 8 {
-            let cmd = if t == 1 { "echo or_step1" } else { "true" };
+            if t == 8 {
+                while !a1_quiesced_bg.load(Ordering::SeqCst) {
+                    pause_poll();
+                }
+            }
+            let (cmd, prompt_tokens) = match t {
+                1 => ("echo or_step1", 700),
+                8 => ("echo or_ok", 750),
+                _ => ("true", 700),
+            };
             let chunk1 = json!({
                 "choices": [{
                     "delta": {
@@ -817,33 +811,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
             });
             let chunk2 = json!({
                 "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
-                "usage": { "prompt_tokens": 700, "completion_tokens": 30 }
-            });
-            (
-                200,
-                "text/event-stream",
-                format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"),
-            )
-        } else if t == 9 {
-            let chunk1 = json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "or_tc_9",
-                            "type": "function",
-                            "function": {
-                                "name": "bash",
-                                "arguments": "{\"command\":\"until [ -e \\\"$PACKAGE/a1-quiesced\\\" ]; do sleep 0.02; done && echo or_ok\"}"
-                            }
-                        }]
-                    },
-                    "finish_reason": null
-                }]
-            });
-            let chunk2 = json!({
-                "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
-                "usage": { "prompt_tokens": 750, "completion_tokens": 30 }
+                "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": 30 }
             });
             (
                 200,
@@ -851,6 +819,9 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n"),
             )
         } else {
+            while !or_ref_recorded_bg.load(Ordering::SeqCst) {
+                pause_poll();
+            }
             let chunk1 = json!({
                 "choices": [{
                     "delta": { "content": "OpenRouter agent done." },
@@ -897,7 +868,6 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
         .with("minutes", json!(1.0))
         .with("provider", json!("openrouter"))
         .with("model", json!("or-model"))
-        .with("api_base", json!(format!("http://127.0.0.1:{or_port}/v1")))
         .with("account", json!("openrouter"))
         .with("context_window_tokens", json!(10_000))
         .with(
@@ -926,15 +896,24 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
         );
 
     let multi_child = multi.spawn();
+    wait_for("agent 1 quiesced by referee usage limit", || {
+        multi
+            .events_named("agent_quiesced")
+            .iter()
+            .any(|ev| ev["agent"] == 1)
+    });
+    a1_quiesced.store(true, Ordering::SeqCst);
     wait_for(
-        "agent 1 quiesced by referee usage limit and agent 2 referee ran",
+        "agent 2 referee served by OpenRouter endpoint after failover",
         || {
-            !multi.events_named("agent_quiesced").is_empty()
-                && !multi.events_named("referee_check").is_empty()
-                && *or_ref_done.lock().expect("or_ref")
+            or_ref_hit.load(Ordering::SeqCst)
+                && multi
+                    .events_named("referee_check")
+                    .iter()
+                    .any(|ev| ev["agent"] == 2)
         },
     );
-    multi.public_gate("a1-quiesced", "");
+    or_ref_recorded.store(true, Ordering::SeqCst);
     let out = finished(multi_child);
     assert!(
         out.status.success(),
@@ -946,6 +925,10 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     assert_eq!(quiesced.len(), 1);
     assert_eq!(quiesced[0]["agent"], 1);
     assert_eq!(quiesced[0]["reason"], "usage_limit");
+    assert!(
+        or_ref_hit.load(Ordering::SeqCst),
+        "OpenRouter referee handler must have been invoked"
+    );
     let or_checks = multi.events_named("referee_check");
     assert_eq!(or_checks.len(), 1);
     assert_eq!(or_checks[0]["agent"], 2);

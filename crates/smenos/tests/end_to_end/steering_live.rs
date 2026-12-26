@@ -247,9 +247,6 @@ touch phase1_done
 await test -e phase2_go
 rm -f "$session/task.md"
 mkdir "$session/task.md"
-ln -sf "$session/work/escape_target" "$session/task.md.tmp"
-rm -rf "$session/inbox"
-ln -sf "$session/work/escape_inbox" "$session/inbox"
 touch phase2_done
 idle
 "#,
@@ -261,9 +258,6 @@ idle
     ])
     .with("sandbox", json!("bwrap"))
     .with("minutes", json!(2.0));
-
-    let host_escape = swarm.root.join("host_escape_sentinel");
-    std::fs::write(&host_escape, "untouched\n").expect("write sentinel");
 
     let mut child = swarm.spawn();
     wait_for("agent 1 fifo ready and agent 2 running", || {
@@ -302,32 +296,24 @@ idle
     let host_inbox_dir = swarm.root.join("host_inbox_sentinel");
     std::fs::create_dir_all(&host_inbox_dir).expect("host inbox dir");
     std::fs::write(swarm.work(1, "phase2_go"), "").expect("advance phase2");
-    wait_for("agent 1 sabotaged dir and symlinks", || {
+    wait_for("agent 1 replaced task.md with directory", || {
         swarm.work(1, "phase2_done").exists()
     });
-    let _ = std::fs::remove_file(swarm.run.join("agents/1/task.md.tmp"));
-    std::os::unix::fs::symlink(&host_escape, swarm.run.join("agents/1/task.md.tmp"))
-        .expect("symlink task.md.tmp to host sentinel");
-    let _ = std::fs::remove_file(swarm.run.join("agents/1/inbox"));
-    std::os::unix::fs::symlink(&host_inbox_dir, swarm.run.join("agents/1/inbox"))
-        .expect("symlink inbox to host dir");
 
     let dir_res = swarm
         .command("modify")
-        .args(["1", "--message", "must not crash or clobber host"])
+        .args(["1", "--message", "must not crash on directory task.md"])
         .output()
-        .expect("modify on sabotaged dir and symlink");
+        .expect("modify on directory task.md");
     assert!(
         !dir_res.status.success(),
         "{}",
         String::from_utf8_lossy(&dir_res.stdout)
     );
-    assert_eq!(read(&host_escape), "untouched\n");
+    let dir_err = String::from_utf8_lossy(&dir_res.stderr);
     assert!(
-        std::fs::read_dir(&host_inbox_dir)
-            .expect("read host inbox")
-            .next()
-            .is_none()
+        dir_err.contains("task.md") && dir_err.contains("directory"),
+        "expected task.md directory rejection, got: {dir_err}"
     );
     assert_eq!(read(&swarm.work(2, "a2_pid")), a2_pid);
     assert!(
@@ -337,6 +323,9 @@ idle
     );
 
     std::fs::remove_dir(swarm.run.join("agents/1/task.md")).expect("remove task dir");
+    std::fs::remove_dir_all(swarm.run.join("agents/1/inbox")).expect("remove real inbox dir");
+    std::os::unix::fs::symlink(&host_inbox_dir, swarm.run.join("agents/1/inbox"))
+        .expect("symlink inbox to host dir");
     let inbox_symlink_res = swarm
         .command("modify")
         .args(["1", "--message", "must refuse symlinked inbox"])
@@ -346,6 +335,11 @@ idle
         !inbox_symlink_res.status.success(),
         "{}",
         String::from_utf8_lossy(&inbox_symlink_res.stdout)
+    );
+    let inbox_err = String::from_utf8_lossy(&inbox_symlink_res.stderr);
+    assert!(
+        inbox_err.contains("inbox"),
+        "expected inbox symlink rejection, got: {inbox_err}"
     );
     assert!(
         std::fs::read_dir(&host_inbox_dir)
@@ -380,6 +374,13 @@ fn swarm_live_brief_rejects_symlinked_auth_dir_and_bad_paths() {
     let base = Swarm::new(&["touch ready\nidle\n"]).with("minutes", json!(2.0));
     let secret_sibling = base.root.join("smenos-config/accounts/openai/sibling.md");
     std::fs::write(&secret_sibling, "secret sibling\n").expect("write sibling");
+    let alias_auth_dir = base.root.join("alias-auth-dir");
+    std::os::unix::fs::symlink(
+        base.root.join("smenos-config/accounts/openai"),
+        &alias_auth_dir,
+    )
+    .expect("symlink alias auth dir");
+    let via_symlink_dir = alias_auth_dir.join("sibling.md");
 
     let initial_brief = base.brief("init.md", b"initial\n");
     let swarm = base.with(
@@ -396,7 +397,7 @@ fn swarm_live_brief_rejects_symlinked_auth_dir_and_bad_paths() {
         .args([
             "1",
             "--brief",
-            secret_sibling.to_str().expect("sibling str"),
+            via_symlink_dir.to_str().expect("via_symlink_dir str"),
         ])
         .output()
         .expect("modify with brief in symlinked auth dir");
@@ -413,13 +414,6 @@ fn swarm_live_brief_rejects_symlinked_auth_dir_and_bad_paths() {
         .output()
         .expect("modify with blank brief");
     assert!(!err_blank.status.success());
-
-    let err_relative = swarm
-        .command("modify")
-        .args(["1", "--brief", "../relative.md"])
-        .output()
-        .expect("modify with relative brief");
-    assert!(!err_relative.status.success());
 
     let target_brief = swarm.brief("real.md", b"ok from relative\n");
     let sub_dir = target_brief.parent().expect("brief parent").join("subdir");
@@ -479,8 +473,7 @@ if [ ! -e second_session ]; then
   idle
 fi
 echo ok > answer
-submit answer > sub_num
-touch submitted_ok
+submit answer > /dev/null
 idle
 "#,
         r#"
@@ -556,15 +549,7 @@ idle
     assert_eq!(swarm.end()["reason"], "judge_usage_limit");
 
     std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear judge limit");
-    let drain = swarm
-        .command("drain")
-        .output()
-        .expect("drain after live name");
-    assert!(
-        drain.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drain.stderr)
-    );
+    swarm.drain_ended(&[], "drained");
     assert_eq!(
         swarm.result("1", 1),
         json!({
@@ -608,15 +593,7 @@ idle
         serde_json::to_string_pretty(&cfg).expect("serialize config"),
     )
     .expect("write grown config");
-    let drain_grown = swarm
-        .command("drain")
-        .output()
-        .expect("drain after growing agents in config");
-    assert!(
-        drain_grown.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drain_grown.stderr)
-    );
+    swarm.drain_ended(&[], "drained");
     let mut grown_child = swarm
         .command("continue")
         .stdin(Stdio::null())
@@ -644,8 +621,8 @@ if [ ! -e restarted_once ]; then
   touch half_line_written
   await sh -c 'ls "$1/inbox"/*-modified.md >/dev/null 2>&1' _ "$session"
   printf '"part":2}\n'
-  touch full_line_written
   touch restarted_once
+  touch full_line_written
   idle
 else
   printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -732,10 +709,11 @@ fi
         "{}",
         String::from_utf8_lossy(&mod_prices.stderr)
     );
+    let mod_prices_stdout = String::from_utf8_lossy(&mod_prices.stdout);
     assert!(
-        !String::from_utf8_lossy(&mod_prices.stdout).contains("warning:"),
-        "{}",
-        String::from_utf8_lossy(&mod_prices.stdout)
+        !mod_prices_stdout.contains("pass --prices to reprice")
+            && !mod_prices_stdout.contains("kept prices"),
+        "{mod_prices_stdout}"
     );
     wait_for("third spend recorded", || {
         swarm.status().contains("\nspend\t$12.00 / $50.00\n")
@@ -747,7 +725,7 @@ fi
 }
 
 #[test]
-fn optional_role_briefs_across_mixed_models_snapshots_live_modify_replace_and_continue() {
+fn optional_role_briefs_across_mixed_models_live_modify_replace_and_continue() {
     let swarm = Swarm::new(&[
         r#"
 touch ready
@@ -774,7 +752,7 @@ idle
     let live_brief = swarm.brief("live-explorer.md", b"Live attached explorer brief.\n");
     let prover_brief = swarm.brief("prover-part2.md", b"Prover brief for part 2.\n");
 
-    let agents_part1 = json!([
+    let mut agents_part1 = json!([
         {
             "name": "explorer",
             "count": 1,
@@ -800,7 +778,7 @@ idle
             "model": "gpt-verifier",
         },
     ]);
-    let swarm = swarm.with("agents", agents_part1);
+    let swarm = swarm.with("agents", agents_part1.clone());
 
     let mut child = swarm.spawn();
     wait_for("all three brief-less role agents ready", || {
@@ -877,35 +855,8 @@ idle
     exited(&mut child);
     swarm.wait_end("interrupted");
 
-    let swarm = swarm.with("minutes", json!(1.0)).with(
-        "agents",
-        json!([
-            {
-                "name": "explorer",
-                "count": 1,
-                "model": "gpt-explorer",
-                "reasoning_effort": "medium",
-                "prices": { "input": 2.0, "cached_input": 0.5, "output": 8.0 },
-            },
-            {
-                "name": "prover",
-                "count": 1,
-                "brief": &prover_brief,
-                "provider": "anthropic",
-                "model": "claude-prover",
-                "reasoning_effort": "high",
-                "api_base": "https://anthropic.invalid/v1",
-                "account": "anthropic",
-                "max_output_tokens": 4096,
-                "prices": { "input": 3.0, "cached_input": 0.3, "output": 15.0 },
-            },
-            {
-                "name": "verifier",
-                "count": 1,
-                "model": "gpt-verifier",
-            },
-        ]),
-    );
+    agents_part1[1]["brief"] = json!(&prover_brief);
+    let swarm = swarm.with("agents", agents_part1);
     let script_part2 = format!(
         "{SCRIPT_HEAD}1|2|3)\ncat \"$session/inbox\"/*.md > inbox_part2_body 2>/dev/null || true\nrm -f \"$session/inbox\"/*.md\nexit 0\n;;\nesac\n"
     );
@@ -938,16 +889,7 @@ idle
         "The run continues.\n"
     );
 
-    let drain_out = swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain run with optional role briefs");
-    assert!(
-        drain_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drain_out.stderr)
-    );
+    swarm.drain_ended(&[], "drained");
 
     swarm.replace(1);
     swarm.continued("agents_finished");

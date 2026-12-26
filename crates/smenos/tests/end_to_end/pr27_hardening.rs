@@ -163,7 +163,7 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
     let judge_cmd = format!(
         "sub=$(cat ans.txt); \
          if [ \"$sub\" = \"env\" ]; then \
-           if [ -n \"${{SMENOS_PROXY_SOCKET:-}}\" ]; then exit 9; fi; \
+           if [ -n \"${{SMENOS_PROXY_SOCKET:-}}\" ] || [ -n \"${{SMENOS_TEST_AGENT_PROGRAM:-}}\" ] || [ -n \"${{SMENOS_TEST_CONTINUE_WAIT_SECONDS:-}}\" ]; then exit 9; fi; \
            chk=$(printf 'subshell_ok'); \
            printf '{{\"status\":\"valid\",\"score\":1.0,\"feedback\":\"%s\"}}\\n' \"$chk\"; \
          elif [ \"$sub\" = \"hang\" ]; then \
@@ -193,8 +193,7 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
         "api_base": "http://127.0.0.1:9",
         "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
     }));
-    let out = pr27_run_scripted(
-        &ws,
+    let script_path = ws.write_inotify_script(
         &["printf 'env\\n' > ans.txt\n\
          n1=$(submit ans.txt)\n\
          await_judged \"$n1\"\n\
@@ -202,18 +201,24 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
          n2=$(submit ans.txt)\n\
          await_judged \"$n2\"\n\
          exit 1"],
+        true,
     );
+    let out = pr27_cmd(&ws)
+        .arg("run")
+        .arg(&ws.run)
+        .env("SMENOS_TEST_AGENT_PROGRAM", &script_path)
+        .env("SMENOS_PROXY_SOCKET", "/tmp/canary-proxy.sock")
+        .output()
+        .expect("smenos run");
     assert!(
         out.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
     let events_dbg = ws.events();
-    assert_eq!(
-        read_json(&ws.run.join("results/1/1.json"))["verdict"],
-        "valid",
-        "events={events_dbg:?}"
-    );
+    let r1 = read_json(&ws.run.join("results/1/1.json"));
+    assert_eq!(r1["verdict"], "valid", "events={events_dbg:?}");
+    assert_eq!(r1["feedback"], "subshell_ok", "r1={r1}");
     assert!(
         ws.run.join("results/1/2.json").exists(),
         "events={events_dbg:?}"
@@ -343,16 +348,17 @@ fn bwrap_custom_referee_confinement_and_blind_rejection_immutability() {
     let auth_path = ws.config_dir().join("accounts/openai/auth.json");
     let cfg_path = ws.run.join("config.json");
     let ref_py = format!(
-        "import json, os, pathlib, sys\n\
-         _ = json.load(sys.stdin)\n\
-         leaked = []\n\
-         if os.environ.get('GH_TOKEN') or os.environ.get('SMENOS_RUN'):\n\
-             leaked.append('env')\n\
-         for p in [{auth:?}, {cfg:?}]:\n\
-             if pathlib.Path(p).exists():\n\
-                 leaked.append(p)\n\
-         msg = 'LEAK:' + ','.join(leaked) if leaked else 'CONFINED_OK'\n\
-         print(json.dumps({{'actions':[{{'kind':'warn_agent','agent':1,'message':msg}}]}}))\n",
+        r#"import json, os, pathlib, sys
+_ = json.load(sys.stdin)
+leaked = []
+if os.environ.get("GH_TOKEN") or os.environ.get("SMENOS_RUN"):
+    leaked.append("env")
+for p in [{auth:?}, {cfg:?}]:
+    if pathlib.Path(p).exists():
+        leaked.append(p)
+msg = "LEAK:" + ",".join(leaked) if leaked else "CONFINED_OK"
+print(json.dumps({{"actions": [{{"kind": "warn_agent", "agent": 1, "message": msg}}]}}))
+"#,
         auth = auth_path,
         cfg = cfg_path,
     );
@@ -393,25 +399,8 @@ fn bwrap_custom_referee_confinement_and_blind_rejection_immutability() {
             "printf '{\"status\":\"invalid\",\"code\":\"secret_blind\",\"feedback\":\"BLIND_CANARY_99\"}\\n' > sub.json\n\
              n1=$(submit sub.json)\n\
              await_judged \"$n1\"\n\
-             python3 - <<'PY'\n\
-import ctypes, os, sys\n\
-libc = ctypes.CDLL(None)\n\
-class TS(ctypes.Structure):\n\
-    _fields_ = [('s', ctypes.c_long), ('n', ctypes.c_long)]\n\
-ts = TS(0, 15_000_000)\n\
-inbox = os.path.join(os.environ['SMENOS_SESSION'], 'inbox')\n\
-for _ in range(2000):\n\
-    if os.path.isdir(inbox):\n\
-        for f in os.listdir(inbox):\n\
-            txt = open(os.path.join(inbox, f)).read()\n\
-            if 'CONFINED_OK' in txt:\n\
-                open('ref_msg.txt', 'w').write(txt)\n\
-                sys.exit(0)\n\
-            if 'LEAK:' in txt:\n\
-                sys.exit(9)\n\
-    libc.nanosleep(ctypes.byref(ts), None)\n\
-sys.exit(8)\n\
-PY\n\
+             run_wait inbox_suffix -referee-warn.md || exit 2\n\
+             cat \"$SMENOS_SESSION\"/inbox/*-referee-warn.md > ref_msg.txt || exit 2\n\
              exit 1",
             "printf '{\"status\":\"invalid\",\"code\":\"obs_bad\",\"feedback\":\"OBS_VISIBLE_11\"}\\n' > sub.json\n\
              n2=$(submit sub.json)\n\
@@ -423,6 +412,16 @@ PY\n\
         out.status.success(),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    let ref_msg = read(&ws.work(1, "ref_msg.txt"));
+    assert!(
+        ref_msg.contains("CONFINED_OK") && !ref_msg.contains("LEAK:"),
+        "custom referee confinement failed: {ref_msg}"
+    );
+    let ref_checks = ws.events_named("referee_check");
+    assert!(
+        ref_checks.iter().any(|ev| ev["status"] == "ok"),
+        "expected ok referee_check event: {ref_checks:?}"
     );
     let mut cfg = read_json(&ws.run.join("config.json"));
     cfg["agents"] = json!([

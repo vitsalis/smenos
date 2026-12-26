@@ -1,5 +1,5 @@
 use super::*;
-use std::fs::{File, Permissions};
+use std::fs::Permissions;
 use std::io::Write;
 use std::net::{Shutdown, TcpListener};
 use std::sync::atomic::AtomicBool;
@@ -113,62 +113,85 @@ fn submission_caps_reject_oversized_sparse_excess_files_and_huge_request_json() 
         "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
     }));
 
-    let sparse_path = ws.root.join("sparse_64k.bin");
-    let sparse_file = File::create(&sparse_path).expect("create sparse file");
-    sparse_file.set_len(65_536).expect("set sparse 64 KiB len");
-    drop(sparse_file);
-
-    let script = format!(
-        r#"
+    let script = r#"
 echo 1 > f1
 echo 2 > f2
 echo 3 > f3
-if submit f1 f2 f3 >err_files.out 2>err_files.txt; then
+if submit f1 f2 f3 >/dev/null 2>err_files.txt; then
     exit 21
 fi
 
 dd if=/dev/zero of=part_a.bin bs=1000 count=3 2>/dev/null
 dd if=/dev/zero of=part_b.bin bs=1000 count=3 2>/dev/null
-if submit part_a.bin part_b.bin >err_cum.out 2>err_cum.txt; then
+if submit part_a.bin part_b.bin >/dev/null 2>err_cum.txt; then
     exit 22
 fi
 
-cp --sparse=always "{sparse}" answer
-if submit answer >err_sparse.out 2>err_sparse.txt; then
-    exit 23
-fi
+python3 - "$SMENOS_RUN/submit/1" <<'PY' || exit 23
+import ctypes, os, select, sys, time
 
-spool_tmp="$SMENOS_RUN/submit/1/999999-huge.tmp"
-spool_done="$SMENOS_RUN/submit/1/999999-huge"
-mkdir -p "$spool_tmp"
-echo 7 > "$spool_tmp/att.answer"
-python3 -c '
-import json, sys
-pad = " " * (1048576 + 64)
-sys.stdout.write("{{\"files\":[\"answer\"]}}" + pad)
-' > "$spool_tmp/request.json"
-mv "$spool_tmp" "$spool_done"
-python3 - "$spool_done.reply" <<'PY'
-import ctypes, os, sys
-target = sys.argv[1]
-if not os.path.isfile(target):
-    libc = ctypes.CDLL("libc.so.6")
-    fd = libc.inotify_init()
-    libc.inotify_add_watch(fd, os.path.dirname(target).encode(), 0x3FC)
-    while not os.path.isfile(target):
-        os.read(fd, 4096)
-    os.close(fd)
+spool = sys.argv[1]
+
+def wait_reply(path):
+    if not os.path.isfile(path):
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init.argtypes = []
+        libc.inotify_init.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        fd = libc.inotify_init()
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), "inotify_init")
+        try:
+            wd = libc.inotify_add_watch(fd, os.path.dirname(path).encode(), 0x3CE)
+            if wd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), os.path.dirname(path))
+            deadline = time.monotonic() + 30.0
+            while not os.path.isfile(path):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"timed out waiting for {path}")
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    raise TimeoutError(f"timed out waiting for {path}")
+                os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    with open(path, "r", encoding="utf-8") as fh:
+        data = fh.read()
+    os.remove(path)
+    return data
+
+sparse_tmp = os.path.join(spool, "999998-sparse.tmp")
+sparse_done = os.path.join(spool, "999998-sparse")
+os.mkdir(sparse_tmp)
+with open(os.path.join(sparse_tmp, "att.answer"), "wb") as fh:
+    fh.truncate(4 * 1024 * 1024 * 1024)
+with open(os.path.join(sparse_tmp, "request.json"), "w", encoding="utf-8") as fh:
+    fh.write('{"files":["answer"]}')
+os.rename(sparse_tmp, sparse_done)
+with open("sparse_reply.json", "w", encoding="utf-8") as fh:
+    fh.write(wait_reply(sparse_done + ".reply"))
+
+huge_tmp = os.path.join(spool, "999999-huge.tmp")
+huge_done = os.path.join(spool, "999999-huge")
+os.mkdir(huge_tmp)
+with open(os.path.join(huge_tmp, "att.answer"), "w", encoding="utf-8") as fh:
+    fh.write("7\n")
+with open(os.path.join(huge_tmp, "request.json"), "w", encoding="utf-8") as fh:
+    fh.write('{"files":["answer"]}' + (" " * (1048576 + 64)))
+os.rename(huge_tmp, huge_done)
+with open("huge_reply.json", "w", encoding="utf-8") as fh:
+    fh.write(wait_reply(huge_done + ".reply"))
 PY
-cp "$spool_done.reply" huge_reply.json
-rm -f "$spool_done.reply"
 
 echo 7 > answer
-submit answer >ok.out 2>ok.err || exit 24
-"#,
-        sparse = sparse_path.display()
-    );
+submit answer >/dev/null 2>&1 || exit 24
+"#;
 
-    let out = ws.run_raw_scripted(&script);
+    let out = ws.run_raw_scripted(script);
     assert!(
         out.status.success(),
         "scripted run failed (stdout={}, stderr={})",
@@ -182,8 +205,14 @@ submit answer >ok.out 2>ok.err || exit 24
     let err_cum = read(&ws.work(1, "err_cum.txt"));
     assert!(err_cum.contains("max_submission_bytes"), "{err_cum}");
 
-    let err_sparse = read(&ws.work(1, "err_sparse.txt"));
-    assert!(err_sparse.contains("max_submission_bytes"), "{err_sparse}");
+    let sparse_reply = read_json(&ws.work(1, "sparse_reply.json"));
+    assert_eq!(sparse_reply["status"], "error", "{sparse_reply}");
+    assert!(
+        sparse_reply["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("max_submission_bytes")),
+        "{sparse_reply}"
+    );
 
     let huge_reply = read_json(&ws.work(1, "huge_reply.json"));
     assert_eq!(huge_reply["status"], "error", "{huge_reply}");
@@ -245,12 +274,14 @@ submit answer >/dev/null
     std::fs::remove_file(&agent_journal).expect("remove regular journal.jsonl");
     mkfifo(&agent_journal);
 
-    let started = Instant::now();
-    let fifo_status = ws
-        .command("status")
-        .output()
-        .expect("run status against FIFO journal.jsonl");
-    assert!(started.elapsed() < STATE_WAIT);
+    let fifo_status = finished(
+        ws.command("status")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn status against FIFO journal.jsonl"),
+    );
     assert!(
         fifo_status.status.success(),
         "status failed on slot FIFO: {}",
@@ -416,90 +447,85 @@ fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering()
     });
 
     let ws_multi = psm_ws();
-    let openai_sse_tool = MockReply {
-        content_type: "text/event-stream",
-        body: format!(
-            "data: {}\n\ndata: {}\n\n",
-            json!({
-                "type": "response.output_item.done",
-                "item": {
-                    "type": "function_call",
-                    "call_id": "call_1",
-                    "name": "bash",
-                    "arguments": json!({"command": "rm -f ../journal.jsonl"}).to_string()
+    let oa_tampered = ws_multi.root.join("oa_tampered");
+    let or_tampered = ws_multi.root.join("or_tampered");
+    let oa_tamper_cmd = format!(
+        "rm -f ../journal.jsonl && touch \"{}\"",
+        oa_tampered.display()
+    );
+    let or_tamper_cmd = format!(
+        ": > ../journal.jsonl && touch \"{}\"",
+        or_tampered.display()
+    );
+    let oa_t1 = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "bash",
+                "arguments": json!({"command": oa_tamper_cmd}).to_string()
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 500_000,
+                    "input_tokens_details": { "cached_tokens": 200_000 },
+                    "output_tokens": 100_000
                 }
-            }),
-            json!({
-                "type": "response.completed",
-                "response": {
-                    "usage": {
-                        "input_tokens": 500_000,
-                        "input_tokens_details": { "cached_tokens": 200_000 },
-                        "output_tokens": 100_000
-                    }
-                }
-            })
-        ),
-    };
-    let openai_json_done = MockReply {
-        content_type: "application/json",
-        body: json!({
-            "status": "completed",
-            "output": [{
-                "type": "message",
-                "role": "assistant",
-                "content": [{ "type": "output_text", "text": "finished" }]
-            }],
-            "usage": {
-                "input_tokens": 500_000,
-                "input_tokens_details": { "cached_tokens": 200_000 },
-                "output_tokens": 100_000
             }
         })
-        .to_string(),
-    };
-    let mock_oa = MockServer::start(vec![openai_sse_tool, openai_json_done]);
+    );
+    let oa_t2 = json!({
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "finished" }]
+        }],
+        "usage": {
+            "input_tokens": 500_000,
+            "input_tokens_details": { "cached_tokens": 200_000 },
+            "output_tokens": 100_000
+        }
+    })
+    .to_string();
+    let oa_m1 = oa_tampered.clone();
+    let oa_m2 = or_tampered.clone();
+    let (oa_port, oa_seen) = spawn_http_server(move |_req, idx| {
+        if idx == 0 {
+            (200, "text/event-stream", oa_t1.clone())
+        } else {
+            wait_for("both agents tampered journal before oa turn 2", || {
+                oa_m1.exists() && oa_m2.exists()
+            });
+            (200, "application/json", oa_t2.clone())
+        }
+    });
 
-    let or_sse_tool = MockReply {
-        content_type: "text/event-stream",
-        body: format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "or_call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "bash",
-                                "arguments": json!({"command": ": > ../journal.jsonl"}).to_string()
-                            }
-                        }]
-                    },
-                    "finish_reason": null
-                }]
-            }),
-            json!({
-                "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
-                "usage": {
-                    "prompt_tokens": 400_000,
-                    "prompt_tokens_details": {
-                        "cached_tokens": 100_000,
-                        "cache_write_tokens": 100_000
-                    },
-                    "completion_tokens": 50_000
-                }
-            })
-        ),
-    };
-    let or_json_done = MockReply {
-        content_type: "application/json",
-        body: json!({
+    let or_t1 = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({
             "choices": [{
-                "finish_reason": "stop",
-                "message": { "role": "assistant", "content": "finished" }
-            }],
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "or_call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json!({"command": or_tamper_cmd}).to_string()
+                        }
+                    }]
+                },
+                "finish_reason": null
+            }]
+        }),
+        json!({
+            "choices": [{ "delta": {}, "finish_reason": "tool_calls" }],
             "usage": {
                 "prompt_tokens": 400_000,
                 "prompt_tokens_details": {
@@ -509,14 +535,39 @@ fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering()
                 "completion_tokens": 50_000
             }
         })
-        .to_string(),
-    };
-    let mock_or = MockServer::start(vec![or_sse_tool, or_json_done]);
+    );
+    let or_t2 = json!({
+        "choices": [{
+            "finish_reason": "stop",
+            "message": { "role": "assistant", "content": "finished" }
+        }],
+        "usage": {
+            "prompt_tokens": 400_000,
+            "prompt_tokens_details": {
+                "cached_tokens": 100_000,
+                "cache_write_tokens": 100_000
+            },
+            "completion_tokens": 50_000
+        }
+    })
+    .to_string();
+    let or_m1 = oa_tampered.clone();
+    let or_m2 = or_tampered.clone();
+    let (or_port, or_seen) = spawn_http_server(move |_req, idx| {
+        if idx == 0 {
+            (200, "text/event-stream", or_t1.clone())
+        } else {
+            wait_for("both agents tampered journal before or turn 2", || {
+                or_m1.exists() && or_m2.exists()
+            });
+            (200, "application/json", or_t2.clone())
+        }
+    });
 
     ws_multi.write_config(&json!({
         "package": ws_multi.package,
         "minutes": 0.5,
-        "budget_dollars": 2.5,
+        "budget_dollars": 3.5,
         "context_window_tokens": 1_000_000,
         "sandbox": "none",
         "agents": [
@@ -524,14 +575,14 @@ fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering()
                 "name": "oa",
                 "provider": "openai-responses",
                 "model": "gpt-5",
-                "api_base": mock_oa.base_url,
+                "api_base": format!("http://127.0.0.1:{oa_port}"),
                 "prices": { "input": 2.0, "cached_input": 0.5, "output": 8.0 }
             },
             {
                 "name": "or",
                 "provider": "openrouter",
                 "model": "openai/gpt-5",
-                "api_base": mock_or.base_url,
+                "api_base": format!("http://127.0.0.1:{or_port}"),
                 "prices": { "input": 2.0, "cached_input": 0.5, "cache_write": 3.0, "output": 8.0 }
             }
         ]
@@ -542,7 +593,31 @@ fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering()
         "{}",
         String::from_utf8_lossy(&out_multi.stderr)
     );
+    assert_eq!(
+        String::from_utf8_lossy(&out_multi.stdout),
+        "smenos: the run ended: budget\n"
+    );
+    assert!(oa_tampered.is_file(), "oa must have tampered journal.jsonl");
+    assert!(or_tampered.is_file(), "or must have tampered journal.jsonl");
+    let oa_reqs = oa_seen.lock().expect("oa seen");
+    assert!(!oa_reqs.is_empty());
+    assert!(
+        oa_reqs.iter().all(|req| {
+            req.headers.get("authorization").map(String::as_str)
+                == Some("Bearer sk-openai-secret-1")
+        }),
+        "proxy must inject OpenAI Bearer header"
+    );
+    let or_reqs = or_seen.lock().expect("or seen");
+    assert!(!or_reqs.is_empty());
+    assert!(
+        or_reqs.iter().all(|req| {
+            req.headers.get("authorization").map(String::as_str) == Some("Bearer sk-or-secret-1")
+        }),
+        "proxy must inject OpenRouter Bearer header"
+    );
     let status_multi = ws_multi.status_json();
+    assert_eq!(status_multi["ended_reason"], "budget", "{status_multi}");
     let oa_spend = status_multi["agents"][0]["spend_dollars"]
         .as_f64()
         .expect("oa spend");
@@ -557,16 +632,20 @@ fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering()
         or_spend >= 1.15 - 1e-9,
         "expected OpenRouter host-metered spend >= $1.15, got {or_spend}"
     );
+    assert!(
+        oa_spend + or_spend >= 3.5 - 1e-9,
+        "expected combined host-metered spend >= $3.50, got oa={oa_spend} or={or_spend}"
+    );
 }
 
 #[test]
 fn proxy_rejects_http10_emits_descriptive_error_bodies_and_refuses_remote_cleartext_http() {
+    let ws = psm_ws();
     for bad_base in [
         "http://api.openai.com/v1",
         "http://localhost.attacker.example/v1",
         "http://[2001:db8::1]:8080/v1",
     ] {
-        let ws = psm_ws();
         ws.write_config(&json!({
             "package": ws.package,
             "agents": 1,
@@ -577,7 +656,7 @@ fn proxy_rejects_http10_emits_descriptive_error_bodies_and_refuses_remote_cleart
             "sandbox": "none",
             "prices": { "input": 1.0, "cached_input": 0.1, "output": 2.0 }
         }));
-        let out = ws.run_raw_scripted("exit 0");
+        let out = ws.run_builtin();
         assert!(
             !out.status.success(),
             "expected remote http:// refusal for {bad_base}"
@@ -747,8 +826,8 @@ fn proxy_usage_accumulates_across_continue_and_resets_on_live_replace_with_4arg_
 
     let (ready_tx, ready_rx) = mpsc::channel::<()>();
     let fifo_reader = std::thread::spawn(move || {
-        let _ = std::fs::read_to_string(&ready_fifo);
-        let _ = ready_tx.send(());
+        let _ = read(&ready_fifo);
+        ready_tx.send(()).expect("signal ready fifo");
     });
     ready_rx
         .recv_timeout(STATE_WAIT)
@@ -837,13 +916,13 @@ fn proxy_drains_trailing_usage_after_early_client_disconnect() {
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{first}"
                 );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.flush();
-                let _ = std::fs::read_to_string(&closed_fifo);
-                let _ = stream.write_all(pad.as_bytes());
-                let _ = stream.flush();
-                let _ = stream.write_all(tail.as_bytes());
-                let _ = stream.flush();
+                stream.write_all(head.as_bytes()).expect("write oa head");
+                stream.flush().expect("flush oa head");
+                let _ = read(&closed_fifo);
+                stream.write_all(pad.as_bytes()).expect("write oa pad");
+                stream.flush().expect("flush oa pad");
+                stream.write_all(tail.as_bytes()).expect("write oa tail");
+                stream.flush().expect("flush oa tail");
                 let _ = stream.shutdown(Shutdown::Both);
                 let _ = std::fs::write(&drained_fifo, "ok\n");
                 continue;
@@ -1103,9 +1182,11 @@ fn incremental_message_start_usage_with_nested_cache_creation_survives_live_stop
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{start_frame}\r\n",
             start_frame.len()
         );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.flush();
-        let _ = sent_tx.send(());
+        stream
+            .write_all(head.as_bytes())
+            .expect("write message_start chunk");
+        stream.flush().expect("flush message_start chunk");
+        sent_tx.send(()).expect("signal message_start sent");
         let _ = hold_rx.recv_timeout(STATE_WAIT);
     });
     write_anthropic_config(&ws, &format!("http://{addr}"), 10.0, json!({}));

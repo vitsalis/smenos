@@ -1,7 +1,9 @@
 use super::*;
 use std::collections::{BTreeMap, HashSet};
 
-const CAT_JUDGE: &str = "cat answer";
+fn manifest(objective: Value) -> Value {
+    manifest_with_command(objective, "cat answer", DEFAULT_MEMORY_BYTES)
+}
 
 struct SplitMix64 {
     state: u64,
@@ -75,10 +77,6 @@ fn manifest_with_command(objective: Value, command: &str, memory_bytes: u64) -> 
     })
 }
 
-fn manifest(objective: Value, command: &str) -> Value {
-    manifest_with_command(objective, command, DEFAULT_MEMORY_BYTES)
-}
-
 fn sim_swarm(agent_bodies: &[&str], manifest_spec: Value) -> Swarm {
     let swarm = Swarm::new_inotify(agent_bodies, true).manifest_json(manifest_spec);
     swarm.config_write();
@@ -126,10 +124,7 @@ fn write_snapshot_and_query_standing(
 ) -> HashSet<u64> {
     let _ = std::fs::remove_dir_all(swarm.run.join("results"));
     std::fs::create_dir_all(swarm.run.join("results")).expect("mkdir results");
-    write_json(
-        &swarm.package.join("manifest.json"),
-        &manifest(objective, CAT_JUDGE),
-    );
+    write_json(&swarm.package.join("manifest.json"), &manifest(objective));
     let mut journal = String::from(
         "{\"event\":\"start\",\"at\":1000,\"agents\":3,\"sandbox\":\"none\",\"agent_epochs\":[],\"names\":[null,null,null]}\n",
     );
@@ -168,32 +163,22 @@ fn write_snapshot_and_query_standing(
 fn three_metric_crowding_preserves_balanced_center_over_nadir_outlier() {
     let uncapped_agent1 = r#"
 if [ ! -e "$SMENOS_RUN/results/1/5.json" ]; then
-    submit_json() {
-        printf '%s\n' "$1" > answer
-        n=$(submit answer)
-        await_judged "$n"
-    }
-    submit_json '{"status":"valid","score":{"m1":100.0,"m2":50.0,"m3":50.0},"feedback":"e1"}'
-    submit_json '{"status":"valid","score":{"m1":50.0,"m2":100.0,"m3":50.0},"feedback":"e2"}'
-    submit_json '{"status":"valid","score":{"m1":60.0,"m2":60.0,"m3":100.0},"feedback":"e3"}'
-    submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":51.0},"feedback":"nadir_m1"}'
-    submit_json '{"status":"valid","score":{"m1":75.0,"m2":75.0,"m3":75.0},"feedback":"balanced"}'
+    sub_json answer '{"status":"valid","score":{"m1":100.0,"m2":50.0,"m3":50.0},"feedback":"e1"}'
+    sub_json answer '{"status":"valid","score":{"m1":50.0,"m2":100.0,"m3":50.0},"feedback":"e2"}'
+    sub_json answer '{"status":"valid","score":{"m1":60.0,"m2":60.0,"m3":100.0},"feedback":"e3"}'
+    sub_json answer '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":51.0},"feedback":"nadir_m1"}'
+    sub_json answer '{"status":"valid","score":{"m1":75.0,"m2":75.0,"m3":75.0},"feedback":"balanced"}'
 fi
 exit 1
 "#;
-    let uncapped_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" }
-        }),
-        CAT_JUDGE,
-    );
+    let uncapped_manifest = manifest(json!({
+        "kind": "pareto-frontier",
+        "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" }
+    }));
     let uncapped = sim_swarm(
         &[uncapped_agent1, "exit 1", "exit 1", "exit 1"],
         uncapped_manifest,
-    )
-    .with("agents", json!(4))
-    .with("leg_dollars", json!(5.0));
+    );
     run_to_end(&uncapped, "run");
     let replace_out = uncapped
         .command("replace")
@@ -217,28 +202,20 @@ exit 1
 #[test]
 fn online_thin_crowding_prevents_evicted_ghost_from_epsilon_blocking_later_improvement() {
     let body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":{"a":100.0,"b":0.0},"feedback":"p1"}'
-submit_json '{"status":"valid","score":{"a":0.0,"b":100.0},"feedback":"p2"}'
-submit_json '{"status":"valid","score":{"a":99.8,"b":50.0},"feedback":"p3_thinned_immediately"}'
-submit_json '{"status":"valid","score":{"a":100.5,"b":50.5},"feedback":"p4_dominates_p1"}'
+sub_json answer '{"status":"valid","score":{"a":100.0,"b":0.0},"feedback":"p1"}'
+sub_json answer '{"status":"valid","score":{"a":0.0,"b":100.0},"feedback":"p2"}'
+sub_json answer '{"status":"valid","score":{"a":99.8,"b":50.0},"feedback":"p3_thinned_immediately"}'
+sub_json answer '{"status":"valid","score":{"a":100.5,"b":50.5},"feedback":"p4_dominates_p1"}'
 exit 1
 "#;
-    let pkg_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": {
-                "a": { "direction": "higher", "min_delta": 1.0 },
-                "b": { "direction": "higher", "min_delta": 1.0 }
-            },
-            "max_entries": 2
-        }),
-        CAT_JUDGE,
-    );
+    let pkg_manifest = manifest(json!({
+        "kind": "pareto-frontier",
+        "metrics": {
+            "a": { "direction": "higher", "min_delta": 1.0 },
+            "b": { "direction": "higher", "min_delta": 1.0 }
+        },
+        "max_entries": 2
+    }));
     let swarm = sim_swarm(&[body], pkg_manifest);
     run_to_end(&swarm, "run");
     let frontier = read_json(&swarm.run.join("frontier/frontier.json"));
@@ -255,24 +232,16 @@ exit 1
 #[test]
 fn negative_zero_ieee_ulp_delta_and_results_read_hardening() {
     let body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":-0.0,"feedback":"neg_zero"}'
-submit_json '{"status":"valid","score":9007199254740994.0,"feedback":"ulp_base"}'
-submit_json '{"status":"valid","score":9007199254740996.0,"feedback":"ulp_plus_two"}'
+sub_json answer '{"status":"valid","score":-0.0,"feedback":"neg_zero"}'
+sub_json answer '{"status":"valid","score":9007199254740994.0,"feedback":"ulp_base"}'
+sub_json answer '{"status":"valid","score":9007199254740996.0,"feedback":"ulp_plus_two"}'
 exit 1
 "#;
-    let pkg_manifest = manifest(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher",
-            "min_delta": 1.0
-        }),
-        CAT_JUDGE,
-    );
+    let pkg_manifest = manifest(json!({
+        "kind": "single-direction",
+        "direction": "higher",
+        "min_delta": 1.0
+    }));
     let swarm = sim_swarm(&[body], pkg_manifest);
     run_to_end(&swarm, "run");
 
@@ -369,16 +338,25 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
     assert_eq!(stream_json["metrics"]["a"], 0.0);
     assert_eq!(stream_json["metrics"]["b"], 42.5);
 
-    let over_1mib_manifest = manifest_with_command(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher"
-        }),
+    let run_single_tj = |cmd: &str, label: &str| {
+        write_json(
+            &swarm.package.join("manifest.json"),
+            &manifest_with_command(
+                json!({
+                    "kind": "single-direction",
+                    "direction": "higher"
+                }),
+                cmd,
+                134_217_728,
+            ),
+        );
+        run_tj(label)
+    };
+
+    let over_out = run_single_tj(
         "python3 -c 'import sys, json; sys.stdout.write(json.dumps({\"status\": \"valid\", \"score\": 1.0, \"feedback\": \"n\" * 1050000}) + \"\\n\")'",
-        134_217_728,
+        "test-judge >1 MiB line",
     );
-    write_json(&swarm.package.join("manifest.json"), &over_1mib_manifest);
-    let over_out = run_tj("test-judge >1 MiB line");
     assert!(
         !over_out.status.success(),
         "expected >1 MiB last line to fail"
@@ -394,19 +372,10 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         over_feedback.len()
     );
 
-    let malformed_big_manifest = manifest_with_command(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher"
-        }),
+    let mal_out = run_single_tj(
         "python3 -c 'import sys; sys.stdout.write(\"NOT_JSON_\" + \"z\" * 60000 + \"\\n\")'",
-        134_217_728,
+        "test-judge 60 KiB malformed line",
     );
-    write_json(
-        &swarm.package.join("manifest.json"),
-        &malformed_big_manifest,
-    );
-    let mal_out = run_tj("test-judge 60 KiB malformed line");
     assert!(!mal_out.status.success());
     let mal_json: Value = serde_json::from_slice(&mal_out.stdout).expect("parse mal_json");
     assert_eq!(mal_json["status"], "judge_fault");
@@ -418,16 +387,10 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
         mal_feedback.chars().count()
     );
 
-    let invalid_16k_manifest = manifest_with_command(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher"
-        }),
+    let inv_out = run_single_tj(
         "python3 -c 'import sys, json; sys.stdout.write(\"prelude\\n\" + json.dumps({\"status\": \"invalid\", \"code\": \"bad_shape\", \"feedback\": \"FB_START_\" + \"p\" * 16000 + \"_FB_END\"}) + \"\\n\")'",
-        134_217_728,
+        "test-judge 16 KiB invalid JSON feedback",
     );
-    write_json(&swarm.package.join("manifest.json"), &invalid_16k_manifest);
-    let inv_out = run_tj("test-judge 16 KiB invalid JSON feedback");
     assert!(!inv_out.status.success());
     let inv_json: Value = serde_json::from_slice(&inv_out.stdout).expect("parse inv_json");
     assert_eq!(inv_json["status"], "invalid");
@@ -444,8 +407,7 @@ fn bounded_judge_stdout_streams_64_mib_rejects_over_1_mib_line_and_parses_16_kib
 
 #[test]
 fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invariants() {
-    let swarm =
-        sim_swarm(&[], manifest(json!({ "kind": "catalog" }), CAT_JUDGE)).with("agents", json!(3));
+    let swarm = sim_swarm(&[], manifest(json!({ "kind": "catalog" }))).with("agents", json!(3));
     swarm.config_write();
 
     for seed in 1_u64..=4 {
@@ -514,22 +476,26 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             single_standing, pareto_1d_standing,
             "seed {seed}: 1D pareto-frontier and single-direction diverged"
         );
-        if let Some(&winner_id) = single_standing.iter().next() {
-            let winner_score = scores[(winner_id - 1) as usize];
-            for idx in 0..total {
-                if withdrawn_by[idx].is_none() {
-                    let s = scores[idx];
-                    let beats = if is_higher {
-                        s > winner_score && (s - winner_score) > delta
-                    } else {
-                        s < winner_score && (winner_score - s) > delta
-                    };
-                    assert!(
-                        !beats,
-                        "seed {seed}: valid entry {} (score {s}) beats active record {winner_id} (score {winner_score}) beyond min_delta {delta}",
-                        idx + 1
-                    );
-                }
+        assert_eq!(
+            single_standing.len(),
+            1,
+            "seed {seed}: expected exactly one active record, got {single_standing:?}"
+        );
+        let winner_id = *single_standing.iter().next().expect("winner_id");
+        let winner_score = scores[(winner_id - 1) as usize];
+        for idx in 0..total {
+            if withdrawn_by[idx].is_none() {
+                let s = scores[idx];
+                let beats = if is_higher {
+                    s > winner_score && (s - winner_score) > delta
+                } else {
+                    s < winner_score && (winner_score - s) > delta
+                };
+                assert!(
+                    !beats,
+                    "seed {seed}: valid entry {} (score {s}) beats active record {winner_id} (score {winner_score}) beyond min_delta {delta}",
+                    idx + 1
+                );
             }
         }
 
@@ -563,9 +529,13 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                 }),
                 &prefix_entries,
             );
-            if let Some(&incumbent_before) = before_standing.iter().next()
-                && !victims.contains(&incumbent_before)
-            {
+            assert_eq!(
+                before_standing.len(),
+                1,
+                "seed {seed} step {step_id}: expected exactly one incumbent before withdrawal, got {before_standing:?}"
+            );
+            let incumbent_before = *before_standing.iter().next().expect("incumbent_before");
+            if !victims.contains(&incumbent_before) {
                 let post_entries: Vec<_> = (0..=withdraw_step)
                     .map(|idx| {
                         let id = (idx + 1) as u64;
@@ -586,6 +556,11 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
                         "min_delta": delta
                     }),
                     &post_entries,
+                );
+                assert_eq!(
+                    after_standing.len(),
+                    1,
+                    "seed {seed} step {step_id}: expected exactly one incumbent after withdrawal, got {after_standing:?}"
                 );
                 let after_id = after_standing.iter().next().copied().expect("after_id");
                 assert!(
@@ -669,6 +644,10 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             }),
             &entries,
         );
+        assert!(
+            !uncapped_standing.is_empty(),
+            "seed {seed}: uncapped frontier must be non-empty"
+        );
         let active_vec: Vec<usize> = uncapped_standing
             .iter()
             .map(|&id| (id - 1) as usize)
@@ -713,8 +692,8 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             &entries,
         );
         assert!(
-            capped_standing.len() <= cap,
-            "seed {seed}: capped frontier len {} > cap {cap}",
+            !capped_standing.is_empty() && capped_standing.len() <= cap,
+            "seed {seed}: capped frontier len {} must be in 1..={cap}",
             capped_standing.len()
         );
         let capped_vec: Vec<usize> = capped_standing
@@ -749,25 +728,17 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
 #[test]
 fn flat_metric_axis_crowding_evicts_crowded_near_duplicate_over_midpoint() {
     let body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":1.0},"feedback":"near_dup"}'
-submit_json '{"status":"valid","score":{"m1":0.0,"m2":100.0,"m3":0.0},"feedback":"ext_m2"}'
-submit_json '{"status":"valid","score":{"m1":0.0,"m2":0.0,"m3":100.0},"feedback":"ext_m3"}'
-submit_json '{"status":"valid","score":{"m1":0.0,"m2":50.0,"m3":50.0},"feedback":"midpoint"}'
+sub_json answer '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":1.0},"feedback":"near_dup"}'
+sub_json answer '{"status":"valid","score":{"m1":0.0,"m2":100.0,"m3":0.0},"feedback":"ext_m2"}'
+sub_json answer '{"status":"valid","score":{"m1":0.0,"m2":0.0,"m3":100.0},"feedback":"ext_m3"}'
+sub_json answer '{"status":"valid","score":{"m1":0.0,"m2":50.0,"m3":50.0},"feedback":"midpoint"}'
 exit 1
 "#;
-    let pkg_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
-            "max_entries": 3
-        }),
-        CAT_JUDGE,
-    );
+    let pkg_manifest = manifest(json!({
+        "kind": "pareto-frontier",
+        "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
+        "max_entries": 3
+    }));
     let swarm = sim_swarm(&[body], pkg_manifest);
     run_to_end(&swarm, "run");
     let frontier = read_json(&swarm.run.join("frontier/frontier.json"));

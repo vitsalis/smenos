@@ -12,7 +12,18 @@ fn clean_smenos_cmd(home: &Path, config_dir: &Path) -> Command {
     cmd
 }
 
-fn spawn_chatgpt_login(config_dir: &Path, auth_base: &str) -> (Child, String) {
+fn send_callback_request(addr: &str, request_line: &str) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect callback");
+    write!(stream, "{request_line} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("write callback request");
+    let mut resp = String::new();
+    stream
+        .read_to_string(&mut resp)
+        .expect("read callback response");
+    resp
+}
+
+fn spawn_chatgpt_login(config_dir: &Path, auth_base: &str) -> (Child, String, String) {
     let mut child = clean_smenos_cmd(config_dir, config_dir)
         .args([
             "auth",
@@ -43,7 +54,71 @@ fn spawn_chatgpt_login(config_dir: &Path, auth_base: &str) -> (Child, String) {
         }
     };
     child.stderr = Some(reader.into_inner());
-    (child, url)
+    let params = parse_query_params(&url);
+    let state = params.get("state").expect("state").clone();
+    let redirect_uri = params.get("redirect_uri").expect("redirect_uri");
+    let cb_addr = redirect_uri
+        .strip_prefix("http://")
+        .expect("http redirect")
+        .split('/')
+        .next()
+        .expect("cb host:port")
+        .to_owned();
+    (child, state, cb_addr)
+}
+
+fn proc_locks_has_flock_waiter(pid: u32, lock_ino: u64) -> bool {
+    let pid_str = pid.to_string();
+    let ino_str = lock_ino.to_string();
+    let Ok(contents) = std::fs::read_to_string("/proc/locks") else {
+        return false;
+    };
+    contents.lines().any(|line| {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        parts.len() >= 7
+            && parts[1] == "->"
+            && parts[2] == "FLOCK"
+            && parts[5] == pid_str
+            && parts[6].rsplit(':').next() == Some(ino_str.as_str())
+    })
+}
+
+fn assert_waits_for_lock<L>(
+    mut child: Child,
+    lock_path: &Path,
+    held_lock: L,
+    label: &str,
+    check_locked: impl Fn(),
+) {
+    use std::os::unix::fs::MetadataExt;
+
+    let pid = child.id();
+    let lock_ino = std::fs::metadata(lock_path).expect("stat lock file").ino();
+    let deadline = Instant::now() + STATE_WAIT;
+    loop {
+        if let Some(status) = child.try_wait().expect("poll locked child") {
+            drop(held_lock);
+            panic!("{label} exited early with {status} instead of waiting for lock");
+        }
+        if proc_locks_has_flock_waiter(pid, lock_ino) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(held_lock);
+            panic!("timed out waiting for {label} (pid {pid}) to block on flock");
+        }
+        pause_poll();
+    }
+    check_locked();
+    drop(held_lock);
+    let out = finished(child);
+    assert!(
+        out.status.success(),
+        "{label} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -70,13 +145,8 @@ fn oauth_callback_tolerates_preconnects_delays_200_until_exchange_and_aborts_on_
         write_http_response(&mut stream, 200, "application/json", &payload);
     });
 
-    let (login_child, authorize_url) =
+    let (login_child, state, cb_addr) =
         spawn_chatgpt_login(&config_dir, &format!("http://{token_addr}"));
-    let params = parse_query_params(&authorize_url);
-    let state = params.get("state").expect("state").clone();
-    let redirect_uri = params.get("redirect_uri").expect("redirect_uri");
-    let stripped = redirect_uri.strip_prefix("http://").expect("http redirect");
-    let cb_addr = stripped.split('/').next().expect("cb host:port").to_owned();
 
     drop(TcpStream::connect(&cb_addr).expect("idle preconnect"));
     {
@@ -85,32 +155,16 @@ fn oauth_callback_tolerates_preconnects_delays_200_until_exchange_and_aborts_on_
             .write_all(b"GET /auth/call")
             .expect("write partial request");
     }
-    {
-        let mut post = TcpStream::connect(&cb_addr).expect("post connect");
-        post.write_all(b"POST /auth/callback HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .expect("write post");
-        let mut resp = String::new();
-        let _ = post.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 405 "), "{resp}");
-    }
-    {
-        let mut fav = TcpStream::connect(&cb_addr).expect("favicon connect");
-        fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .expect("write favicon");
-        let mut resp = String::new();
-        let _ = fav.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 404 "), "{resp}");
-    }
-    {
-        let mut wrong_state = TcpStream::connect(&cb_addr).expect("wrong state connect");
-        wrong_state
-            .write_all(
-                b"GET /auth/callback?code=stale&state=wrong-st HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .expect("write wrong state");
-        let mut resp = String::new();
-        let _ = wrong_state.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+    for (req_line, expected_status) in [
+        ("POST /auth/callback", "HTTP/1.1 405 "),
+        ("GET /favicon.ico", "HTTP/1.1 404 "),
+        (
+            "GET /auth/callback?code=stale&state=wrong-st",
+            "HTTP/1.1 400 ",
+        ),
+    ] {
+        let resp = send_callback_request(&cb_addr, req_line);
+        assert!(resp.starts_with(expected_status), "{req_line}: {resp}");
     }
 
     let mut valid_cb = TcpStream::connect(&cb_addr).expect("valid callback connect");
@@ -159,55 +213,34 @@ fn oauth_callback_tolerates_preconnects_delays_200_until_exchange_and_aborts_on_
     assert!(out.status.success());
     assert!(token_server.join().is_ok());
 
-    let (fail_port, _fail_seen) =
+    let (fail_port, fail_seen) =
         spawn_http_server(|_req, _idx| (500, "text/plain", "boom".to_owned()));
-    let (fail_child, fail_url) =
+    let (fail_child, fail_state, fail_cb_addr) =
         spawn_chatgpt_login(&config_dir, &format!("http://127.0.0.1:{fail_port}"));
-    let fail_params = parse_query_params(&fail_url);
-    let fail_state = fail_params.get("state").expect("fail state");
-    let fail_redir = fail_params.get("redirect_uri").expect("redirect_uri");
-    let fail_cb_addr = fail_redir
-        .strip_prefix("http://")
-        .expect("http")
-        .split('/')
-        .next()
-        .expect("addr");
-    let mut fail_cb = TcpStream::connect(fail_cb_addr).expect("connect fail cb");
-    write!(
-        fail_cb,
-        "GET /auth/callback?code=c2&state={fail_state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    )
-    .expect("write fail cb");
-    let mut fail_cb_resp = String::new();
-    fail_cb
-        .read_to_string(&mut fail_cb_resp)
-        .expect("read fail cb resp");
+    let fail_cb_resp = send_callback_request(
+        &fail_cb_addr,
+        &format!("GET /auth/callback?code=c2&state={fail_state}"),
+    );
     assert!(
-        fail_cb_resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+        fail_cb_resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+            && fail_cb_resp.contains("Sign-in failed: token exchange was refused."),
         "{fail_cb_resp}"
     );
     let fail_out = fail_child.wait_with_output().expect("wait fail child");
     assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_stderr.contains("was refused with status 500"),
+        "{fail_stderr}"
+    );
+    assert_eq!(fail_seen.lock().expect("fail seen").len(), 1);
 
-    let (deny_child, deny_url) =
+    let (deny_child, deny_state, deny_cb_addr) =
         spawn_chatgpt_login(&config_dir, &format!("http://127.0.0.1:{fail_port}"));
-    let deny_params = parse_query_params(&deny_url);
-    let deny_state = deny_params.get("state").expect("deny state");
-    let deny_redir = deny_params.get("redirect_uri").expect("redirect_uri");
-    let deny_cb_addr = deny_redir
-        .strip_prefix("http://")
-        .expect("http")
-        .split('/')
-        .next()
-        .expect("addr");
-    let mut deny_cb = TcpStream::connect(deny_cb_addr).expect("connect deny cb");
-    write!(
-        deny_cb,
-        "GET /auth/callback?error=access_denied&state={deny_state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    )
-    .expect("write deny cb");
-    let mut deny_resp = String::new();
-    let _ = deny_cb.read_to_string(&mut deny_resp);
+    let deny_resp = send_callback_request(
+        &deny_cb_addr,
+        &format!("GET /auth/callback?error=access_denied&state={deny_state}"),
+    );
     assert!(deny_resp.starts_with("HTTP/1.1 400 "), "{deny_resp}");
     let deny_out = deny_child.wait_with_output().expect("wait deny child");
     assert_eq!(deny_out.status.code(), Some(1));
@@ -256,7 +289,6 @@ fn auth_list_rejects_symlinks_escaping_account_directory_and_allows_confined_sym
         .expect("run smenos auth list");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("sk-ant-outside-secret"), "{stdout}");
     assert_eq!(
         stdout,
         "confined\tanthropic\tapi_key\tvalid\nescaped\tunknown\tapi_key\tinvalid\n"
@@ -270,6 +302,7 @@ fn auth_login_and_remove_wait_for_auth_file_lock() {
     let account_dir = config_dir.join("accounts/openai");
     std::fs::create_dir_all(&account_dir).expect("mkdir account_dir");
     let auth_path = account_dir.join("auth.json");
+    let lock_path = account_dir.join("auth.json.lock");
 
     let held_lock = lock_auth_file(&auth_path).expect("acquire auth.json.lock");
     let mut login_child = clean_smenos_cmd(&config_dir, &config_dir)
@@ -285,27 +318,10 @@ fn auth_login_and_remove_wait_for_auth_file_lock() {
             .write_all(b"sk-locked-save-key\n")
             .expect("write api key");
     }
-    let (save_tx, save_rx) = mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let out = login_child.wait_with_output().expect("wait login");
-        let _ = save_tx.send(out);
+    assert_waits_for_lock(login_child, &lock_path, held_lock, "auth login", || {
+        assert!(!auth_path.exists());
     });
-    assert_eq!(
-        save_rx.recv_timeout(Duration::from_millis(80)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    );
-    assert!(!auth_path.exists());
-    drop(held_lock);
-    let login_out = save_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("login finished after unlock");
-    assert!(
-        login_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&login_out.stderr)
-    );
     assert!(auth_path.is_file());
-    assert!(waiter.join().is_ok());
 
     let held_remove_lock = lock_auth_file(&auth_path).expect("acquire remove lock");
     let remove_child = clean_smenos_cmd(&config_dir, &config_dir)
@@ -315,27 +331,16 @@ fn auth_login_and_remove_wait_for_auth_file_lock() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn locked remove");
-    let (rem_tx, rem_rx) = mpsc::channel();
-    let rem_waiter = std::thread::spawn(move || {
-        let out = remove_child.wait_with_output().expect("wait remove");
-        let _ = rem_tx.send(out);
-    });
-    assert_eq!(
-        rem_rx.recv_timeout(Duration::from_millis(80)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    );
-    assert!(account_dir.exists());
-    drop(held_remove_lock);
-    let rem_out = rem_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("remove finished after unlock");
-    assert!(
-        rem_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rem_out.stderr)
+    assert_waits_for_lock(
+        remove_child,
+        &lock_path,
+        held_remove_lock,
+        "auth remove",
+        || {
+            assert!(account_dir.exists());
+        },
     );
     assert!(!account_dir.exists());
-    assert!(rem_waiter.join().is_ok());
 }
 
 #[test]

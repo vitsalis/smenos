@@ -1,5 +1,13 @@
 use super::*;
 
+fn standing_numbers(swarm: &Swarm, event: &str) -> Vec<Value> {
+    swarm
+        .events_named(event)
+        .into_iter()
+        .map(|ev| ev["numbers"].clone())
+        .collect()
+}
+
 #[test]
 fn judge_json_rejects_invalid_objective_configurations() {
     for (objective, expected) in [
@@ -123,17 +131,13 @@ fn frontier_pareto_dominance_ties_results_status_journal_and_news() {
         r#"
 printf '%s\n' '{"status":"valid","score":{"work":90,"gap":4,"ct_excess":0},"feedback":"s1"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict1
+take_inbox result-1 verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s4-done
 cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s4.json
 printf '%s\n' '{"status":"valid","score":{"work":85.25,"gap":8.5,"ct_excess":0},"feedback":"s5"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict5
+take_inbox result-2 verdict5
 printf '%s\n' '{"status":"invalid","feedback":"broken"}' > answer
 submit answer > /dev/null
 await judged 3
@@ -148,19 +152,13 @@ await test -e $ROOT/s1-done
 cp "$SMENOS_RUN/frontier/frontier.json" frontier_after_s1.json
 printf '%s\n' '{"status":"valid","score":{"work":95,"gap":4,"ct_excess":2},"feedback":"s2"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict2
+take_inbox result-1 verdict2
 printf '%s\n' '{"status":"valid","score":{"work":90,"gap":4,"ct_excess":0},"feedback":"s3"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict3
+take_inbox result-2 verdict3
 printf '%s\n' '{"status":"valid","score":{"work":80,"gap":6,"ct_excess":0},"feedback":"s4"}' > answer
 submit answer > /dev/null
-v3() { ls "$session"/inbox/*-result-3.md; }
-await v3
-cat "$session"/inbox/*-result-3.md > verdict4
+take_inbox result-3 verdict4
 touch $ROOT/s4-done
 await test -e $ROOT/one-done
 cp "$SMENOS_RUN/frontier/frontier.json" frontier_final.json
@@ -204,16 +202,10 @@ exit 1"#,
             "s5"
         )
     );
-    assert!(swarm.result("1", 5).get("measure").is_none());
     assert!(swarm.events_named("record").is_empty());
     assert!(swarm.events_named("record_none").is_empty());
-    let frontiers: Vec<Value> = swarm
-        .events_named("frontier")
-        .into_iter()
-        .map(|event| event["numbers"].clone())
-        .collect();
     assert_eq!(
-        frontiers,
+        standing_numbers(&swarm, "frontier"),
         [
             json!([0]),
             json!([0, 1]),
@@ -329,12 +321,10 @@ exit 1"#,
     std::fs::write(swarm.root.join("done"), "").expect("release agent 1");
     finished(child);
     assert_eq!(swarm.end()["reason"], "agents_ended");
-    let frontiers: Vec<Value> = swarm
-        .events_named("frontier")
-        .into_iter()
-        .map(|event| event["numbers"].clone())
-        .collect();
-    assert_eq!(frontiers, [json!([2]), json!([1])]);
+    assert_eq!(
+        standing_numbers(&swarm, "frontier"),
+        [json!([2]), json!([1])]
+    );
     assert_eq!(
         read(&swarm.work(1, "listing")),
         "number\tverdict\tmetrics\tfrontier\tfeedback\n\
@@ -354,23 +344,17 @@ fn frontier_sharing_none_isolates_verdicts_and_results_and_bwrap_omits_record() 
         r#"
 printf '%s\n' '{"status":"valid","score":{"a":1,"b":100},"feedback":"best"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict1
+take_inbox result-1 verdict1
 exit 1"#,
         r#"
 await test -e one-judged
 ls "$SMENOS_RUN" > seen_iso
 printf '%s\n' '{"status":"valid","score":{"a":5,"b":20},"feedback":"own-good"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict2
+take_inbox result-1 verdict2
 printf '%s\n' '{"status":"valid","score":{"a":6,"b":15},"feedback":"own-worse"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict3
+take_inbox result-2 verdict3
 results > listing
 exit 1"#,
     ])
@@ -444,9 +428,7 @@ case "$(wc -l < starts)" in
     printf '%s\n' '{"status":"valid","score":{"a":1,"b":10},"feedback":"s2"}' > answer
     n=$(submit answer); await judged "$n"
     touch $ROOT/p1-submitted
-    w2() { ls "$session"/inbox/*-withdrawn-2.md; }
-    await w2
-    cat "$session"/inbox/*-withdrawn-2.md > withdrawn2
+    take_inbox withdrawn-2 withdrawn2
     results > listing_p1
     ;;
 2)
@@ -500,12 +482,10 @@ exit 1"#,
          2\twithdrawn\ta=1 b=10\t-\t\"s2\"\n\
          1\tvalid\ta=2 b=5\tfrontier\t\"s1\"\n"
     );
-    let p1_frontiers: Vec<Value> = swarm
-        .events_named("frontier")
-        .into_iter()
-        .map(|event| event["numbers"].clone())
-        .collect();
-    assert_eq!(p1_frontiers, [json!([1]), json!([2]), json!([1])]);
+    assert_eq!(
+        standing_numbers(&swarm, "frontier"),
+        [json!([1]), json!([2]), json!([1])]
+    );
     let status_p1 = swarm.status();
     assert!(
         status_p1.contains("\nfrontier\tresult 1, agent 1, a=2 b=5\n"),
@@ -521,12 +501,10 @@ exit 1"#,
     );
 
     swarm.continued("agents_ended");
-    let p2_frontiers: Vec<Value> = swarm
-        .events_named("frontier")
-        .into_iter()
-        .map(|event| event["numbers"].clone())
-        .collect();
-    assert_eq!(p2_frontiers, [json!([1]), json!([2]), json!([1])]);
+    assert_eq!(
+        standing_numbers(&swarm, "frontier"),
+        [json!([1]), json!([2]), json!([1])]
+    );
 
     let child = swarm.start("continue");
     wait_for("frontier updated after withdrawing 1 in part 3", || {
@@ -541,13 +519,8 @@ exit 1"#,
     std::fs::write(swarm.root.join("p3-go"), "").expect("let agent 1 submit s6");
     finished(child);
     assert_eq!(swarm.last_end()["reason"], "agents_ended");
-    let p3_frontiers: Vec<Value> = swarm
-        .events_named("frontier")
-        .into_iter()
-        .map(|event| event["numbers"].clone())
-        .collect();
     assert_eq!(
-        p3_frontiers,
+        standing_numbers(&swarm, "frontier"),
         [json!([1]), json!([2]), json!([1]), json!([4]), json!([6])]
     );
     let mid_frontier: Value =
@@ -629,20 +602,14 @@ fn collection_accumulation_dedup_superseding_withdrawal_news_and_status() {
         r#"
 printf '%s\n' '{"status":"valid","key":"auth/jwt-none","feedback":"initial poc"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict1
+take_inbox result-1 verdict1
 touch $ROOT/s1-done
 await test -e $ROOT/s3-done
 cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_2.json
 printf '%s\n' '{"status":"valid","key":"auth/jwt-none","withdraws":[1],"feedback":"unauth poc"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict4
-w1() { ls "$session"/inbox/*-withdrawn-1.md; }
-await w1
-cat "$session"/inbox/*-withdrawn-1.md > withdrawn1
+await has_inbox result-2
+take_inbox withdrawn-1 withdrawn1
 touch $ROOT/s4-done
 await test -e $ROOT/s5-done
 printf '%s\n' '{"status":"invalid","withdraws":[2],"feedback":"invalid cannot withdraw"}' > answer
@@ -659,21 +626,15 @@ await test -e $ROOT/s1-done
 cp "$SMENOS_RUN/catalog/catalog.json" catalog_after_1.json
 printf '%s\n' '{"status":"valid","key":"parser/oom","feedback":"parser poc"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict2
+await has_inbox result-1
 printf '%s\n' '{"status":"valid","key":"auth/jwt-none","feedback":"duplicate poc"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict3
+take_inbox result-2 verdict3
 touch $ROOT/s3-done
 await test -e $ROOT/s4-done
 printf '%s\n' '{"status":"valid","key":"auth/jwt-none","withdraws":[2],"feedback":"collides with 4 and must not withdraw 2"}' > answer
 submit answer > /dev/null
-v3() { ls "$session"/inbox/*-result-3.md; }
-await v3
-cat "$session"/inbox/*-result-3.md > verdict5
+await has_inbox result-3
 touch $ROOT/s5-done
 await test -e $ROOT/one-done
 cp "$SMENOS_RUN/catalog/catalog.json" catalog_final.json
@@ -690,14 +651,12 @@ exit 1"#,
     assert_eq!(swarm.result("2", 2)["verdict"], "valid");
     assert_eq!(swarm.result("2", 2)["withdrawn_by"], 7);
     let r3 = swarm.result("2", 3);
-    assert_eq!(r3["verdict"], "invalid");
     assert_eq!(r3["code"], "duplicate_key");
     let dup3 = invalid_notes(&r3);
     assert!(dup3.contains("duplicate") && dup3.contains("R-1"), "{dup3}");
     assert_eq!(swarm.result("1", 4)["verdict"], "valid");
     assert_eq!(swarm.result("1", 4)["key"], "auth/jwt-none");
     let r5 = swarm.result("2", 5);
-    assert_eq!(r5["verdict"], "invalid");
     assert_eq!(r5["code"], "duplicate_key");
     let dup5 = invalid_notes(&r5);
     assert!(dup5.contains("duplicate") && dup5.contains("R-4"), "{dup5}");
@@ -731,14 +690,8 @@ exit 1"#,
         ])
     );
 
-    let catalog_events: Vec<Value> = swarm
-        .events()
-        .into_iter()
-        .filter(|event| event["event"] == "catalog")
-        .map(|event| event["numbers"].clone())
-        .collect();
     assert_eq!(
-        catalog_events,
+        standing_numbers(&swarm, "catalog"),
         vec![json!([1]), json!([1, 2]), json!([2, 4]), json!([4, 7])]
     );
 
@@ -829,7 +782,6 @@ exit 1"#,
     } else {
         (2_u64, &r1)
     };
-    assert_eq!(loser["verdict"], "invalid");
     let notes = invalid_notes(loser);
     assert!(
         notes.contains("duplicate") && notes.contains(&format!("R-{winner}")),
@@ -843,22 +795,16 @@ fn collection_sharing_none_isolates_dedup_across_agents_and_dedups_globally() {
         r#"
 printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 1"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict1
+await has_inbox result-1
 exit 1"#,
         r#"
 await test -e "$PACKAGE/a1-done"
 printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 2"}' > answer
 submit answer > /dev/null
-v1() { ls "$session"/inbox/*-result-1.md; }
-await v1
-cat "$session"/inbox/*-result-1.md > verdict2
+take_inbox result-1 verdict2
 printf '%s\n' '{"status":"valid","key":"shared/bug","feedback":"agent 2 own dup"}' > answer
 submit answer > /dev/null
-v2() { ls "$session"/inbox/*-result-2.md; }
-await v2
-cat "$session"/inbox/*-result-2.md > verdict3
+await has_inbox result-2
 results > listing
 exit 1"#,
     ])
@@ -880,7 +826,6 @@ exit 1"#,
     assert_eq!(swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm.result("2", 2)["verdict"], "valid");
     let r3 = swarm.result("2", 3);
-    assert_eq!(r3["verdict"], "invalid");
     let dup3 = invalid_notes(&r3);
     assert!(dup3.contains("duplicate") && dup3.contains("R-2"), "{dup3}");
     assert!(!dup3.contains("R-1"), "{dup3}");

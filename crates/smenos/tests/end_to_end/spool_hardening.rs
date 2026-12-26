@@ -2,15 +2,58 @@ use super::*;
 
 #[test]
 fn status_detects_crashed_supervisor_while_preserving_live_and_ended_states() {
+    struct KillPidLog(PathBuf);
+    impl Drop for KillPidLog {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                for line in text.lines() {
+                    let pid = line.trim();
+                    if !pid.is_empty() {
+                        let _ = Command::new("kill")
+                            .args(["-s", "KILL", pid])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+
     let swarm = Swarm::new(&[r#"
-echo "$$" > "$ROOT/agent-pid"
+echo "$$" >> "$ROOT/spawned-pids"
 now=$(date +%s)
 printf '{"event":"model","at":%s,"turn":1,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0,"seconds":1}\n' "$now" >> "$session/journal.jsonl"
 echo 'hold drain1 1' > answer
 submit answer > number
-exec sleep 100000
+mkfifo "$session/work/hold.fifo"
+exec 9<>"$session/work/hold.fifo"
+read _ <&9
 "#])
     .with("context_window_tokens", json!(10_000_000));
+    let pid_log = swarm.root.join("spawned-pids");
+    let _pid_guard = KillPidLog(pid_log.clone());
+    let judge_fifo = swarm.package.join("open-drain1.fifo");
+    mkfifo(&judge_fifo);
+    let judge_cmd = format!(
+        r#"
+echo "$$" >> "{pids}"
+touch "$PACKAGE/started-drain1"
+read _ < "{fifo}"
+echo '{{"status":"valid","score":1,"feedback":"ok"}}'
+"#,
+        pids = pid_log.display(),
+        fifo = judge_fifo.display()
+    );
+    let swarm = swarm.manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+    }));
     swarm.config_write();
     let mut supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
@@ -44,11 +87,17 @@ exec sleep 100000
 
     signal(&supervisor, "KILL");
     exited(&mut supervisor);
-    let killed_agent = Command::new("kill")
-        .args(["-s", "KILL", read(&swarm.root.join("agent-pid")).trim()])
-        .status()
-        .expect("kill agent");
-    assert!(killed_agent.success());
+    for pid in read(&pid_log)
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     assert!(swarm.events_named("end").is_empty());
 
     let crashed_status = swarm.status();
@@ -69,34 +118,14 @@ exec sleep 100000
         "{crashed_status}"
     );
 
-    let mut entries_before: Vec<String> = std::fs::read_dir(&swarm.run)
-        .expect("read run dir")
-        .map(|entry| {
-            entry
-                .expect("dir entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    entries_before.sort();
+    let entries_before = dir_file_names(&swarm.run);
     std::fs::set_permissions(&swarm.run, std::fs::Permissions::from_mode(0o555))
         .expect("make run dir read-only");
     let ro_status = swarm.status();
     std::fs::set_permissions(&swarm.run, std::fs::Permissions::from_mode(0o755))
         .expect("restore run dir permissions");
     assert!(ro_status.starts_with("run\tcrashed\n"), "{ro_status}");
-    let mut entries_after: Vec<String> = std::fs::read_dir(&swarm.run)
-        .expect("read run dir")
-        .map(|entry| {
-            entry
-                .expect("dir entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    entries_after.sort();
+    let entries_after = dir_file_names(&swarm.run);
     assert_eq!(entries_before, entries_after);
 
     let now = std::time::SystemTime::now()
@@ -159,6 +188,17 @@ exec sleep 100000
 
     signal(&drain_supervisor, "KILL");
     exited(&mut drain_supervisor);
+    for pid in read(&pid_log)
+        .lines()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     let crashed_drain = swarm.status();
     assert!(
         crashed_drain.starts_with("run\tcrashed\n"),
@@ -173,12 +213,13 @@ exec sleep 100000
         "{crashed_drain}"
     );
 
-    std::fs::write(swarm.package.join("open-drain1"), "").expect("open gate");
+    let release_judge = release_fifo_async(&judge_fifo);
     let drained = swarm
         .command("drain")
         .stdin(Stdio::null())
         .output()
         .expect("finish drain");
+    release_judge.join().expect("join judge fifo releaser");
     assert!(
         drained.status.success(),
         "{}",
@@ -199,7 +240,7 @@ exec sleep 100000
 fn under_bwrap_standard_spool_resists_retained_dirfd_mkdirat_dos_and_symlink_chmod_race() {
     let swarm = Swarm::new(&[r#"
 victim=$(cat "$PACKAGE/victim_path")
-python3 - "$SMENOS_RUN/submit/1" "$victim" <<'PY'
+python3 - "$SMENOS_RUN/submit/1" "$victim" <<'PY' || exit 2
 import os, sys, threading, time
 
 spool, victim = sys.argv[1], sys.argv[2]
@@ -219,8 +260,9 @@ def run_dos(name, payload):
     reply = live + ".reply"
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "request.json"), "w") as f:
-        f.write(payload)
+    if payload is not None:
+        with open(os.path.join(tmp, "request.json"), "w") as f:
+            f.write(payload)
     os.mkdir(os.path.join(tmp, "seed"))
     stop = threading.Event()
     t = threading.Thread(target=start_mkdir_storm, args=(dirfd, stop), daemon=True)
@@ -235,24 +277,8 @@ def run_dos(name, payload):
 
 dos_handles = [
     run_dos("dos_results.results", '{}'),
+    run_dos("dos_raw", None),
 ]
-
-raw_tmp = os.path.join(spool, "dos_raw.tmp")
-raw_live = os.path.join(spool, "dos_raw")
-raw_reply = raw_live + ".reply"
-os.mkdir(raw_tmp)
-raw_dirfd = os.open(raw_tmp, os.O_RDONLY | os.O_DIRECTORY)
-os.mkdir(os.path.join(raw_tmp, "seed"))
-raw_stop = threading.Event()
-raw_thread = threading.Thread(target=start_mkdir_storm, args=(raw_dirfd, raw_stop), daemon=True)
-raw_thread.start()
-os.rename(raw_tmp, raw_live)
-deadline = time.monotonic() + 5.0
-while not os.path.exists(raw_reply) and time.monotonic() < deadline:
-    time.sleep(0.01)
-assert os.path.exists(raw_reply), "no reply for dos_raw"
-os.remove(raw_reply)
-dos_handles.append((raw_dirfd, raw_stop, raw_thread))
 
 def swap_symlink_storm(dirfd, victim, stop_event):
     flip = 0
@@ -334,6 +360,8 @@ for dirfd, stop, t in dos_handles:
     stop.set()
     t.join(timeout=2.0)
     os.close(dirfd)
+with open("dos_ok", "w") as f:
+    f.write("ok\n")
 PY
 echo 5 > answer
 n=$(submit answer) || exit 2
@@ -365,6 +393,7 @@ exit 1
         victim_mode
     );
 
+    assert_eq!(read(&swarm.work(1, "dos_ok")), "ok\n");
     let good_sub: u64 = read(&swarm.work(1, "good_sub"))
         .trim()
         .parse()
@@ -372,16 +401,7 @@ exit 1
     assert_eq!(swarm.result("1", good_sub)["verdict"], "valid");
     assert_eq!(swarm.result("1", good_sub)["measure"], 5.0);
 
-    let leftover: Vec<String> = std::fs::read_dir(swarm.run.join("submit-work"))
-        .expect("read submit-work")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let leftover = dir_file_names(&swarm.run.join("submit-work"));
     assert!(
         leftover.is_empty(),
         "submit-work must be empty after run completion: {leftover:?}"
@@ -403,7 +423,7 @@ echo $? > cli_ctrl_code
 
 printf 'untouched\n' > victim.txt
 
-python3 - "$SMENOS_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY'
+python3 - "$SMENOS_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY' || exit 2
 import ctypes, json, os, platform, sys, threading, time
 
 spool, secret, victim = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -539,94 +559,79 @@ except OSError:
     pass
 os.close(fchmod_fd)
 
-for i in range(4):
-    tmp = os.path.join(spool, f"exchange_{i}.tmp")
-    live = os.path.join(spool, f"exchange_{i}")
+def run_race(tag, prepare, make_loop, cleanup=None):
+    tmp = os.path.join(spool, f"{tag}.tmp")
+    live = os.path.join(spool, tag)
     os.mkdir(tmp)
     dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
     with open(os.path.join(tmp, "request.json"), "w") as f:
         f.write('{"files":["answer"]}')
     with open(os.path.join(tmp, "att.answer"), "w") as f:
         f.write("11\n")
-    os.symlink(secret, os.path.join(tmp, "att.decoy"))
+    prepare(tmp)
     stop = threading.Event()
-    def exchange_loop(fd=dirfd, ev=stop):
-        while not ev.is_set():
-            renameat2_exchange(fd, b"att.answer", fd, b"att.decoy")
-    t = threading.Thread(target=exchange_loop, daemon=True)
+    t = threading.Thread(target=make_loop(dirfd, stop), daemon=True)
     t.start()
     os.rename(tmp, live)
     wait_reply(live)
     stop.set()
     t.join(timeout=2.0)
     os.close(dirfd)
+    if cleanup is not None:
+        cleanup()
+
+for i in range(4):
+    def prep_ex(tmp):
+        os.symlink(secret, os.path.join(tmp, "att.decoy"))
+    def loop_ex(fd, ev):
+        def fn():
+            while not ev.is_set():
+                renameat2_exchange(fd, b"att.answer", fd, b"att.decoy")
+        return fn
+    run_race(f"exchange_{i}", prep_ex, loop_ex)
 
 side_dir = os.path.join(spool, "side_exchange.tmp")
 os.mkdir(side_dir)
 side_fd = os.open(side_dir, os.O_RDONLY | os.O_DIRECTORY)
 for i in range(4):
-    tmp = os.path.join(spool, f"cross_exchange_{i}.tmp")
-    live = os.path.join(spool, f"cross_exchange_{i}")
-    os.mkdir(tmp)
-    dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "request.json"), "w") as f:
-        f.write('{"files":["answer"]}')
-    with open(os.path.join(tmp, "att.answer"), "w") as f:
-        f.write("11\n")
     evil_name = f"evil_{i}"
-    os.symlink(secret, os.path.join(side_dir, evil_name))
-    stop = threading.Event()
-    def cross_loop(fd=dirfd, sfd=side_fd, ename=evil_name.encode(), ev=stop):
-        while not ev.is_set():
-            renameat2_exchange(fd, b"att.answer", sfd, ename)
-    t = threading.Thread(target=cross_loop, daemon=True)
-    t.start()
-    os.rename(tmp, live)
-    wait_reply(live)
-    stop.set()
-    t.join(timeout=2.0)
-    os.close(dirfd)
-    try:
-        os.unlink(evil_name, dir_fd=side_fd)
-    except OSError:
-        pass
+    def prep_cross(_tmp, ename=evil_name):
+        os.symlink(secret, os.path.join(side_dir, ename))
+    def loop_cross(fd, ev, ename=evil_name.encode()):
+        def fn():
+            while not ev.is_set():
+                renameat2_exchange(fd, b"att.answer", side_fd, ename)
+        return fn
+    def clean_cross(ename=evil_name):
+        try:
+            os.unlink(ename, dir_fd=side_fd)
+        except OSError:
+            pass
+    run_race(f"cross_exchange_{i}", prep_cross, loop_cross, clean_cross)
 os.close(side_fd)
 os.rmdir(side_dir)
 
 for i in range(4):
-    tmp = os.path.join(spool, f"swap_{i}.tmp")
-    live = os.path.join(spool, f"swap_{i}")
-    os.mkdir(tmp)
-    dirfd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
-    with open(os.path.join(tmp, "request.json"), "w") as f:
-        f.write('{"files":["answer"]}')
-    with open(os.path.join(tmp, "att.answer"), "w") as f:
-        f.write("11\n")
-    stop = threading.Event()
-    def swap_loop(fd=dirfd, ev=stop):
-        flip = 0
-        while not ev.is_set():
-            try:
-                os.unlink("att.answer", dir_fd=fd)
-            except OSError:
-                pass
-            try:
-                if flip % 2 == 0:
-                    os.symlink(secret, "att.answer", dir_fd=fd)
-                else:
-                    wfd = os.open("att.answer", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
-                    os.write(wfd, b"11\n")
-                    os.close(wfd)
-            except OSError:
-                pass
-            flip += 1
-    t = threading.Thread(target=swap_loop, daemon=True)
-    t.start()
-    os.rename(tmp, live)
-    wait_reply(live)
-    stop.set()
-    t.join(timeout=2.0)
-    os.close(dirfd)
+    def loop_swap(fd, ev):
+        def fn():
+            flip = 0
+            while not ev.is_set():
+                try:
+                    os.unlink("att.answer", dir_fd=fd)
+                except OSError:
+                    pass
+                try:
+                    if flip % 2 == 0:
+                        os.symlink(secret, "att.answer", dir_fd=fd)
+                    else:
+                        wfd = os.open("att.answer", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+                        os.write(wfd, b"11\n")
+                        os.close(wfd)
+                except OSError:
+                    pass
+                flip += 1
+        return fn
+    run_race(f"swap_{i}", lambda _tmp: None, loop_swap)
 
 numsym_live = os.path.join(spool, "numsym")
 os.symlink(victim, numsym_live + ".reply")
@@ -709,10 +714,7 @@ exit 1
     assert_eq!(swarm.result("1", good_sub)["verdict"], "valid");
     assert_eq!(swarm.result("1", good_sub)["measure"], 3.0);
 
-    let mut stack = vec![swarm.run.join("results")];
-    if swarm.run.join("record").exists() {
-        stack.push(swarm.run.join("record"));
-    }
+    let mut stack = vec![swarm.run.join("results"), swarm.run.join("record")];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).expect("walk results") {
             let path = entry.expect("entry").path();
@@ -736,16 +738,7 @@ exit 1
     }
     assert_eq!(read(&host_secret), secret_text);
 
-    let leftover: Vec<String> = std::fs::read_dir(swarm.run.join("submit-work"))
-        .expect("read submit-work")
-        .map(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
+    let leftover = dir_file_names(&swarm.run.join("submit-work"));
     assert!(
         leftover.is_empty(),
         "submit-work must be empty after run end: {leftover:?}"
@@ -831,7 +824,34 @@ exit 1
     .with("max_submission_files", json!(1500))
     .with("minutes", json!(0.5));
 
-    folder_swarm.ended("agents_ended");
+    folder_swarm.config_write();
+    let limited_out = finished(
+        Command::new("sh")
+            .args(["-c", "ulimit -n 256 && exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_smenos"))
+            .arg("run")
+            .arg(&folder_swarm.run)
+            .env("SMENOS_CONFIG_DIR", folder_swarm.config_dir())
+            .env(
+                "SMENOS_TEST_AGENT_PROGRAM",
+                folder_swarm
+                    .test_agent_program
+                    .as_ref()
+                    .expect("scripted agent"),
+            )
+            .env("SMENOS_TEST_CONTINUE_WAIT_SECONDS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fd-limited smenos run"),
+    );
+    assert!(
+        limited_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&limited_out.stderr)
+    );
+    assert_eq!(folder_swarm.end()["reason"], "agents_ended");
 
     let raw_num: u64 = read(&folder_swarm.work(1, "raw_num"))
         .trim()

@@ -74,7 +74,6 @@ esac"#])
     );
 
     let replace_swarm = Swarm::new(&[r#"
-echo start >> starts
 if [ ! -e "$ROOT/part2" ]; then
   printf '{"event":"model","input_tokens":1000000,"cached_input_tokens":500000,"output_tokens":250000}\n' >> "$session/journal.jsonl"
   exit 1
@@ -96,13 +95,10 @@ fi"#])
     replace_swarm.ended("agents_ended");
     assert_eq!(replace_swarm.end()["spend_dollars"], 2.5);
 
-    let replace_swarm = replace_swarm
-        .with("model", json!("model-b"))
-        .with("budget_dollars", json!(20.0))
-        .with(
-            "prices",
-            json!({"input": 20.0, "cached_input": 10.0, "output": 40.0}),
-        );
+    let replace_swarm = replace_swarm.with("model", json!("model-b")).with(
+        "prices",
+        json!({"input": 20.0, "cached_input": 10.0, "output": 40.0}),
+    );
     replace_swarm.config_write();
     replace_swarm.replace(1);
 
@@ -222,10 +218,35 @@ idle"#])
     let dual_overflow = Swarm::new(&["exit 1", "exit 1"]);
     dual_overflow.ended_failed("agents_ended");
     let mut journal_text = read(&dual_overflow.run.join("journal.jsonl"));
+    let replaced_prices = json!({"input": 1.0, "cached_input": 0.5, "output": 2.0});
     journal_text.push_str(&format!(
         "{}\n{}\n",
-        json!({"event": "agent_replaced", "at": 2000, "agent": 1, "dollars": 1e308}),
-        json!({"event": "agent_replaced", "at": 2001, "agent": 2, "dollars": 1e308}),
+        json!({
+            "event": "agent_replaced",
+            "at": 2000,
+            "agent": 1,
+            "leg": 2,
+            "model": "model-under-test",
+            "prices": replaced_prices,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "dollars": 1e308,
+            "trace_offset": 0,
+        }),
+        json!({
+            "event": "agent_replaced",
+            "at": 2001,
+            "agent": 2,
+            "leg": 2,
+            "model": "model-under-test",
+            "prices": replaced_prices,
+            "input_tokens": 0,
+            "cached_input_tokens": 0,
+            "output_tokens": 0,
+            "dollars": 1e308,
+            "trace_offset": 0,
+        }),
     ));
     std::fs::write(dual_overflow.run.join("journal.jsonl"), journal_text)
         .expect("append huge replaced events");
@@ -249,7 +270,9 @@ idle"#])
         );
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
-            err.starts_with("smenos: ") && !err.contains("panicked"),
+            err.starts_with("smenos: ")
+                && err.contains("overflows finite dollars")
+                && !err.contains("panicked"),
             "{subcommand}: {err}"
         );
     }
@@ -294,6 +317,20 @@ idle"#])
     );
 }
 
+#[track_caller]
+fn assert_secrets_redacted(swarm: &Swarm, labeled_texts: &[(&str, &str)], secrets: &[&str]) {
+    let journal = read(&swarm.run.join("journal.jsonl"));
+    for secret in secrets {
+        assert!(
+            !journal.contains(secret),
+            "journal leaked {secret}: {journal}"
+        );
+        for (label, text) in labeled_texts {
+            assert!(!text.contains(secret), "{label} leaked {secret}: {text}");
+        }
+    }
+}
+
 #[test]
 fn usage_limit_quiesces_same_credential_cohort_keeps_other_provider_and_continues() {
     let swarm = Swarm::new(&[
@@ -301,7 +338,7 @@ fn usage_limit_quiesces_same_credential_cohort_keeps_other_provider_and_continue
 if grep -q "cohort-a-fresh" "$session/config.json"; then
     printf '3\n' > answer
     n=$(submit answer) || exit 2
-    until results | grep -q "^$n	"; do sleep 0.02; done
+    await judged "$n"
     exit 0
 fi
 touch "$ROOT/a1-ready"
@@ -329,7 +366,7 @@ touch "$ROOT/b4-ready"
 await test -e "$ROOT/release-4"
 printf '7\n' > answer
 n=$(submit answer) || exit 2
-until results | grep -q "^$n	"; do sleep 0.02; done
+await judged "$n"
 exit 0"#,
     ])
     .allow_restarts()
@@ -473,21 +510,14 @@ exit 0"#,
         "{final_status}"
     );
 
-    let journal = read(&swarm.run.join("journal.jsonl"));
-    for secret in ["cohort-a", "cohort-b", "auth.json"] {
-        assert!(
-            !journal.contains(secret),
-            "journal leaked {secret}: {journal}"
-        );
-        assert!(
-            !live_status.contains(secret),
-            "live status leaked {secret}: {live_status}"
-        );
-        assert!(
-            !final_status.contains(secret),
-            "final status leaked {secret}: {final_status}"
-        );
-    }
+    assert_secrets_redacted(
+        &swarm,
+        &[
+            ("live status", &live_status),
+            ("final status", &final_status),
+        ],
+        &["cohort-a", "cohort-b", "auth.json"],
+    );
 
     std::fs::write(swarm.root.join("part2"), "").expect("mark part2");
     let swarm = swarm.with("account", json!("cohort-a-fresh")).with(
@@ -619,15 +649,12 @@ exit 3"#,
         ),
         "{final_status}"
     );
-    let journal = read(&swarm.run.join("journal.jsonl"));
-    for secret in ["second-a", "second-b"] {
-        assert!(
-            !journal.contains(secret),
-            "journal leaked {secret}: {journal}"
-        );
-        assert!(
-            !final_status.contains(secret),
-            "status leaked {secret}: {final_status}"
-        );
-    }
+    assert_secrets_redacted(
+        &swarm,
+        &[
+            ("live status", &live_status),
+            ("final status", &final_status),
+        ],
+        &["second-a", "second-b", "auth.json"],
+    );
 }

@@ -161,15 +161,9 @@ idle"#,
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
     assert_eq!(read(&swarm.run.join("agents/1/task.md")), task_before);
     assert_eq!(read(&swarm.run.join("agents/1/config.json")), cfg_before);
-    let has_continues_msg = std::fs::read_dir(swarm.run.join("agents/1/inbox"))
-        .expect("read inbox")
-        .any(|entry| {
-            entry
-                .expect("inbox entry")
-                .file_name()
-                .to_string_lossy()
-                .ends_with("-continues.md")
-        });
+    let has_continues_msg = inbox_names(&swarm, 1)
+        .iter()
+        .any(|name| name.ends_with("-continues.md"));
     assert!(
         !has_continues_msg,
         "drain must not send continue inbox messages"
@@ -270,20 +264,7 @@ idle"#])
     std::fs::remove_dir_all(proxy_swarm.root.join("smenos-config/accounts/openai"))
         .expect("remove agent account dir");
 
-    let proxy_drain = proxy_swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run proxy drain");
-    assert!(
-        proxy_drain.status.success(),
-        "{}",
-        String::from_utf8_lossy(&proxy_drain.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&proxy_drain.stdout),
-        "smenos: the run ended: drained\n"
-    );
+    proxy_swarm.drain_ended(&[], "drained");
     assert_eq!(proxy_swarm.events_named("agent_start").len(), 1);
     assert_eq!(read(&proxy_swarm.work(1, "starts")), "start\n");
     assert_eq!(
@@ -376,22 +357,7 @@ exit 1"#,
     std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear limit");
     std::fs::remove_file(swarm.package.join("trigger-limit")).expect("clear trigger");
 
-    let drain1 = swarm
-        .command("drain")
-        .args(["--max-submissions=1"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run bounded drain");
-    assert!(
-        drain1.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drain1.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&drain1.stdout),
-        "smenos: the run ended: drain_limit\n"
-    );
-    assert_eq!(swarm.last_end()["reason"], "drain_limit");
+    swarm.drain_ended(&["--max-submissions=1"], "drain_limit");
     assert_eq!(swarm.events_named("agent_start").len(), 3);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 30.0));
@@ -471,11 +437,9 @@ fn swarm_drain_zero_pending_and_invalid_args() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
 printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-touch "$ROOT/ready"
 idle"#])
     .with("context_window_tokens", json!(10_000_000))
     .with("budget_dollars", json!(1.0));
-    swarm.config_write();
 
     let nonexistent = swarm_command()
         .args([
@@ -494,21 +458,6 @@ idle"#])
     let uninit = swarm.refuses("drain", &[]);
     assert!(uninit.contains("never ran"), "{uninit}");
 
-    for bad_args in [
-        &["--max-submissions"][..],
-        &["--max-submissions="],
-        &["--max-submissions", "0"],
-        &["--max-submissions", "abc"],
-        &["--max-submissions", "1", "--max-submissions", "2"],
-        &["--unknown", "1"],
-    ] {
-        let stderr = swarm.refuses("drain", bad_args);
-        assert!(
-            stderr.starts_with("smenos: "),
-            "expected typed error for {bad_args:?}, got {stderr:?}"
-        );
-    }
-
     let running = Swarm::new(&[r#"
 touch "$ROOT/live"
 idle"#]);
@@ -524,21 +473,27 @@ idle"#]);
     assert_eq!(swarm.events_named("agent_start").len(), 1);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
 
-    let zero_drain = swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain zero pending on budget-capped run");
-    assert!(
-        zero_drain.status.success(),
-        "{}",
-        String::from_utf8_lossy(&zero_drain.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&zero_drain.stdout),
-        "smenos: the run ended: drained\n"
-    );
-    assert_eq!(swarm.last_end()["reason"], "drained");
+    for (bad_args, expected_needle) in [
+        (&["--max-submissions"][..], "--max-submissions"),
+        (&["--max-submissions="], "--max-submissions"),
+        (&["--max-submissions", "0"], "--max-submissions"),
+        (&["--max-submissions", "abc"], "--max-submissions"),
+        (
+            &["--max-submissions", "1", "--max-submissions", "2"],
+            "more than once",
+        ),
+        (&["--unknown", "1"], "unknown flag"),
+    ] {
+        let stderr = swarm.refuses("drain", bad_args);
+        assert!(
+            stderr.starts_with("smenos: ")
+                && stderr.contains(expected_needle)
+                && !stderr.contains("never ran"),
+            "expected {expected_needle:?} for {bad_args:?}, got {stderr:?}"
+        );
+    }
+
+    swarm.drain_ended(&[], "drained");
     assert_eq!(swarm.events_named("agent_start").len(), 1);
     assert_eq!(read(&swarm.work(1, "starts")), "start\n");
     let status_zero = swarm.status();
@@ -557,20 +512,7 @@ idle"#]);
     swarm.replace(1);
     assert!(!swarm.run.join("agents/1").exists());
 
-    let reconcile = swarm
-        .command("drain")
-        .stdin(Stdio::null())
-        .output()
-        .expect("drain reconciles missing end after replace");
-    assert!(
-        reconcile.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reconcile.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&reconcile.stdout),
-        "smenos: the run ended: drained\n"
-    );
+    swarm.drain_ended(&[], "drained");
     let ends: Vec<String> = swarm
         .events_named("end")
         .into_iter()
@@ -750,15 +692,6 @@ fn smenos_drain_succeeds_when_agent_journal_exceeds_read_limit_with_proxy_usage(
     std::fs::write(&agent_journal, &bloated).expect("write >16 MiB untrusted agent journal");
 
     std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear judge-limit");
-    let drain_out = finished(swarm.start("drain"));
-    assert!(
-        drain_out.status.success(),
-        "smenos drain must not be bricked by >16 MiB untrusted agent journal when proxy-usage exists: {}",
-        String::from_utf8_lossy(&drain_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&drain_out.stdout),
-        "smenos: the run ended: drained\n"
-    );
+    swarm.drain_ended(&[], "drained");
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 10.0));
 }

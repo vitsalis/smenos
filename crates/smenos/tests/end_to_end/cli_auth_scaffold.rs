@@ -625,13 +625,13 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
 
     let run_dir = root.join("runs/live-oai");
     let mut minimal_cfg = read_json(&run_dir.join("config.json"));
+    assert_eq!(minimal_cfg["package"], "../../pkg-single");
+    assert_eq!(minimal_cfg["minutes"], 1.0);
     minimal_cfg
         .as_object_mut()
         .expect("cfg obj")
         .remove("provider");
-    minimal_cfg["package"] = json!("../../pkg-single");
     minimal_cfg["api_base"] = json!(format!("{}/v1", mock_model.base_url));
-    minimal_cfg["minutes"] = json!(1.0);
     write_json(&run_dir.join("config.json"), &minimal_cfg);
 
     let run_out = run_smenos_in_root(&["run", "./runs/live-oai"], "run minimal smenos");
@@ -645,8 +645,7 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
         "smenos: the run ended: agents_finished\n"
     );
 
-    let embedded_prompt = include_str!("../../../agent/prompt.md");
-    assert_eq!(read(&run_dir.join("agents/1/prompt.md")), embedded_prompt);
+    assert_eq!(read(&run_dir.join("agents/1/prompt.md")), BUILTIN_PROMPT);
     let agent_snap = read_json(&run_dir.join("agents/1/config.json"));
     assert_eq!(agent_snap["reasoning_effort"], "high");
     assert_eq!(agent_snap["bash_timeout_seconds"], 120);
@@ -719,8 +718,7 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
 
     let mut tilde_and_role = Swarm::new(&[
         "echo 9 > answer; submit answer; await judged 1; echo done > ../result.md; exit 0",
-    ])
-    .with("minutes", json!(1.0));
+    ]);
     let fake_home = tilde_and_role.root.join("fake-home");
     std::fs::create_dir_all(fake_home.join("pkg")).expect("mkdir fake_home pkg");
     std::fs::write(fake_home.join("pkg/brief.md"), PROBLEM).expect("write brief");
@@ -740,13 +738,8 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
     )
     .expect("write manifest");
     std::fs::write(fake_home.join("role-brief.md"), "Focus on bounds.\n").expect("write brief");
-    let cfg_dir = tilde_and_role.root.join("smenos-config");
-    std::fs::create_dir_all(cfg_dir.join("accounts/anthropic")).expect("mkdir accounts anthropic");
-    std::fs::write(
-        cfg_dir.join("accounts/anthropic/auth.json"),
-        json!({"provider": "anthropic", "api_key": "sk-ant-primary"}).to_string(),
-    )
-    .expect("write primary anthropic auth");
+    let cfg_dir = tilde_and_role.config_dir();
+    tilde_and_role.add_api_key_account("anthropic", "anthropic", "sk-ant-primary");
 
     tilde_and_role.config["package"] = json!("~/pkg");
     tilde_and_role.config["agents"] = json!([
@@ -840,12 +833,7 @@ esac"#,
     swarm.add_api_key_account("acct-one", "openai-responses", "sk-acct-one");
     swarm.add_api_key_account("acct-two", "openai-responses", "sk-acct-two");
 
-    let mut swarm = swarm.with("account", json!("acct-one"));
-    swarm
-        .config
-        .as_object_mut()
-        .expect("cfg obj")
-        .remove("auth_file");
+    let swarm = swarm.with("account", json!("acct-one"));
 
     let child = swarm.spawn();
     wait_for("submission 1 judged with acct-one", || {
@@ -933,7 +921,7 @@ echo '{"status":"valid","score":3,"feedback":"ok"}'"#,
     drain_stop.ended("judge_usage_limit");
     std::fs::remove_file(drain_stop.package.join("judge-limit")).expect("disarm judge limit");
 
-    let drain_child = drain_stop.start("drain");
+    let drain_child = drain_stop.start_existing("drain");
     wait_for("drain judge started and control.sock ready", || {
         drain_stop.package.join("started-drain-gate").exists()
             && drain_stop.run.join("control.sock").exists()

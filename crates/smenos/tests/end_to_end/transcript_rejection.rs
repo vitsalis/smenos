@@ -93,7 +93,7 @@ exit 1"#])
     let unjudged_journal = read(&journal_path);
     let duplicate_line = format!(
         "{}\n",
-        json!({"event": "submission", "at": 1, "number": 1, "agent": 1})
+        json!({"event": "submission", "at": 1, "number": 1, "agent": 1, "leg": 1, "leg_number": 1})
     );
     std::fs::write(&journal_path, format!("{unjudged_journal}{duplicate_line}"))
         .expect("append duplicate unjudged submission");
@@ -128,14 +128,20 @@ exit 1"#])
 
     let zero_line = format!(
         "{}\n",
-        json!({"event": "submission", "at": 1, "number": 0, "agent": 1})
+        json!({"event": "submission", "at": 1, "number": 0, "agent": 1, "leg": 1, "leg_number": 1})
     );
     std::fs::write(&journal_path, format!("{settled_journal}{zero_line}"))
         .expect("append zero submission");
     let status_zero = swarm.refuses("status", &[]);
-    assert!(status_zero.contains("number 0"), "{status_zero}");
+    assert!(
+        status_zero.contains("number 0") && !status_zero.contains("zero leg"),
+        "{status_zero}"
+    );
     let cont_zero = swarm.refuses("continue", &[]);
-    assert!(cont_zero.contains("number 0"), "{cont_zero}");
+    assert!(
+        cont_zero.contains("number 0") && !cont_zero.contains("zero leg"),
+        "{cont_zero}"
+    );
 }
 
 #[test]
@@ -334,18 +340,12 @@ esac"#])
     assert_eq!(stale.events_named("agent_exit")[0]["then"], "rejected");
 
     stale.continued("agents_finished");
-    let part2_exits: Vec<Value> = stale
-        .events_named("agent_exit")
-        .into_iter()
-        .skip(1)
-        .map(|event| json!([event["exit"], event["then"]]))
-        .collect();
     assert_eq!(
-        part2_exits,
+        &exits(&stale)[1..],
         [
-            json!([1, "restart"]),
-            json!([1, "restart"]),
-            json!([0, "finished"]),
+            json!([1, 1, "restart"]),
+            json!([1, 1, "restart"]),
+            json!([1, 0, "finished"]),
         ]
     );
 
@@ -373,18 +373,13 @@ esac"#])
     .with("minutes", json!(1.0));
 
     spoofed.ended("agents_finished");
-    let spoofed_exits: Vec<Value> = spoofed
-        .events_named("agent_exit")
-        .iter()
-        .map(|event| json!([event["exit"], event["then"]]))
-        .collect();
     assert_eq!(
-        spoofed_exits,
+        exits(&spoofed),
         [
-            json!([1, "restart"]),
-            json!([5, "restart"]),
-            json!([1, "restart"]),
-            json!([0, "finished"]),
+            json!([1, 1, "restart"]),
+            json!([1, 5, "restart"]),
+            json!([1, 1, "restart"]),
+            json!([1, 0, "finished"]),
         ]
     );
 
@@ -426,65 +421,39 @@ exit 1"#])
     write_valid_openai_auth(&unterminated);
     let unterminated = configure_real_agent(unterminated, 1);
     unterminated.continued("agents_ended");
-    let part2_exits: Vec<Value> = unterminated
-        .events_named("agent_exit")
-        .into_iter()
-        .skip(part1_exits.len())
-        .map(|event| json!([event["exit"], event["then"]]))
-        .collect();
     assert_eq!(
-        part2_exits,
+        &exits(&unterminated)[part1_exits.len()..],
         [
-            json!([1, "restart"]),
-            json!([1, "restart"]),
-            json!([1, "restart"]),
-            json!([1, "ended"]),
+            json!([1, 1, "restart"]),
+            json!([1, 1, "restart"]),
+            json!([1, 1, "restart"]),
+            json!([1, 1, "ended"]),
         ]
     );
 
-    let unlinked = Swarm::new(&[r#"
+    for (label, tamper) in [
+        ("unlinked", "rm -f \"$session/journal.jsonl\""),
+        ("truncated", ": > \"$session/journal.jsonl\""),
+    ] {
+        let script = format!(
+            r#"
 echo start >> starts
 if [ "$(wc -l < starts)" -eq 1 ]; then
-    printf 'bad-line\n{"event":"end","reason":"rejected","error":"unlinked","at":1}\n' >> "$session/journal.jsonl"
+    printf 'bad-line\n{{"event":"end","reason":"rejected","error":"{label}","at":1}}\n' >> "$session/journal.jsonl"
     await grep -q '"agent_journal_rejected"' "$SMENOS_RUN/journal.jsonl"
-    rm -f "$session/journal.jsonl"
+    {tamper}
     exit 1
 fi
-exit 0"#])
-    .allow_restarts()
-    .with("minutes", json!(1.0));
-
-    unlinked.ended("agents_finished");
-    let unlinked_exits: Vec<Value> = unlinked
-        .events_named("agent_exit")
-        .iter()
-        .map(|event| json!([event["exit"], event["then"]]))
-        .collect();
-    assert_eq!(
-        unlinked_exits,
-        [json!([1, "restart"]), json!([0, "finished"])]
-    );
-
-    let truncated = Swarm::new(&[r#"
-echo start >> starts
-if [ "$(wc -l < starts)" -eq 1 ]; then
-    printf 'bad-line\n{"event":"end","reason":"rejected","error":"truncated","at":1}\n' >> "$session/journal.jsonl"
-    await grep -q '"agent_journal_rejected"' "$SMENOS_RUN/journal.jsonl"
-    : > "$session/journal.jsonl"
-    exit 1
-fi
-exit 0"#])
-    .allow_restarts()
-    .with("minutes", json!(1.0));
-
-    truncated.ended("agents_finished");
-    let truncated_exits: Vec<Value> = truncated
-        .events_named("agent_exit")
-        .iter()
-        .map(|event| json!([event["exit"], event["then"]]))
-        .collect();
-    assert_eq!(
-        truncated_exits,
-        [json!([1, "restart"]), json!([0, "finished"])]
-    );
+exit 0"#
+        );
+        let swarm = Swarm::new(&[&script])
+            .allow_restarts()
+            .with("minutes", json!(1.0));
+        swarm.ended("agents_finished");
+        assert_eq!(
+            exits(&swarm),
+            [json!([1, 1, "restart"]), json!([1, 0, "finished"])],
+            "{label}"
+        );
+    }
 }

@@ -1,5 +1,20 @@
 use super::*;
 
+#[track_caller]
+fn extend_ok(swarm: &Swarm, args: &[&str]) -> String {
+    let out = swarm
+        .command("extend")
+        .args(args)
+        .output()
+        .expect("run extend");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[test]
 fn swarm_extend_raises_time_and_budget_live_without_restarting_agents() {
     let swarm = Swarm::new(&[r#"
@@ -31,17 +46,7 @@ idle"#])
     let initial_ends_at = start_event["ends_at"].as_u64().expect("start ends_at");
     assert_eq!(start_event["budget_dollars"], json!(1.0));
 
-    let out1 = swarm
-        .command("extend")
-        .args(["--add-minutes", "1.0"])
-        .output()
-        .expect("run extend 1");
-    assert!(
-        out1.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out1.stderr)
-    );
-    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stdout1 = extend_ok(&swarm, &["--add-minutes", "1.0"]);
     assert!(
         stdout1.contains("extended current part to 2.0 min"),
         "{stdout1}"
@@ -59,30 +64,12 @@ idle"#])
     assert_eq!(ends_at_1, initial_ends_at + 60);
     assert_eq!(extended1[0]["budget_dollars"], json!(1.0));
 
-    let out2 = swarm
-        .command("extend")
-        .args(["--add-minutes", "0.5", "--budget-dollars", "2.5"])
-        .output()
-        .expect("run extend 2");
-    assert!(
-        out2.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out2.stderr)
-    );
+    let _ = extend_ok(&swarm, &["--add-minutes", "0.5", "--budget-dollars", "2.5"]);
     let status2 = swarm.status();
     assert!(status2.contains(" / 2.5 min\n"), "{status2}");
     assert!(status2.contains("\nspend\t$0.00 / $2.50\n"), "{status2}");
 
-    let out3 = swarm
-        .command("extend")
-        .args(["--budget-dollars", "4.0"])
-        .output()
-        .expect("run extend 3");
-    assert!(
-        out3.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out3.stderr)
-    );
+    let _ = extend_ok(&swarm, &["--budget-dollars", "4.0"]);
     let status3 = swarm.status();
     assert!(status3.contains(" / 2.5 min\n"), "{status3}");
     assert!(status3.contains("\nspend\t$0.00 / $4.00\n"), "{status3}");
@@ -133,7 +120,8 @@ idle"#])
 
     let long_dir = swarm
         .root
-        .join("a-very-long-run-directory-name-exceeding-unix-sun-path-limit");
+        .join("a-very-long-run-directory-name-segment-one-exceeding-sun-path")
+        .join("a-very-long-run-directory-name-segment-two-exceeding-sun-path");
     std::fs::create_dir_all(&long_dir).expect("create long run dir");
     assert!(
         long_dir
@@ -150,9 +138,9 @@ idle"#])
     long_config["budget_dollars"] = json!(10.0);
     std::fs::write(long_dir.join("config.json"), long_config.to_string())
         .expect("write long config");
-    let _ = std::fs::remove_file(swarm.root.join("ready"));
-    let _ = std::fs::remove_file(swarm.root.join("spend-1"));
-    let _ = std::fs::remove_file(swarm.root.join("spend-2"));
+    std::fs::remove_file(swarm.root.join("ready")).expect("remove ready sentinel");
+    std::fs::remove_file(swarm.root.join("spend-1")).expect("remove spend-1 sentinel");
+    std::fs::remove_file(swarm.root.join("spend-2")).expect("remove spend-2 sentinel");
     let long_child = swarm_command()
         .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
         .env("SMENOS_TEST_AGENT_PROGRAM", swarm.root.join("agent.sh"))
@@ -196,7 +184,28 @@ idle"#])
     signal(&long_child, "TERM");
     finished(long_child);
     wait_for("long path run ended", || {
-        !long_dir.join("control.sock").exists()
+        if long_dir.join("control.sock").exists() {
+            return false;
+        }
+        let Ok(journal) = std::fs::read_to_string(long_dir.join("journal.jsonl")) else {
+            return false;
+        };
+        let has_end = journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|ev| ev["event"] == "end" && ev["reason"] == "interrupted");
+        if !has_end {
+            return false;
+        }
+        let Ok(dir) = std::fs::File::open(&long_dir) else {
+            return false;
+        };
+        if dir.try_lock().is_ok() {
+            let _ = dir.unlock();
+            true
+        } else {
+            false
+        }
     });
 
     let concurrent = Swarm::new(&[r#"
@@ -280,30 +289,13 @@ idle"#,
 
     let a2_inbox_before = inbox_names(&swarm, 2);
 
-    let budget_only = swarm
-        .command("extend")
-        .args(["--budget-dollars", "20.0"])
-        .output()
-        .expect("budget-only extend");
-    assert!(
-        budget_only.status.success(),
-        "{}",
-        String::from_utf8_lossy(&budget_only.stderr)
-    );
+    let _ = extend_ok(&swarm, &["--budget-dollars", "20.0"]);
     let persisted: Value =
         serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config");
     assert_eq!(persisted["budget_dollars"], json!(20.0));
 
-    let time_extend = swarm
-        .command("extend")
-        .args(["--add-minutes", "1.0"])
-        .output()
-        .expect("time extend");
-    assert!(
-        time_extend.status.success(),
-        "{}",
-        String::from_utf8_lossy(&time_extend.stderr)
-    );
+    let _ = extend_ok(&swarm, &["--add-minutes", "2.5"]);
+    let _ = extend_ok(&swarm, &["--budget-dollars", "25.0"]);
 
     assert_eq!(inbox_names(&swarm, 2), a2_inbox_before);
     assert_eq!(
@@ -366,16 +358,7 @@ idle"#])
         "{connect_result}"
     );
 
-    let host_extend = swarm
-        .command("extend")
-        .args(["--add-minutes", "1.0"])
-        .output()
-        .expect("host extend");
-    assert!(
-        host_extend.status.success(),
-        "{}",
-        String::from_utf8_lossy(&host_extend.stderr)
-    );
+    let _ = extend_ok(&swarm, &["--add-minutes", "1.0"]);
     assert!(swarm.status().contains(" / 2.0 min\n"));
 
     signal(&child, "TERM");
@@ -390,7 +373,6 @@ touch "$ROOT/ready"
 idle"#])
     .with("minutes", json!(1.0))
     .with("budget_dollars", json!(10.0));
-    swarm.config_write();
 
     let missing_run = swarm_command()
         .arg("extend")
@@ -398,27 +380,35 @@ idle"#])
         .expect("extend no args");
     assert_eq!(missing_run.status.code(), Some(2));
 
-    for bad_args in [
-        &[][..],
-        &["--unknown", "1"],
-        &["extra"],
-        &["--add-minutes"],
-        &["--budget-dollars"],
-        &["--add-minutes", "1", "--add-minutes", "2"],
-        &["--budget-dollars", "20", "--budget-dollars", "30"],
-        &["--add-minutes", "0"],
-        &["--add-minutes", "-5"],
-        &["--add-minutes", "NaN"],
-        &["--add-minutes", "inf"],
-        &["--add-minutes", "1e308"],
-        &["--add-minutes", "1e-300"],
-        &["--budget-dollars", "0"],
-        &["--budget-dollars", "-1"],
+    for (bad_args, expected_err) in [
+        (&[][..], "give at least one of"),
+        (&["--unknown", "1"], "unknown flag"),
+        (&["extra"], "unexpected argument"),
+        (&["--add-minutes"], "--add-minutes requires a value"),
+        (&["--budget-dollars"], "--budget-dollars requires a value"),
+        (
+            &["--add-minutes", "1", "--add-minutes", "2"],
+            "--add-minutes was given more than once",
+        ),
+        (
+            &["--budget-dollars", "20", "--budget-dollars", "30"],
+            "--budget-dollars was given more than once",
+        ),
+        (&["--add-minutes", "0"], "finite number above zero"),
+        (&["--add-minutes", "-5"], "finite number above zero"),
+        (&["--add-minutes", "NaN"], "finite number above zero"),
+        (&["--add-minutes", "inf"], "finite number above zero"),
+        (&["--add-minutes", "1e308"], "too large to time"),
+        (&["--add-minutes", "1e-300"], "too small to time"),
+        (&["--budget-dollars", "0"], "finite number above zero"),
+        (&["--budget-dollars", "-1"], "finite number above zero"),
     ] {
         let stderr = swarm.refuses("extend", bad_args);
         assert!(
-            stderr.starts_with("smenos: "),
-            "expected typed error for {bad_args:?}, got {stderr:?}"
+            stderr.starts_with("smenos: ")
+                && !stderr.contains("not active")
+                && stderr.contains(expected_err),
+            "expected {expected_err:?} for {bad_args:?}, got {stderr:?}"
         );
     }
 
@@ -480,15 +470,9 @@ idle"#])
     });
     drop(empty_stream);
 
-    let ok_out = swarm
-        .command("extend")
-        .args(["--add-minutes", "1.0", "--budget-dollars", "15.0"])
-        .output()
-        .expect("valid extend after malformed payloads");
-    assert!(
-        ok_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok_out.stderr)
+    let _ = extend_ok(
+        &swarm,
+        &["--add-minutes", "1.0", "--budget-dollars", "15.0"],
     );
     assert_eq!(swarm.events_named("run_extended").len(), 1);
 
@@ -531,9 +515,6 @@ idle"#])
     assert_eq!(shutting.events_named("run_extended").len(), 0);
     std::fs::write(shutting.package.join("open"), "").expect("release gate judge");
     shutting.wait_end("interrupted");
-    wait_for("control socket unlinked after finish", || {
-        !shutting.run.join("control.sock").exists()
-    });
 }
 
 #[test]

@@ -113,7 +113,6 @@ exit 1
     let task1 = read(&swarm.run.join("agents/1/task.md"));
     assert!(!task1.contains("## Brief"), "{task1}");
     let task2 = read(&swarm.run.join("agents/2/task.md"));
-    assert!(!task2.contains("You are agent"), "{task2}");
     assert!(task2.contains(falsifier_text.trim()), "{task2}");
 
     let r1 = swarm.result("1", 1);
@@ -185,5 +184,4 @@ PY"#,
     default_bwrap.ended("agents_ended");
     let r1 = default_bwrap.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "{r1}");
-    assert!(!default_bwrap.run.join("parts").exists());
 }

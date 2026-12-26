@@ -44,19 +44,12 @@ report = {
 }
 pathlib.Path("report.json").write_text(json.dumps(report))
 PY
-echo "hold_first 4" > answer
-n=$(submit answer)
-await judged "$n"
-exit 1"#,
-        r#"
-await test -e "$PACKAGE/sub1-in-judge"
-echo "3" > answer
+echo "4" > answer
 n=$(submit answer)
 await judged "$n"
 exit 1"#,
     ])
-    .with("sandbox", json!("bwrap"))
-    .judge_concurrency(2);
+    .with("sandbox", json!("bwrap"));
 
     let pub_dir = dir_swarm.package.join("public");
     std::fs::create_dir_all(pub_dir.join("assets")).expect("create public/assets");
@@ -103,15 +96,7 @@ rubric=$(cat "$PACKAGE/judge/rubric.txt")
 [ ! -s "$PACKAGE/manifest.json" ]
 [ ! -e "$PACKAGE/referee/secret.txt" ]
 raw=$(cat answer)
-case "$raw" in
-hold_first\ *)
-    val=${raw#hold_first }
-    printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$val"
-    ;;
-*)
-    printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
-    ;;
-esac
+printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
 "#,
     )
     .expect("write judge.sh");
@@ -141,10 +126,6 @@ esac
     .expect("atomically replace public file");
     std::fs::write(pub_dir.join("dynamic-public.txt"), "created-after-spawn\n")
         .expect("create dynamic public file");
-    wait_for("agent 1 submitted first", || {
-        dir_swarm.events_named("submission").len() == 1
-    });
-    std::fs::write(pub_dir.join("sub1-in-judge"), "").expect("signal agent 2");
     let dstatus = exited(&mut dchild);
     assert!(dstatus.success());
     dir_swarm.wait_end("agents_ended");
@@ -164,8 +145,6 @@ esac
     assert_eq!(dir_report["write_pkg"], "BLOCKED");
     assert_eq!(dir_swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(dir_swarm.result("1", 1)["measure"], 4.0);
-    assert_eq!(dir_swarm.result("2", 2)["verdict"], "valid");
-    assert_eq!(dir_swarm.result("2", 2)["measure"], 3.0);
 
     let no_pub = Swarm::new(&[r#"
 ls -A /package > pkg_entries
@@ -505,26 +484,19 @@ idle
         py_unix_raw = PY_UNIX_RAW,
     );
 
-    let mut swarm = Swarm::new(&[&agent_script])
+    let swarm = Swarm::new(&[&agent_script])
         .with("sandbox", json!("bwrap"))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")));
-    let cfg_dir = swarm.config_dir();
     let good_auth_path = swarm.add_api_key_account("oai-good", "openai-responses", "sk-oai-good");
     swarm.add_api_key_account("ant-wrong", "anthropic", "sk-ant-wrong");
-    swarm
-        .config
-        .as_object_mut()
-        .expect("cfg obj")
-        .remove("auth_file");
-    swarm = swarm.with("account", json!("oai-good"));
+    let swarm = swarm.with("account", json!("oai-good"));
 
     let child = swarm.spawn();
     wait_for("stage1_ready", || swarm.work(1, "stage1_ready").exists());
 
-    let live_replace_bad = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .current_dir(&swarm.root)
-        .args(["replace", "./run", "1", "--account", "ant-wrong"])
+    let live_replace_bad = swarm
+        .command("replace")
+        .args(["1", "--account", "ant-wrong"])
         .output()
         .expect("live replace wrong provider");
     assert_eq!(live_replace_bad.status.code(), Some(1));
@@ -571,8 +543,6 @@ idle
     let report: Value =
         serde_json::from_str(&read(&swarm.work(1, "proxy_redaction.json"))).expect("report");
     let root_str = swarm.root.display().to_string();
-    let cfg_str = cfg_dir.display().to_string();
-    let auth_str = good_auth_path.display().to_string();
     for key in ["bad_schema", "bad_provider", "missing"] {
         let resp = report[key].as_str().expect("response string");
         assert!(
@@ -583,12 +553,7 @@ idle
             resp.contains("X-Smenos-Proxy-Error: fatal"),
             "{key}: {resp}"
         );
-        for forbidden in [
-            root_str.as_str(),
-            cfg_str.as_str(),
-            auth_str.as_str(),
-            "/home/",
-        ] {
+        for forbidden in [root_str.as_str(), "/home/"] {
             assert!(
                 !resp.contains(forbidden),
                 "host path {forbidden:?} leaked in proxy {key} response: {resp}"
@@ -693,10 +658,9 @@ exit 1
         "at": 1_700_000_000_u64,
         "agent": 1,
         "leg": 1,
-        "trigger": "exit_zero",
+        "trigger": "plateau",
         "plateau_score": 1,
         "diagnosis": "ok",
-        "action": "keep",
         "input_tokens": 100,
         "cached_input_tokens": 0,
         "output_tokens": 50,

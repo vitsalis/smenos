@@ -548,7 +548,6 @@ exit 1
         "{}",
         String::from_utf8_lossy(&bad_spend_out.stderr)
     );
-    std::fs::write(&journal_path, &orig_journal).expect("restore journal");
 }
 
 #[test]
@@ -566,7 +565,6 @@ await judged "$n"
 printf 'err\n' > answer
 n=$(submit answer) || exit 2
 await judged "$n"
-echo "agent crash detail" >&2
 exit 1
 "#])
     .with("model", json!("model-alpha"))
@@ -579,7 +577,6 @@ exit 1
   rej) echo '{"status":"invalid","feedback":"nope"}' ;;
   coded) echo '{"status":"invalid","code":"bad_fmt","feedback":"bad format"}' ;;
   err) echo "judge exploded" >&2; exit 7 ;;
-  *) echo '{"status":"valid","score":3.0,"feedback":"better"}' ;;
 esac"#,
             "time_limit_seconds": 60,
             "memory_bytes": DEFAULT_MEMORY_BYTES,
@@ -617,7 +614,7 @@ esac"#,
         "event": "agent_start",
         "at": part2_start + 1,
         "agent": 1,
-        "leg": 1,
+        "start": 2,
     }));
     journal_lines.push(json!({
         "event": "agent_exit",
