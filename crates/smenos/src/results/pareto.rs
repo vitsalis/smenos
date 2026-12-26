@@ -79,7 +79,7 @@ pub fn hydrate_from_events(results: &mut [Judged], events: &[JournalRecord]) {
 const REJECTED_FEEDBACK_BYTES_MAX: usize = 2048;
 const REJECTED_ENTRIES_MAX: usize = 128;
 
-pub(super) fn canonical_zero(value: f64) -> f64 {
+pub fn canonical_zero(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
@@ -110,7 +110,7 @@ fn truncate_rejected_feedback(feedback: &str) -> String {
     format!("{}{suffix}", &feedback[..end])
 }
 
-pub(super) fn build_rejected_entries(results: &[Judged]) -> Vec<RejectedEntry> {
+pub fn rejected_entries(results: &[Judged]) -> Vec<RejectedEntry> {
     let mut ordered: Vec<(u64, RejectedEntry)> = Vec::new();
     for result in results {
         if let Verdict::Invalid { code, feedback, .. } = &result.verdict {
@@ -155,8 +155,6 @@ pub fn blind_visible_results(results: &[Judged], agent: u32) -> Vec<Judged> {
 }
 
 fn improves_beyond(candidate: f64, held: f64, direction: Direction, threshold: f64) -> bool {
-    let candidate = canonical_zero(candidate);
-    let held = canonical_zero(held);
     match direction {
         Direction::Higher => {
             if candidate <= held {
@@ -175,32 +173,74 @@ fn improves_beyond(candidate: f64, held: f64, direction: Direction, threshold: f
     }
 }
 
-struct TimedMeasure<'a> {
+struct TimedItem<'a, T> {
     result: &'a Judged,
     order: u64,
-    measure: f64,
+    value: T,
     withdrawn_at: Option<u64>,
 }
 
-fn select_best_measure<'a>(
-    alive: &[&TimedMeasure<'a>],
+fn build_timeline<'a, T, F>(
+    results: impl IntoIterator<Item = &'a Judged>,
+    mut extract: F,
+) -> (Vec<TimedItem<'a, T>>, BTreeSet<u64>)
+where
+    F: FnMut(&'a Judged) -> Option<(T, Option<u64>)>,
+{
+    let all_results: Vec<&'a Judged> = results.into_iter().collect();
+    let order_by_number: HashMap<u64, u64> = all_results
+        .iter()
+        .map(|result| (result.number, effective_order(result)))
+        .collect();
+    let mut items: Vec<TimedItem<'a, T>> = all_results
+        .into_iter()
+        .filter_map(|result| {
+            let (value, withdrawn_by) = extract(result)?;
+            if let Some(by) = withdrawn_by {
+                assert!(
+                    by > result.number,
+                    "withdrawn_by {by} must exceed result {}",
+                    result.number
+                );
+            }
+            Some(TimedItem {
+                result,
+                order: effective_order(result),
+                value,
+                withdrawn_at: resolve_withdrawn_at(result, withdrawn_by, &order_by_number),
+            })
+        })
+        .collect();
+    items.sort_by_key(|item| (item.order, item.result.number));
+    let mut timestamps = BTreeSet::new();
+    for item in &items {
+        timestamps.insert(item.order);
+        if let Some(by_at) = item.withdrawn_at {
+            timestamps.insert(by_at);
+        }
+    }
+    (items, timestamps)
+}
+
+fn select_best_by_score<'a, T>(
+    alive: &[&TimedItem<'a, T>],
     direction: Direction,
+    score_of: impl Fn(&T) -> f64,
 ) -> Option<(&'a Judged, f64)> {
     let mut chosen: Option<(&'a Judged, f64)> = None;
     for entry in alive {
+        let score = score_of(&entry.value);
         let better = match (chosen, direction) {
             (None, _) => true,
             (Some((held_res, held)), Direction::Higher) => {
-                entry.measure > held
-                    || (entry.measure == held && entry.result.number < held_res.number)
+                score > held || (score == held && entry.result.number < held_res.number)
             }
             (Some((held_res, held)), Direction::Lower) => {
-                entry.measure < held
-                    || (entry.measure == held && entry.result.number < held_res.number)
+                score < held || (score == held && entry.result.number < held_res.number)
             }
         };
         if better {
-            chosen = Some((entry.result, entry.measure));
+            chosen = Some((entry.result, score));
         }
     }
     chosen
@@ -216,73 +256,43 @@ fn replay_record<'a>(
         threshold.is_finite() && threshold >= 0.0,
         "validated min_delta is finite and non-negative"
     );
-    let all_results: Vec<&'a Judged> = results.into_iter().collect();
-    let order_by_number: HashMap<u64, u64> = all_results
-        .iter()
-        .map(|result| (result.number, effective_order(result)))
-        .collect();
-    let mut items: Vec<TimedMeasure<'a>> = all_results
-        .into_iter()
-        .filter_map(|result| match &result.verdict {
-            Verdict::Valid {
-                score: Score::Measure { measure },
-                withdrawn_by,
-                ..
-            } => {
-                if withdrawn_by.is_some_and(|by| by <= result.number) {
-                    return None;
-                }
-                Some(TimedMeasure {
-                    result,
-                    order: effective_order(result),
-                    measure: canonical_zero(*measure),
-                    withdrawn_at: resolve_withdrawn_at(result, *withdrawn_by, &order_by_number),
-                })
-            }
-            Verdict::Valid {
-                score: Score::Metrics { .. } | Score::Finding { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::JudgeFault { .. }
-            | Verdict::Retracted { .. } => None,
-        })
-        .collect();
-    for item in &items {
-        assert!(
-            item.measure.is_finite(),
-            "valid measure on result {} must be finite",
-            item.result.number
-        );
-    }
-    items.sort_by_key(|item| (item.order, item.result.number));
-    let mut timestamps = BTreeSet::new();
-    for item in &items {
-        timestamps.insert(item.order);
-        if let Some(by_at) = item.withdrawn_at {
-            timestamps.insert(by_at);
+    let (items, timestamps) = build_timeline(results, |result| match &result.verdict {
+        Verdict::Valid {
+            score: Score::Measure { measure },
+            withdrawn_by,
+            ..
+        } => {
+            assert!(
+                measure.is_finite(),
+                "valid measure on result {} must be finite",
+                result.number
+            );
+            Some((*measure, *withdrawn_by))
         }
-    }
+        Verdict::Valid {
+            score: Score::Metrics { .. } | Score::Finding { .. },
+            ..
+        }
+        | Verdict::Invalid { .. }
+        | Verdict::JudgeFault { .. }
+        | Verdict::Retracted { .. } => None,
+    });
     let mut item_idx = 0;
-    let mut alive: Vec<&TimedMeasure<'a>> = Vec::new();
+    let mut alive: Vec<&TimedItem<'a, f64>> = Vec::new();
     let mut best: Option<(&'a Judged, f64)> = None;
     let mut milestones: Vec<u64> = Vec::new();
     for t in timestamps {
-        let mut removed_any = false;
         let mut held_removed = false;
         let held_number = best.map(|(res, _)| res.number);
         alive.retain(|entry| {
             let keep = entry.withdrawn_at != Some(t);
-            if !keep {
-                removed_any = true;
-                if held_number == Some(entry.result.number) {
-                    held_removed = true;
-                }
+            if !keep && held_number == Some(entry.result.number) {
+                held_removed = true;
             }
             keep
         });
-        if removed_any && held_removed {
-            best = select_best_measure(&alive, direction);
+        if held_removed {
+            best = select_best_by_score(&alive, direction, |&m| m);
         }
         while item_idx < items.len() && items[item_idx].order == t {
             let item = &items[item_idx];
@@ -291,12 +301,12 @@ fn replay_record<'a>(
             let better = match best {
                 None => true,
                 Some((held_res, held)) => {
-                    improves_beyond(item.measure, held, direction, threshold)
-                        || (item.measure == held && item.result.number < held_res.number)
+                    improves_beyond(item.value, held, direction, threshold)
+                        || (item.value == held && item.result.number < held_res.number)
                 }
             };
             if better {
-                best = Some((item.result, item.measure));
+                best = Some((item.result, item.value));
                 milestones.push(item.result.number);
             }
         }
@@ -359,7 +369,7 @@ fn metrics_equal(
         let Some(&b_value) = b.get(name) else {
             unreachable!("valid frontier result {b_number} has metric {name}");
         };
-        if canonical_zero(a_value) != canonical_zero(b_value) {
+        if a_value != b_value {
             return false;
         }
     }
@@ -400,11 +410,9 @@ fn crowding_distances(
     spec: &BTreeMap<String, MetricSpec>,
 ) -> Vec<f64> {
     let len = entries.len();
+    assert!(len >= 2, "crowding distance requires at least two entries");
     let mut distance = vec![0.0_f64; len];
-    if len == 0 {
-        return distance;
-    }
-    let mut sorted: Vec<usize> = (0..len).collect();
+    let mut sorted: Vec<usize> = Vec::with_capacity(len);
     let mut vals: Vec<f64> = Vec::with_capacity(len);
     for (name, metric_spec) in spec {
         vals.clear();
@@ -427,16 +435,17 @@ fn crowding_distances(
         let last_val = vals[sorted[len - 1]];
         let span = (first_val - last_val).abs();
         if span > 0.0 {
-            assert!(len >= 2, "positive span requires at least two entries");
             distance[sorted[0]] = f64::INFINITY;
-            for k in 1..(len - 1) {
+            for k in 1..len {
                 let idx = sorted[k];
                 if !distance[idx].is_infinite() {
+                    let next_val = vals[sorted[(k + 1).min(len - 1)]];
+                    let prev_val = vals[sorted[k - 1]];
                     let ratio = if span.is_finite() {
-                        (vals[sorted[k + 1]] - vals[sorted[k - 1]]).abs() / span
+                        (next_val - prev_val).abs() / span
                     } else {
                         let half_span = (first_val * 0.5 - last_val * 0.5).abs();
-                        (vals[sorted[k + 1]] * 0.5 - vals[sorted[k - 1]] * 0.5).abs() / half_span
+                        (next_val * 0.5 - prev_val * 0.5).abs() / half_span
                     };
                     assert!(
                         !ratio.is_nan(),
@@ -444,21 +453,6 @@ fn crowding_distances(
                     );
                     distance[idx] += ratio;
                 }
-            }
-            let last_idx = sorted[len - 1];
-            if !distance[last_idx].is_infinite() {
-                let prev_val = vals[sorted[len - 2]];
-                let ratio = if span.is_finite() {
-                    (last_val - prev_val).abs() / span
-                } else {
-                    let half_span = (first_val * 0.5 - last_val * 0.5).abs();
-                    (last_val * 0.5 - prev_val * 0.5).abs() / half_span
-                };
-                assert!(
-                    !ratio.is_nan(),
-                    "normalized nadir crowding ratio for metric {name} must not be NaN"
-                );
-                distance[last_idx] += ratio;
             }
         }
     }
@@ -515,11 +509,15 @@ pub fn frontier_by_crowding<'a>(
     indices.into_iter().map(|idx| active[idx]).collect()
 }
 
-struct TimedMetrics<'a> {
-    result: &'a Judged,
-    order: u64,
-    metrics: &'a BTreeMap<String, f64>,
-    withdrawn_at: Option<u64>,
+fn beats_pareto(
+    a: &Judged,
+    a_metrics: &BTreeMap<String, f64>,
+    b: &Judged,
+    b_metrics: &BTreeMap<String, f64>,
+    spec: &BTreeMap<String, MetricSpec>,
+) -> bool {
+    strictly_dominates(a_metrics, a.number, b_metrics, b.number, spec)
+        || (a.number < b.number && metrics_equal(a_metrics, a.number, b_metrics, b.number, spec))
 }
 
 fn is_dominated_or_tied_later(
@@ -530,20 +528,7 @@ fn is_dominated_or_tied_later(
 ) -> bool {
     undominated.iter().any(|(u, u_metrics)| {
         u.number != candidate.number
-            && (strictly_dominates(
-                u_metrics,
-                u.number,
-                candidate_metrics,
-                candidate.number,
-                spec,
-            ) || (u.number < candidate.number
-                && metrics_equal(
-                    u_metrics,
-                    u.number,
-                    candidate_metrics,
-                    candidate.number,
-                    spec,
-                )))
+            && beats_pareto(u, u_metrics, candidate, candidate_metrics, spec)
     })
 }
 
@@ -558,20 +543,7 @@ fn insert_into_undominated<'a>(
     }
     undominated.retain(|(u, u_metrics)| {
         u.number == candidate.number
-            || (!strictly_dominates(
-                candidate_metrics,
-                candidate.number,
-                u_metrics,
-                u.number,
-                spec,
-            ) && !(candidate.number < u.number
-                && metrics_equal(
-                    candidate_metrics,
-                    candidate.number,
-                    u_metrics,
-                    u.number,
-                    spec,
-                )))
+            || !beats_pareto(candidate, candidate_metrics, u, u_metrics, spec)
     });
     if let Err(pos) = undominated.binary_search_by_key(&candidate.number, |(u, _)| u.number) {
         undominated.insert(pos, (candidate, candidate_metrics));
@@ -607,20 +579,13 @@ fn try_insert_active<'a>(
     }
     let before = active.len();
     active.retain(|(existing, existing_metrics)| {
-        !strictly_dominates(
+        !beats_pareto(
+            candidate,
             candidate_metrics,
-            candidate.number,
+            existing,
             existing_metrics,
-            existing.number,
             spec,
-        ) && !(candidate.number < existing.number
-            && metrics_equal(
-                candidate_metrics,
-                candidate.number,
-                existing_metrics,
-                existing.number,
-                spec,
-            ))
+        )
     });
     let evicted_any = active.len() < before;
     let pos = active.partition_point(|(existing, _)| existing.number < candidate.number);
@@ -652,63 +617,34 @@ fn replay_pareto<'a>(
     spec: &BTreeMap<String, MetricSpec>,
     max_entries: Option<usize>,
 ) -> (Vec<&'a Judged>, Vec<u64>) {
-    let all_results: Vec<&'a Judged> = results.into_iter().collect();
-    let order_by_number: HashMap<u64, u64> = all_results
-        .iter()
-        .map(|result| (result.number, effective_order(result)))
-        .collect();
-    let mut items: Vec<TimedMetrics<'a>> = all_results
-        .into_iter()
-        .filter_map(|result| match &result.verdict {
-            Verdict::Valid {
-                score: Score::Metrics { metrics },
-                withdrawn_by,
-                ..
-            } => {
-                if withdrawn_by.is_some_and(|by| by <= result.number) {
-                    return None;
-                }
-                Some(TimedMetrics {
-                    result,
-                    order: effective_order(result),
-                    metrics,
-                    withdrawn_at: resolve_withdrawn_at(result, *withdrawn_by, &order_by_number),
-                })
-            }
-            Verdict::Valid {
-                score: Score::Measure { .. } | Score::Finding { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::JudgeFault { .. }
-            | Verdict::Retracted { .. } => None,
-        })
-        .collect();
-    for item in &items {
-        for name in spec.keys() {
-            let Some(&value) = item.metrics.get(name) else {
-                unreachable!(
-                    "valid frontier result {} has metric {name}",
-                    item.result.number
+    let (items, timestamps) = build_timeline(results, |result| match &result.verdict {
+        Verdict::Valid {
+            score: Score::Metrics { metrics },
+            withdrawn_by,
+            ..
+        } => {
+            for name in spec.keys() {
+                let Some(&value) = metrics.get(name) else {
+                    unreachable!("valid frontier result {} has metric {name}", result.number);
+                };
+                assert!(
+                    value.is_finite(),
+                    "valid frontier result {} has non-finite metric {name}",
+                    result.number
                 );
-            };
-            assert!(
-                value.is_finite(),
-                "valid frontier result {} has non-finite metric {name}",
-                item.result.number
-            );
+            }
+            Some((metrics, *withdrawn_by))
         }
-    }
-    items.sort_by_key(|item| (item.order, item.result.number));
-    let mut timestamps = BTreeSet::new();
-    for item in &items {
-        timestamps.insert(item.order);
-        if let Some(by_at) = item.withdrawn_at {
-            timestamps.insert(by_at);
+        Verdict::Valid {
+            score: Score::Measure { .. } | Score::Finding { .. },
+            ..
         }
-    }
+        | Verdict::Invalid { .. }
+        | Verdict::JudgeFault { .. }
+        | Verdict::Retracted { .. } => None,
+    });
     let mut item_idx = 0;
-    let mut alive: Vec<&TimedMetrics<'a>> = Vec::new();
+    let mut alive: Vec<&TimedItem<'a, &'a BTreeMap<String, f64>>> = Vec::new();
     let mut undominated: Vec<(&'a Judged, &'a BTreeMap<String, f64>)> = Vec::new();
     let mut active: Vec<(&'a Judged, &'a BTreeMap<String, f64>)> = Vec::new();
     let mut milestones: Vec<u64> = Vec::new();
@@ -739,26 +675,13 @@ fn replay_pareto<'a>(
                         continue;
                     }
                     let shaded = removed_undom.iter().any(|(w, w_metrics)| {
-                        strictly_dominates(
-                            w_metrics,
-                            w.number,
-                            entry.metrics,
-                            entry.result.number,
-                            spec,
-                        ) || (w.number < entry.result.number
-                            && metrics_equal(
-                                w_metrics,
-                                w.number,
-                                entry.metrics,
-                                entry.result.number,
-                                spec,
-                            ))
+                        beats_pareto(w, w_metrics, entry.result, entry.value, spec)
                     });
                     if shaded {
                         let _ = insert_into_undominated(
                             &mut undominated,
                             entry.result,
-                            entry.metrics,
+                            entry.value,
                             spec,
                         );
                     }
@@ -774,11 +697,11 @@ fn replay_pareto<'a>(
             let item = &items[item_idx];
             item_idx += 1;
             alive.push(item);
-            if !insert_into_undominated(&mut undominated, item.result, item.metrics, spec) {
+            if !insert_into_undominated(&mut undominated, item.result, item.value, spec) {
                 continue;
             }
             let (entered_active, evicted_any) =
-                try_insert_active(&mut active, item.result, item.metrics, spec, max_entries);
+                try_insert_active(&mut active, item.result, item.value, spec, max_entries);
             if entered_active {
                 milestones.push(item.result.number);
             }
@@ -799,36 +722,6 @@ fn replay_pareto<'a>(
     (best, milestones)
 }
 
-struct TimedFinding<'a> {
-    result: &'a Judged,
-    order: u64,
-    key: &'a str,
-    score: f64,
-    withdrawn_at: Option<u64>,
-}
-
-fn select_best_finding<'a>(
-    alive: &[&TimedFinding<'a>],
-    direction: Direction,
-) -> Option<(&'a Judged, f64)> {
-    let mut chosen: Option<(&'a Judged, f64)> = None;
-    for entry in alive {
-        let better = match (chosen, direction) {
-            (None, _) => true,
-            (Some((held_res, held)), Direction::Higher) => {
-                entry.score > held || (entry.score == held && entry.result.number < held_res.number)
-            }
-            (Some((held_res, held)), Direction::Lower) => {
-                entry.score < held || (entry.score == held && entry.result.number < held_res.number)
-            }
-        };
-        if better {
-            chosen = Some((entry.result, entry.score));
-        }
-    }
-    chosen
-}
-
 fn replay_catalog_iter<'a>(
     results: impl IntoIterator<Item = &'a Judged>,
     rank: Option<MetricSpec>,
@@ -838,61 +731,38 @@ fn replay_catalog_iter<'a>(
         threshold.is_finite() && threshold >= 0.0,
         "validated catalog rank min_delta is finite and non-negative"
     );
-    let all_results: Vec<&'a Judged> = results.into_iter().collect();
-    let order_by_number: HashMap<u64, u64> = all_results
-        .iter()
-        .map(|result| (result.number, effective_order(result)))
-        .collect();
-    let mut items: Vec<TimedFinding<'a>> = all_results
-        .into_iter()
-        .filter_map(|result| match &result.verdict {
-            Verdict::Valid {
-                score: Score::Finding { key, score },
-                withdrawn_by,
-                ..
-            } => {
-                if withdrawn_by.is_some_and(|by| by <= result.number) {
-                    return None;
+    let (items, timestamps) = build_timeline(results, |result| match &result.verdict {
+        Verdict::Valid {
+            score: Score::Finding { key, score },
+            withdrawn_by,
+            ..
+        } => {
+            let numeric = match rank {
+                Some(_) => {
+                    let Some(value) = *score else {
+                        unreachable!("ranked catalog finding {} has a score", result.number);
+                    };
+                    assert!(
+                        value.is_finite(),
+                        "valid ranked catalog score on result {} must be finite",
+                        result.number
+                    );
+                    value
                 }
-                let numeric = match rank {
-                    Some(_) => {
-                        let value = (*score)?;
-                        assert!(
-                            value.is_finite(),
-                            "valid ranked catalog score on result {} must be finite",
-                            result.number
-                        );
-                        canonical_zero(value)
-                    }
-                    None => 0.0,
-                };
-                Some(TimedFinding {
-                    result,
-                    order: effective_order(result),
-                    key: key.as_str(),
-                    score: numeric,
-                    withdrawn_at: resolve_withdrawn_at(result, *withdrawn_by, &order_by_number),
-                })
-            }
-            Verdict::Valid {
-                score: Score::Measure { .. } | Score::Metrics { .. },
-                ..
-            }
-            | Verdict::Invalid { .. }
-            | Verdict::JudgeFault { .. }
-            | Verdict::Retracted { .. } => None,
-        })
-        .collect();
-    items.sort_by_key(|item| (item.order, item.result.number));
-    let mut timestamps = BTreeSet::new();
-    for item in &items {
-        timestamps.insert(item.order);
-        if let Some(by_at) = item.withdrawn_at {
-            timestamps.insert(by_at);
+                None => 0.0,
+            };
+            Some(((key.as_str(), numeric), *withdrawn_by))
         }
-    }
+        Verdict::Valid {
+            score: Score::Measure { .. } | Score::Metrics { .. },
+            ..
+        }
+        | Verdict::Invalid { .. }
+        | Verdict::JudgeFault { .. }
+        | Verdict::Retracted { .. } => None,
+    });
     let mut item_idx = 0;
-    let mut alive_by_key: HashMap<&'a str, Vec<&TimedFinding<'a>>> = HashMap::new();
+    let mut alive_by_key: HashMap<&'a str, Vec<&TimedItem<'a, (&'a str, f64)>>> = HashMap::new();
     let mut incumbent_by_key: HashMap<&'a str, (&'a Judged, f64)> = HashMap::new();
     let mut milestones: HashSet<u64> = HashSet::new();
     for t in timestamps {
@@ -906,13 +776,15 @@ fn replay_catalog_iter<'a>(
         }
         for key in touched_keys {
             let held_number = incumbent_by_key.get(key).map(|(res, _)| res.number);
-            let alive = alive_by_key.get(key).map_or(&[][..], Vec::as_slice);
+            let Some(alive) = alive_by_key.get(key) else {
+                unreachable!("touched key {key:?} exists in alive_by_key");
+            };
             let held_still_alive =
                 held_number.is_some_and(|num| alive.iter().any(|entry| entry.result.number == num));
             if !held_still_alive {
                 let replacement = match rank {
                     None => alive.first().map(|entry| (entry.result, 0.0)),
-                    Some(spec) => select_best_finding(alive, spec.direction),
+                    Some(spec) => select_best_by_score(alive, spec.direction, |&(_, s)| s),
                 };
                 match replacement {
                     Some(next) => {
@@ -928,17 +800,18 @@ fn replay_catalog_iter<'a>(
         while item_idx < items.len() && items[item_idx].order == t {
             let item = &items[item_idx];
             item_idx += 1;
-            alive_by_key.entry(item.key).or_default().push(item);
-            let enters = match (incumbent_by_key.get(item.key), rank) {
+            let (key, score) = item.value;
+            alive_by_key.entry(key).or_default().push(item);
+            let enters = match (incumbent_by_key.get(key), rank) {
                 (None, _) => true,
                 (Some(_), None) => false,
                 (Some(&(held_res, held_score)), Some(spec)) => {
-                    improves_beyond(item.score, held_score, spec.direction, threshold)
-                        || (item.score == held_score && item.result.number < held_res.number)
+                    improves_beyond(score, held_score, spec.direction, threshold)
+                        || (score == held_score && item.result.number < held_res.number)
                 }
             };
             if enters {
-                incumbent_by_key.insert(item.key, (item.result, item.score));
+                incumbent_by_key.insert(key, (item.result, score));
                 milestones.insert(item.result.number);
             }
         }
@@ -953,14 +826,6 @@ fn replay_catalog_iter<'a>(
         "catalog entries must all be currently valid"
     );
     (active, milestones)
-}
-
-#[cfg(test)]
-pub fn replay_catalog(
-    results: &[Judged],
-    rank: Option<MetricSpec>,
-) -> (Vec<&Judged>, HashSet<u64>) {
-    replay_catalog_iter(results, rank)
 }
 
 pub fn historical_milestones<'a>(
@@ -1023,7 +888,7 @@ mod tests {
         }
     }
 
-    fn mk_measure(number: u64, measure: f64, withdrawn_by: Option<u64>) -> Judged {
+    fn mk_valid(number: u64, score: Score, withdrawn_by: Option<u64>) -> Judged {
         Judged {
             number,
             author: Some(SubmissionAuthor {
@@ -1037,64 +902,34 @@ mod tests {
             judge_spend_dollars: None,
             baton: None,
             verdict: Verdict::Valid {
-                score: Score::Measure { measure },
+                score,
                 withdraws: Vec::new(),
                 withdrawn_by,
                 feedback: String::new(),
                 summary: None,
             },
         }
+    }
+
+    fn mk_measure(number: u64, measure: f64, withdrawn_by: Option<u64>) -> Judged {
+        mk_valid(number, Score::Measure { measure }, withdrawn_by)
     }
 
     fn mk_metrics(number: u64, pairs: &[(&str, f64)], withdrawn_by: Option<u64>) -> Judged {
         let metrics: BTreeMap<String, f64> =
             pairs.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect();
-        Judged {
-            number,
-            author: Some(SubmissionAuthor {
-                agent: 1,
-                leg: 1,
-                leg_number: number,
-            }),
-            at: number,
-            files: vec!["a".to_owned()],
-            settled_seq: None,
-            judge_spend_dollars: None,
-            baton: None,
-            verdict: Verdict::Valid {
-                score: Score::Metrics { metrics },
-                withdraws: Vec::new(),
-                withdrawn_by,
-                feedback: String::new(),
-                summary: None,
-            },
-        }
+        mk_valid(number, Score::Metrics { metrics }, withdrawn_by)
     }
 
     fn mk_finding(number: u64, key: &str, score: Option<f64>, withdrawn_by: Option<u64>) -> Judged {
-        Judged {
+        mk_valid(
             number,
-            author: Some(SubmissionAuthor {
-                agent: 1,
-                leg: 1,
-                leg_number: number,
-            }),
-            at: number,
-            files: vec!["a".to_owned()],
-            settled_seq: None,
-            judge_spend_dollars: None,
-            baton: None,
-            verdict: Verdict::Valid {
-                score: Score::Finding {
-                    key: key.to_owned(),
-                    score,
-                },
-                withdraws: Vec::new(),
-                withdrawn_by,
-                feedback: String::new(),
-                summary: None,
+            Score::Finding {
+                key: key.to_owned(),
+                score,
             },
-        }
+            withdrawn_by,
+        )
     }
 
     #[test]
@@ -1201,11 +1036,12 @@ mod tests {
                 .into_iter()
                 .map(|r| r.number)
                 .collect();
-            let cat_ids: Vec<u64> = replay_catalog(&ranked_cat, Some(mk_spec(dir, Some(delta))))
-                .0
-                .into_iter()
-                .map(|r| r.number)
-                .collect();
+            let cat_ids: Vec<u64> =
+                replay_catalog_iter(&ranked_cat, Some(mk_spec(dir, Some(delta))))
+                    .0
+                    .into_iter()
+                    .map(|r| r.number)
+                    .collect();
             let expected_ids: Vec<u64> = rec_id.into_iter().collect();
             assert_eq!(expected_ids, par_ids);
             assert_eq!(expected_ids, cat_ids);
@@ -1257,7 +1093,7 @@ mod tests {
                 },
             });
         }
-        let entries = build_rejected_entries(&invalids);
+        let entries = rejected_entries(&invalids);
         assert_eq!(entries.len(), REJECTED_ENTRIES_MAX);
         assert_eq!(entries[0].id, 13);
         assert_eq!(entries[127].id, 140);
@@ -1311,11 +1147,12 @@ mod tests {
                     with_seq(mk_finding(2, "k", Some(10.0), None), 1),
                     with_seq(mk_finding(1, "k", Some(10.0), None), 2),
                 ];
-                let winners: Vec<u64> = replay_catalog(&arrival, Some(mk_spec(dir, min_delta)))
-                    .0
-                    .into_iter()
-                    .map(|r| r.number)
-                    .collect();
+                let winners: Vec<u64> =
+                    replay_catalog_iter(&arrival, Some(mk_spec(dir, min_delta)))
+                        .0
+                        .into_iter()
+                        .map(|r| r.number)
+                        .collect();
                 assert_eq!(
                     winners,
                     vec![1],
@@ -1336,11 +1173,12 @@ mod tests {
                     with_seq(mk_finding(3, "k", Some(better_score), Some(4)), 3),
                     with_seq(mk_finding(4, "k", Some(worse_score), None), 4),
                 ];
-                let fb_winners: Vec<u64> = replay_catalog(&fallback, Some(mk_spec(dir, min_delta)))
-                    .0
-                    .into_iter()
-                    .map(|r| r.number)
-                    .collect();
+                let fb_winners: Vec<u64> =
+                    replay_catalog_iter(&fallback, Some(mk_spec(dir, min_delta)))
+                        .0
+                        .into_iter()
+                        .map(|r| r.number)
+                        .collect();
                 assert_eq!(
                     fb_winners,
                     vec![1],
