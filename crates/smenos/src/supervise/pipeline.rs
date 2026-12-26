@@ -22,7 +22,17 @@ pub(super) enum DispatchBudget<'a> {
 pub(super) struct QueuedSubmission {
     pub(super) accepted: Accepted,
     pub(super) attempts: u8,
+    pub(super) started_judging: bool,
     pub(super) accumulated_spend: Option<f64>,
+}
+
+impl QueuedSubmission {
+    fn is_retractable_unstarted(&self, agent: u32, leg: u64) -> bool {
+        !self.started_judging
+            && self.attempts == 0
+            && self.accepted.agent == agent
+            && self.accepted.leg == leg
+    }
 }
 
 pub(super) struct InFlightJudging {
@@ -100,6 +110,7 @@ impl Supervisor {
             QueuedSubmission {
                 accepted,
                 attempts: 0,
+                started_judging: false,
                 accumulated_spend: None,
             },
         );
@@ -126,18 +137,14 @@ impl Supervisor {
     fn unstarted_queued_count(&self, agent: u32, leg: u64) -> usize {
         self.pending
             .values()
-            .filter(|item| {
-                item.attempts == 0 && item.accepted.agent == agent && item.accepted.leg == leg
-            })
+            .filter(|item| item.is_retractable_unstarted(agent, leg))
             .count()
     }
 
     fn oldest_unstarted_queued_leg_number(&self, agent: u32, leg: u64) -> Option<u64> {
         self.pending
             .values()
-            .find(|item| {
-                item.attempts == 0 && item.accepted.agent == agent && item.accepted.leg == leg
-            })
+            .find(|item| item.is_retractable_unstarted(agent, leg))
             .map(|item| item.accepted.leg_number)
     }
 
@@ -155,9 +162,7 @@ impl Supervisor {
             "a submission cannot replace itself"
         );
         let Some(&target_global) = self.pending.iter().find_map(|(key, item)| {
-            (item.attempts == 0
-                && item.accepted.agent == agent
-                && item.accepted.leg == current_leg
+            (item.is_retractable_unstarted(agent, current_leg)
                 && item.accepted.leg_number == target_leg_number)
                 .then_some(key)
         }) else {
@@ -166,6 +171,10 @@ impl Supervisor {
         let Some(queued) = self.pending.remove(&target_global) else {
             unreachable!("queued submission exists at found key");
         };
+        assert!(
+            !queued.started_judging,
+            "cannot retract submission that already started judging"
+        );
         let accepted = queued.accepted;
         assert_eq!(accepted.number, target_global);
         assert_eq!(accepted.agent, agent);
@@ -473,6 +482,7 @@ impl Supervisor {
                         requeued.push(QueuedSubmission {
                             accepted: item.queued.accepted,
                             attempts: next_attempts,
+                            started_judging: true,
                             accumulated_spend: total_spend,
                         });
                     } else {
@@ -532,6 +542,7 @@ impl Supervisor {
                     QueuedSubmission {
                         accepted: item.queued.accepted,
                         attempts: next_attempts,
+                        started_judging: true,
                         accumulated_spend: item.judgment.spend_dollars(),
                     },
                 );
@@ -596,7 +607,7 @@ impl Supervisor {
             let Some(key) = next_key else {
                 break;
             };
-            let Some(queued) = self.pending.remove(&key) else {
+            let Some(mut queued) = self.pending.remove(&key) else {
                 unreachable!("selected pending key exists");
             };
             if queued.attempts == 0
@@ -654,6 +665,7 @@ impl Supervisor {
                 }
             };
             let settled_watermark = self.results.len();
+            queued.started_judging = true;
             self.judging.push(InFlightJudging {
                 queued,
                 judging,
@@ -866,5 +878,40 @@ impl Supervisor {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requeued_after_judging_started_is_never_retracted_as_unstarted() {
+        let make_accepted = || Accepted {
+            number: 1,
+            agent: 1,
+            leg: 1,
+            leg_number: 1,
+            role: "solver".to_owned(),
+            baton: BatonMode::Seed,
+            files: vec!["answer".to_owned()],
+        };
+        let unstarted = QueuedSubmission {
+            accepted: make_accepted(),
+            attempts: 0,
+            started_judging: false,
+            accumulated_spend: None,
+        };
+        assert!(unstarted.is_retractable_unstarted(1, 1));
+        assert!(!unstarted.is_retractable_unstarted(2, 1));
+        assert!(!unstarted.is_retractable_unstarted(1, 2));
+
+        let requeued_after_usage_limit = QueuedSubmission {
+            accepted: make_accepted(),
+            attempts: 0,
+            started_judging: true,
+            accumulated_spend: Some(0.05),
+        };
+        assert!(!requeued_after_usage_limit.is_retractable_unstarted(1, 1));
     }
 }

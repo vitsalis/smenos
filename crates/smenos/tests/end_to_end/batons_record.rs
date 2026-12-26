@@ -568,3 +568,289 @@ fn a_role_brief_that_is_not_readable_text_is_refused() {
         assert!(!swarm.run.join("journal.jsonl").exists());
     }
 }
+
+#[test]
+fn bwrap_preflight_respects_config_referee_override_and_rejects_system_package_for_bwrap_judge() {
+    let tmp_root =
+        std::env::temp_dir().join(format!("smenos-bug125-override-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_run = tmp_root.join("run");
+    std::fs::create_dir_all(&tmp_run).expect("create /tmp run dir");
+
+    let swarm = Swarm::new(&[
+        r#"printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"; exit 1"#,
+    ])
+    .with("sandbox", json!("none"));
+    let ref_dir = swarm.package.join("referee");
+    std::fs::create_dir_all(&ref_dir).expect("create referee dir");
+    let ref_path = ref_dir.join("run.sh");
+    std::fs::write(&ref_path, "#!/bin/sh\nprintf '{\"actions\":[]}\\n'\n").expect("write referee");
+    std::fs::set_permissions(&ref_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod referee");
+    let swarm = swarm.manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": JUDGE,
+            "concurrency": 1,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": 67108864,
+        },
+        "referee": {
+            "command": "referee/run.sh",
+            "sandbox": "bwrap",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+    }));
+    let mut cfg = swarm.config.clone();
+    cfg["referee"] = json!("plateau");
+    std::fs::write(tmp_run.join("config.json"), cfg.to_string()).expect("write tmp config");
+    let override_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .env(
+            "SMENOS_TEST_AGENT_PROGRAM",
+            swarm.test_agent_program.as_ref().expect("agent program"),
+        )
+        .env("SMENOS_TEST_CONTINUE_WAIT_SECONDS", "0")
+        .args(["run", tmp_run.to_str().expect("utf8 tmp run")])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run with config referee override");
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    assert!(
+        override_out.status.success(),
+        "overriding bwrap manifest referee to none must not require bwrap: {}",
+        String::from_utf8_lossy(&override_out.stderr)
+    );
+
+    if Path::new("/dev/shm").is_dir() {
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let shm_pkg = CleanDir(PathBuf::from(format!(
+            "/dev/shm/smenos-bug125-pkg-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&shm_pkg.0);
+        std::fs::create_dir_all(&shm_pkg.0).expect("create /dev/shm pkg");
+        std::fs::write(shm_pkg.0.join("brief.md"), PROBLEM).expect("write brief");
+        std::fs::write(
+            shm_pkg.0.join("manifest.json"),
+            json!({
+                "objective": { "kind": "single-direction", "direction": "lower" },
+                "judge": {
+                    "sandbox": "bwrap",
+                    "command": JUDGE,
+                    "concurrency": 1,
+                    "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                    "memory_bytes": 67108864,
+                },
+            })
+            .to_string(),
+        )
+        .expect("write shm manifest");
+
+        let host_agent_swarm = Swarm::new(&["exit 1"])
+            .with("sandbox", json!("none"))
+            .with("package", json!(&shm_pkg.0));
+        let err = host_agent_swarm.refused();
+        assert!(
+            err.contains("overlaps a system directory"),
+            "bwrap judge under sandbox=none must reject package overlapping system dir: {err}"
+        );
+
+        let drain_swarm = Swarm::new(&[
+            r#"printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"; exit 1"#,
+        ])
+        .with("sandbox", json!("none"));
+        drain_swarm.ended("agents_ended");
+        let drain_swarm = drain_swarm.with("package", json!(&shm_pkg.0));
+        let drain_err = drain_swarm.refuses("drain", &[]);
+        assert!(
+            drain_err.contains("overlaps a system directory"),
+            "smenos drain with bwrap judge must reject package overlapping system dir: {drain_err}"
+        );
+    }
+}
+
+#[test]
+fn budget_dollars_enforces_exact_ieee754_underflow_boundary() {
+    let swarm = Swarm::new(&[r#"
+printf '{"event":"model","at":1000,"input_tokens":50000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+idle
+"#])
+    .with("minutes", json!(5.0))
+    .with("budget_dollars", json!(0.46))
+    .with(
+        "prices",
+        json!({ "input": 9.2, "cached_input": 0.5, "output": 2.0 }),
+    );
+
+    swarm.ended("budget");
+    let continue_err = swarm.refuses("continue", &[]);
+    assert!(
+        continue_err.contains("raise budget_dollars"),
+        "continue must also enforce IEEE-754 budget_dollars boundary: {continue_err}"
+    );
+}
+
+#[test]
+fn pareto_frontier_leg_seeding_preserves_frontier_json_and_rejected_json_files() {
+    let judge_cmd = r#"
+if [ -f frontier.json ] && [ -f rejected.json ]; then
+    printf '{"status":"valid","score":{"latency":1.0,"memory":2.0},"feedback":"ok"}\n'
+else
+    printf '{"status":"invalid","feedback":"missing files"}\n'
+fi
+"#;
+    let swarm = Swarm::new(&[r#"
+if [ -e "$ROOT/leg2" ]; then
+    [ -f frontier.json ] && cp frontier.json "$ROOT/seeded-frontier.json"
+    [ -f rejected.json ] && cp rejected.json "$ROOT/seeded-rejected.json"
+    cp "$session/task.md" "$ROOT/leg2-task.md"
+    exit 1
+fi
+printf '{"custom":"frontier-data"}\n' > frontier.json
+printf '{"custom":"rejected-data"}\n' > rejected.json
+n=$(submit frontier.json rejected.json)
+await judged "$n"
+touch "$ROOT/leg1-ready"
+idle
+"#])
+    .with("minutes", json!(5.0))
+    .manifest_json(json!({
+        "objective": {
+            "kind": "pareto-frontier",
+            "metrics": {
+                "latency": "lower",
+                "memory": "lower"
+            }
+        },
+        "judge": {
+            "sandbox": "none",
+            "command": judge_cmd,
+            "concurrency": 1,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": 67108864,
+        },
+    }));
+
+    let child = swarm.spawn();
+    wait_for("leg 1 frontier submission settled", || {
+        swarm.root.join("leg1-ready").exists() && swarm.run.join("control.sock").exists()
+    });
+    std::fs::write(swarm.root.join("leg2"), "").expect("mark leg2");
+    swarm.replace(1);
+    let output = finished(child);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        read(&swarm.root.join("seeded-frontier.json")),
+        "{\"custom\":\"frontier-data\"}\n"
+    );
+    assert_eq!(
+        read(&swarm.root.join("seeded-rejected.json")),
+        "{\"custom\":\"rejected-data\"}\n"
+    );
+    let leg2_task = read(&swarm.root.join("leg2-task.md"));
+    assert!(
+        leg2_task.contains("seeded with the files of frontier entry 1"),
+        "{leg2_task}"
+    );
+}
+
+#[test]
+fn withdrawal_reverting_to_baseline_updates_baton_move_accounting_and_continue_telemetry() {
+    let ref_script = r#"#!/bin/sh
+cat > "$SMENOS_RUN/ref_input.json"
+printf '{"actions":[]}\n'
+"#;
+    let swarm = Swarm::new(&[r#"
+if [ -e "$ROOT/part2" ]; then
+    i=1
+    while [ "$i" -le 25 ]; do
+        printf '{"event":"tool","at":2000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+        i=$((i + 1))
+    done
+    await test -e "$SMENOS_RUN/ref_input.json"
+    exit 1
+fi
+printf '{"event":"model","at":1000,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+echo 5 > answer
+n=$(submit answer)
+await judged "$n"
+
+printf '{"event":"model","at":1001,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+echo 'withdraw 20 [1]' > answer
+n=$(submit answer)
+await judged "$n"
+
+printf '{"event":"model","at":1002,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+printf '{"event":"tool","at":1003,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+echo 15 > answer
+n=$(submit answer)
+await judged "$n"
+exit 1
+"#])
+    .starting_record("10\n")
+    .with("minutes", json!(5.0))
+    .with("context_window_tokens", json!(10_000_000))
+    .with("budget_dollars", json!(20.0))
+    .with("stall_dollars", json!(1.5))
+    .with(
+        "prices",
+        json!({ "input": 1.0, "cached_input": 0.5, "output": 2.0 }),
+    );
+
+    let ref_dir = swarm.package.join("referee");
+    std::fs::create_dir_all(&ref_dir).expect("create referee dir");
+    let ref_path = ref_dir.join("run.sh");
+    std::fs::write(&ref_path, ref_script).expect("write referee");
+    std::fs::set_permissions(&ref_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod referee");
+
+    let swarm = swarm.manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "none",
+            "command": JUDGE,
+            "concurrency": 1,
+            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+            "memory_bytes": 67108864,
+        },
+        "referee": {
+            "command": "referee/run.sh",
+            "sandbox": "none",
+            "time_limit_seconds": 30,
+            "memory_bytes": 67108864,
+        },
+    }));
+
+    swarm.ended("agents_ended");
+    let records: Vec<u64> = swarm
+        .events_named("record")
+        .iter()
+        .map(|ev| ev["number"].as_u64().expect("record number"))
+        .collect();
+    assert_eq!(records, [0, 1, 0]);
+
+    let _ = std::fs::remove_file(swarm.run.join("ref_input.json"));
+    std::fs::write(swarm.root.join("part2"), "").expect("mark part 2");
+    swarm.continued("agents_ended");
+    let ref_input: Value =
+        serde_json::from_str(&read(&swarm.run.join("ref_input.json"))).expect("parse ref_input");
+    let dollars_since_move = ref_input["dollars_since_last_move"]
+        .as_f64()
+        .expect("dollars_since_last_move");
+    assert!(
+        (dollars_since_move - 1.0).abs() < 1e-6,
+        "continue must preserve spend_at_last_move from revert to baseline #0 ($2.00 -> $1.00 delta), got {dollars_since_move}"
+    );
+}

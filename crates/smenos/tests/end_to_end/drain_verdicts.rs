@@ -729,3 +729,66 @@ exit 1
         "{status}"
     );
 }
+
+#[test]
+fn smenos_drain_succeeds_when_agent_journal_exceeds_read_limit_with_proxy_usage() {
+    let (port, _seen) = spawn_concurrent_mock_model_server(move |_body, index| {
+        if index == 0 {
+            (
+                200,
+                "text/event-stream",
+                openai_sse_bash_with_usage(
+                    "call_submit",
+                    "echo 'limit 10' > answer && submit answer",
+                    1000,
+                    0,
+                    50,
+                ),
+            )
+        } else {
+            (
+                200,
+                "text/event-stream",
+                openai_sse_message_with_usage("submitted", 1000, 0, 10),
+            )
+        }
+    });
+
+    let mut swarm = Swarm::new(&["exit 1"])
+        .with("sandbox", json!("none"))
+        .with("minutes", json!(5.0))
+        .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
+        .with("agents", json!(1))
+        .enable_judge_limit();
+    swarm.test_agent_program = None;
+
+    std::fs::write(swarm.package.join("judge-limit"), "quota hit\n").expect("set judge-limit");
+    swarm.ended("judge_usage_limit");
+    assert!(
+        swarm.run.join("proxy-usage/1.json").is_file(),
+        "builtin run must persist authoritative proxy-usage/1.json"
+    );
+
+    let agent_journal = swarm.run.join("agents/1/journal.jsonl");
+    let tool_line =
+        b"{\"event\":\"tool\",\"at\":1,\"command\":\"true\",\"exit\":0,\"killed\":false,\"seconds\":0}\n";
+    let repeat = (16 * 1024 * 1024 / tool_line.len()) + 64;
+    let mut bloated = Vec::with_capacity(repeat * tool_line.len());
+    for _ in 0..repeat {
+        bloated.extend_from_slice(tool_line);
+    }
+    std::fs::write(&agent_journal, &bloated).expect("write >16 MiB untrusted agent journal");
+
+    std::fs::remove_file(swarm.package.join("judge-limit")).expect("clear judge-limit");
+    let drain_out = finished(swarm.start("drain"));
+    assert!(
+        drain_out.status.success(),
+        "smenos drain must not be bricked by >16 MiB untrusted agent journal when proxy-usage exists: {}",
+        String::from_utf8_lossy(&drain_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&drain_out.stdout),
+        "smenos: the run ended: drained\n"
+    );
+    assert_eq!(swarm.result("1", 1), valid(1, json!(1), 10.0));
+}

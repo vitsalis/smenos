@@ -15,7 +15,8 @@ use crate::events::{
     RunEvent, SESSION_FAULT_REASON, since_epoch,
 };
 use crate::fs_safe::{
-    agent_tmp_directory, prepare_agent_overlay_workdir, prepare_agent_tmp_directory,
+    agent_tmp_directory, open_dir_nofollow, prepare_agent_overlay_workdir,
+    prepare_agent_tmp_directory, write_atomic_in_dir_nofollow,
 };
 use crate::proxy::PROXY_SOCKET_INSIDE;
 use crate::sandbox::{
@@ -23,10 +24,10 @@ use crate::sandbox::{
     next_scope_unit_name, package_binds_for_agent,
 };
 use crate::session_dir::{
-    HOME_DIRECTORY_NAME, LegTaskHints, begin_disk_leg_retirement, create_session_subdirs,
-    finish_disk_leg_retirement, inbox_put_to_session, open_agent_command_io,
-    open_output_tail_handle, prepare_session_for_start, restore_session_files, session_directory,
-    write_session_files,
+    HOME_DIRECTORY_NAME, LegTaskHints, TASK_FILE_NAME, begin_disk_leg_retirement,
+    create_session_subdirs, finish_disk_leg_retirement, inbox_put_to_session,
+    open_agent_command_io, open_output_tail_handle, prepare_session_for_start,
+    restore_session_files, session_directory, write_session_files,
 };
 use crate::spend::{AgentEpoch, AgentJournal, TokenCounts};
 use crate::spool;
@@ -86,11 +87,13 @@ pub(super) fn stop_running_agent(
         memory.kill_unit(unit);
     }
     let _ = running.child.kill();
-    group_kill(running.child.id())?;
-    running
+    let group_result = group_kill(running.child.id());
+    let wait_result = running
         .child
         .wait()
-        .map_err(|error| format!("cannot wait for agent {number}: {error}"))?;
+        .map_err(|error| format!("cannot wait for agent {number}: {error}"));
+    group_result?;
+    wait_result?;
     Ok(())
 }
 
@@ -267,12 +270,23 @@ impl Setup {
         )
     }
 
-    pub(super) fn restore_session_config(&self, agent: u32) {
+    pub(super) fn restore_session_config(&self, agent: u32, hints: &LegTaskHints) {
         let native = self.runner(agent);
         let session_config = self
             .config
             .agent_config(&native, self.proxy_socket_for_session(agent));
         restore_session_files(&self.run, agent, DEFAULT_AGENT_PROMPT, &session_config);
+        if let Ok(task_text) = self.task(agent, hints) {
+            let session = session_directory(&self.run, agent);
+            if let Ok(session_dir) = open_dir_nofollow(&session) {
+                let _ = write_atomic_in_dir_nofollow(
+                    &session_dir,
+                    &session,
+                    TASK_FILE_NAME,
+                    task_text.as_bytes(),
+                );
+            }
+        }
     }
 
     pub(super) fn command(&self, agent: u32, unit: Option<&str>) -> Result<Command, String> {
@@ -630,6 +644,15 @@ impl Supervisor {
 
     fn try_agent_start(&mut self, index: usize) -> Result<Running, String> {
         let number = self.agents[index].number;
+        if !self.agents[index].has_session {
+            let leg = self.agents[index].leg.current;
+            finish_disk_leg_retirement(&self.setup.run, number, self.setup.proxy.as_ref())?;
+            self.prepare_fresh_leg_session(index, leg)?;
+        }
+        assert!(
+            self.agents[index].has_session,
+            "agent {number} must have an initialized session before starting"
+        );
         let (session_dir, has_journal_entry) = prepare_session_for_start(&self.setup.run, number)?;
         self.agent_journal_read(index)?;
         if has_journal_entry {
@@ -681,6 +704,10 @@ impl Supervisor {
         let number = self.agents[index].number;
         match self.try_agent_start(index) {
             Ok(running) => {
+                assert!(
+                    self.agents[index].has_session,
+                    "running agent {number} must have an initialized session"
+                );
                 let agent = &mut self.agents[index];
                 agent.starts += 1;
                 agent.leg.starts += 1;
@@ -840,7 +867,7 @@ impl Supervisor {
                         .unwrap_or(self.deadline)
                 });
                 self.spool_accept()?;
-                if self.spend()? >= self.budget_dollars {
+                if self.budget_cap_reached()? {
                     self.agents[index].life = Life::WaitingContinue {
                         after: wait_after.unwrap_or(now),
                     };
@@ -852,8 +879,13 @@ impl Supervisor {
                 self.agents[index].life = Life::WaitingContinue {
                     after: wait_after.unwrap_or(now),
                 };
-                self.maybe_deliver_wrap_up_warnings(index)?;
-                if self.agents[index].leg.starts > 1
+                let delivered_wrap_up = self.maybe_deliver_wrap_up_warnings(index)?;
+                if !matches!(self.agents[index].life, Life::WaitingContinue { .. }) {
+                    return Ok(None);
+                }
+                if delivered_wrap_up {
+                    self.agents[index].leg.quiesced_idle = false;
+                } else if self.agents[index].leg.starts > 1
                     && turn_tool_calls == 0
                     && !self.has_unsettled_submission(number, self.agents[index].leg.current)
                 {
@@ -873,7 +905,7 @@ impl Supervisor {
             }
             EXIT_RESTART => {
                 self.spool_accept()?;
-                if self.spend()? >= self.budget_dollars {
+                if self.budget_cap_reached()? {
                     let after = wait_seconds
                         .and_then(|delay| now.checked_add(Duration::from_secs(delay)))
                         .unwrap_or(now);
@@ -1078,7 +1110,7 @@ impl Supervisor {
         if self.agents.iter().any(Agent::is_active) {
             return Ok(None);
         }
-        if self.spend()? >= self.budget_dollars {
+        if self.budget_cap_reached()? {
             return Ok(Some(Reason::Budget));
         }
         if self
@@ -1102,12 +1134,16 @@ impl Supervisor {
             .agents
             .iter()
             .position(|entry| entry.number == agent && entry.leg.current == leg)
-            && let Err(error) = inbox_deliver(&mut self.agents[index], kind, text)
         {
-            if self.agents[index].is_active() {
-                self.handle_agent_session_fault(index, error)?;
-            } else {
-                self.agents[index].last_failure_detail = Some(error);
+            if matches!(self.agents[index].life, Life::WaitingCapReset { .. }) {
+                return Ok(());
+            }
+            if let Err(error) = inbox_deliver(&mut self.agents[index], kind, text) {
+                if self.agents[index].is_active() {
+                    self.handle_agent_session_fault(index, error)?;
+                } else {
+                    self.agents[index].last_failure_detail = Some(error);
+                }
             }
         }
         Ok(())
@@ -1117,6 +1153,7 @@ impl Supervisor {
         if let Some(mut custom_ref) = self.in_flight_custom_referee.take() {
             custom_ref.run.kill(self.setup.referee_memory.as_ref());
         }
+        let mut first_error: Option<String> = None;
         for index in 0..self.agents.len() {
             self.cancel_in_flight_referee(index);
             self.agents[index].leg.quiesced_idle = false;
@@ -1126,15 +1163,21 @@ impl Supervisor {
                 else {
                     unreachable!("matched running agent");
                 };
-                stop_running_agent(
+                if let Err(error) = stop_running_agent(
                     self.setup.memory.as_ref(),
                     self.agents[index].number,
                     running,
-                )?;
+                ) && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
             } else if self.agents[index].is_active() {
                 self.agents[index].life = Life::Ended;
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }

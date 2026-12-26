@@ -232,6 +232,7 @@ struct LegState {
     quiesced_idle: bool,
     in_flight_referee: Option<InFlightReferee>,
     task_hints: LegTaskHints,
+    pending_initial_notice: Option<String>,
 }
 
 impl LegState {
@@ -249,6 +250,7 @@ impl LegState {
             quiesced_idle: false,
             in_flight_referee: None,
             task_hints: LegTaskHints::default(),
+            pending_initial_notice: None,
         }
     }
 }
@@ -504,6 +506,11 @@ impl Supervisor {
         Ok(dollars)
     }
 
+    pub(super) fn budget_cap_reached(&mut self) -> Result<bool, String> {
+        let spent = self.spend()?;
+        Ok(reached_budget_cap(spent, self.budget_dollars))
+    }
+
     fn supervise(&mut self) -> Result<Reason, String> {
         loop {
             if self.interrupted.load(Ordering::Relaxed) {
@@ -516,7 +523,7 @@ impl Supervisor {
             if let Some(reason) = self.agents_poll()? {
                 return Ok(reason);
             }
-            if self.spend()? >= self.budget_dollars {
+            if self.budget_cap_reached()? {
                 return Ok(Reason::Budget);
             }
             if Instant::now() >= self.deadline {
@@ -565,7 +572,7 @@ impl Supervisor {
             let mut drain_interrupted = false;
             loop {
                 self.control_poll()?;
-                self.poll_draining_referees()?;
+                let _ = self.poll_draining_referees()?;
                 if !drain_interrupted && self.interrupted.load(Ordering::Relaxed) {
                     drain_interrupted = true;
                     skip_referee_grace = true;

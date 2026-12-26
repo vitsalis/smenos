@@ -535,3 +535,224 @@ idle"#])
         !shutting.run.join("control.sock").exists()
     });
 }
+
+#[test]
+fn replace_does_not_block_or_retire_offline_while_run_lock_held_without_control_socket() {
+    let swarm = Swarm::new(&[
+        r#"printf '{"event":"tool","at":1000,"command":"true","exit":0}\n' >> "$session/journal.jsonl"; exit 1"#,
+    ])
+    .with("minutes", json!(5.0));
+    swarm.ended("agents_ended");
+    assert!(swarm.run.join("agents/1").is_dir());
+
+    let lock_file = std::fs::File::open(&swarm.run).expect("open run dir for flock");
+    lock_file.lock().expect("acquire exclusive run lock");
+
+    let mut rep_child = swarm
+        .command("replace")
+        .arg("1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn flagless replace while locked");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited_status = None;
+    while Instant::now() < deadline {
+        if let Some(status) = rep_child.try_wait().expect("poll replace child") {
+            exited_status = Some(status);
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if exited_status.is_none() {
+        let _ = rep_child.kill();
+        let _ = rep_child.wait();
+        panic!(
+            "smenos replace blocked unboundedly while run dir lock was held without control.sock"
+        );
+    }
+    let out = rep_child
+        .wait_with_output()
+        .expect("collect replace output");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("locked") || stderr.contains("control socket"),
+        "expected typed lock/control-socket error, got: {stderr}"
+    );
+    drop(lock_file);
+    assert!(
+        swarm.run.join("agents/1").is_dir(),
+        "locked replace must not retire session offline"
+    );
+}
+
+#[test]
+fn modify_brief_updates_do_not_pollute_shared_brief_or_defeat_rollback() {
+    let swarm = Swarm::new(&["touch $ROOT/a1-ready; idle", "touch $ROOT/a2-ready; idle"])
+        .with("minutes", json!(5.0));
+    let shared_brief = swarm.brief("shared.md", b"Shared brief v1\n");
+    let swarm = swarm.with(
+        "agents",
+        json!([
+            { "name": "alpha", "brief": &shared_brief },
+            { "name": "beta", "brief": &shared_brief }
+        ]),
+    );
+
+    let child = swarm.spawn();
+    wait_for("both agents ready", || {
+        swarm.root.join("a1-ready").exists()
+            && swarm.root.join("a2-ready").exists()
+            && swarm.run.join("control.sock").exists()
+    });
+
+    std::fs::write(&shared_brief, "Shared brief v2\n").expect("edit shared brief v2");
+    let mod1 = swarm
+        .command("modify")
+        .args(["1", "--brief", shared_brief.to_str().expect("utf8 brief")])
+        .output()
+        .expect("modify agent 1 brief");
+    assert!(
+        mod1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod1.stderr)
+    );
+    assert!(read(&swarm.run.join("agents/1/task.md")).contains("Shared brief v2"));
+
+    let ping2 = swarm
+        .command("modify")
+        .args(["2", "--message", "ping beta"])
+        .output()
+        .expect("modify agent 2 message only");
+    assert!(
+        ping2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ping2.stderr)
+    );
+    let a2_task = read(&swarm.run.join("agents/2/task.md"));
+    assert!(
+        a2_task.contains("Shared brief v1") && !a2_task.contains("Shared brief v2"),
+        "modifying agent 1 brief must not pollute agent 2: {a2_task}"
+    );
+
+    std::fs::write(&shared_brief, "Shared brief v3\n").expect("edit shared brief v3");
+    let inbox2 = swarm.run.join("agents/2/inbox");
+    std::fs::set_permissions(&inbox2, std::fs::Permissions::from_mode(0o500))
+        .expect("make agent 2 inbox read-only");
+    let mod2_err = swarm.refuses(
+        "modify",
+        &[
+            "2",
+            "--brief",
+            shared_brief.to_str().expect("utf8 brief"),
+            "--message",
+            "should fail",
+        ],
+    );
+    assert!(!mod2_err.is_empty());
+    let a2_task_after_rollback = read(&swarm.run.join("agents/2/task.md"));
+    assert!(
+        a2_task_after_rollback.contains("Shared brief v1")
+            && !a2_task_after_rollback.contains("Shared brief v3"),
+        "failed modify rollback must restore agent 2 task.md to v1: {a2_task_after_rollback}"
+    );
+    std::fs::set_permissions(&inbox2, std::fs::Permissions::from_mode(0o700))
+        .expect("restore inbox2 perms");
+
+    signal(&child, "TERM");
+    finished(child);
+    swarm.wait_end("interrupted");
+}
+
+#[test]
+fn modify_rejects_usage_limited_agent_and_never_relaunches_on_quiesced_credential() {
+    let swarm = Swarm::new(&["echo hit-quota >&2; exit 3", "touch $ROOT/a2-ready; idle"])
+        .with("minutes", json!(5.0));
+    swarm.add_account("acct-a", r#"{"api_key":"sk-a"}"#);
+    swarm.add_account("acct-b", r#"{"api_key":"sk-b"}"#);
+    let swarm = swarm.with(
+        "agents",
+        json!([
+            { "name": "a1", "account": "acct-a" },
+            { "name": "a2", "account": "acct-b" }
+        ]),
+    );
+
+    let child = swarm.spawn();
+    wait_for("agent 1 quiesced and agent 2 active", || {
+        swarm.root.join("a2-ready").exists()
+            && swarm.run.join("control.sock").exists()
+            && swarm
+                .events_named("agent_quiesced")
+                .iter()
+                .any(|ev| ev["agent"] == 1)
+    });
+
+    for args in [
+        &["1", "--message", "wake up"][..],
+        &["1", "--restart"][..],
+        &["1", "--model", "other-model"][..],
+    ] {
+        let err = swarm.refuses("modify", args);
+        assert!(
+            err.contains("quiesced") && err.contains("replace"),
+            "modify {args:?} must refuse UsageLimited agent without recommending --restart: {err}"
+        );
+    }
+
+    let a1_starts = swarm
+        .events_named("agent_start")
+        .iter()
+        .filter(|ev| ev["agent"] == 1)
+        .count();
+    assert_eq!(
+        a1_starts, 1,
+        "quiesced agent 1 must never be relaunched by modify"
+    );
+
+    signal(&child, "TERM");
+    finished(child);
+    swarm.wait_end("interrupted");
+}
+
+#[test]
+fn replace_with_new_prices_ignores_old_extreme_prices_when_switching_to_anthropic() {
+    let swarm = Swarm::new(&["touch $ROOT/ready; idle"])
+        .with("minutes", json!(5.0))
+        .with(
+            "prices",
+            json!({ "input": 1.5e308, "cached_input": 0.0, "output": 0.0 }),
+        );
+    swarm.add_account("anthropic", r#"{"api_key":"sk-ant-test"}"#);
+
+    let child = swarm.spawn();
+    wait_for("agent 1 ready", || {
+        swarm.root.join("ready").exists() && swarm.run.join("control.sock").exists()
+    });
+
+    let rep_out = swarm
+        .command("replace")
+        .args([
+            "1",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+            "--prices",
+            "3,0.3,15",
+        ])
+        .output()
+        .expect("replace onto anthropic with fresh prices");
+    assert!(
+        rep_out.status.success(),
+        "replace with --prices must not check discarded old prices against anthropic: {}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+
+    signal(&child, "TERM");
+    finished(child);
+    swarm.wait_end("interrupted");
+}

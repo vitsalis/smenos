@@ -259,11 +259,12 @@ impl Supervisor {
         if let Some(prices) = update.prices.as_ref() {
             prices_check(prices, None)?;
             prices_check(&prices.resolved_for_provider(target_provider), None)?;
+        } else {
+            prices_check(
+                &current.prices_raw.resolved_for_provider(target_provider),
+                None,
+            )?;
         }
-        prices_check(
-            &current.prices_raw.resolved_for_provider(target_provider),
-            None,
-        )?;
         let switched_provider = target_provider != current.provider;
         if switched_provider && update.model.is_none() {
             return Err(format!(
@@ -363,7 +364,7 @@ impl Supervisor {
         update: LiveAgentUpdate,
         brief_update: Option<ResolvedBriefUpdate>,
         resolved_auth: Option<ResolvedAuthUpdate>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let agent = update.agent;
         let index = agent as usize - 1;
         let mut endpoint_changed = false;
@@ -430,7 +431,6 @@ impl Supervisor {
         match &brief_update {
             Some(ResolvedBriefUpdate::Set { path, text }) => {
                 slot.brief = Some(path.clone());
-                self.setup.brief_texts.insert(path.clone(), text.clone());
                 self.setup.brief_overrides.insert(agent, Some(text.clone()));
             }
             Some(ResolvedBriefUpdate::Clear) => {
@@ -510,15 +510,38 @@ impl Supervisor {
             }
         });
 
-        if endpoint_changed {
-            self.agents[index].referee_disabled = false;
-            if agent == 1 && self.setup.config.referee_model.is_none() {
-                for slot_agent in &mut self.agents {
-                    slot_agent.referee_disabled = false;
-                }
+        Ok(endpoint_changed)
+    }
+
+    fn maybe_reenable_referee_after_slot_update(
+        &mut self,
+        agent: u32,
+        was_active: bool,
+        target_will_be_active: bool,
+        endpoint_changed: bool,
+    ) {
+        if self.setup.config.referee_model.is_some() {
+            return;
+        }
+        let fallback_slot_with = |target_active: bool| {
+            self.agents
+                .iter()
+                .find(|entry| {
+                    if entry.number == agent {
+                        target_active
+                    } else {
+                        entry.is_active()
+                    }
+                })
+                .map_or(1, |entry| entry.number)
+        };
+        let old_first_active = fallback_slot_with(was_active);
+        let new_first_active = fallback_slot_with(target_will_be_active);
+        if old_first_active != new_first_active || (new_first_active == agent && endpoint_changed) {
+            for slot_agent in &mut self.agents {
+                slot_agent.referee_disabled = false;
             }
         }
-        Ok(())
     }
 
     pub(super) fn apply_replace(
@@ -532,6 +555,7 @@ impl Supervisor {
         let agent = update.agent;
         let message = update.message.take();
         let index = agent as usize - 1;
+        let was_active = self.agents[index].is_active();
         let snapshot = match self.stop_and_drain_for_leg_retirement(index) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -541,10 +565,18 @@ impl Supervisor {
                 return Err(error);
             }
         };
-        if let Err(error) = self.apply_slot_updates(update, brief_update, resolved_auth) {
-            return Ok(ControlReply::Error { error });
-        }
+        let endpoint_changed = match self.apply_slot_updates(update, brief_update, resolved_auth) {
+            Ok(changed) => changed,
+            Err(error) => return Ok(ControlReply::Error { error }),
+        };
+        let quiesced_by = self.quiesced_triggered_by(self.agents[index].credential.as_ref());
         self.agents[index].referee_disabled = false;
+        self.maybe_reenable_referee_after_slot_update(
+            agent,
+            was_active,
+            quiesced_by.is_none(),
+            endpoint_changed,
+        );
         let new_provider = self.setup.runner(agent).provider;
         let new_model = self.setup.config.model_for_agent(agent).to_owned();
         let new_prices = self.setup.config.prices_for_agent(agent).clone();
@@ -582,16 +614,11 @@ impl Supervisor {
                 initial_notice.push('\n');
             }
         }
+        if !initial_notice.is_empty() {
+            self.agents[index].leg.pending_initial_notice = Some(initial_notice);
+        }
 
-        let quiesced_by = self.quiesced_triggered_by(self.agents[index].credential.as_ref());
-
-        let prepare_result = (|| -> Result<(), String> {
-            self.prepare_fresh_leg_session(index, snapshot.new_leg)?;
-            if !initial_notice.is_empty() {
-                inbox_deliver(&mut self.agents[index], INBOX_MODIFY_KIND, &initial_notice)?;
-            }
-            Ok(())
-        })();
+        let prepare_result = self.prepare_fresh_leg_session(index, snapshot.new_leg);
 
         match (prepare_result, quiesced_by) {
             (Ok(()), Some(triggered_by)) => {
@@ -678,10 +705,30 @@ impl Supervisor {
             .as_ref()
             .is_some_and(|value| value != &old_prices);
         let need_restart = restart || model_changed || effort_changed || prices_changed;
+        if matches!(self.agents[index].life, Life::UsageLimited)
+            || self
+                .quiesced_triggered_by(self.agents[index].credential.as_ref())
+                .is_some()
+        {
+            return Ok(ControlReply::Error {
+                error: format!(
+                    "agent {agent} is quiesced due to a credential usage limit; use `smenos replace {} {agent} --account <account>` (or `--provider <provider> --model <model>`) to move it to another credential",
+                    self.setup.run.display()
+                ),
+            });
+        }
         if !need_restart && !was_active {
             return Ok(ControlReply::Error {
                 error: format!(
                     "agent {agent} is not active; pass --restart or use `smenos replace {} {agent}` to start it again",
+                    self.setup.run.display()
+                ),
+            });
+        }
+        if !self.agents[index].has_session {
+            return Ok(ControlReply::Error {
+                error: format!(
+                    "agent {agent} does not have an initialized session yet; wait for its restart or use `smenos replace {} {agent}`",
                     self.setup.run.display()
                 ),
             });
@@ -694,9 +741,16 @@ impl Supervisor {
         let saved_referee_disabled: Vec<bool> =
             self.agents.iter().map(|a| a.referee_disabled).collect();
         let saved_credential = self.agents[index].credential.clone();
-        if let Err(error) = self.apply_slot_updates(update, brief_update, None) {
-            return Ok(ControlReply::Error { error });
-        }
+        let endpoint_changed = match self.apply_slot_updates(update, brief_update, None) {
+            Ok(changed) => changed,
+            Err(error) => return Ok(ControlReply::Error { error }),
+        };
+        self.maybe_reenable_referee_after_slot_update(
+            agent,
+            was_active,
+            was_active || need_restart,
+            endpoint_changed,
+        );
         let task_changed = match self
             .setup
             .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints)
@@ -716,7 +770,8 @@ impl Supervisor {
                     ag.referee_disabled = prev;
                 }
                 self.agents[index].credential = saved_credential;
-                self.setup.restore_session_config(agent);
+                self.setup
+                    .restore_session_config(agent, &self.agents[index].leg.task_hints);
                 return Ok(ControlReply::Error { error });
             }
         };
@@ -750,10 +805,8 @@ impl Supervisor {
                 ag.referee_disabled = prev;
             }
             self.agents[index].credential = saved_credential;
-            self.setup.restore_session_config(agent);
-            let _ = self
-                .setup
-                .session_refresh_with_hints(agent, &self.agents[index].leg.task_hints);
+            self.setup
+                .restore_session_config(agent, &self.agents[index].leg.task_hints);
             return Ok(ControlReply::Error { error });
         }
 
