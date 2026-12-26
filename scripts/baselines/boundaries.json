@@ -1,11 +1,7 @@
 {
   "untrusted_fs": {
     "crates/smenos/src/auth.rs": 8,
-    "crates/smenos/src/config.rs": 2,
-    "crates/smenos/src/judge.rs": 5,
     "crates/smenos/src/proxy.rs": 6,
-    "crates/smenos/src/sandbox.rs": 6,
-    "crates/smenos/src/scaffold.rs": 4,
     "crates/smenos/src/spool.rs": 29
   },
   "direct_command_spawn": {},

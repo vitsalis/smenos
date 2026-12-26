@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-import argparse
 import json
 from pathlib import Path
 import re
-import subprocess
 import sys
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from check_boundaries import check_count_rules, run_ratchet_cli, write_baseline
 from check_policy import lex_rust, parse_rust_use_imports
 
 SHELL_SLEEP_RE = re.compile(r"\bsleep\s+(?:[0-9.]|\$|[\"'-])")
@@ -19,6 +18,26 @@ MINUTES_RE = re.compile(
 )
 RULES = ("thread_sleep", "shell_sleep", "sub_3s_minutes")
 CFG_TEST_SEQ = ("#", "[", "cfg", "(", "test", ")", "]")
+ITEM_KEYWORDS = {
+    "fn",
+    "mod",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "impl",
+    "use",
+    "const",
+    "static",
+    "type",
+    "extern",
+    "async",
+    "unsafe",
+    "default",
+    "auto",
+    "macro_rules",
+}
+WEAK_ITEM_KEYWORDS = {"union", "default", "auto", "macro_rules"}
 
 
 def extract_cfg_test_tokens_and_text(
@@ -26,10 +45,11 @@ def extract_cfg_test_tokens_and_text(
 ) -> tuple[list[tuple[str, str]], list[str], str]:
     tokens = [tok for tok in lex_rust(text) if tok[0] != "comment"]
     all_code_vals = [val for kind, val, _, _ in tokens if kind in ("ident", "punct")]
-    lines = text.splitlines(keepends=True)
     line_offsets = [0]
-    for ln in lines:
-        line_offsets.append(line_offsets[-1] + len(ln))
+    pos = text.find("\n")
+    while pos != -1:
+        line_offsets.append(pos + 1)
+        pos = text.find("\n", pos + 1)
 
     def tok_start(tok) -> int:
         return line_offsets[tok[2] - 1] + (tok[3] - 1)
@@ -60,25 +80,97 @@ def extract_cfg_test_tokens_and_text(
                         elif tokens[j][1] == "]":
                             bracket_depth -= 1
                         j += 1
+
+            k = j
+            if k < n and tokens[k][:2] == ("ident", "pub"):
+                k += 1
+                if k < n and tokens[k][:2] == ("punct", "("):
+                    vis_depth = 1
+                    k += 1
+                    while k < n and vis_depth > 0:
+                        if tokens[k][:2] == ("punct", "("):
+                            vis_depth += 1
+                        elif tokens[k][:2] == ("punct", ")"):
+                            vis_depth -= 1
+                        k += 1
+            first_kw = tokens[k][1] if k < n and tokens[k][0] == "ident" else ""
+            is_item = first_kw in ITEM_KEYWORDS and not (
+                first_kw in WEAK_ITEM_KEYWORDS
+                and k + 1 < n
+                and tokens[k + 1][:2] == ("punct", ":")
+            )
+            semi_only = first_kw in ("use", "static", "type", "let") or (
+                first_kw == "const"
+                and k + 2 < n
+                and tokens[k + 1][0] == "ident"
+                and tokens[k + 2][:2] == ("punct", ":")
+            )
+
             brace_depth = 0
+            paren_depth = 0
+            bracket_depth = 0
             opened = False
             while j < n:
-                val = tokens[j][1]
                 kind = tokens[j][0]
+                val = tokens[j][1]
                 if kind == "punct":
                     if val == "{":
                         brace_depth += 1
                         opened = True
                     elif val == "}":
-                        brace_depth -= 1
-                        if opened and brace_depth == 0:
-                            j += 1
-                            break
-                    elif val == ";" and not opened:
+                        if brace_depth == 0:
+                            if paren_depth == 0 and bracket_depth == 0:
+                                break
+                        else:
+                            brace_depth -= 1
+                            if (
+                                opened
+                                and not semi_only
+                                and brace_depth == 0
+                                and paren_depth == 0
+                                and bracket_depth == 0
+                            ):
+                                j += 1
+                                if j < n and tokens[j][:2] == ("punct", ";"):
+                                    j += 1
+                                break
+                    elif val == "(":
+                        paren_depth += 1
+                    elif val == ")":
+                        if paren_depth == 0:
+                            if brace_depth == 0 and bracket_depth == 0:
+                                break
+                        else:
+                            paren_depth -= 1
+                    elif val == "[":
+                        bracket_depth += 1
+                    elif val == "]":
+                        if bracket_depth == 0:
+                            if brace_depth == 0 and paren_depth == 0:
+                                break
+                        else:
+                            bracket_depth -= 1
+                    elif (
+                        val == ";"
+                        and brace_depth == 0
+                        and paren_depth == 0
+                        and bracket_depth == 0
+                        and (not opened or semi_only)
+                    ):
+                        j += 1
+                        break
+                    elif (
+                        val == ","
+                        and not is_item
+                        and not opened
+                        and brace_depth == 0
+                        and paren_depth == 0
+                        and bracket_depth == 0
+                    ):
                         j += 1
                         break
                 j += 1
-            span_end = tok_end(tokens[j - 1]) if j > i else len(text)
+            span_end = tok_end(tokens[j - 1])
             selected_tokens.extend((t[0], t[1]) for t in tokens[i:j])
             selected_chunks.append(text[span_start:span_end])
             i = j
@@ -134,10 +226,7 @@ def _scan_tokens_and_text(
 
     sub_3s = 0
     for match in MINUTES_RE.finditer(raw_text):
-        try:
-            minutes = float(match.group(1))
-        except ValueError:
-            continue
+        minutes = float(match.group(1))
         if 0.0 < minutes < 0.05:
             sub_3s += 1
 
@@ -149,42 +238,32 @@ def collect_test_sleeps(root: Path) -> dict[str, dict[str, int]]:
     shell_map = {}
     minutes_map = {}
     crates_dir = root / "crates"
-    if not crates_dir.is_dir():
-        return {
-            "thread_sleep": thread_map,
-            "shell_sleep": shell_map,
-            "sub_3s_minutes": minutes_map,
-        }
 
-    for path in sorted(crates_dir.glob("*/tests/**/*.rs")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8")
-        tokens = [(k, v) for k, v, _, _ in lex_rust(text) if k != "comment"]
-        ts, ss, m3 = _scan_tokens_and_text(tokens, text)
-        if ts > 0:
-            thread_map[rel] = ts
-        if ss > 0:
-            shell_map[rel] = ss
-        if m3 > 0:
-            minutes_map[rel] = m3
-
-    for path in sorted(crates_dir.glob("*/src/**/*.rs")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(encoding="utf-8")
-        tokens, outer_vals, span_text = extract_cfg_test_tokens_and_text(text)
-        if not tokens:
-            continue
-        ts, ss, m3 = _scan_tokens_and_text(tokens, span_text, outer_vals)
-        if ts > 0:
-            thread_map[rel] = ts
-        if ss > 0:
-            shell_map[rel] = ss
-        if m3 > 0:
-            minutes_map[rel] = m3
+    for pattern, cfg_test_only in (
+        ("*/tests/**/*.rs", False),
+        ("*/src/**/*.rs", True),
+    ):
+        for path in sorted(crates_dir.glob(pattern)):
+            if not path.is_file() or path.is_symlink():
+                continue
+            rel = path.relative_to(root).as_posix()
+            text = path.read_text(encoding="utf-8")
+            if cfg_test_only:
+                tokens, outer_vals, span_text = extract_cfg_test_tokens_and_text(
+                    text
+                )
+                if not tokens:
+                    continue
+                ts, ss, m3 = _scan_tokens_and_text(tokens, span_text, outer_vals)
+            else:
+                tokens = [(k, v) for k, v, _, _ in lex_rust(text) if k != "comment"]
+                ts, ss, m3 = _scan_tokens_and_text(tokens, text)
+            if ts > 0:
+                thread_map[rel] = ts
+            if ss > 0:
+                shell_map[rel] = ss
+            if m3 > 0:
+                minutes_map[rel] = m3
 
     return {
         "thread_sleep": thread_map,
@@ -200,66 +279,26 @@ def check_test_sleeps(
         return [f"missing baseline file {baseline_path}"]
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     current = collect_test_sleeps(root)
-    errors = []
-
-    for rule in RULES:
-        base_map = baseline.get(rule, {})
-        cur_map = current[rule]
-        base_total = sum(base_map.values())
-        cur_total = sum(cur_map.values())
-        for rel, count in sorted(cur_map.items()):
-            limit = base_map.get(rel, 0)
-            if count > limit:
-                errors.append(
-                    f"{rule}: {rel} has {count} occurrence(s), exceeding baseline {limit}"
-                )
-        if cur_total > base_total:
-            errors.append(
-                f"{rule}: total count {cur_total} exceeds baseline total {base_total}"
-            )
+    errors = check_count_rules(baseline, current, RULES)
 
     if write and not errors:
         updated = {
             rule: dict(sorted(current[rule].items()))
             for rule in RULES
         }
-        baseline_path.parent.mkdir(parents=True, exist_ok=True)
-        baseline_path.write_text(
-            json.dumps(updated, indent=2) + "\n", encoding="utf-8"
-        )
+        write_baseline(baseline_path, updated)
 
     return errors
 
 
-def _default_root() -> Path:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(proc.stdout.strip())
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="check_test_sleeps.py")
-    parser.add_argument("--root", type=Path, default=None)
-    parser.add_argument("--baseline", type=Path, default=None)
-    parser.add_argument("--write", action="store_true")
-    args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
-    baseline = (
-        args.baseline.resolve()
-        if args.baseline is not None
-        else root / "scripts" / "baselines" / "test_sleeps.json"
+    return run_ratchet_cli(
+        "check_test_sleeps.py",
+        "test-sleeps",
+        "test_sleeps.json",
+        check_test_sleeps,
+        argv,
     )
-    errors = check_test_sleeps(root, baseline, write=args.write)
-    if errors:
-        for err in errors:
-            print(f"test-sleeps: {err}", file=sys.stderr)
-        return 1
-    print("test-sleeps: ok")
-    return 0
 
 
 if __name__ == "__main__":

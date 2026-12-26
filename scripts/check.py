@@ -6,6 +6,12 @@ import subprocess
 import sys
 import time
 
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from check_policy import default_root
+
 WORKSPACE_TRIGGERS = {
     "Cargo.toml",
     "Cargo.lock",
@@ -91,7 +97,11 @@ def select_test_packages(touched: set[str] | None) -> list[str]:
         elif rel.startswith("crates/agent/"):
             want_agent = True
             want_smenos = True
-        elif rel.startswith("crates/smenos/"):
+        elif (
+            rel.startswith("crates/smenos/")
+            or (rel.startswith("eval/") and rel.endswith(".py"))
+            or (rel.startswith("docs/") and rel.endswith(".md"))
+        ):
             want_smenos = True
 
     packages = []
@@ -153,16 +163,6 @@ def _run_step(name: str, cmd: list[str], cwd: Path) -> bool:
     return False
 
 
-def _default_root() -> Path:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return Path(proc.stdout.strip())
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="check.py")
     group = parser.add_mutually_exclusive_group()
@@ -170,14 +170,15 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--full", action="store_true")
     parser.add_argument("--root", type=Path, default=None)
     args = parser.parse_args(argv)
-    root = args.root.resolve() if args.root is not None else _default_root()
+    root = args.root.resolve() if args.root is not None else default_root()
 
     py = sys.executable
+    root_args = ["--root", str(root)]
     static_steps = [
-        ("policy", [py, "-B", "scripts/check_policy.py"]),
-        ("boundaries", [py, "-B", "scripts/check_boundaries.py"]),
-        ("surface", [py, "-B", "scripts/check_surface.py"]),
-        ("test-sleeps", [py, "-B", "scripts/check_test_sleeps.py"]),
+        ("policy", [py, "-B", "scripts/check_policy.py", *root_args]),
+        ("boundaries", [py, "-B", "scripts/check_boundaries.py", *root_args]),
+        ("surface", [py, "-B", "scripts/check_surface.py", *root_args]),
+        ("test-sleeps", [py, "-B", "scripts/check_test_sleeps.py", *root_args]),
         (
             "script-tests",
             [

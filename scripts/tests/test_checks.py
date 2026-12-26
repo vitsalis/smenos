@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -5,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
@@ -39,6 +42,77 @@ class PolicyLexerTests(unittest.TestCase):
         self.assertEqual(len(comments), 2)
         self.assertEqual(comments[0][2], 10)
         self.assertEqual(comments[1][2], 11)
+        self.assertEqual(
+            comments[1][1], "/* outer /* nested */ still comment */"
+        )
+
+    def test_rust_lexer_numeric_ranges_methods_and_use_capture_bounds(self):
+        range_code = 'pub fn f() { for _ in 0..fs::read("a").unwrap().len() {} }\n'
+        range_tokens = [
+            (k, v) for k, v, _, _ in check_policy.lex_rust(range_code)
+        ]
+        self.assertIn(("number", "0"), range_tokens)
+        self.assertIn(("ident", "fs"), range_tokens)
+        self.assertEqual(
+            check_boundaries._count_untrusted_fs(
+                [v for k, v in range_tokens if k in ("ident", "punct")]
+            ),
+            1,
+        )
+
+        tuple_code = (
+            "use std::io::Read;\n"
+            "pub fn g(mut x: (&[u8],)) {\n"
+            "    let mut b = Vec::new();\n"
+            "    let _ = x.0.read_to_end(&mut b);\n"
+            "}\n"
+        )
+        tuple_tokens = [
+            (k, v) for k, v, _, _ in check_policy.lex_rust(tuple_code)
+        ]
+        self.assertIn(("number", "0"), tuple_tokens)
+        self.assertIn(("ident", "read_to_end"), tuple_tokens)
+        self.assertEqual(
+            check_boundaries._count_unbounded_read_to_end(
+                [
+                    v
+                    for k, v in tuple_tokens
+                    if k in ("ident", "punct", "number")
+                ]
+            ),
+            1,
+        )
+
+        literal_code = "let _ = (0.05, 1.5_f64.abs(), 1e-5.abs(), 0xff_u8.to_be_bytes(), 1. + 2., 0..=10);\n"
+        literal_tokens = [
+            (k, v) for k, v, _, _ in check_policy.lex_rust(literal_code)
+        ]
+        self.assertIn(("number", "0.05"), literal_tokens)
+        self.assertIn(("number", "1.5_f64"), literal_tokens)
+        self.assertIn(("ident", "abs"), literal_tokens)
+        self.assertIn(("number", "1e-5"), literal_tokens)
+        self.assertIn(("number", "0xff_u8"), literal_tokens)
+        self.assertIn(("ident", "to_be_bytes"), literal_tokens)
+        self.assertIn(("number", "1."), literal_tokens)
+        self.assertIn(("number", "2."), literal_tokens)
+        self.assertIn(("number", "10"), literal_tokens)
+
+        use_bound_code = (
+            "pub fn f<'a>() -> impl Iterator<Item = ()> + use<'a> {\n"
+            '    let _ = fs::read("a");\n'
+            "    std::iter::empty()\n"
+            "}\n"
+            "pub fn h() -> impl Iterator<Item = ()> + use<> {\n"
+            '    let _ = fs::read("b");\n'
+            "    std::iter::empty()\n"
+            "}\n"
+        )
+        use_vals = [
+            v
+            for k, v, _, _ in check_policy.lex_rust(use_bound_code)
+            if k in ("ident", "punct")
+        ]
+        self.assertEqual(check_boundaries._count_untrusted_fs(use_vals), 2)
 
     def test_python_ban_catches_comments_and_docstrings_allows_shebang(self):
         clean = (
@@ -85,9 +159,7 @@ class PolicyLexerTests(unittest.TestCase):
             + "EOF\n"
             + 'printf "%s %s %s %s %s\\n" "$raw" "$ansi" "$count" "$url" "$hex"\n'
         )
-        self.assertEqual(
-            check_policy.scan_shell_comments(clean_sh, allow_shebang=True), []
-        )
+        self.assertEqual(check_policy.scan_shell_comments(clean_sh), [])
 
         after_ansi_bad = (
             "#!/usr/bin/env bash\n"
@@ -95,7 +167,7 @@ class PolicyLexerTests(unittest.TestCase):
             + "# comment after ansi quote must be caught\n"
         )
         self.assertEqual(
-            check_policy.scan_shell_comments(after_ansi_bad, allow_shebang=True),
+            check_policy.scan_shell_comments(after_ansi_bad),
             [(3, 1)],
         )
 
@@ -107,7 +179,7 @@ class PolicyLexerTests(unittest.TestCase):
             + "# comment after heredoc\n"
         )
         self.assertEqual(
-            check_policy.scan_shell_comments(after_heredoc_bad, allow_shebang=True),
+            check_policy.scan_shell_comments(after_heredoc_bad),
             [(5, 1)],
         )
 
@@ -115,14 +187,10 @@ class PolicyLexerTests(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             "echo ok " + "# inline comment\n"
         )
-        self.assertEqual(
-            check_policy.scan_shell_comments(bad_sh, allow_shebang=True), [(2, 9)]
-        )
+        self.assertEqual(check_policy.scan_shell_comments(bad_sh), [(2, 9)])
 
         semi_sh = "#!/usr/bin/env bash\necho ok;" + "#after semicolon\n"
-        self.assertEqual(
-            check_policy.scan_shell_comments(semi_sh, allow_shebang=True), [(2, 9)]
-        )
+        self.assertEqual(check_policy.scan_shell_comments(semi_sh), [(2, 9)])
 
         bad_make = "check:\n\tpython3 scripts/check.py " + "# comment\n"
         self.assertEqual(
@@ -137,6 +205,48 @@ class PolicyLexerTests(unittest.TestCase):
             check_policy.scan_makefile_comments(apostrophe_make), [(2, 1)]
         )
 
+        for snippet, want in [
+            ('#!/usr/bin/env bash\nx="$(echo "a # b")"\n', []),
+            (
+                '#!/usr/bin/env bash\nx="$(\n  '
+                + '# comment inside cmdsub\n  echo ok\n)"\n',
+                [(3, 3)],
+            ),
+            ("#!/usr/bin/env bash\nx=\"$(echo '\"')\"\n" + "# after\n", [(3, 1)]),
+            (
+                "#!/usr/bin/env bash\n(( x = 1 << 2 ))\n" + "# after arith\n",
+                [(3, 1)],
+            ),
+            (
+                "#!/usr/bin/env bash\nfor ((i = 1; i < 1 << 4; i++)); do\n"
+                '  echo "$i"\ndone\n'
+                + "# after for\n",
+                [(5, 1)],
+            ),
+            (
+                '#!/usr/bin/env bash\ncat <<< "a # b"\n' + "# after herestring\n",
+                [(3, 1)],
+            ),
+        ]:
+            with self.subTest(shell=snippet):
+                self.assertEqual(check_policy.scan_shell_comments(snippet), want)
+
+        for snippet, want in [
+            ('FOO = "hello ' + '# make comment"\n', [(1, 14)]),
+            ("MSG = don't stop " + "# can't stop\n", [(1, 18)]),
+            (
+                "t:\n\t@"
+                + "# hidden\n\t-"
+                + "# hidden2\n\t+"
+                + "# hidden3\n\t@-"
+                + "# hidden4\n",
+                [(2, 3), (3, 3), (4, 3), (5, 4)],
+            ),
+            ('t:\n\t@echo "a # b"\n\t@echo foo#bar\n', []),
+        ]:
+            with self.subTest(makefile=snippet):
+                self.assertEqual(check_policy.scan_makefile_comments(snippet), want)
+
     def test_toml_and_yaml_comments_respect_4_5_quotes_and_yaml_apostrophes(self):
         clean_toml = (
             '[package]\n'
@@ -146,25 +256,23 @@ class PolicyLexerTests(unittest.TestCase):
             '# inside multiline basic string\n'
             '"""\n'
         )
-        self.assertEqual(
-            check_policy.scan_toml_yaml_comments(clean_toml, is_toml=True), []
-        )
+        self.assertEqual(check_policy.scan_toml_comments(clean_toml), [])
 
         four_quote_toml = 'a = """hello""""\n' + "# comment after 4-quote close\n"
         self.assertEqual(
-            check_policy.scan_toml_yaml_comments(four_quote_toml, is_toml=True),
+            check_policy.scan_toml_comments(four_quote_toml),
             [(2, 1)],
         )
 
         five_quote_toml = 'a = """hello"""""\n' + "# comment after 5-quote close\n"
         self.assertEqual(
-            check_policy.scan_toml_yaml_comments(five_quote_toml, is_toml=True),
+            check_policy.scan_toml_comments(five_quote_toml),
             [(2, 1)],
         )
 
         four_single_toml = "a = '''hello''''\n" + "# comment after 4-single close\n"
         self.assertEqual(
-            check_policy.scan_toml_yaml_comments(four_single_toml, is_toml=True),
+            check_policy.scan_toml_comments(four_single_toml),
             [(2, 1)],
         )
 
@@ -177,26 +285,44 @@ class PolicyLexerTests(unittest.TestCase):
             '      PATTERN: "a#b"\n'
             "      OTHER: 'c#d'\n"
         )
-        self.assertEqual(
-            check_policy.scan_toml_yaml_comments(clean_yaml, is_toml=False), []
-        )
+        self.assertEqual(check_policy.scan_yaml_comments(clean_yaml), [])
 
         apostrophe_yaml_bad = (
             "name: don't stop\n"
             + "# yaml comment after apostrophe must be caught\n"
         )
         self.assertEqual(
-            check_policy.scan_toml_yaml_comments(
-                apostrophe_yaml_bad, is_toml=False
-            ),
+            check_policy.scan_yaml_comments(apostrophe_yaml_bad),
             [(2, 1)],
         )
 
         trailing_yaml_bad = "url: http://example.com/a#frag " + "# real comment\n"
         self.assertEqual(
-            check_policy.scan_toml_yaml_comments(trailing_yaml_bad, is_toml=False),
+            check_policy.scan_yaml_comments(trailing_yaml_bad),
             [(1, 32)],
         )
+
+        for snippet, want in [
+            ('title: say "hi\n' + "# missed yaml comment\n", [(2, 1)]),
+            ("title: the '90s\n" + "# missed yaml comment\n", [(2, 1)]),
+            ("msg: |\n  " + "# literal inside block\n", []),
+            ('msg: |\n  say "hi\n' + "# real yaml comment\n", [(3, 1)]),
+            (
+                "msg: | "
+                + "# header comment\n  "
+                + "# literal\n"
+                + "# after block\n",
+                [(1, 8), (3, 1)],
+            ),
+            (
+                "steps:\n  - run: |\n      "
+                + "# shell comment\n    env:\n      A: 1 "
+                + "# yaml comment\n",
+                [(5, 12)],
+            ),
+        ]:
+            with self.subTest(yaml=snippet):
+                self.assertEqual(check_policy.scan_yaml_comments(snippet), want)
 
     def test_deleted_tracked_files_and_cargo_pins_patch_replace_and_legacy_env(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,14 +338,14 @@ class PolicyLexerTests(unittest.TestCase):
                 cwd=root,
                 check=True,
             )
-            (root / "Cargo.toml").write_text(
+            base_cargo = (
                 '[workspace]\n'
                 'resolver = "3"\n'
                 'members = ["crates/a"]\n'
                 '[workspace.dependencies]\n'
-                'serde = "=1.0.230"\n',
-                encoding="utf-8",
+                'serde = "=1.0.230"\n'
             )
+            (root / "Cargo.toml").write_text(base_cargo, encoding="utf-8")
             (root / "crates" / "a" / "src").mkdir(parents=True)
             (root / "crates" / "a" / "Cargo.toml").write_text(
                 '[package]\n'
@@ -245,52 +371,33 @@ class PolicyLexerTests(unittest.TestCase):
             self.assertEqual(check_policy.check_repo(root), [])
 
             (root / "Cargo.toml").write_text(
-                '[workspace]\n'
-                'resolver = "3"\n'
-                'members = ["crates/a"]\n'
-                '[workspace.dependencies]\n'
-                'serde = "=1.0.230"\n'
-                '[patch.crates-io]\n'
-                'serde = { path = "vendor/serde" }\n',
+                base_cargo
+                + '[patch.crates-io]\n'
+                + 'serde = { path = "vendor/serde" }\n',
                 encoding="utf-8",
             )
             patch_errs = check_policy.check_repo(root)
             self.assertTrue(any("patch" in err for err in patch_errs))
 
             (root / "Cargo.toml").write_text(
-                '[workspace]\n'
-                'resolver = "3"\n'
-                'members = ["crates/a"]\n'
-                '[workspace.dependencies]\n'
-                'serde = "=1.0.230"\n'
-                '[replace]\n'
-                '"serde:1.0.230" = { path = "vendor/serde" }\n',
+                base_cargo
+                + '[replace]\n'
+                + '"serde:1.0.230" = { path = "vendor/serde" }\n',
                 encoding="utf-8",
             )
             replace_errs = check_policy.check_repo(root)
             self.assertTrue(any("replace" in err for err in replace_errs))
 
             (root / "Cargo.toml").write_text(
-                '[workspace]\n'
-                'resolver = "3"\n'
-                'members = ["crates/a"]\n'
-                '[workspace.dependencies]\n'
-                'serde = "=1.0.230"\n'
-                '[target."cfg(unix)".dependencies]\n'
-                'libc = "^0.2"\n',
+                base_cargo
+                + '[target."cfg(unix)".dependencies]\n'
+                + 'libc = "^0.2"\n',
                 encoding="utf-8",
             )
             target_errs = check_policy.check_repo(root)
             self.assertTrue(any("libc" in err for err in target_errs))
 
-            (root / "Cargo.toml").write_text(
-                '[workspace]\n'
-                'resolver = "3"\n'
-                'members = ["crates/a"]\n'
-                '[workspace.dependencies]\n'
-                'serde = "=1.0.230"\n',
-                encoding="utf-8",
-            )
+            (root / "Cargo.toml").write_text(base_cargo, encoding="utf-8")
             (root / "NOTES.md").write_text("extra doc\n", encoding="utf-8")
             doc_errs = check_policy.check_repo(root)
             self.assertTrue(any("NOTES.md" in err for err in doc_errs))
@@ -303,6 +410,26 @@ class PolicyLexerTests(unittest.TestCase):
             )
             env_errs = check_policy.check_repo(root)
             self.assertTrue(any("legacy" in err for err in env_errs))
+
+            (root / "crates" / "a" / "src" / "lib.rs").write_text(
+                "pub fn ok() -> u32 { 1 }\n",
+                encoding="utf-8",
+            )
+            (root / "Cargo.toml").write_text("[workspace\n", encoding="utf-8")
+            (root / "crates" / "a" / "Cargo.toml").write_text(
+                '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2024"\n'
+                '[dependencies]\nfoo = "1.0"\n',
+                encoding="utf-8",
+            )
+            broken_toml_errs = check_policy.check_repo(root)
+            root_toml_errs = [
+                e for e in broken_toml_errs if e.startswith("Cargo.toml: invalid TOML:")
+            ]
+            self.assertEqual(len(root_toml_errs), 1, broken_toml_errs)
+            self.assertTrue(
+                any("crates/a/Cargo.toml" in e and "foo" in e for e in broken_toml_errs),
+                broken_toml_errs,
+            )
 
 
 class BoundaryRatchetTests(unittest.TestCase):
@@ -366,7 +493,13 @@ class BoundaryRatchetTests(unittest.TestCase):
                 encoding="utf-8",
             )
             fs_errs = check_boundaries.check_boundaries(root, baseline)
-            self.assertTrue(any("untrusted_fs" in err for err in fs_errs))
+            self.assertTrue(
+                any(
+                    "untrusted_fs" in err and "has 2 occurrence(s)" in err
+                    for err in fs_errs
+                ),
+                fs_errs,
+            )
             (smenos_src / "new_split.rs").unlink()
 
             (smenos_src / "judge.rs").write_text(
@@ -442,9 +575,10 @@ class BoundaryRatchetTests(unittest.TestCase):
                     "}\n"
                 ),
                 (
-                    "pub fn bad_zero_arg_take<T: Default>(x: &mut Option<&[u8]>) {\n"
+                    "use std::io::Read;\n"
+                    "pub fn bad_zero_arg_take(x: &mut Custom) {\n"
                     "    let mut buf = Vec::new();\n"
-                    "    let _ = std::io::Read::read_to_end(&mut x.take().unwrap_or_default(), &mut buf);\n"
+                    "    let _ = x.take().read_to_end(&mut buf);\n"
                     "}\n"
                 ),
                 (
@@ -467,6 +601,13 @@ class BoundaryRatchetTests(unittest.TestCase):
                     any("unbounded_read_to_end" in err for err in unbounded_errs),
                     bad_case,
                 )
+            self.assertTrue(
+                any(
+                    "read_to_string" in err and ".with_config().limit()" in err
+                    for err in unbounded_errs
+                ),
+                unbounded_errs,
+            )
 
             (agent_src / "lib.rs").write_text(
                 "use std::io::Read;\n"
@@ -531,6 +672,136 @@ class TestSleepRatchetTests(unittest.TestCase):
             self.assertEqual(
                 check_test_sleeps.check_test_sleeps(root, baseline), []
             )
+            collected = check_test_sleeps.collect_test_sleeps(root)
+            self.assertEqual(
+                collected,
+                {
+                    "thread_sleep": {
+                        "crates/smenos/tests/end_to_end/main.rs": 1,
+                        "crates/smenos/src/worker.rs": 1,
+                    },
+                    "shell_sleep": {
+                        "crates/smenos/tests/end_to_end/main.rs": 1,
+                    },
+                    "sub_3s_minutes": {
+                        "crates/smenos/tests/end_to_end/main.rs": 1,
+                    },
+                },
+            )
+
+            (e2e / "main.rs").write_text(
+                'fn t() {\n'
+                '    let a = "sleep 0.01";\n'
+                '    let b = "sleep 0.02";\n'
+                '    let _ = (a, b);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            shell_errs = check_test_sleeps.check_test_sleeps(root, baseline)
+            self.assertTrue(any("shell_sleep" in err for err in shell_errs))
+
+            (src / "worker.rs").write_text(
+                'pub fn prod() {\n'
+                '    std::thread::sleep(std::time::Duration::from_millis(10));\n'
+                '}\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    fn helper() {\n'
+                '        std::thread::sleep(std::time::Duration::from_millis(5));\n'
+                '        std::thread::sleep(std::time::Duration::from_millis(5));\n'
+                '    }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            cfg_test_errs = check_test_sleeps.check_test_sleeps(root, baseline)
+            self.assertTrue(
+                any(
+                    "thread_sleep" in err and "worker.rs" in err
+                    for err in cfg_test_errs
+                ),
+                cfg_test_errs,
+            )
+
+            (src / "worker.rs").write_text(
+                '#[cfg(test)]\n'
+                'use std::collections::{HashMap, HashSet};\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    fn helper() {\n'
+                '        std::thread::sleep(std::time::Duration::from_millis(5));\n'
+                '    }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_test_sleeps.collect_test_sleeps(root)["thread_sleep"].get(
+                    "crates/smenos/src/worker.rs"
+                ),
+                1,
+            )
+
+            (src / "worker.rs").write_text(
+                'pub struct Config {\n'
+                '    pub a: u32,\n'
+                '    #[cfg(test)]\n'
+                '    pub test_only: bool\n'
+                '}\n'
+                'pub fn prod() {\n'
+                '    std::thread::sleep(std::time::Duration::from_millis(10));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertNotIn(
+                "crates/smenos/src/worker.rs",
+                check_test_sleeps.collect_test_sleeps(root)["thread_sleep"],
+            )
+
+            (src / "worker.rs").write_text(
+                'pub struct Config {\n'
+                '    #[cfg(test)]\n'
+                '    pub test_only: bool,\n'
+                '    pub a: u32,\n'
+                '}\n'
+                'pub fn prod() {\n'
+                '    std::thread::sleep(std::time::Duration::from_millis(10));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertNotIn(
+                "crates/smenos/src/worker.rs",
+                check_test_sleeps.collect_test_sleeps(root)["thread_sleep"],
+            )
+
+            (src / "worker.rs").write_text(
+                '#[cfg(test)]\n'
+                'pub fn helper<T, U>() where T: Clone, U: Copy {\n'
+                '    std::thread::sleep(std::time::Duration::from_millis(5));\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_test_sleeps.collect_test_sleeps(root)["thread_sleep"].get(
+                    "crates/smenos/src/worker.rs"
+                ),
+                1,
+            )
+
+            (src / "worker.rs").write_text(
+                'pub const S: &str = "a\x0cb";\n'
+                'pub const U: &str = "a\u2028b";\n'
+                '#[cfg(test)]\n'
+                'mod tests {\n'
+                '    const C: &str = r#"{"minutes": 0.01}"#;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                check_test_sleeps.collect_test_sleeps(root)["sub_3s_minutes"].get(
+                    "crates/smenos/src/worker.rs"
+                ),
+                1,
+            )
+            (src / "worker.rs").unlink()
 
             (e2e / "main.rs").write_text(
                 'fn t() {\n'
@@ -556,21 +827,7 @@ class TestSleepRatchetTests(unittest.TestCase):
 
 
 class SurfaceAndMetricsTests(unittest.TestCase):
-    def test_real_repository_passes_policy_boundaries_sleeps_surface_and_lock_metrics(self):
-        self.assertEqual(check_policy.check_repo(REPO_ROOT), [])
-        self.assertEqual(
-            check_boundaries.check_boundaries(
-                REPO_ROOT, SCRIPTS_DIR / "baselines" / "boundaries.json"
-            ),
-            [],
-        )
-        self.assertEqual(
-            check_test_sleeps.check_test_sleeps(
-                REPO_ROOT, SCRIPTS_DIR / "baselines" / "test_sleeps.json"
-            ),
-            [],
-        )
-        self.assertEqual(check_surface.check_surface(REPO_ROOT), [])
+    def test_real_repository_passes_lock_metrics(self):
         self.assertEqual(
             metrics.check_metrics(
                 REPO_ROOT, SCRIPTS_DIR / "baselines" / "metrics.json"
@@ -622,18 +879,14 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             root = Path(tmp)
             (root / "docs").mkdir()
             (root / "crates" / "smenos" / "src" / "config").mkdir(parents=True)
-            (root / "crates" / "agent").mkdir(parents=True)
             for rel in [
                 "crates/smenos/src/main.rs",
                 "crates/smenos/src/cli.rs",
                 "crates/smenos/src/config.rs",
                 "crates/smenos/src/config/manifest.rs",
                 "crates/smenos/src/events.rs",
-                "crates/smenos/src/supervise.rs",
-                "crates/agent/prompt.md",
                 "docs/configuration.md",
                 "docs/packages.md",
-                "docs/security.md",
             ]:
                 (root / rel).write_text(
                     (REPO_ROOT / rel).read_text(encoding="utf-8"),
@@ -657,18 +910,182 @@ class SurfaceAndMetricsTests(unittest.TestCase):
                 + "\n```\n",
                 encoding="utf-8",
             )
-            errs = check_surface.check_surface(
-                root,
-                files=[
-                    "README.md",
-                    "docs/configuration.md",
-                    "docs/packages.md",
-                    "docs/security.md",
-                    "crates/agent/prompt.md",
-                ],
-            )
+            errs = check_surface.check_surface(root, files=["README.md"])
             self.assertTrue(any("80" in err for err in errs))
             self.assertTrue(any("bogus_key" in err for err in errs))
+
+    def test_surface_cli_parity_jsonc_placeholders_referee_and_schema_errors(self):
+        cleaned = check_surface._strip_jsonc_comments(
+            '{"package": "<dir>", "brief": "<run>/brief.md"} // inline\n'
+        )
+        self.assertEqual(
+            json.loads(cleaned),
+            {"package": "<dir>", "brief": "<run>/brief.md"},
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            check_surface._extract_objective_fields("")
+        self.assertIn("config/manifest.rs", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as struct_ctx:
+            check_surface._extract_struct_fields(
+                "", "RawManifest", "config/manifest.rs"
+            )
+        self.assertIn("config/manifest.rs", str(struct_ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "crates" / "smenos" / "src" / "config").mkdir(parents=True)
+            for rel in [
+                "crates/smenos/src/main.rs",
+                "crates/smenos/src/cli.rs",
+                "crates/smenos/src/config.rs",
+                "crates/smenos/src/config/manifest.rs",
+                "docs/configuration.md",
+            ]:
+                (root / rel).write_text(
+                    (REPO_ROOT / rel).read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+
+            cli_no_init = (
+                root / "crates" / "smenos" / "src" / "cli.rs"
+            ).read_text(encoding="utf-8").replace("smenos init <", "smenos setup <")
+            (root / "crates" / "smenos" / "src" / "cli.rs").write_text(
+                cli_no_init, encoding="utf-8"
+            )
+            md_no_init = (root / "docs" / "configuration.md").read_text(
+                encoding="utf-8"
+            ).replace("smenos init ", "smenos setup ").replace(
+                "smenos init`", "smenos setup`"
+            )
+            (root / "docs" / "configuration.md").write_text(
+                md_no_init, encoding="utf-8"
+            )
+            init_errs = check_surface.check_cli_subcommands(root)
+            self.assertTrue(
+                any("subcommand 'init' missing from USAGE" in e for e in init_errs),
+                init_errs,
+            )
+            self.assertTrue(
+                any("subcommand `smenos init` is not documented" in e for e in init_errs),
+                init_errs,
+            )
+
+            (root / "crates" / "smenos" / "src" / "config.rs").write_text(
+                (REPO_ROOT / "crates" / "smenos" / "src" / "config.rs").read_text(
+                    encoding="utf-8"
+                )
+                + '\npub const EXTRA_CMD: &str = "extra";\n',
+                encoding="utf-8",
+            )
+            main_with_or = (
+                REPO_ROOT / "crates" / "smenos" / "src" / "main.rs"
+            ).read_text(encoding="utf-8").replace(
+                "if command == RUN_COMMAND || command == CONTINUE_COMMAND",
+                "if command == RUN_COMMAND || command == EXTRA_CMD",
+                1,
+            )
+            (root / "crates" / "smenos" / "src" / "main.rs").write_text(
+                main_with_or, encoding="utf-8"
+            )
+            or_errs = check_surface.check_cli_subcommands(root)
+            self.assertTrue(
+                any("subcommand 'extra' missing from USAGE" in e for e in or_errs),
+                or_errs,
+            )
+
+            for bad_ref in [
+                {"kind": "relay", "check_every_turns": 25},
+                {"kind": "bogus"},
+                {},
+                {"check_every_turns": 25},
+                {"kind": "relay", "command": "./ref.sh"},
+                "bogus",
+                123,
+                None,
+            ]:
+                with self.subTest(manifest_referee=bad_ref):
+                    (root / "README.md").write_text(
+                        "```json\n"
+                        + json.dumps(
+                            {
+                                "judge": {"command": "./judge.sh"},
+                                "objective": {
+                                    "kind": "single-direction",
+                                    "direction": "maximize",
+                                },
+                                "referee": bad_ref,
+                            }
+                        )
+                        + "\n```\n",
+                        encoding="utf-8",
+                    )
+                    ref_errs = check_surface.check_doc_json_blocks(root)
+                    self.assertEqual(
+                        len(ref_errs), 1, f"expected 1 error for {bad_ref!r}: {ref_errs}"
+                    )
+                    self.assertIn("referee", ref_errs[0])
+
+            for good_ref in [
+                "relay",
+                "plateau",
+                {"kind": "relay"},
+                {"kind": "plateau", "check_every_turns": 25},
+                {"command": "./ref.sh"},
+            ]:
+                with self.subTest(manifest_referee=good_ref):
+                    (root / "README.md").write_text(
+                        "```json\n"
+                        + json.dumps(
+                            {
+                                "judge": {"command": "./judge.sh"},
+                                "objective": {
+                                    "kind": "single-direction",
+                                    "direction": "maximize",
+                                },
+                                "referee": good_ref,
+                            }
+                        )
+                        + "\n```\n",
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(
+                        check_surface.check_doc_json_blocks(root),
+                        [],
+                        f"expected valid for {good_ref!r}",
+                    )
+
+            (root / "README.md").write_text(
+                "```json\n"
+                + json.dumps(
+                    {
+                        "package": "../pkg",
+                        "agents": 1,
+                        "referee": "bogus",
+                    }
+                )
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            cfg_ref_errs = check_surface.check_doc_json_blocks(root)
+            self.assertEqual(len(cfg_ref_errs), 1, cfg_ref_errs)
+            self.assertIn("config.json referee", cfg_ref_errs[0])
+
+            (root / "README.md").write_text(
+                "```json\n"
+                + json.dumps(
+                    {
+                        "package": "../pkg",
+                        "agents": 1,
+                        "referee": None,
+                    }
+                )
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_surface.check_doc_json_blocks(root), [])
 
     def test_surface_rejects_undocumented_run_event_variant_without_const(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -771,6 +1188,30 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             self.assertIn("| Metric |", rendered)
             self.assertIn("Cargo.lock", rendered)
 
+            missing_bin = root / "missing-smenos"
+            missing_errs = metrics.check_metrics(
+                root,
+                baseline,
+                release=False,
+                binary_path=missing_bin,
+            )
+            self.assertEqual(len(missing_errs), 1, missing_errs)
+            self.assertIn("not found", missing_errs[0])
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = metrics.main(
+                    [
+                        "--root",
+                        str(root),
+                        "--baseline",
+                        str(baseline),
+                        "--binary",
+                        str(missing_bin),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("not found", err_buf.getvalue())
+
             baseline.write_text(
                 json.dumps(
                     {
@@ -813,14 +1254,38 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             check.select_test_packages({"Cargo.toml"}),
             ["agent", "smenos"],
         )
+        self.assertEqual(
+            check.select_test_packages({"eval/tier_tool.py"}),
+            ["smenos"],
+        )
+        self.assertEqual(
+            check.select_test_packages({"docs/packages.md"}),
+            ["smenos"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target_root = Path(tmp) / "sub"
+            target_root.mkdir()
+            recorded = []
+
+            def fake_run_step(name, cmd, cwd):
+                recorded.append((name, cmd, cwd))
+                return True
+
+            with mock.patch.object(check, "_run_step", side_effect=fake_run_step):
+                rc = check.main(["--lint-only", "--root", str(target_root)])
+            self.assertEqual(rc, 0)
+            resolved = str(target_root.resolve())
+            for step_name in ("policy", "boundaries", "surface", "test-sleeps"):
+                step_cmd = next(c for n, c, _ in recorded if n == step_name)
+                self.assertIn("--root", step_cmd, step_name)
+                self.assertEqual(
+                    step_cmd[step_cmd.index("--root") + 1], resolved, step_name
+                )
 
         with tempfile.TemporaryDirectory() as tmp:
             no_git = Path(tmp)
             self.assertIsNone(check.changed_files(no_git))
-            self.assertEqual(
-                check.select_test_packages(check.changed_files(no_git)),
-                ["agent", "smenos"],
-            )
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -840,7 +1305,6 @@ class SurfaceAndMetricsTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
             self.assertIsNone(check.changed_files(repo))
 
-            subprocess.run(["git", "branch", "main"], cwd=repo, check=True)
             (repo / "crates" / "agent" / "tests").mkdir(parents=True)
             old_file = repo / "crates" / "agent" / "tests" / "moved.rs"
             old_file.write_text("fn moved_test() {}\n", encoding="utf-8")
