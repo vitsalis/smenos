@@ -32,6 +32,8 @@ impl Supervisor {
         add_minutes: Option<f64>,
         budget_dollars: Option<f64>,
         judge_budget_dollars: Option<f64>,
+        leg_dollars: Option<f64>,
+        stall_dollars: Option<f64>,
     ) -> Result<ControlReply, String> {
         if self.phase == Phase::Ending {
             return Ok(ControlReply::Error {
@@ -42,14 +44,22 @@ impl Supervisor {
                 ),
             });
         }
-        if add_minutes.is_none() && budget_dollars.is_none() && judge_budget_dollars.is_none() {
+        if add_minutes.is_none()
+            && budget_dollars.is_none()
+            && judge_budget_dollars.is_none()
+            && leg_dollars.is_none()
+            && stall_dollars.is_none()
+        {
             return Ok(ControlReply::Error {
-                error: "give at least one of add_minutes, budget_dollars or judge_budget_dollars"
+                error: "give at least one of add_minutes, budget_dollars, judge_budget_dollars, leg_dollars or stall_dollars"
                     .to_owned(),
             });
         }
         if self.phase == Phase::DrainingJudges
-            && (add_minutes.is_some() || budget_dollars.is_some())
+            && (add_minutes.is_some()
+                || budget_dollars.is_some()
+                || leg_dollars.is_some()
+                || stall_dollars.is_some())
         {
             return Ok(ControlReply::Error {
                 error: format!(
@@ -114,12 +124,35 @@ impl Supervisor {
             }
             None => self.judge_budget_dollars,
         };
-        if budget_dollars.is_some() || judge_budget_dollars.is_some() {
+        if let Some(leg) = leg_dollars
+            && (!leg.is_finite() || leg <= 0.0)
+        {
+            return Ok(ControlReply::Error {
+                error: format!("leg_dollars {leg} must be a finite amount above zero"),
+            });
+        }
+        if let Some(stall) = stall_dollars
+            && (!stall.is_finite() || stall <= 0.0)
+        {
+            return Ok(ControlReply::Error {
+                error: format!("stall_dollars {stall} must be a finite amount above zero"),
+            });
+        }
+        if budget_dollars.is_some()
+            || judge_budget_dollars.is_some()
+            || leg_dollars.is_some()
+            || stall_dollars.is_some()
+        {
             let mut next_config = self.setup.config.clone();
             next_config.set_extended_limits(
                 budget_dollars.map(|_| new_budget),
                 judge_budget_dollars.and(new_judge_budget),
+                leg_dollars,
+                stall_dollars,
             );
+            if let Err(error) = next_config.validate_against_package(&self.setup.package) {
+                return Ok(ControlReply::Error { error });
+            }
             if let Err(error) = next_config.write_to_run(&self.setup.run) {
                 return Ok(ControlReply::Error { error });
             }

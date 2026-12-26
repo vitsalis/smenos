@@ -13,7 +13,10 @@ use crate::config::{
     RECORD_FILE_NAME, REJECTED_FILE_NAME, SandboxMode, directory_create, file_write_atomic,
     files_copy, files_regular, resolve_cli_path,
 };
-use crate::fs_safe::{is_regular_file, open_dir_nofollow, remove_dir_all_safe, validate_filename};
+use crate::fs_safe::{
+    copy_workspace_tree_nofollow, is_real_dir_nofollow, is_regular_file, open_dir_nofollow,
+    remove_dir_all_safe, validate_filename,
+};
 use crate::proxy::Proxy;
 use crate::results::{self, FaultKind, Judged, Score};
 use crate::sandbox::{
@@ -751,6 +754,12 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     test_judge_cli_with_interrupt(package_raw, arguments, &interrupted)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectedVerdict {
+    Valid,
+    Invalid,
+}
+
 fn test_judge_cli_with_interrupt(
     package_raw: &str,
     arguments: &[String],
@@ -759,6 +768,11 @@ fn test_judge_cli_with_interrupt(
     let package_path = resolve_cli_path(package_raw, "package directory")?;
     let mut submission_raw: Option<String> = None;
     let mut model_raw: Option<String> = None;
+    let mut api_base_raw: Option<String> = None;
+    let mut baton_raw: Option<String> = None;
+    let mut role_raw: Option<String> = None;
+    let mut expect_mode: ExpectedVerdict = ExpectedVerdict::Valid;
+    let mut expect_given = false;
     let mut json_mode = false;
     let mut index = 0;
     while index < arguments.len() {
@@ -786,6 +800,53 @@ fn test_judge_cli_with_interrupt(
                             )
                         })?;
                     model_raw = Some(value.to_owned());
+                }
+                "--api-base" => {
+                    if api_base_raw.is_some() {
+                        return Err("--api-base was given more than once".to_owned());
+                    }
+                    let value = take_flag_value(flag, inline, arguments, &mut index)?;
+                    if value.trim().is_empty() {
+                        return Err("--api-base is blank; give a valid API base URL".to_owned());
+                    }
+                    crate::proxy::validate_base_url(value)
+                        .map_err(|error| format!("--api-base is not a valid URL: {error}"))?;
+                    api_base_raw = Some(value.to_owned());
+                }
+                "--baton" => {
+                    if baton_raw.is_some() {
+                        return Err("--baton was given more than once".to_owned());
+                    }
+                    let value = take_flag_value(flag, inline, arguments, &mut index)?;
+                    baton_raw = Some(value.to_owned());
+                }
+                "--role" => {
+                    if role_raw.is_some() {
+                        return Err("--role was given more than once".to_owned());
+                    }
+                    let value = take_flag_value(flag, inline, arguments, &mut index)?;
+                    if value.trim().is_empty() {
+                        return Err(
+                            "--role is blank; give a role declared in manifest.json".to_owned()
+                        );
+                    }
+                    role_raw = Some(value.to_owned());
+                }
+                "--expect" => {
+                    if expect_given {
+                        return Err("--expect was given more than once".to_owned());
+                    }
+                    let value = take_flag_value(flag, inline, arguments, &mut index)?;
+                    expect_mode = match value {
+                        "valid" => ExpectedVerdict::Valid,
+                        "invalid" => ExpectedVerdict::Invalid,
+                        _ => {
+                            return Err(format!(
+                                "unknown --expect {value:?}; use valid or invalid"
+                            ));
+                        }
+                    };
+                    expect_given = true;
                 }
                 _ => {
                     return Err(format!("unknown flag {arg:?}; use `{TEST_JUDGE_USAGE}`"));
@@ -832,16 +893,62 @@ fn test_judge_cli_with_interrupt(
     let files = files_regular(&user_submission_dir)?;
     check_submission_filenames(&user_submission_dir, &files, &package.manifest.objective)?;
 
+    if api_base_raw.is_some() && model_raw.is_none() {
+        return Err("--api-base requires --model <provider>:<model>[:<account>]".to_owned());
+    }
     if model_raw.is_some() && package.manifest.judge.sandbox != SandboxMode::Bwrap {
         return Err(
             "--model requires judge sandbox \"bwrap\" in manifest.json; set sandbox to \"bwrap\" or omit --model"
                 .to_owned(),
         );
     }
-    let judge_model_spec = match &model_raw {
+    let resolved_role = match &role_raw {
+        Some(requested) => {
+            let Some((declared, mode)) = package
+                .manifest
+                .roles
+                .iter()
+                .find(|(name, _)| name == requested)
+            else {
+                let names: Vec<&str> = package
+                    .manifest
+                    .roles
+                    .iter()
+                    .map(|(n, _)| n.as_str())
+                    .collect();
+                return Err(format!(
+                    "unknown --role {requested:?}; package declares roles: {}",
+                    names.join(", ")
+                ));
+            };
+            Some((declared.as_str(), *mode))
+        }
+        None => None,
+    };
+    let user_baton_dir = match &baton_raw {
+        Some(raw) => {
+            if testing_package_baseline {
+                return Err("--baton requires an explicit <submission-dir>".to_owned());
+            }
+            let resolved = resolve_cli_path(raw, "--baton directory")?;
+            if !is_real_dir_nofollow(&resolved)? {
+                return Err(format!(
+                    "cannot use --baton directory {}: directory does not exist",
+                    resolved.display()
+                ));
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
+    let mut judge_model_spec = match &model_raw {
         Some(raw) => Some(parse_test_judge_model_spec(raw)?),
         None => None,
     };
+    if let (Some(spec), Some(custom_base)) = (&mut judge_model_spec, api_base_raw) {
+        spec.api_base = custom_base;
+        spec.api_base_configured = true;
+    }
 
     let bwrap = if package.manifest.judge.needs_bwrap() {
         Some(Bwrap::find()?)
@@ -868,6 +975,9 @@ fn test_judge_cli_with_interrupt(
     files_copy(&user_submission_dir, &files, &staged_submission)?;
     let baton_dir = scratch.path.join(BATON_STAGE_NAME);
     prepare_empty_baton_dir(&baton_dir, &package.manifest.objective)?;
+    if let Some(custom_baton) = &user_baton_dir {
+        copy_workspace_tree_nofollow(custom_baton, &baton_dir)?;
+    }
 
     let proxy = match &judge_model_spec {
         Some(spec) => Some(Proxy::start_judge_only(
@@ -898,16 +1008,27 @@ fn test_judge_cli_with_interrupt(
             Vec::new(),
         )
     } else {
-        let prior = evaluate_package_baseline_for_submission(
-            &scratch.path,
-            &package,
-            &baton_dir,
-            &runtime,
-            interrupted,
-        )?;
-        let first_role = package.manifest.roles.first();
-        let role_name = first_role.map(|(r, _)| r.as_str());
-        let role_baton = first_role.map_or(BatonMode::Observe, |(_, mode)| *mode);
+        let prior = if user_baton_dir.is_some() {
+            Vec::new()
+        } else {
+            evaluate_package_baseline_for_submission(
+                &scratch.path,
+                &package,
+                &baton_dir,
+                &runtime,
+                interrupted,
+            )?
+        };
+        let (role_name, role_baton) = match resolved_role {
+            Some((r, m)) => (Some(r), m),
+            None => {
+                let first_role = package.manifest.roles.first();
+                (
+                    first_role.map(|(r, _)| r.as_str()),
+                    first_role.map_or(BatonMode::Observe, |(_, mode)| *mode),
+                )
+            }
+        };
         (
             1_u64,
             JudgeInput {
@@ -947,7 +1068,10 @@ fn test_judge_cli_with_interrupt(
         }
         None => None,
     };
-    let is_valid = matches!(outcome, Outcome::Settled(Judgment::Valid { .. }));
+    let matched_expectation = match expect_mode {
+        ExpectedVerdict::Valid => matches!(outcome, Outcome::Settled(Judgment::Valid { .. })),
+        ExpectedVerdict::Invalid => matches!(outcome, Outcome::Settled(Judgment::Invalid { .. })),
+    };
     emit_test_judge_output(
         json_mode,
         &package.directory,
@@ -956,7 +1080,7 @@ fn test_judge_cli_with_interrupt(
         &outcome,
         metered_tokens,
     );
-    Ok(is_valid)
+    Ok(matched_expectation)
 }
 
 #[cfg(test)]

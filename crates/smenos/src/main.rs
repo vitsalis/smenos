@@ -22,8 +22,8 @@ use cli::{
     INIT_PACKAGE_COMMAND, INIT_PACKAGE_USAGE, INIT_RUN_USAGE, MODIFY_COMMAND, MODIFY_USAGE,
     REPLACE_COMMAND, REPLACE_USAGE, RESULTS_USAGE, RUN_COMMAND, RUN_USAGE, STATUS_COMMAND,
     STATUS_USAGE, STOP_COMMAND, STOP_USAGE, SUPERVISE_COMMAND, TEST_JUDGE_COMMAND,
-    TEST_JUDGE_USAGE, USAGE, has_help_flag, is_help_flag, leading_dash_error, print_help,
-    usage_error,
+    TEST_JUDGE_USAGE, USAGE, extract_positional_with_known_flags, has_help_flag, is_help_flag,
+    leading_dash_error, print_help, usage_error,
 };
 use config::{RESULTS_COMMAND, SUBMIT_COMMAND, resolve_cli_path};
 use std::os::unix::process::CommandExt;
@@ -222,15 +222,39 @@ fn main() -> ExitCode {
             if arguments.iter().any(|arg| is_help_flag(arg)) {
                 return print_help(CHECK_USAGE);
             }
-            match arguments {
-                [target, flags @ ..] => {
-                    if target.starts_with('-') {
-                        return leading_dash_error(target, "<package-or-run>", CHECK_USAGE);
-                    }
-                    scaffold::check_cli(target, flags)
+            let parsed = match arguments {
+                [target, flags @ ..] if !target.starts_with('-') => {
+                    Some((target.clone(), flags.to_vec()))
                 }
-                [] => return usage_error(CHECK_USAGE),
-            }
+                [first, ..] if first.starts_with('-') => {
+                    match extract_positional_with_known_flags(arguments, &["--json"], &[]) {
+                        Some(pair) => Some(pair),
+                        None => return leading_dash_error(first, "<package-or-run>", CHECK_USAGE),
+                    }
+                }
+                _ => None,
+            };
+            let Some((target, flags)) = parsed else {
+                return usage_error(CHECK_USAGE);
+            };
+            let wants_json = flags.iter().any(|arg| arg == "--json");
+            return match scaffold::check_cli(&target, &flags) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) if wants_json => {
+                    let report = serde_json::json!({
+                        "status": "error",
+                        "error": error,
+                    });
+                    if let Ok(rendered) = serde_json::to_string_pretty(&report) {
+                        println!("{rendered}");
+                    }
+                    ExitCode::from(EXIT_FAILED)
+                }
+                Err(error) => {
+                    eprintln!("smenos: {error}");
+                    ExitCode::from(EXIT_FAILED)
+                }
+            };
         }
         (_, [command, arguments @ ..]) if command == RUN_COMMAND || command == CONTINUE_COMMAND => {
             let usage = if command == RUN_COMMAND {
@@ -381,6 +405,8 @@ fn main() -> ExitCode {
                     "--add-minutes",
                     "--budget-dollars",
                     "--judge-budget-dollars",
+                    "--leg-dollars",
+                    "--stall-dollars",
                 ],
             ) {
                 return print_help(EXTEND_USAGE);
@@ -400,13 +426,16 @@ fn main() -> ExitCode {
                 return print_help(STATUS_USAGE);
             }
             match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", STATUS_USAGE);
-                    }
+                [directory, flags @ ..] if !directory.starts_with('-') => {
                     status::print_cli(directory, flags)
                 }
-                [] => return usage_error(STATUS_USAGE),
+                [first, ..] if first.starts_with('-') => {
+                    match extract_positional_with_known_flags(arguments, &["--json"], &[]) {
+                        Some((directory, flags)) => status::print_cli(&directory, &flags),
+                        None => return leading_dash_error(first, "<run>", STATUS_USAGE),
+                    }
+                }
+                _ => return usage_error(STATUS_USAGE),
             }
         }
         (_, [command, arguments @ ..]) if command == RESULTS_COMMAND => {
@@ -414,17 +443,27 @@ fn main() -> ExitCode {
                 return print_help(RESULTS_USAGE);
             }
             match arguments {
-                [directory, flags @ ..] => {
-                    if directory.starts_with('-') {
-                        return leading_dash_error(directory, "<run>", RESULTS_USAGE);
-                    }
+                [directory, flags @ ..] if !directory.starts_with('-') => {
                     results::print_cli(directory, flags)
                 }
-                [] => return usage_error(RESULTS_USAGE),
+                [first, ..] if first.starts_with('-') => {
+                    match extract_positional_with_known_flags(
+                        arguments,
+                        &["--valid", "--invalid", "--json"],
+                        &["--id"],
+                    ) {
+                        Some((directory, flags)) => results::print_cli(&directory, &flags),
+                        None => return leading_dash_error(first, "<run>", RESULTS_USAGE),
+                    }
+                }
+                _ => return usage_error(RESULTS_USAGE),
             }
         }
         (_, [command, arguments @ ..]) if command == TEST_JUDGE_COMMAND => {
-            if has_help_flag(arguments, &["--model"]) {
+            if has_help_flag(
+                arguments,
+                &["--model", "--api-base", "--baton", "--role", "--expect"],
+            ) {
                 return print_help(TEST_JUDGE_USAGE);
             }
             match arguments {

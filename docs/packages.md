@@ -239,19 +239,21 @@ before launching a swarm:
 ```sh
 smenos check <package-or-run> [--json]
 smenos test-judge <package> [<submission-dir>] \
-  [--model <provider>:<model>[:<account>]] [--json]
+  [--model <provider>:<model>[:<account>]] [--api-base <url>] \
+  [--baton <dir>] [--role <role>] [--expect <valid|invalid>] [--json]
 ```
 
 When `<submission-dir>` is omitted, `smenos test-judge` evaluates
-`<package>/baseline/` (exiting `0` when settled `"valid"` and `1` when settled
-`"invalid"` or `"judge_fault"`). When `<submission-dir>` is provided and the
-package has `baseline/`, `test-judge` evaluates and stages `baseline/` into a
-temporary baton before judging `<submission-dir>` with full settlement rules.
-When `--model` is supplied (requires `"bwrap"`), `smenos` starts a temporary
-host-authenticated `$SMENOS_PROXY_SOCKET` listener (capped at `$5` safety
-budget) and exports `$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`. Use
-`http.client.HTTPConnection` over `socket.AF_UNIX` in Python judges so chunked
-HTTP responses decode cleanly:
+`<package>/baseline/` (exiting `0` when settled matches `--expect`, defaulting
+to `"valid"`, and `1` otherwise). When `<submission-dir>` is provided, pass
+`--baton <dir>` to test against an explicit baton snapshot (otherwise any
+`<package>/baseline/` is judged and staged first) and `--role <role>` to test a
+specific manifest role. When `--model` is supplied (requires `"bwrap"`, with
+optional `--api-base <url>`), `smenos` starts a temporary host-authenticated
+`$SMENOS_PROXY_SOCKET` listener (capped at `$5` safety budget) and exports
+`$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`. Dispatch on
+`$SMENOS_JUDGE_PROVIDER` over `http.client.HTTPConnection` + `socket.AF_UNIX`
+and convert mid-stream chunked disconnects into `{"status": "retry"}`:
 
 ```python
 import http.client
@@ -272,14 +274,60 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
-conn.request(
-    "POST",
-    "/responses",
-    body=json.dumps(
-        {"model": os.environ["SMENOS_JUDGE_MODEL"], "input": "Verify submission."}
-    ),
-    headers={"Content-Type": "application/json"},
-)
-data = json.loads(conn.getresponse().read().decode("utf-8"))
+def query_judge_proxy(prompt_text):
+    provider = os.environ.get("SMENOS_JUDGE_PROVIDER", "openai-responses")
+    model = os.environ["SMENOS_JUDGE_MODEL"]
+    if provider == "anthropic":
+        path = "/messages"
+        payload = {
+            "model": model,
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": prompt_text}],
+        }
+    elif provider == "openrouter":
+        path = "/chat/completions"
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt_text}],
+        }
+    else:
+        path = "/responses"
+        payload = {
+            "model": model,
+            "input": [{"role": "user", "content": prompt_text}],
+            "store": False,
+        }
+    conn = UnixHTTPConnection(os.environ["SMENOS_PROXY_SOCKET"])
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=json.dumps(payload),
+            headers={"Content-Type": "application/json"},
+        )
+        raw = conn.getresponse().read().decode("utf-8")
+    except (http.client.IncompleteRead, ConnectionError, TimeoutError, OSError) as exc:
+        print(json.dumps({"status": "retry", "feedback": f"proxy interrupted: {exc}"}))
+        raise SystemExit(0)
+    finally:
+        conn.close()
+    data = json.loads(raw)
+    if provider == "anthropic":
+        return "".join(
+            b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
+        )
+    if provider == "openrouter":
+        return data["choices"][0]["message"]["content"]
+    if isinstance(data.get("output_text"), str):
+        return data["output_text"]
+    parts = []
+    for item in data.get("output", []):
+        for c in item.get("content", []):
+            if isinstance(c.get("text"), str):
+                parts.append(c["text"])
+    return "".join(parts)
+
+
+if os.environ.get("SMENOS_PROXY_SOCKET"):
+    _text = query_judge_proxy('Reply {"verdict": "VALID"} or {"verdict": "INVALID"}.')
 ```

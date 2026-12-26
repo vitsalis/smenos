@@ -476,7 +476,7 @@ pub(crate) fn read_existing_task_hints(
     session: &Path,
     baton_mode: BatonMode,
 ) -> Result<LegTaskHints, String> {
-    if baton_mode != BatonMode::Seed {
+    if !matches!(baton_mode, BatonMode::Seed | BatonMode::Blind) {
         return Ok(LegTaskHints::default());
     }
     let Ok(session_dir) = open_dir_nofollow(session) else {
@@ -496,7 +496,13 @@ pub(crate) fn read_existing_task_hints(
     };
     let mut hints = LegTaskHints::default();
     for line in text.lines() {
-        if line.starts_with("- Your working directory was seeded with ") {
+        if (baton_mode == BatonMode::Seed
+            && line.starts_with("- Your working directory was seeded with "))
+            || (baton_mode == BatonMode::Blind
+                && line.starts_with(
+                    "- Earlier legs of your slot already settled valid findings for key(s): ",
+                ))
+        {
             hints.seeded_line = Some(line.to_owned());
         }
     }

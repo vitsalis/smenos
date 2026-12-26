@@ -149,16 +149,11 @@ impl Setup {
                 work.display()
             ),
         };
-        let mut facts = vec![
-            format!(
-                "- The problem package is in {}.",
-                self.package_seen().display()
-            ),
-            work_fact,
-            submit_fact,
-            results_fact,
-            end_fact,
-        ];
+        let package_fact = format!(
+            "- The problem package is in {}.",
+            self.package_seen().display()
+        );
+        let mut facts = vec![package_fact, work_fact, submit_fact, results_fact, end_fact];
         facts.push(if DEFAULT_CONTINUE_MINUTES_MIN >= config.minutes {
             "- A reply without a tool call ends your work: no message tells you to continue."
                 .to_owned()
@@ -200,11 +195,8 @@ impl Setup {
             {
                 facts.push(seeded_line.clone());
             }
-        } else {
-            assert!(
-                hints.seeded_line.is_none(),
-                "blind slots never carry seeded baton hints"
-            );
+        } else if let Some(seeded_line) = &hints.seeded_line {
+            facts.push(seeded_line.clone());
         }
         let host_cpus = std::thread::available_parallelism()
             .map(NonZeroUsize::get)

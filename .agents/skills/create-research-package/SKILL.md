@@ -13,33 +13,42 @@ optional `roles/<role>.md`, `public/`, `workspace/`, `baseline/`, `judge/`,
 `smenos init-package <dir>` and verify every package and run directory before
 launch with `smenos check <package-or-run>`.
 
-## 1. Keep the Package Portable and Fail-Closed
+## 1. Keep the Package Portable, Leak-Free, and Path-Safe
 
 Keep `manifest.json` and `brief.md` strictly to the intrinsic problem (zero
 model names, credential accounts, API URLs, or dollar figures):
 
 - **`brief.md` and `roles/<role>.md`**: Define the formal problem contract,
   validity constraints, metric definitions, and submission files. Avoid naming
-  specific heuristic algorithms so workers do not anchor prematurely, and set
-  ambitious structural milestone targets rather than incremental micro-tweaks.
-- **Allowlist directories**: Put read-only reference files, prior-art baselines,
-  and simulators in `public/` (mounted at `/package`), editable starter files
-  or pre-built target repositories in `workspace/` (layered under `work/` via
-  automatic `bwrap --overlay` detection with regular-file copy fallback), an
-  optional initial candidate in `baseline/` (judged as `submission_id: 0`;
-  `record.json` and `rejected.json` are reserved on `single-direction`), and
-  hidden grading code/seeds in `judge/` (never mounted in workers).
+  specific heuristic algorithms so workers do not anchor prematurely, and use
+  neutral role names (`solver`, `explorer`, `hunter`, `prover`, `auditor`;
+  avoid offensive role keys like `breaker` or `attacker` that trigger upstream
+  model safety refusals).
+- **Allowlist directories & `$PACKAGE` path asymmetry**: Put read-only
+  reference files and simulators in `public/`, editable starter files in
+  `workspace/`, an optional initial candidate in `baseline/`, and hidden
+  grading code/seeds in `judge/` (never copy or hardlink private `judge/` files
+  into `public/` or `workspace/`). Under `"bwrap"`, workers mount `public/` at
+  `/package` (`$PACKAGE/foo.py`), whereas `judge.py` mounts the package root at
+  `/package` (`$PACKAGE/public/foo.py`). For any shared Python helper in
+  `public/`, probe both paths inside `judge.py` (`$PACKAGE/public` first, then
+  `$PACKAGE`).
 
-## 2. Choose Objective, Baton Visibility, and Referee
+## 2. Choose Objective, Strict `min_delta`, Baton Visibility, and Referee
+
+Record and frontier advancement checks strict inequality
+(`|score - held| > min_delta`). For exact integer metrics (bins, steps,
+cycles), set `min_delta: 0` (or `0.5`, never `1.0`, because `1.0` blocks `10`
+to `9` 1-unit improvements while `0` already ignores `10` to `10` ties).
 
 | Problem shape | `objective` in `manifest.json` | Recommended `roles` & `baton` | Referee & leg budget policy |
 |---|---|---|---|
-| 1D optimization | `{"kind": "single-direction", "direction": "lower"\|"higher", "min_delta"?: <num>}` | `{"solver": "seed", "explorer": "blind"}` (`75% seed / 25% blind`) | `"plateau"` (`check_every_turns: 20-25`) with tight `$10-$15` `leg_dollars` so stalled approaches reset fast onto the winning `record/` code. |
+| 1D optimization | `{"kind": "single-direction", "direction": "lower"\|"higher", "min_delta"?: <num>}` | `{"solver": "seed", "explorer": "blind"}` (`75% seed / 25% blind`) | `"plateau"` (`check_every_turns: 25-40`) with `$10-$15` `leg_dollars` (`0` `min_delta` on exact integers). |
 | Multi-tradeoff frontier | `{"kind": "pareto-frontier", "metrics": {"m": {"direction": ..., "min_delta"?: ...}}, "max_entries"?: <int>}` | `{"solver": "seed", "explorer": "blind"}` | Bound 2-3 axes with per-metric `min_delta` and `max_entries` crowding thinning. |
-| Security / bug hunting | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"hunter": "blind", "escalator": "observe"}` (`50/50`) | Give `"blind"` catalog hunters full-context single-leg `leg_dollars` (`context_window_tokens` maxed) to eliminate cross-leg self-duplication; give `"observe"` slots `"plateau"` resets and `<baton>/rejected.json`. |
-| Open-ended theory | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"builder": "blind", "prover": "observe"}` (`50/50`) | `"blind"` builders explore unanchored by negative barrier theorems while `"observe"` provers/breakers audit and supersede active `/baton` entries. |
+| Security / bug hunting | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"hunter": "blind", "auditor": "observe"}` (`50/50`) | Give `"blind"` hunters full-context single-leg `leg_dollars`; give `"observe"` slots `"plateau"` resets (`"seed"` is forbidden on `catalog`). |
+| Open-ended theory | `{"kind": "catalog", "rank"?: {"direction": "higher", "min_delta"?: ...}}` | `{"builder": "blind", "prover": "observe"}` (`50/50`) | `"blind"` builders explore unanchored while `"observe"` provers audit and supersede active `/baton` entries. |
 
-## 3. Enforce Anti-Gaming and Baton Legibility in One Judge Executable
+## 3. Enforce `$0` Pre-Proxy Gates, Sandbox Isolation, and Multi-Provider Proxy
 
 ```json
 {
@@ -54,13 +63,13 @@ model names, credential accounts, API URLs, or dollar figures):
   },
   "objective": {
     "kind": "catalog",
-    "rank": { "direction": "higher", "min_delta": 1.0 }
+    "rank": { "direction": "higher", "min_delta": 0.5 }
   },
   "judge": {
     "command": "python3 \"$PACKAGE/judge/judge.py\"",
     "concurrency": 2,
     "sandbox": "bwrap",
-    "time_limit_seconds": 300,
+    "time_limit_seconds": 180,
     "memory_bytes": 2147483648
   },
   "referee": {
@@ -70,36 +79,32 @@ model names, credential accounts, API URLs, or dollar figures):
 }
 ```
 
-1. **Deterministic `$0` gate first inside `judge.py`**: Read `JudgeInput` JSON
-   from `stdin` (`submission_id`, `agent`, `role`, `leg`), inspect files in
-   `$SMENOS_SUBMISSION` (and the immutable point-in-time baton snapshot in
-   `$SMENOS_BATON`), and reject malformed, out-of-envelope, or prior-art
-   candidates at `$0` before making any LLM call:
-   `{"status": "invalid", "code": "out_of_envelope", "feedback": "..."}`.
-2. **Domain anti-gaming invariants**:
-   - *Open-ended research (`catalog`)*: Enforce (a) a **closed finite milestone
-     key table** derived from problem parameters before launch (rejecting
-     invented `lemma:*` keys at `$0`), (b) a **full-scope gate** rejecting
-     strawman sub-cases or micro-lemmas, and (c) **objective-obstruction
-     equivalence** requiring impossibility claims to block the target goal at
-     matching cost rather than merely ruling out one proof template.
-   - *Code & kernel optimization (`single-direction` / `pareto-frontier`)*:
-     Enforce an **AST baton-legibility gate** rejecting compressed/encoded blobs
-     (`zlib`, `base64`, `marshal`, `pickle`, oversized frozen schedule literals)
-     so every `"seed"` relay leg inherits readable, modifiable algorithms
-     rather than an opaque frozen schedule.
-   - *Security auditing (`catalog`)*: Require deterministic PoC reproduction
-     inside the target harness before LLM triage/dedup, and allow `withdraws`
-     only when escalating an active finding to a strictly higher-impact chain.
-3. **Host-metered LLM verification (`$SMENOS_PROXY_SOCKET`)**: When
-   `config.json` sets `judge_model` and `judge_budget_dollars`, `smenos` exports
-   `$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`; connect over
-   `socket.AF_UNIX` using `http.client.HTTPConnection` (chunked-safe, passing
-   `"model": os.environ["SMENOS_JUDGE_MODEL"]`), write scratch files to `/tmp`
-   (`/submission` is read-only under `"bwrap"`), and never emit `spend_dollars`
-   on `stdout`.
+1. **Deterministic `$0` gates BEFORE any `$SMENOS_PROXY_SOCKET` call**: Read
+   `JudgeInput` JSON from `stdin`, inspect `$SMENOS_SUBMISSION` (read-only;
+   write scratch files to `/tmp`) and `$SMENOS_BATON`, and reject at `$0`:
+   - Malformed files, out-of-envelope values, or unlisted keys not in your
+     closed finite milestone key table (`"code": "out_of_envelope"`).
+   - On unranked `catalog`, any key already active in
+     `$SMENOS_BATON/catalog.json` unless the submission withdraws/supersedes
+     that entry (`"code": "duplicate_key"`), preventing wasted LLM judge spend.
+   - On code optimization, compressed/encoded schedule blobs (`zlib`, `base64`,
+     `marshal`, `pickle`, oversized literals) via an AST legibility gate.
+2. **Isolate untrusted submitted code from `/package/judge`**: Inside the judge
+   `bwrap` container, `/package/judge` is readable so `judge.py` can run. Never
+   `import` or execute untrusted submitted code directly in the judge process
+   where it could read `/package/judge` secret seeds! Run untrusted submission
+   code inside a child `bwrap` that masks `/package/judge` with
+   `--tmpfs /package/judge` (or `--tmpfs /package` binding only needed `/tmp`
+   files) and `PYTHONDONTWRITEBYTECODE=1`.
+3. **Provider-agnostic `$SMENOS_PROXY_SOCKET` client**: Use the
+   `query_judge_proxy(prompt_text) -> str` helper in `docs/packages.md` so both
+   request paths (`/messages`, `/responses` with list `input` + `"store":
+   False`, `/chat/completions`) and response text extraction work uniformly
+   across `"anthropic"`, `"openai-responses"`, and `"openrouter"`, catching
+   `(http.client.IncompleteRead, OSError)` into `{"status": "retry"}` and never
+   emitting `spend_dollars` on `stdout`.
 
-## 4. Bind Models, Headroom, and Budgets in `config.json` and Verify
+## 4. Cover All Roles, Size Budgets, and Test Negative Fixtures
 
 ```json
 {
@@ -108,7 +113,7 @@ model names, credential accounts, API URLs, or dollar figures):
   "prices": { "input": 5.0, "cached_input": 0.5, "output": 25.0 },
   "agent_memory_bytes": 4294967296,
   "agents": [
-    { "role": "builder", "model": "claude-opus-4-6", "count": 2, "leg_dollars": 25.0 },
+    { "role": "builder", "model": "claude-opus-4-6", "count": 2, "leg_dollars": 15.0 },
     { "role": "prover", "model": "claude-opus-4-6", "account": "anthropic-2", "count": 2, "leg_dollars": 12.0 }
   ],
   "judge_model": {
@@ -122,8 +127,9 @@ model names, credential accounts, API URLs, or dollar figures):
 }
 ```
 
-Give workers generous RAM (`2-4 GiB` `agent_memory_bytes`) and unthrottled
-`max_output_tokens`, specify `judge_model.provider` explicitly whenever mixed
-providers are used, and run `smenos check <run>` plus `smenos test-judge
-<package> <fixture-dir>` (against valid baselines and adversarial gaming
-fixtures) before launching `smenos run <run>`.
+Ensure every role declared in `manifest.json` has at least one slot in
+`config.json`, size `budget_dollars / agents >= 1.5 * leg_dollars` and
+`stall_dollars >= agents * max(leg_dollars)`, set `judge.time_limit_seconds >=
+120` and `judge.memory_bytes >= 2147483648` when using `judge_model`, and run
+`smenos check <run>` plus `smenos test-judge <package> <fixture> [--expect
+invalid] [--baton <dir>]` on valid, duplicate-key, and secret-probe fixtures.

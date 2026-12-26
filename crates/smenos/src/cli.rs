@@ -27,7 +27,7 @@ macro_rules! init_package_usage {
 }
 macro_rules! init_run_usage {
     () => {
-        "smenos init <run> --package <dir> [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]"
+        "smenos init <run> --package <dir> [--provider <openai|openai-responses|anthropic|openrouter>] [--model <model>] [--account <name>] [--agents <n>] [--minutes <min>] [--budget-dollars <usd>] [--prices <in,cached,out>]"
     };
 }
 macro_rules! check_usage {
@@ -72,12 +72,12 @@ macro_rules! stop_usage {
 }
 macro_rules! extend_usage {
     () => {
-        "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-budget-dollars <dollars>]"
+        "smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] [--judge-budget-dollars <dollars>] [--leg-dollars <dollars>] [--stall-dollars <dollars>]"
     };
 }
 macro_rules! replace_usage {
     () => {
-        "smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]"
+        "smenos replace <run> <agent> [--name <name>] [--brief <file> | --no-brief] [--provider <openai|openai-responses|anthropic|openrouter>] [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] [--account <name>] [--message <text>]"
     };
 }
 macro_rules! modify_usage {
@@ -97,7 +97,7 @@ macro_rules! results_usage {
 }
 macro_rules! test_judge_usage {
     () => {
-        "smenos test-judge <package> [<submission-dir>] [--model <provider>:<model>[:<account>]] [--json]"
+        "smenos test-judge <package> [<submission-dir>] [--model <provider>:<model>[:<account>]] [--api-base <url>] [--baton <dir>] [--role <role>] [--expect <valid|invalid>] [--json]"
     };
 }
 macro_rules! agent_usage {
@@ -211,6 +211,44 @@ pub fn split_flag(arg: &str) -> Option<(&str, Option<&str>)> {
         Some((flag, value)) => Some((flag, Some(value))),
         None => Some((arg, None)),
     }
+}
+
+pub fn extract_positional_with_known_flags(
+    arguments: &[String],
+    bool_flags: &[&str],
+    value_flags: &[&str],
+) -> Option<(String, Vec<String>)> {
+    let mut flags = Vec::new();
+    let mut positional: Option<String> = None;
+    let mut index = 0;
+    while index < arguments.len() {
+        let arg = &arguments[index];
+        index += 1;
+        if let Some((flag, inline)) = split_flag(arg) {
+            if bool_flags.contains(&flag) && inline.is_none() {
+                flags.push(arg.clone());
+                continue;
+            }
+            if value_flags.contains(&flag) {
+                flags.push(arg.clone());
+                if inline.is_none() {
+                    let val = arguments.get(index)?;
+                    index += 1;
+                    flags.push(val.clone());
+                }
+                continue;
+            }
+            return None;
+        }
+        if arg.starts_with('-') {
+            return None;
+        }
+        if positional.is_some() {
+            return None;
+        }
+        positional = Some(arg.clone());
+    }
+    positional.map(|target| (target, flags))
 }
 
 pub fn take_flag_value<'a>(

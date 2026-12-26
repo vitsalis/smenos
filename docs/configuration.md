@@ -153,7 +153,8 @@ smenos init <run> --package <dir> \
   [--budget-dollars <usd>] [--prices <in,cached,out>]
 smenos check <package-or-run> [--json]
 smenos test-judge <package> [<submission-dir>] \
-  [--model <provider>:<model>[:<account>]] [--json]
+  [--model <provider>:<model>[:<account>]] [--api-base <url>] \
+  [--baton <dir>] [--role <role>] [--expect <valid|invalid>] [--json]
 
 # Run lifecycle and inspection
 smenos run <run>
@@ -165,7 +166,8 @@ smenos drain <run> [--max-submissions <n>]
 
 # Steering (live over <run>/control.sock; replace also supports stopped runs)
 smenos extend <run> [--add-minutes <minutes>] [--budget-dollars <dollars>] \
-  [--judge-budget-dollars <dollars>]
+  [--judge-budget-dollars <dollars>] [--leg-dollars <dollars>] \
+  [--stall-dollars <dollars>]
 smenos modify <run> <agent> [--name <name>] [--brief <file> | --no-brief] \
   [--model <model>] [--reasoning-effort <effort>] [--prices <in,cached,out>] \
   [--message <text>] [--restart]
@@ -207,8 +209,9 @@ smenos --version | -V
 - **`smenos stop <run>`**: Requests a graceful shutdown over
   `<run>/control.sock`, stopping workers and draining queued judgments.
 - **`smenos extend <run>`**: Raises the current part's deadline
-  (`--add-minutes`), `budget_dollars`, or `judge_budget_dollars` live
-  (`run_extended`), persisting budget updates atomically to `<run>/config.json`.
+  (`--add-minutes`), `budget_dollars`, `judge_budget_dollars`, default
+  `leg_dollars`, or `stall_dollars` live (`run_extended`), persisting config
+  updates atomically to `<run>/config.json`.
 - **`smenos modify <run> <agent>`** and **`smenos replace <run> <agent>`**:
   Steer an individual slot in place (`agent_modified`) or retire and relaunch a
   clean leg (`agent_replaced`).
@@ -220,7 +223,8 @@ smenos --version | -V
 - **`smenos test-judge <package> [<submission-dir>]`**: Evaluates
   `<submission-dir>` (or `<package>/baseline/` when omitted) inside the
   package's configured judge sandbox with optional `--model
-  <provider>:<model>[:<account>]` and `--json`.
+  <provider>:<model>[:<account>]`, `--api-base <url>`, `--baton <dir>`, `--role
+  <role>`, `--expect <valid|invalid>`, and `--json`.
 - **`smenos agent run <session>`**, **`smenos --help | -h`**, and
   **`smenos --version | -V`**: Run one standalone `bash`-only session or print
   CLI usage and version metadata.

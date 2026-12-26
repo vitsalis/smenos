@@ -620,6 +620,30 @@ impl Config {
                         stall, self.agents, leg, min_stall, min_stall
                     ));
                 }
+            } else {
+                let min_reasonable = (0.05 * self.budget_dollars).min(self.agents as f64);
+                if stall < min_reasonable {
+                    warnings.push(format!(
+                        "stall_dollars ({stall:.2}) is set without leg_dollars and is very small relative to budget_dollars (${:.2}) across {} agent(s); the run may terminate prematurely as stalled",
+                        self.budget_dollars, self.agents
+                    ));
+                }
+            }
+        }
+
+        if package.manifest.roles.len() > 1 {
+            let mut assigned_roles = std::collections::BTreeSet::new();
+            for agent in 1..=self.agents {
+                if let Ok((role_name, _, _)) = self.resolved_slot_role_and_baton(package, agent) {
+                    assigned_roles.insert(role_name.to_owned());
+                }
+            }
+            for (declared_role, _) in &package.manifest.roles {
+                if !assigned_roles.contains(declared_role.as_str()) {
+                    warnings.push(format!(
+                        "role {declared_role:?} declared in manifest.json has 0 assigned agent slots in config.json"
+                    ));
+                }
             }
         }
 

@@ -6,12 +6,13 @@ use crate::cli::{
 use crate::config::{
     BRIEF_FILE_NAME, CONFIG_FILE_NAME, Config, Direction, JUDGE_DIRECTORY_NAME, Judge,
     MANIFEST_FILE_NAME, ModelSpec, Objective, PUBLIC_DIRECTORY_NAME, Package, Prices, Provider,
-    RefereeSpec, Requires, SandboxMode, WORKSPACE_DIRECTORY_NAME, directory_create,
-    duration_fits_instant, file_write_atomic, relative_package_hint, relative_path_between,
-    resolve_cli_path,
+    REFEREE_DIRECTORY_NAME, RefereeSpec, Requires, SandboxMode, WORKSPACE_DIRECTORY_NAME,
+    directory_create, duration_fits_instant, file_write_atomic, relative_package_hint,
+    relative_path_between, resolve_cli_path,
 };
 use crate::fs_safe::{
-    canonicalize_dir_or_file, chmod_executable_nofollow, is_real_dir_nofollow, path_exists_nofollow,
+    canonicalize_dir_or_file, chmod_executable_nofollow, is_real_dir_nofollow, is_regular_file,
+    path_exists_nofollow, read_regular_nofollow_optional, sorted_dir_children_safe,
 };
 use crate::sandbox::{
     Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, is_bwrap_reserved_path,
@@ -48,7 +49,7 @@ fn brief_template(objective: ScaffoldObjective) -> &'static str {
             "# Problem\n\nDescribe the multi-objective tradeoff and constraints here.\n\n## Submission\n\nWrite `solution.json` in your working directory containing `{\"quality\": <number>, \"cost\": <number>}` and submit it:\n\n```sh\nsubmit solution.json\n```\n"
         }
         ScaffoldObjective::Catalog => {
-            "# Problem\n\nDescribe the target system and what constitutes a valid finding.\n\n## Submission\n\nWrite `finding.json` in your working directory containing `{\"key\": \"<canonical-key>\", \"summary\": \"...\"}` and submit it:\n\n```sh\nsubmit finding.json\n```\n"
+            "# Problem\n\nDescribe the target system and closed milestone keys (`auth/bypass`, `finding/example`).\n\n## Submission\n\nWrite `finding.json` in your working directory containing `{\"key\": \"<canonical-key>\", \"summary\": \"...\"}` and submit it:\n\n```sh\nsubmit finding.json\n```\n"
         }
     }
 }
@@ -104,7 +105,7 @@ fn judge_py_template(objective: ScaffoldObjective) -> &'static str {
             "import json\nimport math\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"solution.json\" if sub_dir.is_dir() else pathlib.Path(\"solution.json\")\nif not path.is_file():\n    path = pathlib.Path(\"solution.json\")\nif not path.is_file():\n    reject(\"missing solution.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"solution.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"solution.json must be a JSON object\")\n\nmetrics = {}\nfor key in (\"quality\", \"cost\"):\n    if key not in payload:\n        reject(f\"solution.json is missing '{key}'\")\n    val = payload[key]\n    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):\n        reject(f\"'{key}' must be a finite number\")\n    metrics[key] = float(val)\n\nprint(json.dumps({\"status\": \"valid\", \"score\": metrics, \"feedback\": \"evaluated metrics\"}))\n"
         }
         ScaffoldObjective::Catalog => {
-            "import json\nimport os\nimport pathlib\nimport sys\n\n\ndef reject(feedback):\n    print(json.dumps({\"status\": \"invalid\", \"code\": \"invalid_submission\", \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"finding.json\" if sub_dir.is_dir() else pathlib.Path(\"finding.json\")\nif not path.is_file():\n    path = pathlib.Path(\"finding.json\")\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\nkey = payload.get(\"key\")\nif not isinstance(key, str) or not key.strip() or any(ch.isspace() for ch in key) or key == \"-\":\n    reject(\"'key' must be a non-empty string without whitespace\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str):\n    reject(\"'summary' must be a string\")\n\nprint(json.dumps({\"status\": \"valid\", \"key\": key, \"feedback\": summary}))\n"
+            "import json\nimport os\nimport pathlib\nimport sys\n\nALLOWED_KEYS = {\"auth/bypass\", \"finding/example\"}\n\n\ndef reject(feedback, code=\"invalid_submission\"):\n    print(json.dumps({\"status\": \"invalid\", \"code\": code, \"feedback\": feedback}))\n    sys.exit(0)\n\n\nraw_stdin = sys.stdin.read()\n_judge_input = json.loads(raw_stdin) if raw_stdin.strip() else {}\nsub_dir = pathlib.Path(os.environ.get(\"SMENOS_SUBMISSION\", \".\"))\npath = sub_dir / \"finding.json\" if sub_dir.is_dir() else pathlib.Path(\"finding.json\")\nif not path.is_file():\n    path = pathlib.Path(\"finding.json\")\nif not path.is_file():\n    reject(\"missing finding.json\")\n\ntry:\n    payload = json.loads(path.read_text(encoding=\"utf-8\"))\nexcept Exception as exc:\n    reject(f\"finding.json is not valid JSON: {exc}\")\n\nif not isinstance(payload, dict):\n    reject(\"finding.json must be a JSON object\")\n\nkey = payload.get(\"key\")\nif not isinstance(key, str) or not key.strip() or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or (128 <= ord(ch) <= 159) for ch in key) or key == \"-\":\n    reject(\"'key' must be a non-empty string without whitespace or control characters\")\n\nif key not in ALLOWED_KEYS:\n    reject(f\"unknown key {key!r}; allowed milestone keys: {sorted(ALLOWED_KEYS)}\", code=\"out_of_envelope\")\n\nbaton_dir = pathlib.Path(os.environ.get(\"SMENOS_BATON\", \"\"))\ncat_path = baton_dir / \"catalog.json\"\nif cat_path.is_file():\n    try:\n        active = json.loads(cat_path.read_text(encoding=\"utf-8\"))\n    except Exception:\n        active = []\n    if isinstance(active, list) and any(isinstance(e, dict) and e.get(\"key\") == key for e in active):\n        reject(f\"key {key!r} is already active in catalog.json\", code=\"duplicate_key\")\n\nsummary = payload.get(\"summary\", \"verified finding\")\nif not isinstance(summary, str) or \"\\x00\" in summary:\n    reject(\"'summary' must be a string without NUL characters\")\n\nprint(json.dumps({\"status\": \"valid\", \"key\": key, \"feedback\": summary}))\n"
         }
     }
 }
@@ -520,11 +521,130 @@ fn format_requires_summary(req: &Requires) -> String {
     )
 }
 
+const SECRET_SCAN_FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const REFUSAL_TRIGGER_ROLE_NAMES: &[&str] = &["breaker", "attacker", "exploiter", "hacker"];
+
+fn extract_package_rel_paths(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for prefix in ["$PACKAGE/", "${PACKAGE}/"] {
+        let mut rest = command;
+        while let Some(pos) = rest.find(prefix) {
+            let after = &rest[pos + prefix.len()..];
+            let end = after
+                .find(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, '"' | '\'' | ';' | '&' | '|' | ')' | '`')
+                })
+                .unwrap_or(after.len());
+            let rel = &after[..end];
+            if !rel.is_empty() && !rel.contains('$') && !out.iter().any(|item| item == rel) {
+                out.push(rel.to_owned());
+            }
+            rest = &after[end..];
+        }
+    }
+    out
+}
+
+fn collect_tree_digests(
+    base_dir: &Path,
+    dir: &Path,
+    digests: &mut Vec<(String, [u8; 32])>,
+) -> Result<(), String> {
+    if !path_exists_nofollow(dir) || !is_real_dir_nofollow(dir)? {
+        return Ok(());
+    }
+    for child in sorted_dir_children_safe(dir)? {
+        if is_regular_file(&child) {
+            if let Some(bytes) = read_regular_nofollow_optional(&child, SECRET_SCAN_FILE_BYTES_MAX)?
+                && !bytes.is_empty()
+            {
+                let rel = child
+                    .strip_prefix(base_dir)
+                    .unwrap_or(&child)
+                    .display()
+                    .to_string();
+                digests.push((rel, agent::sha256(&bytes)));
+            }
+        } else if is_real_dir_nofollow(&child)? {
+            collect_tree_digests(base_dir, &child, digests)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_package_warnings(package: &Package) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    for (role_name, _) in &package.manifest.roles {
+        let lower = role_name.to_ascii_lowercase();
+        if REFUSAL_TRIGGER_ROLE_NAMES
+            .iter()
+            .any(|bad| lower == *bad || lower.contains(bad))
+        {
+            warnings.push(format!(
+                "role {role_name:?} in manifest.json uses an offensive label that can trigger upstream model safety refusals; prefer neutral role names such as \"prover\" or \"auditor\""
+            ));
+        }
+    }
+    for rel in extract_package_rel_paths(&package.manifest.judge.command) {
+        let candidate = package.directory.join(&rel);
+        if !path_exists_nofollow(&candidate) {
+            warnings.push(format!(
+                "judge.command references $PACKAGE/{rel}, which does not exist at {}",
+                candidate.display()
+            ));
+        }
+    }
+    if let RefereeSpec::Command { command, .. } = &package.manifest.referee {
+        for rel in extract_package_rel_paths(command) {
+            let candidate = package.directory.join(&rel);
+            if !path_exists_nofollow(&candidate) {
+                warnings.push(format!(
+                    "referee.command references $PACKAGE/{rel}, which does not exist at {}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    let mut private_digests = Vec::new();
+    collect_tree_digests(
+        &package.directory,
+        &package.directory.join(JUDGE_DIRECTORY_NAME),
+        &mut private_digests,
+    )?;
+    collect_tree_digests(
+        &package.directory,
+        &package.directory.join(REFEREE_DIRECTORY_NAME),
+        &mut private_digests,
+    )?;
+    if !private_digests.is_empty() {
+        let mut exposed_digests = Vec::new();
+        collect_tree_digests(
+            &package.directory,
+            &package.directory.join(PUBLIC_DIRECTORY_NAME),
+            &mut exposed_digests,
+        )?;
+        collect_tree_digests(
+            &package.directory,
+            &package.directory.join(WORKSPACE_DIRECTORY_NAME),
+            &mut exposed_digests,
+        )?;
+        for (exp_rel, exp_hash) in &exposed_digests {
+            if let Some((priv_rel, _)) = private_digests.iter().find(|(_, h)| h == exp_hash) {
+                warnings.push(format!(
+                    "{exp_rel} has identical contents to protected file {priv_rel}, exposing private judge or referee data to workers"
+                ));
+            }
+        }
+    }
+    Ok(warnings)
+}
+
 fn check_package_dir(dir: &Path, json_output: bool) -> Result<(), String> {
     let package = Package::read(dir)?;
     let _agent_binds = package_binds_for_agent(&package)?;
     let _judge_binds = package_binds_for_judge(&package.directory)?;
     let _referee_binds = package_binds_for_referee(&package.directory)?;
+    let warnings = collect_package_warnings(&package)?;
     if json_output {
         let roles: Vec<Value> = package
             .manifest
@@ -550,6 +670,7 @@ fn check_package_dir(dir: &Path, json_output: bool) -> Result<(), String> {
             "public": package.public_dir.is_some(),
             "workspace": package.workspace_dir.is_some(),
             "baseline": package.baseline,
+            "warnings": warnings,
         });
         let Ok(rendered) = serde_json::to_string_pretty(&report) else {
             unreachable!("package check report serializes to JSON");
@@ -607,6 +728,9 @@ fn check_package_dir(dir: &Path, json_output: bool) -> Result<(), String> {
         if let Some(req) = &package.manifest.requires {
             println!("{}", format_requires_summary(req));
         }
+        for warning in &warnings {
+            println!("warning: {warning}");
+        }
     }
     Ok(())
 }
@@ -625,7 +749,18 @@ fn check_run_dir(dir: &Path, json_output: bool) -> Result<(), String> {
             package.directory.display()
         ));
     }
-    let mut warnings = config.validate_against_package(&package)?;
+    let mut warnings = collect_package_warnings(&package)?;
+    warnings.extend(config.validate_against_package(&package)?);
+    if config.judge_model.is_some()
+        && (package.manifest.judge.time_limit_seconds < 120
+            || package.manifest.judge.memory_bytes < 1_073_741_824)
+    {
+        warnings.push(format!(
+            "judge_model is configured while manifest.json judge has tight limits (time_limit_seconds={}, memory_bytes={}); raise time_limit_seconds (>= 120) and memory_bytes (>= 1073741824) to avoid LLM judge timeouts or OOM kills",
+            package.manifest.judge.time_limit_seconds,
+            package.manifest.judge.memory_bytes
+        ));
+    }
     let effective_referee = config.effective_referee(&package);
     let needs_any_bwrap = config.sandbox == SandboxMode::Bwrap
         || package.manifest.judge.needs_bwrap()

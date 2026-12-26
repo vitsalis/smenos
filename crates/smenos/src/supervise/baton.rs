@@ -314,6 +314,31 @@ impl Supervisor {
             copy_workspace_tree_nofollow(ws, &work_dir)?;
         }
         self.agents[index].leg.task_hints.seeded_line = None;
+        if baton_mode == BatonMode::Blind {
+            if matches!(
+                self.setup.package.manifest.objective,
+                Objective::Catalog { .. }
+            ) && new_leg >= 2
+            {
+                let mut prior_keys: Vec<String> = Vec::new();
+                for res in &self.results {
+                    if res.agent() == Some(agent)
+                        && res.leg().is_some_and(|l| l < new_leg)
+                        && let Some((key, _)) = res.finding()
+                        && !prior_keys.iter().any(|existing| existing == key)
+                    {
+                        prior_keys.push(key.to_owned());
+                    }
+                }
+                if !prior_keys.is_empty() {
+                    self.agents[index].leg.task_hints.seeded_line = Some(format!(
+                        "- Earlier legs of your slot already settled valid findings for key(s): {}; focus on distinct findings.",
+                        prior_keys.join(", ")
+                    ));
+                }
+            }
+            return Ok(());
+        }
         if baton_mode != BatonMode::Seed {
             return Ok(());
         }

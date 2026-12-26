@@ -617,10 +617,15 @@ impl Judging {
                     Outcome::UsageLimit(message)
                 } else {
                     let how = status_description(status);
-                    let message = if stderr.is_empty() {
-                        format!("the judge {how}")
-                    } else {
-                        format!("the judge {how}: {stderr}")
+                    let stdout_tail = match &last_line {
+                        LastLine::Line(line) if !line.trim().is_empty() => Some(line.trim()),
+                        _ => None,
+                    };
+                    let message = match (stderr.is_empty(), stdout_tail) {
+                        (true, None) => format!("the judge {how}"),
+                        (false, None) => format!("the judge {how}: {stderr}"),
+                        (true, Some(out)) => format!("the judge {how} (stdout: {out})"),
+                        (false, Some(out)) => format!("the judge {how}: {stderr} (stdout: {out})"),
                     };
                     Outcome::Settled(judge_fault(FaultKind::JudgeError, message))
                 }
