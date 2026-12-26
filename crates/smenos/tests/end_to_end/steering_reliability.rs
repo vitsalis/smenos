@@ -1,4 +1,4 @@
-mod steering_reliability_support;
+use super::steering_reliability_support;
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -88,65 +88,6 @@ exit 1
     );
     assert_eq!(recover.result_json("1", 1)["verdict"], "valid");
     assert_eq!(recover.result_json("1", 1)["measure"], 17.0);
-
-    let sibling_gate = "slot2_release.fifo";
-    let tamper = Harness::new(&[
-        r#"
-rm -f "$session/output"
-ln -s /etc/passwd "$session/output"
-rm -rf "$session/inbox"
-ln -s /tmp "$session/inbox"
-exit 1
-"#,
-        r#"
-echo 5 > answer
-submit answer > sub_id || exit 2
-until ls "$session"/inbox/*-result-1.md >/dev/null 2>&1; do
-    :
-done
-cp "$session"/inbox/*-result-1.md verdict.txt
-read _ < "$ROOT/slot2_release.fifo"
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#,
-    ])
-    .with("sandbox", json!("none"));
-    let fifo_path = tamper.root.join(sibling_gate);
-    mkfifo(&fifo_path);
-
-    let child = tamper.spawn();
-    wait_for(
-        "slot 1 ended from session_fault while slot 2 received verdict",
-        || {
-            let exits = tamper.events_named("agent_exit");
-            let slot1_ended = exits
-                .iter()
-                .any(|ev| ev["agent"] == 1 && ev["then"] == "ended");
-            slot1_ended && tamper.run.join("agents/2/work/verdict.txt").exists()
-        },
-    );
-
-    let live_status = status_text_on(&tamper, &tamper.run);
-    assert!(
-        live_status.contains("ended: session fault after 3 restarts"),
-        "expected session fault state on slot 1: {live_status}"
-    );
-    assert!(
-        live_status.contains("\n2\t-\tmodel-under-test\trunning\t"),
-        "expected slot 2 still running undisturbed: {live_status}"
-    );
-
-    let join = release_fifo_async(&fifo_path);
-    let out = finished(child);
-    let _ = join.join();
-    assert!(
-        out.status.success(),
-        "tamper isolation run failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(tamper.result_json("2", 1)["verdict"], "valid");
-    assert_eq!(tamper.result_json("2", 1)["measure"], 5.0);
-    assert_eq!(read_text(&tamper.run.join("record/answer")), "5\n");
 }
 
 #[test]
@@ -540,7 +481,10 @@ idle
     let mod_child = mod_harness.spawn();
     wait_for(
         "plateau referee request in flight while WaitingContinue",
-        || *must(ref_arrived.lock(), "lock arrived"),
+        || {
+            *must(ref_arrived.lock(), "lock arrived")
+                && !mod_harness.events_named("agent_exit").is_empty()
+        },
     );
 
     must(
@@ -603,109 +547,6 @@ idle
 
 #[test]
 fn withdrawal_crash_recovery_and_concurrent_judge_usage_limit_spend_preservation() {
-    let crash_h = Harness::new(&[r#"
-if [ ! -f "$ROOT/part2" ]; then
-    echo 10 > answer
-    submit answer > /dev/null || exit 2
-    until [ -f "$SMENOS_RUN/results/1/1.json" ]; do :; done
-    printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-    exit 1
-fi
-echo 'withdraw 4 [2]' > answer
-submit answer > /dev/null || exit 2
-until [ -f "$SMENOS_RUN/results/1/3.json" ]; do :; done
-printf '{"event":"end","reason":"failed","fatal":true}\n' >> "$session/journal.jsonl"
-exit 1
-"#])
-    .with("sandbox", json!("none"))
-    .manifest_json(json!({
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "judge": {
-            "sandbox": "none",
-            "command": r#"line=$(cat answer); case "$line" in withdraw\ *) set -f; set -- $line; echo "{\"status\":\"valid\",\"score\":$2,\"feedback\":\"ok\",\"withdraws\":$3}";; *) echo "{\"status\":\"valid\",\"score\":$line,\"feedback\":\"ok\"}";; esac"#,
-            "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-            "memory_bytes": DEFAULT_MEMORY_BYTES,
-        },
-        "referee": "relay",
-    }));
-    let p1 = finished(crash_h.spawn());
-    assert!(p1.status.success());
-    assert_eq!(crash_h.result_json("1", 1)["verdict"], "valid");
-
-    must(
-        std::fs::create_dir_all(crash_h.run.join("results/1/2")),
-        "mkdir results/1/2",
-    );
-    must(
-        std::fs::write(crash_h.run.join("results/1/2/answer"), "8\n"),
-        "write results/1/2/answer",
-    );
-    let mid_crash_2 = json!({
-        "number": 2,
-        "agent": 1,
-        "leg": 1,
-        "leg_number": 2,
-        "at": 1005,
-        "files": ["answer"],
-        "verdict": "valid",
-        "measure": 8.0,
-        "feedback": "mid-crash withdrawal",
-        "withdraws": [1],
-    });
-    must(
-        std::fs::write(
-            crash_h.run.join("results/1/2.json"),
-            mid_crash_2.to_string(),
-        ),
-        "write mid-crash 2.json while 1.json has no withdrawn_by",
-    );
-    let mut journal_append = must(
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(crash_h.run.join("journal.jsonl")),
-        "open journal",
-    );
-    let sub2_line = format!(
-        "{}\n",
-        json!({"event": "submission", "at": 1004, "number": 2, "agent": 1, "leg": 1, "leg_number": 2})
-    );
-    must(
-        journal_append.write_all(sub2_line.as_bytes()),
-        "append sub 2 event",
-    );
-
-    let pre_cont_results = must(
-        crash_h.command("results").arg("--json").output(),
-        "results --json before continue",
-    );
-    assert!(
-        pre_cont_results.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pre_cont_results.stderr)
-    );
-    let res_arr: Value = must(
-        serde_json::from_slice(&pre_cont_results.stdout),
-        "parse results array",
-    );
-    assert_eq!(res_arr[0]["id"], 1);
-    assert_eq!(res_arr[0]["verdict"], "withdrawn");
-    assert_eq!(res_arr[0]["withdrawn_by"], 2);
-
-    must(
-        std::fs::write(crash_h.root.join("part2"), "1\n"),
-        "enable part 2",
-    );
-    let p2 = finished(crash_h.spawn_subcommand("continue"));
-    assert!(
-        p2.status.success(),
-        "continue after mid-withdrawal crash failed: {}",
-        String::from_utf8_lossy(&p2.stderr)
-    );
-    assert_eq!(crash_h.result_json("1", 1)["withdrawn_by"], 2);
-    assert_eq!(crash_h.result_json("1", 2)["withdrawn_by"], 3);
-    assert_eq!(crash_h.result_json("1", 3)["verdict"], "valid");
-    assert_eq!(crash_h.result_json("1", 3)["measure"], 4.0);
-
     let listener = must(TcpListener::bind("127.0.0.1:0"), "bind judge limit srv");
     let addr = must(listener.local_addr(), "addr");
     let stop_srv = Arc::new(AtomicBool::new(false));

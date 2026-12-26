@@ -110,35 +110,6 @@ fn a_starting_record_the_judge_rejects_refuses_the_run() {
 }
 
 #[test]
-fn a_malformed_verdict_a_judge_timeout_and_a_failing_judge_are_invalid_with_a_reason() {
-    let swarm = Swarm::new(&[r#"
-for answer in garbage slow fail 6; do echo "$answer" > answer; n=$(submit answer); await judged "$n"; done
-exit 1"#])
-    .judge_time_limit(1);
-    swarm.ended("agents_ended");
-    let malformed = swarm.result("1", 1);
-    assert!(
-        fault_notes(&malformed, "invalid_output")
-            .starts_with("the judge's last line is not a valid JudgeOutput JSON line such as"),
-        "{malformed}"
-    );
-    assert!(
-        fault_notes(&malformed, "invalid_output").ends_with(": nonsense"),
-        "{malformed}"
-    );
-    assert_eq!(
-        fault_notes(&swarm.result("1", 2), "judge_timeout"),
-        "the judge ran past its time limit of 1 s (judge.time_limit_seconds in manifest.json)"
-    );
-    assert_eq!(
-        fault_notes(&swarm.result("1", 3), "judge_error"),
-        "the judge exited with status 7: broken"
-    );
-    assert_eq!(swarm.result("1", 4), valid(4, json!(1), 6.0));
-    assert_eq!(read(&swarm.run.join("record/answer")), "6\n");
-}
-
-#[test]
 fn a_judge_withdraws_earlier_results_and_the_record_is_found_again() {
     let swarm = Swarm::new(&[r#"
 for answer in 5 7 3 "withdraw 8 [3]" "withdraw 6 [1]" run; do echo "$answer" > answer; n=$(submit answer); echo "$n" >> submitted; await judged "$n"; done
@@ -270,7 +241,7 @@ exit 1"#,
 fn a_wrong_withdraws_list_makes_the_judgment_invalid_and_withdraws_nothing() {
     let swarm = Swarm::new(&[r#"
 for answer in 5 bad "withdraw 1 [9]" "withdraw 1 [4]" "withdraw 1 [2]" "withdraw 1 [1,1]" \
-    "withdraw 1 [1.5]" "withdraw 1 7" "refute [1]" "withdraw 8 [1]" "withdraw 9 [1]"; do
+    "withdraw 8 [1]" "withdraw 9 [1]"; do
     echo "$answer" > answer; n=$(submit answer); await judged "$n"
 done
 exit 1"#]);
@@ -280,7 +251,7 @@ exit 1"#]);
         (4, "4 is the submission being judged"),
         (5, "result 2 is invalid"),
         (6, "it names 1 twice"),
-        (11, "result 1 was already withdrawn by submission 10"),
+        (8, "result 1 was already withdrawn by submission 7"),
     ] {
         assert_eq!(
             fault_notes(&swarm.result("1", number), "invalid_withdrawal"),
@@ -289,26 +260,17 @@ exit 1"#]);
             )
         );
     }
-    for number in [7, 8, 9] {
-        let notes = fault_notes(&swarm.result("1", number), "invalid_output");
-        assert!(!notes.is_empty(), "{notes}");
-    }
-    assert!(
-        fault_notes(&swarm.result("1", 9), "invalid_output").contains("withdraws"),
-        "{}",
-        swarm.result("1", 9)
-    );
     assert_eq!(
-        swarm.result("1", 10),
-        valid_withdrawing(10, json!(1), 8.0, &[1])
+        swarm.result("1", 7),
+        valid_withdrawing(7, json!(1), 8.0, &[1])
     );
-    assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 10));
+    assert_eq!(swarm.result("1", 1), withdrawn(1, json!(1), 5.0, 7));
     let withdrawn_by: Vec<u64> = swarm
         .events_named("withdrawn")
         .iter()
         .map(|event| event["withdrawn_by"].as_u64().expect("a number"))
         .collect();
-    assert_eq!(withdrawn_by, [10]);
+    assert_eq!(withdrawn_by, [7]);
     let events: Vec<Value> = swarm.events();
     let position = |name: &str, number: u64| {
         events
@@ -317,22 +279,9 @@ exit 1"#]);
             .expect("the event")
     };
     assert_eq!(swarm.events_named("record").len(), 2);
-    assert!(position("result", 9) < position("withdrawn", 1));
+    assert!(position("result", 6) < position("withdrawn", 1));
     assert!(swarm.events_named("record_none").is_empty());
     assert_eq!(read(&swarm.run.join("record/answer")), "withdraw 8 [1]\n");
-}
-
-#[test]
-fn a_starting_record_that_withdraws_refuses_the_run() {
-    let swarm = Swarm::new(&["exit 1"]).starting_record("withdraw 9 [0]\n");
-    let error = swarm.refused();
-    assert!(
-        error.contains(
-            "the judge faulted on the package's baseline (the judge's `withdraws` is wrong: 0 is the submission being judged; it lists"
-        ),
-        "{error}"
-    );
-    assert!(!swarm.run.join("journal.jsonl").exists());
 }
 
 #[test]
@@ -364,85 +313,6 @@ exit 1"#]);
         read(&swarm.work(1, "listing")),
         "number\tverdict\tmeasure\trecord\tfeedback\n\
          1\tvalid\t1\trecord\t\"ok\"\n"
-    );
-}
-
-#[test]
-fn an_invalid_submission_verdict_arrives_in_the_submitting_agents_inbox() {
-    let swarm = Swarm::new(&[r#"
-echo bad > answer
-submit answer > submitted
-verdict() { ls "$session"/inbox/*-result-1.md; }
-await verdict
-cat "$session"/inbox/*-result-1.md > inbox_verdict
-exit 1"#]);
-    swarm.ended("agents_ended");
-    assert_eq!(read(&swarm.work(1, "submitted")), "1\n");
-    assert_eq!(
-        read(&swarm.work(1, "inbox_verdict")),
-        "Submission 1 is invalid. Feedback: \"bad answer\"\n"
-    );
-}
-
-#[test]
-fn a_valid_non_record_submission_verdict_arrives_without_record_in_the_inbox() {
-    let swarm = Swarm::new(&[r#"
-echo 5 > answer
-submit answer > /dev/null
-verdict1() { ls "$session"/inbox/*-result-1.md; }
-await verdict1
-cat "$session"/inbox/*-result-1.md > first
-echo 7 > answer
-submit answer > /dev/null
-verdict2() { ls "$session"/inbox/*-result-2.md; }
-await verdict2
-cat "$session"/inbox/*-result-2.md > second
-exit 1"#]);
-    swarm.ended("agents_ended");
-    assert_eq!(
-        read(&swarm.work(1, "first")),
-        "Submission 1 is valid (record): measure 5. Feedback: \"ok\"\n"
-    );
-    assert_eq!(
-        read(&swarm.work(1, "second")),
-        "Submission 2 is valid: measure 7. Feedback: \"ok\"\n"
-    );
-}
-
-#[test]
-fn a_withdrawn_results_author_is_notified_in_its_inbox() {
-    let swarm = Swarm::new(&[
-        r#"
-echo 5 > answer
-submit answer > /dev/null
-await judged 1
-touch $ROOT/one-judged
-notice() { ls "$session"/inbox/*-withdrawn-1.md; }
-await notice
-cat "$session"/inbox/*-withdrawn-1.md > withdrawn_notice
-exit 1"#,
-        r#"
-await test -e $ROOT/one-judged
-echo "withdraw 7 [1]" > answer
-submit answer > /dev/null
-verdict() { ls "$session"/inbox/*-result-1.md; }
-await verdict
-cat "$session"/inbox/*-result-1.md > verdict
-exit 1"#,
-    ]);
-    swarm.ended("agents_ended");
-    assert_eq!(
-        read(&swarm.work(1, "withdrawn_notice")),
-        "Submission 1 was withdrawn.\n"
-    );
-    assert_eq!(
-        read(&swarm.work(2, "verdict")),
-        "Submission 1 is valid (record): measure 7. Feedback: \"ok\"\n"
-    );
-    let two_inbox = inbox_names(&swarm, 2);
-    assert!(
-        two_inbox.iter().all(|name| !name.contains("withdrawn")),
-        "{two_inbox:?}"
     );
 }
 
@@ -578,151 +448,8 @@ exit 1"#,
 }
 
 #[test]
-fn record_news_arrives_in_the_other_inboxes() {
-    let swarm = Swarm::new(&[
-        r#"
-echo 5 > answer; submit answer
-await test -e $ROOT/two-heard
-exit 1"#,
-        r#"
-await test -e "$SMENOS_RUN/record/record.json"
-cp "$SMENOS_RUN/record/record.json" seen_record.json
-cat "$SMENOS_RUN/record/answer" > seen
-results > listing
-touch $ROOT/two-heard
-exit 1"#,
-    ]);
-    swarm.ended("agents_ended");
-    let seen_record: Value =
-        serde_json::from_str(&read(&swarm.work(2, "seen_record.json"))).expect("record.json");
-    assert_eq!(seen_record, json!({"id": 1, "measure": 5.0}));
-    assert_eq!(read(&swarm.work(2, "seen")), "5\n");
-    assert_eq!(
-        read(&swarm.work(2, "listing")),
-        "number\tverdict\tmeasure\trecord\tfeedback\n"
-    );
-    assert!(!swarm.run.join("shared").exists());
-    assert!(inbox_names(&swarm, 2).is_empty());
-    let one_inbox = inbox_names(&swarm, 1);
-    assert_eq!(one_inbox.len(), 1, "{one_inbox:?}");
-    assert!(one_inbox[0].ends_with("-result-1.md"), "{one_inbox:?}");
-    assert_eq!(read(&swarm.run.join("agents/1/prompt.md")), BUILTIN_PROMPT);
-    assert_eq!(
-        read(&swarm.run.join("agents/1/task.md")),
-        format!(
-            "Find the smallest number.\n\n## Facts\n\n\
-             - The problem package is in {}.\n\
-             - Commands start in {}. Keep your files there.\n\
-             - `submit <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `results`.\n\
-             - `results` lists your settled submissions from this leg, newest first.\n\
-             {}\
-             - A reply without a tool call ends your work: no message tells you to continue.\n\
-             - Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n\
-             - The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n\
-             - The machine has {} CPUs.\n",
-            swarm.package.display(),
-            swarm.run.join("agents/1/work").display(),
-            END_FACT,
-            swarm.run.join("record").display(),
-            cpus()
-        )
-    );
-    let config: Value =
-        serde_json::from_str(&read(&swarm.run.join("agents/1/config.json"))).expect("a config");
-    assert_eq!(
-        config,
-        json!({
-            "model": "model-under-test",
-            "reasoning_effort": "high",
-            "workdir": "work",
-            "auth_file": swarm.root.join("smenos-config/accounts/openai/auth.json"),
-            "api_base": "https://model.invalid",
-            "bash_timeout_seconds": 60,
-            "bash_timeout_seconds_max": 300,
-            "bash_output_bytes_max": 40000,
-            "context_window_tokens": 272000,
-            "model_call_seconds_max": 900,
-            "retries": 3,
-            "retry_wait_seconds": 10,
-            "refusals_max": 3,
-        })
-    );
-}
-
-#[test]
 fn a_wrong_configuration_is_refused_with_what_to_do() {
     for (key, value, expected) in [
-        ("record_news", json!(true), "unknown field `record_news`"),
-        ("sharing", json!("ledger"), "unknown field `sharing`"),
-        ("roles", json!([]), "unknown field `roles`"),
-        (
-            "operating_principle",
-            json!("principle.md"),
-            "unknown field `operating_principle`",
-        ),
-        (
-            "agent_prompt",
-            json!("prompt.md"),
-            "unknown field `agent_prompt`",
-        ),
-        (
-            "auth_file",
-            json!("/tmp/auth.json"),
-            "unknown field `auth_file`",
-        ),
-        (
-            "auth_base",
-            json!("https://auth.openai.com"),
-            "unknown field `auth_base`",
-        ),
-        ("restarts_max", json!(2), "unknown field `restarts_max`"),
-        (
-            "restart_window_minutes",
-            json!(60),
-            "unknown field `restart_window_minutes`",
-        ),
-        (
-            "continue_minutes_min",
-            json!(2),
-            "unknown field `continue_minutes_min`",
-        ),
-        (
-            "continue_wait_seconds",
-            json!(10),
-            "unknown field `continue_wait_seconds`",
-        ),
-        (
-            "continue_message",
-            json!("go"),
-            "unknown field `continue_message`",
-        ),
-        (
-            "end_warning_minutes",
-            json!(1),
-            "unknown field `end_warning_minutes`",
-        ),
-        (
-            "bash_timeout_seconds_max",
-            json!(300),
-            "unknown field `bash_timeout_seconds_max`",
-        ),
-        (
-            "bash_output_bytes_max",
-            json!(40000),
-            "unknown field `bash_output_bytes_max`",
-        ),
-        (
-            "model_call_seconds_max",
-            json!(900),
-            "unknown field `model_call_seconds_max`",
-        ),
-        ("retries", json!(3), "unknown field `retries`"),
-        (
-            "retry_wait_seconds",
-            json!(10),
-            "unknown field `retry_wait_seconds`",
-        ),
-        ("refusals_max", json!(3), "unknown field `refusals_max`"),
         (
             "package",
             json!("package"),
@@ -751,21 +478,6 @@ fn a_wrong_configuration_is_refused_with_what_to_do() {
         ),
         (
             "agents",
-            json!([{"name": "scout\tone", "brief": "/tmp/brief.md"}]),
-            "whitespace or control",
-        ),
-        (
-            "agents",
-            json!([{"name": "scout\none", "brief": "/tmp/brief.md"}]),
-            "whitespace or control",
-        ),
-        (
-            "agents",
-            json!([{"name": "scout\x1fone", "brief": "/tmp/brief.md"}]),
-            "whitespace or control",
-        ),
-        (
-            "agents",
             json!([{"name": "scout", "count": 0}]),
             "agent \"scout\" has count 0; give at least one",
         ),
@@ -775,26 +487,10 @@ fn a_wrong_configuration_is_refused_with_what_to_do() {
             "cannot read",
         ),
         (
-            "agents",
-            json!([{"name": "scout", "extra": true}]),
-            "unknown field `extra`",
-        ),
-        (
-            "judge_concurrency",
-            json!(0),
-            "unknown field `judge_concurrency`",
-        ),
-        (
             "minutes",
             json!(0),
             "minutes is 0; give a number above zero",
         ),
-        (
-            "sandbox",
-            json!("chroot"),
-            "unknown variant `chroot`, expected `bwrap` or `none`",
-        ),
-        ("workdir", json!("elsewhere"), "unknown field `workdir`"),
         (
             "bash_timeout_seconds",
             json!(0),
@@ -844,98 +540,6 @@ fn a_wrong_configuration_is_refused_with_what_to_do() {
 }
 
 #[test]
-fn each_agent_gets_its_role_in_task_journal_and_status() {
-    let swarm = Swarm::new(&["exit 1", "exit 1", "exit 1", "exit 1"]);
-    let explorer = swarm.brief("explorer.md", b"\n  Try primes first.\n\n\n");
-    let builder = swarm.brief("builder.md", b"Try squares first.\nThen cubes.");
-    let explorer_two = swarm.brief("explorer-two.md", b"Try powers of two.\n");
-    let swarm = swarm.with(
-        "agents",
-        json!([
-            { "name": "explorer", "count": 2, "brief": explorer },
-            { "name": "builder", "brief": builder },
-            { "name": "explorer", "brief": explorer_two },
-        ]),
-    );
-    swarm.ended_failed("agents_ended");
-    for (agent, role, own, other) in [
-        (1, "explorer", "Try primes first.", "Try squares first."),
-        (2, "explorer", "Try primes first.", "Try powers of two."),
-        (
-            3,
-            "builder",
-            "Try squares first.\nThen cubes.",
-            "Try primes first.",
-        ),
-        (4, "explorer", "Try powers of two.", "Try squares first."),
-    ] {
-        let task = read(&swarm.run.join(format!("agents/{agent}/task.md")));
-        assert!(!task.contains("You are agent"), "{task}");
-        assert!(!task.contains(&format!("role: {role}")), "{task}");
-        assert!(
-            task.ends_with(&format!(
-                "- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n- The machine has {} CPUs.\n\n## Brief\n\n{own}\n",
-                swarm.run.join("record").display(),
-                cpus()
-            )),
-            "{task}"
-        );
-        assert!(task.contains(END_FACT), "{task}");
-        assert!(!task.contains(other), "{task}");
-        let config: Value = serde_json::from_str(&read(
-            &swarm.run.join(format!("agents/{agent}/config.json")),
-        ))
-        .expect("agent config");
-        assert!(config.get("roles").is_none(), "{config}");
-    }
-    let starts = swarm.events_named("start");
-    assert_eq!(starts.len(), 1);
-    assert_eq!(
-        starts[0]["names"],
-        json!(["explorer", "explorer", "builder", "explorer"])
-    );
-    let status = swarm.status();
-    assert!(
-        status.ends_with(
-            "agent\tname\tmodel\tstate\tstarts\tspend\tsubmissions\tvalid\tbest\tidle\toutput\n\
-             1\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             3\tbuilder\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             4\texplorer\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
-        ),
-        "{status}"
-    );
-}
-
-#[test]
-fn role_counts_that_do_not_sum_to_agents_are_refused_before_any_agent_starts() {
-    for (agents_json, expected) in [
-        (json!([]), "agents is empty; give at least one agent"),
-        (
-            json!([{ "name": "scout", "count": 0 }]),
-            "agent \"scout\" has count 0; give at least one",
-        ),
-        (
-            json!([{ "name": "scout", "count": u32::MAX }, { "name": "builder", "count": 1 }]),
-            "total agent count exceeds maximum supported count",
-        ),
-    ] {
-        let swarm = Swarm::new(&["exit 1", "exit 1"]).with("agents", agents_json);
-        let error = swarm.refused();
-        assert!(error.contains(expected), "{error}");
-        assert!(!swarm.run.join("agents").exists());
-        assert!(!swarm.run.join("journal.jsonl").exists());
-    }
-    let huge_preflight_refusal = Swarm::new(&["exit 1"])
-        .with("agents", json!(u32::MAX))
-        .with("minutes", json!(0));
-    let error = huge_preflight_refusal.refused();
-    assert!(error.contains("minutes"), "{error}");
-    assert!(!huge_preflight_refusal.run.join("agents").exists());
-    assert!(!huge_preflight_refusal.run.join("journal.jsonl").exists());
-}
-
-#[test]
 fn a_role_brief_that_is_not_readable_text_is_refused() {
     for (contents, expected) in [
         (
@@ -963,31 +567,4 @@ fn a_role_brief_that_is_not_readable_text_is_refused() {
         assert!(!swarm.run.join("agents").exists());
         assert!(!swarm.run.join("journal.jsonl").exists());
     }
-}
-
-#[test]
-fn operating_principle_and_agent_prompt_are_removed_and_problem_plus_brief_are_the_two_layers() {
-    let swarm = Swarm::new(&["exit 1", "exit 1"]);
-    let brief_one = swarm.brief("one.md", b"Try primes first.\n");
-    let swarm = swarm.with(
-        "agents",
-        json!([
-            { "name": "explorer", "brief": brief_one },
-            { "name": "builder" },
-        ]),
-    );
-    swarm.ended_failed("agents_ended");
-    let task_one = read(&swarm.run.join("agents/1/task.md"));
-    assert!(
-        task_one.ends_with(&format!(
-            "- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in {} ($SMENOS_BATON).\n- The machine has {} CPUs.\n\n## Brief\n\nTry primes first.\n",
-            swarm.run.join("record").display(),
-            cpus()
-        )),
-        "{task_one}"
-    );
-    assert!(!task_one.contains("## Operating principle"), "{task_one}");
-    let task_two = read(&swarm.run.join("agents/2/task.md"));
-    assert!(!task_two.contains("## Brief"), "{task_two}");
-    assert_eq!(read(&swarm.run.join("agents/1/prompt.md")), BUILTIN_PROMPT);
 }

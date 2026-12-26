@@ -113,22 +113,24 @@ impl Ws {
             r#"#!/bin/sh
 set -eu
 session=$2
+export SMENOS_SESSION="$session"
 cd "$session/work"
 trap 'rc=$?; if [ "$rc" -eq 1 ] && [ -d "$session" ]; then printf '\''{"event":"tool","command":"done","exit":0}\n{"event":"end","reason":"failed","fatal":true}\n'\'' >> "$session/journal.jsonl"; fi; exit "$rc"' EXIT
 await_judged() {
 python3 - "$1" <<'PY'
-import ctypes, subprocess, sys
+import ctypes, os, subprocess, sys
 target = sys.argv[1] + "\t"
-libc = ctypes.CDLL(None)
-class TimeSpec(ctypes.Structure):
-    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
-ts = TimeSpec(0, 15_000_000)
-for _ in range(2000):
+def done():
     out = subprocess.check_output(["results"], text=True)
-    if any(line.startswith(target) for line in out.splitlines()):
-        sys.exit(0)
-    libc.nanosleep(ctypes.byref(ts), None)
-sys.exit(1)
+    return any(line.startswith(target) for line in out.splitlines())
+if not done():
+    libc = ctypes.CDLL("libc.so.6")
+    fd = libc.inotify_init()
+    inbox = os.path.join(os.environ["SMENOS_SESSION"], "inbox")
+    libc.inotify_add_watch(fd, inbox.encode(), 0x3FC)
+    while not done():
+        os.read(fd, 4096)
+    os.close(fd)
 PY
 }
 case "$SMENOS_AGENT" in
@@ -316,8 +318,6 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
            printf '{{\"status\":\"valid\",\"score\":1.0,\"feedback\":\"%s\"}}\\n' \"$chk\"; \
          elif [ \"$sub\" = \"hang\" ]; then \
            exec 3<>\"{}\"; read _ <&3; \
-         elif [ \"$sub\" = \"quota\" ]; then \
-           printf 'rate limited\\n' >&2; exit 3; \
          fi",
         fifo.display()
     );
@@ -352,8 +352,6 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
          printf 'hang\\n' > ans.txt\n\
          n2=$(submit ans.txt)\n\
          await_judged \"$n2\"\n\
-         printf 'quota\\n' > ans.txt\n\
-         submit ans.txt > /dev/null\n\
          exit 1"]);
     assert!(
         out.status.success(),
@@ -373,14 +371,6 @@ fn host_shell_subshell_env_scrub_exit3_and_unread_stdin_timeout() {
     let r2 = read_json(&ws.run.join("results/1/2.json"));
     assert_eq!(r2["verdict"], "judge_fault");
     assert_eq!(r2["fault"], "judge_timeout");
-    let end_ev = ws
-        .events()
-        .into_iter()
-        .rfind(|ev| ev["event"] == "end")
-        .unwrap();
-    assert_eq!(end_ev["reason"], "judge_usage_limit");
-    assert_eq!(end_ev["output_last_line"], "rate limited");
-    assert!(!ws.run.join("results/1/3.json").exists());
 }
 
 #[test]

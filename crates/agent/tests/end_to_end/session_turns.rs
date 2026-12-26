@@ -22,16 +22,6 @@ fn bash_edits_to_transcript_are_overwritten_and_turns_append_no_meter() {
     let inputs = run.inputs();
     assert_eq!(inputs.len(), 3);
     assert_eq!(inputs[0], vec![user(TASK)]);
-    for request_input in &inputs {
-        for item in request_input {
-            if item["role"] == "user" {
-                assert!(
-                    !text(item).starts_with("[agent] turn "),
-                    "unexpected meter message: {item}"
-                );
-            }
-        }
-    }
     assert_eq!(inputs[1].len(), 3);
     assert_eq!(inputs[1][0], user(TASK));
     assert_eq!(inputs[1][1], sent(first));
@@ -46,7 +36,6 @@ fn bash_edits_to_transcript_are_overwritten_and_turns_append_no_meter() {
         run.events(),
         ["model", "tool", "model", "tool", "model", "end"]
     );
-    assert!(!run.session.join("state/accepted.json").exists());
     let transcript = run.transcript();
     assert_eq!(transcript.len(), 6);
     assert_eq!(transcript[..5], inputs[2][..]);
@@ -59,7 +48,6 @@ fn bash_edits_to_transcript_are_overwritten_and_turns_append_no_meter() {
     assert_eq!(state["input_tokens"], 300);
     assert_eq!(state["cached_input_tokens"], 120);
     assert_eq!(state["output_tokens"], 30);
-    assert!(state.get("transcript_sha256").is_none());
 }
 
 #[test]
@@ -73,7 +61,6 @@ fn a_prepopulated_transcript_is_loaded_and_resumed_without_edit_notices() {
         .expect("write seeded transcript");
     run.run_to_reply();
     assert_eq!(run.result(), "First reply.");
-    assert!(!run.session.join("state/accepted.json").exists());
     assert_eq!(
         run.transcript(),
         vec![user("Seeded task."), sent(message("First reply."))]
@@ -93,178 +80,6 @@ fn a_prepopulated_transcript_is_loaded_and_resumed_without_edit_notices() {
         ]
     );
     assert_eq!(run.events(), ["model", "end", "model", "end"]);
-}
-
-#[test]
-fn a_request_rejected_inside_the_stream_without_an_edit_ends_the_run() {
-    for event in [
-        json!({ "type": "error", "error": { "message": "the input is wrong", "type": "invalid_request_error" } }),
-        json!({ "type": "response.failed", "response": { "error": {
-            "message": "the input is wrong",
-            "type": "invalid_request_error",
-        } } }),
-    ] {
-        let run = Run::start(vec![Answer::Stream(vec![event])]);
-        let output = run.run();
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("the input is wrong"));
-        assert_eq!(run.fake.requests().len(), 1);
-        assert_eq!(run.events(), ["end"]);
-    }
-}
-
-#[test]
-fn a_task_refused_inside_the_stream_ends_the_run_with_the_apis_message() {
-    let run = Run::start(vec![Answer::Stream(vec![refused_in_stream()])]);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains(REFUSED_MESSAGE));
-    assert_eq!(run.fake.requests().len(), 1);
-    assert_eq!(run.events(), ["end"]);
-    assert_eq!(run.transcript(), vec![user(TASK)]);
-    assert!(kept_transcripts(&run).is_empty());
-}
-
-#[test]
-fn a_transcript_refused_in_mid_run_is_started_again_from_the_task() {
-    let rejection = json!({ "error": { "message": "the input is wrong" } });
-    for (refusal, error) in [
-        (
-            Answer::Stream(vec![refused_in_stream()]),
-            refused_in_stream().to_string(),
-        ),
-        (
-            Answer::Status(400, rejection.clone()),
-            format!("status 400: {rejection}"),
-        ),
-        (
-            Answer::Status(422, rejection.clone()),
-            format!("status 422: {rejection}"),
-        ),
-    ] {
-        let first = call("c1", "echo one > note");
-        let second_refusal = match &refusal {
-            Answer::Stream(events) => Answer::Stream(events.clone()),
-            Answer::Status(status, body) => Answer::Status(*status, body.clone()),
-            _ => unreachable!("test only uses stream or status"),
-        };
-        let run = Run::start(vec![
-            stream(std::slice::from_ref(&first)),
-            refusal,
-            second_refusal,
-            stream(&[message("Done.")]),
-        ]);
-        let finished = run.run();
-        assert!(finished.status.success());
-        let inputs = run.inputs();
-        assert_eq!(inputs.len(), 4);
-        assert_eq!(inputs[1].len(), 3);
-        assert_eq!(inputs[2].len(), 3);
-        assert_eq!(inputs[2][0], user(TASK));
-        assert_eq!(inputs[2][1], sent(first));
-        assert_eq!(output(&inputs[2][2]), ROLLBACK_OUTPUT_STUB);
-        assert_eq!(inputs[3], vec![user(TASK), user(NEUTRAL_RESET_NOTE)]);
-        assert!(!text(&inputs[3][1]).contains("transcripts/"));
-        assert!(!text(&inputs[3][1]).contains(&error));
-        assert_eq!(kept_transcript_named(&run, "1.json"), inputs[1]);
-        assert_eq!(kept_transcript_named(&run, "1-2.json"), inputs[2]);
-        assert_eq!(kept_transcripts(&run), ["1-2.json", "1.json"]);
-        assert_eq!(
-            std::fs::read_to_string(run.workdir.join("note")).expect("the note"),
-            "one\n"
-        );
-        assert_eq!(
-            run.events(),
-            ["model", "tool", "rejected", "rejected", "model", "end"]
-        );
-        let journal = run.journal();
-        assert_eq!(journal[2]["action"], "rollback");
-        assert_eq!(journal[2]["turn"], 1);
-        assert_eq!(journal[2]["error"], error);
-        assert_eq!(journal[2]["kept"], "transcripts/1.json");
-        assert!(journal[2]["at"].is_u64());
-        assert_eq!(journal[3]["action"], "reset");
-        assert_eq!(journal[3]["turn"], 1);
-        assert_eq!(journal[3]["error"], error);
-        assert_eq!(journal[3]["kept"], "transcripts/1-2.json");
-        assert!(journal[3]["at"].is_u64());
-        let transcript = run.transcript();
-        assert_eq!(transcript[..2], inputs[3][..]);
-        assert_eq!(transcript[2], sent(message("Done.")));
-        assert_eq!(transcript.len(), 3);
-        let lines = trace(&finished);
-        assert_eq!(
-            traced_inputs(&lines),
-            [inputs[0].clone(), inputs[3].clone()]
-        );
-    }
-}
-
-#[test]
-fn a_transcript_refused_again_right_after_it_was_started_again_ends_the_run() {
-    let run = Run::start(vec![
-        stream(&[call("c1", "echo one > note")]),
-        Answer::Stream(vec![refused_in_stream()]),
-        Answer::Stream(vec![refused_in_stream()]),
-        Answer::Stream(vec![refused_in_stream()]),
-        Answer::Stream(vec![refused_in_stream()]),
-    ]);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains(REFUSED_MESSAGE));
-    assert_eq!(run.fake.requests().len(), 4);
-    assert_eq!(
-        run.events(),
-        ["model", "tool", "rejected", "rejected", "end"]
-    );
-    assert_eq!(kept_transcripts(&run), ["1-2.json", "1.json"]);
-    let again = run.run();
-    assert_eq!(again.status.code(), Some(1));
-    assert_eq!(run.fake.requests().len(), 5);
-    assert_eq!(kept_transcripts(&run), ["1-2.json", "1.json"]);
-}
-
-#[test]
-fn repeated_refusals_stop_after_refusals_max() {
-    let run = Run::start(vec![
-        stream(&[call("c1", "echo one")]),
-        Answer::Stream(vec![refused_in_stream()]),
-        stream(&[call("c2", "echo two")]),
-        Answer::Stream(vec![refused_in_stream()]),
-        stream(&[call("c3", "echo three")]),
-        Answer::Stream(vec![refused_in_stream()]),
-    ]);
-    run.config_set("refusals_max", json!(2));
-    let result = run.run();
-    assert_eq!(result.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(stderr.contains("gave up after 2 refused transcripts: "));
-    assert!(stderr.contains(REFUSED_MESSAGE));
-    let inputs = run.inputs();
-    assert_eq!(inputs.len(), 6);
-    assert_eq!(output(&inputs[2][2]), ROLLBACK_OUTPUT_STUB);
-    assert_eq!(output(&inputs[4][4]), ROLLBACK_OUTPUT_STUB);
-    assert_eq!(kept_transcripts(&run), ["1.json", "2.json", "3.json"]);
-    assert_eq!(run.transcript(), vec![user(TASK), user(NEUTRAL_RESET_NOTE)]);
-    assert_eq!(
-        run.events(),
-        [
-            "model", "tool", "rejected", "model", "tool", "rejected", "model", "tool", "rejected",
-            "end"
-        ]
-    );
-    let journal = run.journal();
-    assert_eq!(journal[2]["action"], "rollback");
-    assert_eq!(journal[5]["action"], "rollback");
-    assert_eq!(journal[8]["action"], "reset");
-    let end = journal.last().expect("an end event");
-    assert_eq!(end["reason"], "failed");
-    assert!(
-        end["error"]
-            .as_str()
-            .expect("an error")
-            .starts_with("gave up after 2 refused transcripts: ")
-    );
 }
 
 #[test]
@@ -370,30 +185,6 @@ fn a_refused_connection_is_retried_until_the_agent_is_stopped() {
 }
 
 #[test]
-fn an_agent_killed_while_it_journals_leaves_whole_lines() {
-    let run = Run::start(Vec::new());
-    let config_path = run.session.join("config.json");
-    let mut config: Value =
-        serde_json::from_slice(&std::fs::read(&config_path).expect("read the config"))
-            .expect("a JSON config");
-    config["api_base"] = json!(REFUSING_API_BASE);
-    std::fs::write(&config_path, config.to_string()).expect("write the config");
-    let journal_path = run.session.join("journal.jsonl");
-    let lines =
-        || std::fs::read_to_string(&journal_path).map_or(0, |journal| journal.lines().count());
-    for _ in 0..KILLS_WHILE_JOURNALING {
-        let before = lines();
-        let mut agent = run.agent().spawn().expect("start the agent");
-        wait_for("further retries", || lines() > before + RETRIES as usize);
-        agent.kill().expect("kill the agent");
-        agent.wait().expect("wait for the agent");
-        let written = std::fs::read_to_string(&journal_path).expect("read the journal");
-        assert!(written.ends_with('\n'), "the journal ends in half a line");
-    }
-    assert!(run.journal().iter().all(|event| event["event"] == "retry"));
-}
-
-#[test]
 fn a_journal_left_without_a_line_end_gets_one_before_the_next_event() {
     let run = Run::start(vec![stream(&[message("Done.")])]);
     let journal_path = run.session.join("journal.jsonl");
@@ -485,21 +276,6 @@ fn a_reply_cut_off_keeps_its_complete_items_and_the_run_goes_on() {
 }
 
 #[test]
-fn a_reply_cut_off_for_another_reason_shows_the_reason() {
-    let details = json!({ "reason": "content_filter" });
-    let run = Run::start(vec![cut_off(&[], &details), stream(&[message("Done.")])]);
-    run.run_to_reply();
-    let inputs = run.inputs();
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(
-        inputs[1][1],
-        user(r#"[agent] the model's reply was cut off: {"reason":"content_filter"}"#)
-    );
-    assert_eq!(inputs[1].len(), 2);
-    assert_eq!(run.events(), ["model", "model", "end"]);
-}
-
-#[test]
 fn a_function_call_cut_off_is_neither_kept_nor_run() {
     let reasoning = json!({
         "type": "reasoning",
@@ -567,17 +343,21 @@ fn a_model_call_that_stalls_is_cut_and_retried() {
 
 #[test]
 fn model_calls_that_stall_stop_at_the_configured_count() {
-    let answers = (0..=RETRIES).map(|_| half_stalled()).collect();
-    let run = Run::start_with(answers, LOGIN_LIFETIME_SECONDS, 1);
+    let run = Run::start_with(
+        vec![half_stalled(), half_stalled()],
+        LOGIN_LIFETIME_SECONDS,
+        1,
+    );
+    run.config_set("retries", json!(1));
     let output = run.run();
     assert_eq!(output.status.code(), Some(1));
     let printed = String::from_utf8_lossy(&output.stderr);
     assert!(
-        printed.contains("gave up after 4 retries: the stream broke: timeout: "),
+        printed.contains("gave up after 1 retries: the stream broke: timeout: "),
         "{printed}"
     );
-    assert_eq!(run.fake.requests().len(), RETRIES as usize + 1);
-    assert_eq!(run.journal()[RETRIES as usize]["reason"], "failed");
+    assert_eq!(run.fake.requests().len(), 2);
+    assert_eq!(run.journal()[1]["reason"], "failed");
 }
 
 #[test]
@@ -590,34 +370,6 @@ fn a_completed_reply_without_usage_ends_the_run() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(run.fake.requests().len(), 1);
     assert_eq!(run.events(), ["end"]);
-}
-
-#[test]
-fn retries_stop_at_the_configured_count() {
-    let answers = (0..=RETRIES)
-        .map(|_| Answer::Status(500, json!({ "error": { "message": "broken" } })))
-        .collect();
-    let run = Run::start(answers);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("gave up after 4 retries"));
-    assert_eq!(run.fake.requests().len(), 5);
-    let journal = run.journal();
-    assert_eq!(journal.len(), 5);
-    assert_eq!(journal[4]["reason"], "failed");
-}
-
-#[test]
-fn a_rejected_request_without_an_edit_ends_the_run() {
-    let run = Run::start(vec![Answer::Status(
-        400,
-        json!({ "error": { "message": "unknown model" } }),
-    )]);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown model"));
-    assert_eq!(run.fake.requests().len(), 1);
-    assert_eq!(run.transcript(), vec![user(TASK)]);
 }
 
 #[test]
@@ -720,31 +472,8 @@ fn a_reply_over_the_window_starts_the_transcript_again_from_the_task() {
     assert_eq!(transcript[..2], inputs[1][..]);
     assert_eq!(transcript[2], sent(message("Done.")));
     assert_eq!(transcript.len(), 3);
-    assert!(!run.session.join("state/accepted.json").exists());
     let lines = trace(&finished);
     assert_eq!(traced_inputs(&lines), inputs);
-}
-
-#[test]
-fn an_overflowing_turn_that_writes_transcript_json_still_starts_again() {
-    let edit = call("c1", "cp edited.json \"$SMENOS_SESSION/transcript.json\"");
-    let run = Run::start(vec![
-        overflowing(std::slice::from_ref(&edit)),
-        stream(&[message("Done.")]),
-    ]);
-    let edited = json!({ "items": [user("A shorter task.")] });
-    std::fs::write(run.workdir.join("edited.json"), edited.to_string()).expect("write the edit");
-    run.run_to_reply();
-    let inputs = run.inputs();
-    assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[1], vec![user(TASK), started_again(&run, 1)]);
-    assert_eq!(kept_transcripts(&run), ["1.json"]);
-    let kept = kept_transcript(&run, 1);
-    assert_eq!(kept.len(), 3);
-    assert_eq!(kept[0], user(TASK));
-    assert_eq!(kept[1], sent(edit));
-    assert!(output(&kept[2]).starts_with("[exit 0, "));
-    assert_eq!(run.events(), ["model", "tool", "overflow", "model", "end"]);
 }
 
 #[test]

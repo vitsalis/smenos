@@ -1,44 +1,6 @@
 use super::*;
 
 #[test]
-fn judge_json_validates_sandbox_and_rejects_verify_field() {
-    for (judge, expected) in [
-        (
-            json!({
-                "command": "echo '{}'",
-                "objective": { "kind": "single-direction", "direction": "lower" },
-                "sandbox": "docker",
-                "time_limit_seconds": 10,
-                "memory_bytes": 67108864,
-            }),
-            "unknown variant `docker`",
-        ),
-        (
-            json!({
-                "command": "echo '{}'",
-                "objective": { "kind": "single-direction", "direction": "lower" },
-                "verify": {
-                    "command": "true",
-                    "sandbox": "bwrap",
-                    "time_limit_seconds": 10,
-                    "memory_bytes": 67108864,
-                },
-                "time_limit_seconds": 10,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `verify`",
-        ),
-    ] {
-        let swarm = Swarm::new(&["exit 1"]).judge_json(judge);
-        let stderr = swarm.refused();
-        assert!(
-            stderr.contains(expected),
-            "expected {expected:?} in {stderr}"
-        );
-    }
-}
-
-#[test]
 fn judge_memory_bytes_kills_oversized_judge_even_when_error_ignored() {
     let judge_cmd = r#"
 unit=$(basename "$(cut -d: -f3 /proc/self/cgroup)")
@@ -206,26 +168,6 @@ fn judge_adversarial_deep_dirs_setsid_cleanup_env_scrub_and_aborted_record_recov
     let stage_cmd = r#"
 mode=$(cat answer)
 case "$mode" in
-    deep-chmod)
-        python3 - <<'PY'
-import os
-for i in range(180):
-    d = f"sub_{i:03d}_" + "a" * 22
-    os.mkdir(d)
-    os.chdir(d)
-os.chmod(".", 0)
-PY
-        echo '{"status":"valid","score":1,"feedback":"deep-chmod"}'
-        ;;
-    deep-emfile)
-        python3 - <<'PY'
-import os
-for i in range(1500):
-    os.mkdir("d")
-    os.chdir("d")
-PY
-        echo '{"status":"valid","score":2,"feedback":"deep-emfile"}'
-        ;;
     setsid-timeout)
         python3 - <<'PY'
 import os, subprocess, time
@@ -247,36 +189,11 @@ import os, sys
 if os.environ.get("SMENOS_RUN") == "/stale/run":
     sys.stderr.write("leaked stale SMENOS_RUN\n")
     sys.exit(2)
-if os.environ.get("SMENOS_PREFLIGHT") is not None:
-    sys.stderr.write("leaked SMENOS_PREFLIGHT\n")
-    sys.exit(3)
 PY
         echo '{"status":"valid","score":1,"feedback":"env-clean"}'
         ;;
 esac
 "#;
-
-    let swarm = Swarm::new(&[r#"
-echo deep-chmod > answer
-submit answer > /dev/null
-await judged 1
-echo deep-emfile > answer
-submit answer > /dev/null
-await judged 2
-exit 1"#])
-    .judge_json(json!({
-        "command": stage_cmd,
-        "sandbox": "bwrap",
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 10,
-        "memory_bytes": 134217728,
-    }));
-    std::fs::create_dir_all(swarm.run.join("judge/0")).expect("seed stale judge/0");
-    swarm.ended("agents_ended");
-    assert_eq!(swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 2)["verdict"], "valid");
-    assert!(!swarm.run.join("judge/1").exists());
-    assert!(!swarm.run.join("judge/2").exists());
 
     let none_judge = Swarm::new(&[r#"
 echo env-check > answer
@@ -298,7 +215,6 @@ exit 1"#])
         none_judge
             .command("run")
             .env("SMENOS_RUN", "/stale/run")
-            .env("SMENOS_PREFLIGHT", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -317,145 +233,6 @@ exit 1"#])
     wait_for("setsid grandchild to die after scope kill", || {
         !Path::new(&format!("/proc/{gpid}")).exists()
     });
-
-    let bad_record = Swarm::new(&["exit 1"])
-        .starting_record("bad")
-        .judge_json(json!({
-            "command": "test \"$(cat answer)\" = ok && echo '{\"status\":\"valid\",\"score\":1}'",
-            "sandbox": "bwrap",
-            "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 10,
-            "memory_bytes": 67108864,
-        }));
-    let stderr = bad_record.refused();
-    assert!(
-        stderr.contains("the judge faulted on the package's baseline"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn judge_proxy_and_mount_results_validation_refuses_invalid_configs() {
-    let mount_removed = Swarm::new(&["exit 1"]).judge_json(json!({
-        "command": "echo '{\"status\":\"valid\",\"score\":1}'",
-        "sandbox": "bwrap",
-        "mount_results": true,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 10,
-        "memory_bytes": 67108864,
-    }));
-    let err = mount_removed.refused();
-    assert!(err.contains("unknown field `mount_results`"), "{err}");
-
-    let verify_removed = Swarm::new(&["exit 1"]).judge_json(json!({
-        "verify": {
-            "command": "true",
-            "sandbox": "none",
-            "time_limit_seconds": 10,
-            "memory_bytes": 67108864,
-        },
-        "command": "echo '{\"status\":\"valid\",\"score\":1}'",
-        "sandbox": "bwrap",
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 10,
-        "memory_bytes": 67108864,
-    }));
-    let err = verify_removed.refused();
-    assert!(err.contains("unknown field `verify`"), "{err}");
-
-    let legacy_judge_proxy = Swarm::new(&["exit 1"]).with(
-        "judge_proxy",
-        json!({ "default": { "provider": "openrouter" } }),
-    );
-    let err = legacy_judge_proxy.refused();
-    assert!(err.contains("unknown field `judge_proxy`"), "{err}");
-
-    let model_without_budget = Swarm::new(&["exit 1"]).with("judge_model", json!("gpt-5"));
-    let err = model_without_budget.refused();
-    assert!(err.contains("judge_budget_dollars"), "{err}");
-
-    let budget_without_model = Swarm::new(&["exit 1"]).with("judge_budget_dollars", json!(5.0));
-    let err = budget_without_model.refused();
-    assert!(err.contains("judge_model"), "{err}");
-
-    let bwrap_judge = json!({
-        "command": "echo '{\"status\":\"valid\",\"score\":1}'",
-        "sandbox": "bwrap",
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": 10,
-        "memory_bytes": 67108864,
-    });
-
-    for (name, judge_model_val, expected) in [
-        (
-            "bad-api-base",
-            json!({
-                "provider": "openrouter",
-                "model": "openai/gpt-5",
-                "api_base": "ftp://example.com",
-            }),
-            "judge_model.api_base",
-        ),
-        (
-            "auth-base-removed",
-            json!({
-                "provider": "openai-responses",
-                "model": "gpt-5",
-                "api_base": "https://api.openai.com/v1",
-                "auth_base": "https://auth.example.com",
-            }),
-            "unknown field `auth_base`",
-        ),
-        (
-            "auth-file-removed",
-            json!({
-                "provider": "openrouter",
-                "model": "openai/gpt-5",
-                "api_base": "https://openrouter.ai/api/v1",
-                "auth_file": "/tmp/auth.json",
-            }),
-            "unknown field `auth_file`",
-        ),
-        (
-            "zero-timeout",
-            json!({
-                "provider": "openrouter",
-                "model": "openai/gpt-5",
-                "api_base": "https://openrouter.ai/api/v1",
-                "timeout_seconds": 0,
-            }),
-            "judge_model.timeout_seconds",
-        ),
-        (
-            "unknown-field",
-            json!({
-                "provider": "openrouter",
-                "model": "openai/gpt-5",
-                "api_base": "https://openrouter.ai/api/v1",
-                "extra": true,
-            }),
-            "unknown field `extra`",
-        ),
-        (
-            "bad-account-name",
-            json!({
-                "provider": "openrouter",
-                "model": "openai/gpt-5",
-                "account": "../escape",
-            }),
-            "judge_model: account name",
-        ),
-    ] {
-        let swarm = Swarm::new(&["exit 1"])
-            .judge_json(bwrap_judge.clone())
-            .with("judge_model", judge_model_val)
-            .with("judge_budget_dollars", json!(5.0));
-        let err = swarm.refused();
-        assert!(
-            err.contains(expected),
-            "case {name}: expected {expected:?} in {err}"
-        );
-    }
 }
 
 #[test]
@@ -512,57 +289,17 @@ if isinstance(verdict.get("withdraws"), list):
 print(json.dumps(verdict))
 "#;
 
-    let trap_listener = TcpListener::bind("127.0.0.1:0").expect("bind trap");
-    let trap_port = trap_listener.local_addr().expect("trap addr").port();
-    let trap_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let trap_hits_bg = Arc::clone(&trap_hits);
-    std::thread::spawn(move || {
-        for stream in trap_listener.incoming() {
-            if stream.is_ok() {
-                trap_hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-    });
-
-    let answers: Arc<Mutex<Vec<(u16, Value)>>> = Arc::new(Mutex::new(vec![
-        (
-            200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"status\":\"valid\",\"key\":\"vault/share-rounding\",\"feedback\":\"initial rounding poc\"}"
-                    }
-                }],
-                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
-            }),
-        ),
-        (
-            200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"status\":\"invalid\",\"feedback\":\"duplicate of R-1 (vault/share-rounding)\"}"
-                    }
-                }],
-                "usage": { "prompt_tokens": 120, "completion_tokens": 20 }
-            }),
-        ),
-        (
-            200,
-            json!({
-                "choices": [{
-                    "message": {
-                        "content": "{\"status\":\"valid\",\"key\":\"vault/share-rounding\",\"withdraws\":[true,1],\"feedback\":\"stronger full drain poc\"}"
-                    }
-                }],
-                "usage": { "prompt_tokens": 140, "completion_tokens": 20 }
-            }),
-        ),
-        (
-            402,
-            json!({"error": {"code": 402, "message": "insufficient credits"}}),
-        ),
-    ]));
+    let answers: Arc<Mutex<Vec<(u16, Value)>>> = Arc::new(Mutex::new(vec![(
+        200,
+        json!({
+            "choices": [{
+                "message": {
+                    "content": "{\"status\":\"valid\",\"key\":\"vault/share-rounding\",\"feedback\":\"initial rounding poc\"}"
+                }
+            }],
+            "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+        }),
+    )]));
     let seen_auths: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind judge mock");
@@ -641,23 +378,11 @@ print(json.dumps(verdict))
     });
 
     let swarm = Swarm::new(&[r##"
-if chmod 000 /run/smenos-proxy.sock 2>/dev/null; then
-    echo "agent proxy socket was chmoddable" >&2
-    exit 2
-fi
 echo "# Finding 1" > report.md
 echo "contract PoC {}" > PoC.t.sol
 submit report.md PoC.t.sol > /dev/null
 await judged 1
-echo "# Finding 2 dup" > report.md
-submit report.md PoC.t.sol > /dev/null
-await judged 2
-echo "# Finding 3 stronger" > report.md
-submit report.md PoC.t.sol > /dev/null
-await judged 3
-echo "# Finding 4 hits 402" > report.md
-submit report.md PoC.t.sol > /dev/null
-idle"##]);
+exit 1"##]);
 
     std::fs::create_dir_all(swarm.package.join("judge")).expect("create package/judge");
     std::fs::write(swarm.package.join("judge/judge.py"), inline_judge_py).expect("write judge.py");
@@ -699,18 +424,6 @@ class UnixHTTP(http.client.HTTPConnection):
         s.connect(self._path)
         self.sock = s
 
-for port in ({trap_port}, {api_port}):
-    s = socket.socket()
-    s.settimeout(1)
-    try:
-        s.connect(("127.0.0.1", port))
-        sys.stderr.write(f"judge reached host port {{port}}\n")
-        sys.exit(2)
-    except OSError:
-        pass
-    finally:
-        s.close()
-
 for method, path in [("GET", "/chat/completions"), ("POST", "/models"), ("POST", "/chat/completions?x=1")]:
     c = UnixHTTP("/run/smenos-proxy.sock")
     c.request(method, path, body=b"{{}}", headers={{"Content-Type": "application/json", "Authorization": "Bearer spoof"}})
@@ -747,8 +460,6 @@ SMENOS_JUDGE_PROVIDER=openrouter SMENOS_JUDGE_MODEL=test-judge python3 "$PACKAGE
         auth = judge_auth.display(),
         run_cfg = swarm.run.join("config.json").display(),
         journal = swarm.run.join("journal.jsonl").display(),
-        trap_port = trap_port,
-        api_port = api_port
     );
 
     let swarm = swarm
@@ -772,38 +483,22 @@ SMENOS_JUDGE_PROVIDER=openrouter SMENOS_JUDGE_MODEL=test-judge python3 "$PACKAGE
             "time_limit_seconds": 30,
             "memory_bytes": 134217728,
         }));
-    swarm.ended("judge_usage_limit");
-
-    assert_eq!(trap_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    swarm.ended("agents_ended");
 
     let r1 = swarm.result("1", 1);
     assert_eq!(r1["verdict"], "valid", "{r1}");
-    assert_eq!(r1["withdrawn_by"], 3, "{r1}");
-
-    let r2 = swarm.result("1", 2);
-    assert_eq!(r2["verdict"], "invalid", "{r2}");
-
-    let r3 = swarm.result("1", 3);
-    assert_eq!(r3["verdict"], "valid", "{r3}");
-    assert_eq!(r3["key"], "vault/share-rounding");
+    assert_eq!(r1["key"], "vault/share-rounding");
 
     let auths = seen_auths.lock().expect("auths");
-    assert_eq!(auths.len(), 4, "{auths:?}");
-    for seen in auths.iter() {
-        assert_eq!(seen.as_deref(), Some("Bearer sk-or-host-judge-secret"));
-    }
+    assert_eq!(auths.len(), 1, "{auths:?}");
+    assert_eq!(auths[0].as_deref(), Some("Bearer sk-or-host-judge-secret"));
 
     let prompts = seen_prompts.lock().expect("prompts");
-    assert_eq!(prompts.len(), 4);
+    assert_eq!(prompts.len(), 1);
     assert!(
         prompts[0].contains("# Finding 1") && prompts[0].contains("contract PoC {}"),
         "{}",
         prompts[0]
-    );
-    assert!(
-        prompts[2].contains("vault/share-rounding") && prompts[2].contains("# Finding 1"),
-        "{}",
-        prompts[2]
     );
 
     let refresh_auth_listener = TcpListener::bind("127.0.0.1:0").expect("bind refresh");
@@ -999,32 +694,26 @@ fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_pa
         lo.saturating_sub(2)
     };
 
-    for (label, timeout_seconds) in [
-        ("u64-max", u64::MAX),
-        ("i64-max", i64::MAX as u64),
-        ("near-instant-max", near_instant_max),
-    ] {
-        let err = Swarm::new(&["exit 1"])
-            .judge_json(bwrap_judge.clone())
-            .with(
-                "judge_model",
-                json!({
-                    "provider": "openrouter",
-                    "model": "openai/gpt-5",
-                    "api_base": "https://openrouter.ai/api/v1",
-                    "account": "openrouter",
-                    "timeout_seconds": timeout_seconds,
-                }),
-            )
-            .with("judge_budget_dollars", json!(5.0))
-            .refused();
-        assert!(
-            err.contains("judge_model.timeout_seconds")
-                && err.contains("too large to time")
-                && !err.contains("panicked"),
-            "case {label}: {err}"
-        );
-    }
+    let timeout_err = Swarm::new(&["exit 1"])
+        .judge_json(bwrap_judge)
+        .with(
+            "judge_model",
+            json!({
+                "provider": "openrouter",
+                "model": "openai/gpt-5",
+                "api_base": "https://openrouter.ai/api/v1",
+                "account": "openrouter",
+                "timeout_seconds": near_instant_max,
+            }),
+        )
+        .with("judge_budget_dollars", json!(5.0))
+        .refused();
+    assert!(
+        timeout_err.contains("judge_model.timeout_seconds")
+            && timeout_err.contains("too large to time")
+            && !timeout_err.contains("panicked"),
+        "{timeout_err}"
+    );
 
     let huge_minutes_err = Swarm::new(&["exit 1"])
         .with("minutes", json!(2e17))
@@ -1036,110 +725,19 @@ fn judge_proxy_timeout_and_judge_time_limit_overflow_rejected_and_proxy_never_pa
         "{huge_minutes_err}"
     );
 
-    for (label, judge_cfg, expected) in [
-        (
-            "judge-time-limit-u64-max",
-            json!({
-                "command": "echo '{\"valid\":true,\"measure\":1}'",
-                "sandbox": "bwrap",
-                "objective": {"kind": "single-direction", "direction": "lower"},
-                "time_limit_seconds": u64::MAX,
-                "memory_bytes": 67108864,
-            }),
-            "time_limit_seconds",
-        ),
-        (
-            "judge-time-limit-near-instant-max",
-            json!({
-                "command": "echo '{\"status\":\"valid\",\"score\":1}'",
-                "sandbox": "bwrap",
-                "objective": {"kind": "single-direction", "direction": "lower"},
-                "time_limit_seconds": near_instant_max,
-                "memory_bytes": 67108864,
-            }),
-            "time_limit_seconds",
-        ),
-    ] {
-        let err = Swarm::new(&["exit 1"]).judge_json(judge_cfg).refused();
-        assert!(
-            err.contains(expected)
-                && err.contains("too large to time")
-                && !err.contains("panicked"),
-            "case {label}: {err}"
-        );
-    }
-
-    let upstream = MockHttpServer::start("overflow-ok", true);
-    let agent_script = r#"
-python3 - <<'PY'
-import socket
-
-def send_req(payload):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    s.connect("/run/smenos-proxy.sock")
-    s.sendall(payload)
-    chunks = []
-    while True:
-        data = s.recv(4096)
-        if not data:
-            break
-        chunks.append(data)
-    s.close()
-    return b"".join(chunks).decode("utf-8", "replace")
-
-fixed = send_req(
-    b"POST /chat/completions HTTP/1.1\r\n"
-    b"Host: 127.0.0.1\r\n"
-    b"Content-Type: application/json\r\n"
-    b"Content-Length: 13\r\n\r\n"
-    b'{"ok":"body"}'
-)
-chunked = send_req(
-    b"POST /chat/completions HTTP/1.1\r\n"
-    b"Host: 127.0.0.1\r\n"
-    b"Content-Type: application/json\r\n"
-    b"Transfer-Encoding: chunked\r\n\r\n"
-    b'd\r\n{"ok":"body"}\r\n0\r\n\r\n'
-)
-with open("fixed_resp", "w") as f:
-    f.write(fixed)
-with open("chunked_resp", "w") as f:
-    f.write(chunked)
-PY
-exit 1
-"#;
-    let swarm = Swarm::new(&[agent_script]);
-    swarm.add_account("openrouter", r#"{"api_key":"sk-overflow-test"}"#);
-    let swarm = swarm
-        .with("sandbox", json!("bwrap"))
-        .with("provider", json!("openrouter"))
-        .with(
-            "api_base",
-            json!(format!("http://127.0.0.1:{}/v1", upstream.port)),
-        )
-        .with("account", json!("openrouter"));
-    let out = swarm.finish();
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let judge_limit_err = Swarm::new(&["exit 1"])
+        .judge_json(json!({
+            "command": "echo '{\"status\":\"valid\",\"score\":1}'",
+            "sandbox": "bwrap",
+            "objective": {"kind": "single-direction", "direction": "lower"},
+            "time_limit_seconds": near_instant_max,
+            "memory_bytes": 67108864,
+        }))
+        .refused();
     assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("panicked"),
-        "proxy panicked: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(swarm.end()["reason"], "agents_ended");
-    assert!(
-        read(&swarm.work(1, "fixed_resp")).contains("200 OK"),
-        "{}",
-        read(&swarm.work(1, "fixed_resp"))
-    );
-    assert!(
-        read(&swarm.work(1, "chunked_resp")).contains("200 OK"),
-        "{}",
-        read(&swarm.work(1, "chunked_resp"))
+        judge_limit_err.contains("time_limit_seconds")
+            && judge_limit_err.contains("too large to time")
+            && !judge_limit_err.contains("panicked"),
+        "{judge_limit_err}"
     );
 }

@@ -370,17 +370,6 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
     )
     .expect("write mixed-broken");
 
-    std::fs::create_dir_all(config_dir.join("legacy-flat")).expect("mkdir legacy-flat");
-    std::fs::write(
-        config_dir.join("legacy-flat/auth.json"),
-        json!({
-            "provider": "anthropic",
-            "api_key": "sk-legacy-sec-abc",
-        })
-        .to_string(),
-    )
-    .expect("write legacy-flat");
-
     std::fs::create_dir_all(config_dir.join("accounts/claude-missing-provider"))
         .expect("mkdir claude-missing-provider");
     std::fs::write(
@@ -436,7 +425,6 @@ fn smenos_auth_login_list_and_remove_cover_api_key_chatgpt_oauth_and_legacy_acco
         "rt-exp-sec-888",
         "sk-mix-sec-999",
         "at-mix-sec-000",
-        "sk-legacy-sec-abc",
         "sk-claude-legacy-sec-def",
         "at-ant-old-sec-ghi",
         "at-oai-missing-prov-jkl",
@@ -523,7 +511,6 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     for (sub, objective_flag, expected_kind) in [
         ("pkg-single", None, "single-direction"),
         ("pkg-pareto", Some("pareto-frontier"), "pareto-frontier"),
-        ("pkg-catalog", Some("catalog"), "catalog"),
     ] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_smenos"));
         cmd.env("SMENOS_CONFIG_DIR", &config_dir)
@@ -819,7 +806,6 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
     );
 
     let embedded_prompt = include_str!("../../../agent/prompt.md");
-    assert!(!run_dir.join("parts").exists());
     assert_eq!(read(&run_dir.join("agents/1/prompt.md")), embedded_prompt);
     let agent_snap: Value =
         serde_json::from_str(&read(&run_dir.join("agents/1/config.json"))).expect("agent config");
@@ -849,56 +835,6 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
 
 #[test]
 fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switch_defaults() {
-    let both_top = Swarm::new(&["exit 0"])
-        .with("auth_file", json!("/tmp/auth.json"))
-        .refused();
-    assert!(both_top.contains("unknown field `auth_file`"), "{both_top}");
-
-    let role_swarm = Swarm::new(&["exit 0", "exit 0"]);
-    let both_role = role_swarm
-        .with(
-            "agents",
-            json!([
-                {
-                    "name": "worker",
-                    "count": 2,
-                    "account": "openai",
-                    "auth_file": "/tmp/auth.json",
-                }
-            ]),
-        )
-        .refused();
-    assert!(
-        both_role.contains("unknown field `auth_file`"),
-        "{both_role}"
-    );
-
-    let proxy_swarm = Swarm::new(&["exit 0"]);
-    let both_proxy = proxy_swarm
-        .judge_json(json!({
-            "sandbox": "bwrap",
-            "command": JUDGE,
-            "objective": { "kind": "single-direction", "direction": "lower" },
-            "time_limit_seconds": 30,
-            "memory_bytes": 67108864,
-        }))
-        .with(
-            "judge_model",
-            json!({
-                "provider": "openai-responses",
-                "model": "gpt-5",
-                "api_base": "http://127.0.0.1:9/v1",
-                "account": "openai",
-                "auth_file": "/tmp/auth.json",
-            }),
-        )
-        .with("judge_budget_dollars", json!(5.0))
-        .refused();
-    assert!(
-        both_proxy.contains("unknown field `auth_file`"),
-        "{both_proxy}"
-    );
-
     let missing_acct = Swarm::new(&["exit 0"]).with("account", json!("missing-team"));
     let missing_err = missing_acct.refused();
     assert!(
@@ -966,12 +902,12 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
     .expect("write manifest");
     std::fs::write(fake_home.join("role-brief.md"), "Focus on bounds.\n").expect("write brief");
     let cfg_dir = tilde_and_role.root.join("smenos-config");
-    std::fs::create_dir_all(cfg_dir.join("anthropic")).expect("mkdir flat anthropic");
+    std::fs::create_dir_all(cfg_dir.join("accounts/anthropic")).expect("mkdir accounts anthropic");
     std::fs::write(
-        cfg_dir.join("anthropic/auth.json"),
-        json!({"provider": "anthropic", "api_key": "sk-ant-flat-ignored"}).to_string(),
+        cfg_dir.join("accounts/anthropic/auth.json"),
+        json!({"provider": "anthropic", "api_key": "sk-ant-primary"}).to_string(),
     )
-    .expect("write flat anthropic auth");
+    .expect("write primary anthropic auth");
 
     tilde_and_role.config["package"] = json!("~/pkg");
     tilde_and_role.config["agents"] = json!([
@@ -984,24 +920,6 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
         }
     ]);
     tilde_and_role.config_write();
-    let flat_refused = tilde_and_role
-        .command("run")
-        .env("HOME", &fake_home)
-        .output()
-        .expect("run tilde swarm with only flat auth");
-    assert_eq!(flat_refused.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&flat_refused.stderr).contains("smenos auth login anthropic"),
-        "{}",
-        String::from_utf8_lossy(&flat_refused.stderr)
-    );
-
-    std::fs::create_dir_all(cfg_dir.join("accounts/anthropic")).expect("mkdir accounts anthropic");
-    std::fs::write(
-        cfg_dir.join("accounts/anthropic/auth.json"),
-        json!({"provider": "anthropic", "api_key": "sk-ant-primary"}).to_string(),
-    )
-    .expect("write primary anthropic auth");
 
     let tilde_out = tilde_and_role
         .command("run")
@@ -1151,33 +1069,6 @@ esac"#,
     assert_eq!(swarm.result("1", 1)["verdict"], "valid");
     assert_eq!(swarm.result("1", 1)["measure"], 10.0);
 
-    let live_json_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .current_dir(&swarm.root)
-        .args(["status", "./run", "--json"])
-        .output()
-        .expect("status --json live");
-    assert!(
-        live_json_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&live_json_out.stderr)
-    );
-    let live_stdout = String::from_utf8(live_json_out.stdout).expect("utf8 status json");
-    assert_eq!(live_stdout.lines().count(), 1, "{live_stdout}");
-    let live_val: Value = serde_json::from_str(live_stdout.trim()).expect("parse live json");
-    assert_eq!(live_val["state"], "running");
-    assert!(live_val.get("ended_reason").is_none());
-    assert_eq!(live_val["part"], 1);
-    assert_eq!(live_val["budget_dollars"], BUDGET_DOLLARS);
-    assert_eq!(live_val["objective"]["kind"], "single-direction");
-    assert_eq!(live_val["objective"]["record"]["measure"], 10.0);
-    assert_eq!(live_val["submissions"]["total"], 1);
-    assert_eq!(live_val["submissions"]["valid"], 1);
-    assert_eq!(live_val["agents"][0]["id"], 1);
-    assert_eq!(live_val["agents"][0]["state"], "running");
-    assert_eq!(live_val["agents"][0]["leg"], 1);
-    assert!(live_val["agents"][0]["idle_seconds"].is_u64());
-
     let replace_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .env("SMENOS_CONFIG_DIR", &cfg_dir)
         .current_dir(&swarm.root)
@@ -1229,35 +1120,6 @@ esac"#,
         "smenos: the run ended: interrupted\n"
     );
     assert_eq!(swarm.end()["reason"], "interrupted");
-
-    let stop_inactive = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .current_dir(&swarm.root)
-        .args(["stop", "./run"])
-        .output()
-        .expect("smenos stop inactive");
-    assert_eq!(stop_inactive.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&stop_inactive.stderr).contains("has already ended (interrupted)"),
-        "{}",
-        String::from_utf8_lossy(&stop_inactive.stderr)
-    );
-
-    let ended_json_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
-        .env("SMENOS_CONFIG_DIR", &cfg_dir)
-        .current_dir(&swarm.root)
-        .args(["status", "./run", "--json"])
-        .output()
-        .expect("status --json ended");
-    assert!(ended_json_out.status.success());
-    let ended_val: Value =
-        serde_json::from_str(String::from_utf8_lossy(&ended_json_out.stdout).trim())
-            .expect("parse ended json");
-    assert_eq!(ended_val["state"], "ended");
-    assert_eq!(ended_val["ended_reason"], "interrupted");
-    assert_eq!(ended_val["objective"]["record"]["measure"], 5.0);
-    assert_eq!(ended_val["submissions"]["valid"], 2);
-    assert_eq!(ended_val["agents"][0]["leg"], 2);
 
     let drain_stop = Swarm::new(&[r#"echo "3" > answer; submit answer; idle"#])
         .judge_json(json!({

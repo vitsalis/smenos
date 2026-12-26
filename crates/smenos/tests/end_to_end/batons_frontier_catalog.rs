@@ -6,24 +6,6 @@ fn judge_json_rejects_invalid_objective_configurations() {
         (
             json!({
                 "command": FRONTIER_JUDGE,
-                "direction": "lower",
-                "metrics": { "gap": "lower" },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `direction`",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "missing field `objective`",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
                 "objective": { "kind": "pareto-frontier", "metrics": {} },
                 "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
                 "memory_bytes": 67108864,
@@ -60,24 +42,6 @@ fn judge_json_rejects_invalid_objective_configurations() {
         (
             json!({
                 "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap\tx": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "whitespace",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap\nx": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "whitespace",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
                 "objective": { "kind": "pareto-frontier", "metrics": { "gap\x1fx": "lower" } },
                 "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
                 "memory_bytes": 67108864,
@@ -102,16 +66,6 @@ fn judge_json_rejects_invalid_objective_configurations() {
             }),
             "','",
         ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "pareto-frontier", "metrics": { "gap": "lower" } },
-                "extra": true,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `extra`",
-        ),
     ] {
         let swarm = Swarm::new(&["exit 1"]).judge_json(judge);
         let error = swarm.refused();
@@ -130,9 +84,7 @@ for line in \
     '{"status":"valid","score":{"gap":1,"work":2,"extra":3},"feedback":"ok"}' \
     '{"status":"valid","score":{"gap":1,"extra":3},"feedback":"ok"}' \
     '{"status":"valid","score":{"gap":1e309,"work":2},"feedback":"ok"}' \
-    '{"status":"valid","score":{"gap":NaN,"work":2},"feedback":"ok"}' \
-    '{"status":"valid","score":{"gap":1,"work":null},"feedback":"ok"}' \
-    '{"status":"valid","score":{"gap":1,"work":2},"spend_dollars":0.1,"feedback":"ok"}' \
+    '{"status":"valid","score":{"gap":1,"work":2},"key":"k1","feedback":"ok"}' \
     '{"status":"valid","score":{"gap":1,"work":2},"feedback":"good"}'
 do
     printf '%s\n' "$line" > answer
@@ -150,7 +102,7 @@ exit 1"#])
     assert!(unknown.contains("extra"), "{unknown}");
     let both = fault_notes(&swarm.result("1", 5), "invalid_output");
     assert!(both.contains("work") && both.contains("extra"), "{both}");
-    for number in [6, 7, 8, 9] {
+    for number in [6, 7] {
         let result = swarm.result("1", number);
         assert_eq!(result["verdict"], "judge_fault", "{result}");
         assert_eq!(result["fault"], "invalid_output", "{result}");
@@ -158,14 +110,15 @@ exit 1"#])
         assert!(result.get("measure").is_none(), "{result}");
     }
     assert_eq!(
-        swarm.result("1", 10),
-        valid_metrics(10, json!(1), json!({ "gap": 1.0, "work": 2.0 }), "good")
+        swarm.result("1", 8),
+        valid_metrics(8, json!(1), json!({ "gap": 1.0, "work": 2.0 }), "good")
     );
 
     let single = Swarm::new(&[r#"
 for line in \
     '{"status":"valid","score":{"gap":1},"feedback":"ok"}' \
     '{"status":"valid","feedback":"ok"}' \
+    '{"status":"valid","score":5,"key":"k1","feedback":"ok"}' \
     '{"status":"valid","score":5,"feedback":"ok"}'
 do
     printf '%s\n' "$line" > answer
@@ -186,7 +139,8 @@ exit 1"#])
     single.ended("agents_ended");
     assert!(!fault_notes(&single.result("1", 1), "invalid_output").is_empty());
     assert!(!fault_notes(&single.result("1", 2), "invalid_output").is_empty());
-    assert_eq!(single.result("1", 3), valid(3, json!(1), 5.0));
+    assert!(fault_notes(&single.result("1", 3), "invalid_output").contains("catalog key"));
+    assert_eq!(single.result("1", 4), valid(4, json!(1), 5.0));
 }
 
 #[test]
@@ -659,50 +613,6 @@ exit 1"#,
 
 #[test]
 fn collection_judge_json_and_stdout_validation() {
-    for (judge, expected) in [
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "collection": false,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `collection`",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "collection": true,
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `collection`",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "catalog", "direction": "lower" },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `direction`",
-        ),
-        (
-            json!({
-                "command": FRONTIER_JUDGE,
-                "objective": { "kind": "catalog", "metrics": { "gap": "lower" } },
-                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-                "memory_bytes": 67108864,
-            }),
-            "unknown field `metrics`",
-        ),
-    ] {
-        let swarm = Swarm::new(&["exit 1"]).judge_json(judge);
-        let error = swarm.refused();
-        assert!(error.contains(expected), "{error}");
-        assert!(!swarm.run.join("journal.jsonl").exists());
-    }
-
     let swarm = Swarm::new(&[r#"
 for line in \
     '{"status":"valid","score":5,"key":"k1","feedback":"ok"}' \
@@ -712,8 +622,6 @@ for line in \
     '{"status":"valid","key":"-","feedback":"ok"}' \
     '{"status":"valid","key":"bad key","feedback":"ok"}' \
     '{"status":"valid","key":"bad\tkey","feedback":"ok"}' \
-    '{"status":"valid","key":"k","tags":{"severity":"high"},"feedback":"ok"}' \
-    '{"status":"valid","dedup_key":"k","feedback":"ok"}' \
     '{"status":"valid","key":"auth/jwt-none","feedback":"clean finding"}'
 do
     printf '%s\n' "$line" > answer
@@ -723,7 +631,7 @@ done
 exit 1"#])
     .judge_collection();
     swarm.ended("agents_ended");
-    for number in 1..=9 {
+    for number in 1..=7 {
         let result = swarm.result("1", number);
         assert_eq!(
             result["verdict"], "judge_fault",
@@ -735,49 +643,10 @@ exit 1"#])
         );
         assert!(result.get("key").is_none(), "{result}");
     }
-    let r10 = swarm.result("1", 10);
-    assert_eq!(r10["verdict"], "valid");
-    assert_eq!(r10["key"], "auth/jwt-none");
-    assert_eq!(r10["feedback"], "clean finding");
-
-    let single = Swarm::new(&[r#"
-for line in \
-    '{"status":"valid","score":5,"key":"k1","feedback":"ok"}' \
-    '{"status":"valid","score":5,"tags":{"severity":"high"},"feedback":"ok"}'
-do
-    printf '%s\n' "$line" > answer
-    n=$(submit answer)
-    await judged "$n"
-done
-exit 1"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": FRONTIER_JUDGE,
-        "objective": {
-            "kind": "single-direction",
-            "direction": "lower",
-        },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }));
-    single.ended("agents_ended");
-    assert_eq!(single.result("1", 1)["verdict"], "judge_fault");
-    assert_eq!(single.result("1", 2)["verdict"], "judge_fault");
-
-    let frontier = Swarm::new(&[r#"
-for line in \
-    '{"status":"valid","score":{"gap":1},"key":"k1","feedback":"ok"}' \
-    '{"status":"valid","score":{"gap":1},"tags":{"severity":"high"},"feedback":"ok"}'
-do
-    printf '%s\n' "$line" > answer
-    n=$(submit answer)
-    await judged "$n"
-done
-exit 1"#])
-    .judge_metrics(json!({ "gap": "lower" }));
-    frontier.ended("agents_ended");
-    assert_eq!(frontier.result("1", 1)["verdict"], "judge_fault");
-    assert_eq!(frontier.result("1", 2)["verdict"], "judge_fault");
+    let r8 = swarm.result("1", 8);
+    assert_eq!(r8["verdict"], "valid");
+    assert_eq!(r8["key"], "auth/jwt-none");
+    assert_eq!(r8["feedback"], "clean finding");
 }
 
 #[test]

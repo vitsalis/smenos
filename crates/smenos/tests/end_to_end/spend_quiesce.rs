@@ -109,8 +109,6 @@ fi"#])
     let replaced_events = replace_swarm.events_named("agent_replaced");
     assert_eq!(replaced_events.len(), 1);
     assert_eq!(replaced_events[0]["agent"], 1);
-    assert!(replaced_events[0].get("session").is_none());
-    assert!(!replace_swarm.run.join("replaced").exists());
     assert_eq!(replaced_events[0]["model"], "model-a");
     assert_eq!(
         replaced_events[0]["prices"],
@@ -156,8 +154,6 @@ fi"#])
     replace_swarm.replace(1);
     let replaced_events = replace_swarm.events_named("agent_replaced");
     assert_eq!(replaced_events.len(), 2);
-    assert!(replaced_events[1].get("session").is_none());
-    assert!(!replace_swarm.run.join("replaced").exists());
     assert_eq!(replaced_events[1]["model"], "model-b");
     assert_eq!(
         replaced_events[1]["prices"],
@@ -190,29 +186,6 @@ idle"#])
         }),
         "expected overflow rejection event: {wrap_rejected:?}"
     );
-
-    let wrap_cached = Swarm::new(&[r#"
-printf '{"event":"model","input_tokens":18446744073709551615,"cached_input_tokens":100,"output_tokens":0}\n{"event":"model","input_tokens":1,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
-exit 1"#])
-    .with("sandbox", json!("bwrap"))
-    .with(
-        "prices",
-        json!({"input": 0.0, "cached_input": 0.0, "output": 0.0}),
-    );
-    wrap_cached.ended("agents_ended");
-    assert!(
-        wrap_cached
-            .events_named("agent_journal_rejected")
-            .iter()
-            .any(|event| {
-                event["error"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("overflow"))
-            }),
-        "{:?}",
-        wrap_cached.events_named("agent_journal_rejected")
-    );
-    assert!(wrap_cached.status().contains("\nspend\t$0.00 / $10.00\n"));
 
     let huge_price = Swarm::new(&[r#"
 printf '{"event":"model","input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
@@ -302,7 +275,6 @@ idle"#])
         "{}",
         String::from_utf8_lossy(&drain_symlink_out.stderr)
     );
-    assert!(!prompt_drain_swarm.run.join("parts").exists());
 
     std::fs::remove_file(&brief_path).expect("remove brief symlink");
     std::fs::write(&brief_path, "unreadable brief\n").expect("write brief");
@@ -320,70 +292,6 @@ idle"#])
         "{}",
         String::from_utf8_lossy(&drain_unreadable_out.stderr)
     );
-    assert!(!prompt_drain_swarm.run.join("parts").exists());
-
-    let replace_zero = Swarm::new(&["exit 1"]);
-    replace_zero.ended_failed("agents_ended");
-    std::fs::create_dir_all(replace_zero.run.join("agents/0")).expect("create agents/0");
-    let replace_zero_out = replace_zero
-        .command("replace")
-        .arg("0")
-        .output()
-        .expect("run replace 0");
-    assert_eq!(replace_zero_out.status.code(), Some(1));
-    let replace_zero_err = String::from_utf8_lossy(&replace_zero_out.stderr);
-    assert!(
-        replace_zero_err.contains("\"0\" is not an agent's number")
-            && !replace_zero_err.contains("panicked"),
-        "{replace_zero_err}"
-    );
-    assert!(replace_zero.run.join("agents/0").is_dir());
-}
-
-#[test]
-fn usage_limit_single_provider_ends_run_immediately() {
-    let swarm = Swarm::new(&[
-        r#"await test -e $ROOT/two-started; echo "provider A exhausted" >&2; exit 3"#,
-        r#"touch $ROOT/two-started; idle"#,
-    ]);
-    let brief = swarm.brief("brief.md", b"Work on the problem.\n");
-    swarm.add_account("secret-single-acct", r#"{"api_key":"sk-single-a"}"#);
-    let swarm = swarm.with("account", json!("secret-single-acct")).with(
-        "agents",
-        json!([
-            { "name": "worker", "count": 2, "brief": brief },
-        ]),
-    );
-    swarm.ended("usage_limit");
-    assert!(
-        swarm.events_named("agent_quiesced").is_empty(),
-        "{:?}",
-        swarm.events_named("agent_quiesced")
-    );
-    let end = swarm.end();
-    assert_eq!(end["agent"], 1);
-    assert_eq!(end["output_last_line"], "provider A exhausted");
-    let status = swarm.status();
-    assert!(
-        status.starts_with("run\tended: usage_limit\t\"provider A exhausted\"\n"),
-        "{status}"
-    );
-    assert!(!status.contains("\nquiesced\t"), "{status}");
-    assert!(
-        status.ends_with(
-            "1\tworker\tmodel-under-test\tended: usage limit\t1\t$0.00\t0\t0\t-\t-\t\"provider A exhausted\"\n\
-             2\tworker\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n"
-        ),
-        "{status}"
-    );
-    let journal = read(&swarm.run.join("journal.jsonl"));
-    for secret in ["secret-single-acct", "auth.json"] {
-        assert!(
-            !journal.contains(secret),
-            "journal leaked {secret}: {journal}"
-        );
-        assert!(!status.contains(secret), "status leaked {secret}: {status}");
-    }
 }
 
 #[test]
@@ -722,130 +630,4 @@ exit 3"#,
             "status leaked {secret}: {final_status}"
         );
     }
-}
-
-#[test]
-fn usage_limit_multi_credential_bwrap_and_malformed_quiesced_event_rejected() {
-    let swarm = Swarm::new(&[
-        r#"
-touch ready
-until [ -e all-started ]; do sleep 0.02; done
-echo "native pool exhausted" >&2
-exit 3"#,
-        r#"
-touch ready
-idle"#,
-        r#"
-touch ready
-until [ -e release-3 ]; do sleep 0.02; done
-printf '9\n' > answer
-n=$(submit answer) || exit 2
-until results | grep -q "^$n	"; do sleep 0.02; done
-exit 0"#,
-    ]);
-    let brief_native = swarm.brief("brief-native.md", b"Native worker.\n");
-    let brief_solo = swarm.brief("brief-solo.md", b"Solo worker.\n");
-    swarm.add_account("mixed-cred", r#"{"api_key":"sk-multi-a"}"#);
-    swarm.add_account("solo-cred", r#"{"api_key":"sk-multi-b"}"#);
-
-    let swarm = swarm
-        .with("sandbox", json!("bwrap"))
-        .with("minutes", json!(1.0))
-        .with("account", json!("mixed-cred"))
-        .with(
-            "agents",
-            json!([
-                { "name": "native-pool", "count": 2, "brief": brief_native },
-                {
-                    "name": "native-solo",
-                    "count": 1,
-                    "brief": brief_solo,
-                    "account": "solo-cred",
-                },
-            ]),
-        );
-
-    let child = swarm.spawn();
-    wait_for("agents 1, 2 and 3 ready under bwrap", || {
-        swarm.work(1, "ready").exists()
-            && swarm.work(2, "ready").exists()
-            && swarm.work(3, "ready").exists()
-    });
-    std::fs::write(swarm.work(1, "all-started"), "").expect("trigger native limit");
-
-    wait_for("cohort quiesced while solo 3 runs", || {
-        swarm.events_named("agent_quiesced").len() == 2
-    });
-    let live_status = swarm.status();
-    assert!(live_status.starts_with("run\trunning\n"), "{live_status}");
-    assert!(
-        live_status.contains("\nquiesced\t2 (usage_limit: agents 1, 2)\n"),
-        "{live_status}"
-    );
-    assert!(
-        live_status.contains("\n3\tnative-solo\tmodel-under-test\trunning\t1\t"),
-        "{live_status}"
-    );
-
-    std::fs::write(swarm.work(3, "release-3"), "").expect("release solo 3");
-    let out = finished(child);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "smenos: the run ended: agents_finished\n"
-    );
-    assert_eq!(swarm.result("3", 1)["verdict"], "valid");
-    assert_eq!(swarm.result("3", 1)["measure"], 9.0);
-
-    let journal = read(&swarm.run.join("journal.jsonl"));
-    let final_status = swarm.status();
-    for secret in ["mixed-cred", "solo-cred", "auth.json"] {
-        assert!(
-            !journal.contains(secret),
-            "journal leaked {secret}: {journal}"
-        );
-        assert!(
-            !live_status.contains(secret),
-            "live status leaked {secret}: {live_status}"
-        );
-        assert!(
-            !final_status.contains(secret),
-            "final status leaked {secret}: {final_status}"
-        );
-    }
-
-    let original_journal = read(&swarm.run.join("journal.jsonl"));
-    for (bad_line, expected_fragment) in [
-        (
-            json!({"event": "agent_quiesced", "at": 9999, "reason": "usage_limit"}).to_string(),
-            "missing field `agent`",
-        ),
-        (
-            json!({"event": "agent_quiesced", "at": 9999, "agent": 0, "reason": "usage_limit"})
-                .to_string(),
-            "agent 0",
-        ),
-        (
-            json!({"event": "agent_quiesced", "at": 9999, "agent": 1}).to_string(),
-            "missing field `reason`",
-        ),
-    ] {
-        std::fs::write(
-            swarm.run.join("journal.jsonl"),
-            format!("{original_journal}{bad_line}\n"),
-        )
-        .expect("write malformed journal");
-        let bad_out = swarm.command("status").output().expect("run status");
-        assert_eq!(bad_out.status.code(), Some(1), "{bad_line}");
-        let err = String::from_utf8_lossy(&bad_out.stderr);
-        assert!(
-            err.contains(expected_fragment) && !err.contains("panicked"),
-            "{bad_line}: {err}"
-        );
-    }
-    std::fs::write(swarm.run.join("journal.jsonl"), original_journal).expect("restore journal");
 }

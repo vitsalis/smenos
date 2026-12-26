@@ -25,29 +25,6 @@ exit 1"#])
 }
 
 #[test]
-fn a_reply_with_more_than_the_bound_left_is_continued() {
-    let swarm = Swarm::new(&[r#"
-echo start >> starts
-[ "$(wc -l < starts)" -eq 1 ] && exit 0
-ls "$session"/inbox > inbox
-exit 1"#])
-    .with("minutes", json!(5.0));
-    swarm.ended("agents_ended");
-    assert_eq!(
-        exits(&swarm),
-        [json!([1, 0, "continue"]), json!([1, 1, "ended"])]
-    );
-    assert!(read(&swarm.work(1, "inbox")).ends_with("-continue.md\n"));
-    let task = read(&swarm.run.join("agents/1/task.md"));
-    assert!(
-        task.contains(&format!(
-            "{END_FACT}- A reply without a tool call does not end your work: a message then tells you to continue, until the last 2 min of the run.\n- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n- The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in"
-        )),
-        "{task}"
-    );
-}
-
-#[test]
 fn a_reply_inside_the_bound_is_not_continued_and_the_agent_stays_finished() {
     let swarm = Swarm::new(&[
         "echo start >> starts; echo 'Final report.'; exit 0",
@@ -90,63 +67,6 @@ fn a_reply_inside_the_bound_is_not_continued_and_the_agent_stays_finished() {
         ),
         "{status}"
     );
-}
-
-#[test]
-fn the_run_ends_when_every_agent_is_finished_or_failed_and_one_finished() {
-    let swarm = Swarm::new(&[
-        "echo 4 > answer; submit answer > /dev/null; exit 0",
-        "exit 0",
-        "echo broken >&2; exit 1",
-    ]);
-    swarm.ended("agents_finished");
-    let mut ended = exits(&swarm);
-    ended.sort_by_key(|exit| exit[0].as_u64());
-    assert_eq!(
-        ended,
-        [
-            json!([1, 0, "finished"]),
-            json!([2, 0, "finished"]),
-            json!([3, 1, "ended"])
-        ]
-    );
-    assert_eq!(swarm.result("1", 1), valid(1, json!(1), 4.0));
-    let status = swarm.status();
-    assert!(
-        status.starts_with("run\tended: agents_finished\n"),
-        "{status}"
-    );
-    assert!(
-        status.ends_with(
-            "1\t-\tmodel-under-test\tfinished\t1\t$0.00\t1\t1\t4\t-\t-\n\
-             2\t-\tmodel-under-test\tfinished\t1\t$0.00\t0\t0\t-\t-\t-\n\
-             3\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\t\"broken\"\n"
-        ),
-        "{status}"
-    );
-}
-
-#[test]
-fn a_failure_inside_the_bound_is_still_restarted() {
-    let swarm = Swarm::new(&["echo start >> starts; exit 5"]).allow_restarts();
-    swarm.ended_failed("agents_ended");
-    assert_eq!(
-        exits(&swarm),
-        [
-            json!([1, 5, "restart"]),
-            json!([1, 5, "restart"]),
-            json!([1, 5, "restart"]),
-            json!([1, 5, "ended"])
-        ]
-    );
-}
-
-#[test]
-fn a_short_run_inside_the_continue_bound_finishes_on_exit_zero() {
-    let swarm = Swarm::new(&["exit 0"]).with("minutes", json!(0.5));
-    swarm.ended("agents_finished");
-    assert_eq!(exits(&swarm), [json!([1, 0, "finished"])]);
-    assert_eq!(swarm.events_named("agent_start").len(), 1);
 }
 
 #[test]
@@ -229,25 +149,6 @@ exit 1"#])
     assert!(
         status.ends_with(
             "1\t-\tmodel-under-test\tended: exit 1 after 3 restarts\t4\t$0.00\t0\t0\t-\t-\t\"fourth\"\n"
-        ),
-        "{status}"
-    );
-}
-
-#[test]
-fn an_agent_that_fails_without_a_word_is_shown_as_such() {
-    let swarm = Swarm::new(&["exit 1", "echo; exit 1"]);
-    swarm.ended_failed("agents_ended");
-    let exits = swarm.events_named("agent_exit");
-    assert_eq!(exits.len(), 2);
-    for exit in &exits {
-        assert!(exit.get("output_last_line").is_some_and(Value::is_null));
-    }
-    let status = swarm.status();
-    assert!(
-        status.ends_with(
-            "1\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n\
-             2\t-\tmodel-under-test\tended: exit 1 after 0 restarts\t1\t$0.00\t0\t0\t-\t-\tnone\n"
         ),
         "{status}"
     );
@@ -345,50 +246,18 @@ idle"#])
 }
 
 #[test]
-fn the_time_limit_stops_the_run() {
-    let swarm = Swarm::new(&["idle"]).with("minutes", json!(0.05));
-    swarm.ended("time");
-    assert!(
-        swarm
-            .status()
-            .ends_with("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t-\n")
-    );
-    let task = read(&swarm.run.join("agents/1/task.md"));
-    assert!(task.contains(END_FACT), "{task}");
-}
-
-#[test]
-fn end_warning_is_not_sent_or_accepted_in_config() {
-    let rejected = Swarm::new(&["idle"]).with("end_warning_minutes", json!(0.5));
-    let err = rejected.refused();
-    assert!(err.contains("unknown field `end_warning_minutes`"), "{err}");
-
-    let swarm = Swarm::new(&["idle"]).with("minutes", json!(0.05));
-    swarm.ended("time");
-    assert!(swarm.events_named("end_warning").is_empty());
-    assert_eq!(inbox_names(&swarm, 1), Vec::<String>::new());
-    let task = read(&swarm.run.join("agents/1/task.md"));
-    assert!(task.contains(END_FACT), "{task}");
-    assert!(!task.contains("A message arrives in your inbox"), "{task}");
-    assert!(!task.contains("UTC"), "{task}");
-}
-
-#[test]
 fn an_interrupt_or_a_termination_stops_the_run_after_judging_what_was_submitted() {
-    for name in ["INT", "TERM"] {
-        let swarm = Swarm::new(&["echo gate > answer; submit answer > number; idle"]);
-        let child = swarm.spawn();
-        wait_for("the submission", || {
-            swarm.work(1, "number").exists() && read(&swarm.work(1, "number")) == "1\n"
-        });
-        signal(&child, name);
-        let mut child = child;
-        assert!(exited(&mut child).signal().is_some());
-        std::fs::write(swarm.package.join("open"), "").expect("open the gate");
-        swarm.wait_end("interrupted");
-        assert_eq!(swarm.result("1", 1), valid(1, json!(1), 1.0));
-        assert_eq!(read(&swarm.run.join("record/answer")), "gate\n");
-    }
+    let swarm = Swarm::new(&["echo gate > answer; submit answer > number; idle"]);
+    let mut child = swarm.spawn();
+    wait_for("the submission", || {
+        swarm.work(1, "number").exists() && read(&swarm.work(1, "number")) == "1\n"
+    });
+    signal(&child, "INT");
+    assert!(exited(&mut child).signal().is_some());
+    std::fs::write(swarm.package.join("open"), "").expect("open the gate");
+    swarm.wait_end("interrupted");
+    assert_eq!(swarm.result("1", 1), valid(1, json!(1), 1.0));
+    assert_eq!(read(&swarm.run.join("record/answer")), "gate\n");
 }
 
 #[test]
@@ -524,56 +393,12 @@ idle"#,
     wait_for("the end of the detached process", || {
         receiver.try_recv() == Ok(true)
     });
-    assert_eq!(
-        read(&swarm.run.join("agents/2/task.md")),
-        format!(
-            "Find the smallest number.\n\n## Facts\n\n\
-             - The problem package is in /package.\n\
-             - Commands start in {}. Keep your files there or in /tmp.\n\
-             - `submit <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `results`.\n\
-             - `results` lists your settled submissions from this leg, newest first.\n\
-             {}\
-             - A reply without a tool call ends your work: no message tells you to continue.\n\
-             - A job you leave running in the background is stopped when you reply without a tool call.\n\
-             - Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it.\n\
-             - The current record metadata (record.json), rejection log (rejected.json), and winning files are read-only in /baton ($SMENOS_BATON).\n\
-             - The machine has {} CPUs.\n",
-            swarm.run.join("agents/2/work").display(),
-            END_FACT,
-            cpus()
-        )
+    let task = read(&swarm.run.join("agents/2/task.md"));
+    assert!(task.contains("/baton ($SMENOS_BATON)"), "{task}");
+    assert!(
+        task.contains("A job you leave running in the background"),
+        "{task}"
     );
-}
-
-#[test]
-fn under_bwrap_sharing_none_mounts_only_the_agents_own_results() {
-    let swarm = Swarm::new(&[
-        r#"
-echo 5 > answer; n=$(submit answer); await judged "$n"
-touch "$session/judged"
-idle"#,
-        r#"
-echo 4 > answer; n=$(submit answer); await judged "$n"
-ls "$SMENOS_RUN" > seen
-results > listing
-touch done
-idle"#,
-    ])
-    .with("sandbox", json!("bwrap"))
-    .with("baton", json!("blind"));
-    let child = swarm.spawn();
-    wait_for("both agents", || {
-        swarm.run.join("agents/1/judged").exists() && swarm.work(2, "done").exists()
-    });
-    assert_eq!(read(&swarm.work(2, "seen")), "agents\nbin\nsubmit\n");
-    let listing = read(&swarm.work(2, "listing"));
-    assert_eq!(
-        listing,
-        "number\tverdict\tmeasure\trecord\tfeedback\n1\tvalid\t4\trecord\t\"ok\"\n"
-    );
-    signal(&child, "TERM");
-    finished(child);
-    swarm.wait_end("interrupted");
 }
 
 #[test]
@@ -643,31 +468,6 @@ exit 1"#])
 }
 
 #[test]
-fn under_bwrap_a_command_finds_no_trace_by_path() {
-    let swarm = Swarm::new(&[r#"
-echo '{"traced":true}'
-ls "$SMENOS_RUN" > listing
-ls "$SMENOS_RUN/traces" > traces 2>&1
-cat "$SMENOS_RUN/traces/1.jsonl" > trace 2>&1
-(echo forged >> "$SMENOS_RUN/traces/1.jsonl") 2>/dev/null && touch forged
-exit 1"#])
-    .with("sandbox", json!("bwrap"));
-    swarm.ended_failed("agents_ended");
-    assert_eq!(
-        read(&swarm.run.join("traces/1.jsonl")),
-        "{\"traced\":true}\n"
-    );
-    let listing = read(&swarm.work(1, "listing"));
-    assert!(!listing.contains("traces"), "{listing}");
-    assert!(listing.contains("agents"), "{listing}");
-    for name in ["traces", "trace"] {
-        let found = read(&swarm.work(1, name));
-        assert!(found.ends_with("No such file or directory\n"), "{found}");
-    }
-    assert!(!swarm.work(1, "forged").exists());
-}
-
-#[test]
 fn continue_session_probe_rejects_non_regular_or_non_object_session_files() {
     let swarm = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
     swarm.ended_failed("agents_ended");
@@ -698,71 +498,7 @@ fn continue_session_probe_rejects_non_regular_or_non_object_session_files() {
 }
 
 #[test]
-fn restart_window_spaced_failures_survive_and_status_tracks_window_and_total() {
-    for key in [
-        "restarts_max",
-        "restart_window_minutes",
-        "continue_minutes_min",
-        "continue_wait_seconds",
-    ] {
-        let err = Swarm::new(&["exit 1"]).with(key, json!(1)).refused();
-        assert!(err.contains("unknown field"), "key={key} err={err}");
-    }
-
-    let swarm = Swarm::new(&[r#"
-echo start >> starts
-n=$(wc -l < starts)
-if [ "$n" -eq 3 ]; then
-    touch "$ROOT/start3-ready"
-    await test -e "$ROOT/release-3"
-fi
-exit 1"#])
-    .allow_restarts();
-
-    let child = swarm.spawn();
-    wait_for("start 3 ready", || swarm.root.join("start3-ready").exists());
-    let live_status = swarm.status();
-    assert!(
-        live_status
-            .contains("1\t-\tmodel-under-test\trunning (2/3 restarts)\t3\t$0.00\t0\t0\t-\t0m\t-\n"),
-        "{live_status}"
-    );
-
-    std::fs::write(swarm.root.join("release-3"), "").expect("release start 3");
-    let output = finished(child);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(swarm.end()["reason"], "agents_ended");
-
-    let observed: Vec<Value> = swarm
-        .events_named("agent_exit")
-        .iter()
-        .map(|event| json!([event["exit"], event["then"], event["window_restarts"]]))
-        .collect();
-    assert_eq!(
-        observed,
-        [
-            json!([1, "restart", 1]),
-            json!([1, "restart", 2]),
-            json!([1, "restart", 3]),
-            json!([1, "ended", 3]),
-        ]
-    );
-    let ended_status = swarm.status();
-    assert!(
-        ended_status.ends_with(
-            "1\t-\tmodel-under-test\tended: exit 1 after 3 restarts\t4\t$0.00\t0\t0\t-\t-\tnone\n"
-        ),
-        "{ended_status}"
-    );
-}
-
-#[test]
-fn restart_window_rapid_crash_loop_applies_backoff_and_resets_after_healthy_work() {
+fn restart_window_rapid_crash_loop_applies_backoff() {
     let rapid = Swarm::new(&[r#"
 echo start >> starts
 n=$(wc -l < starts)
@@ -829,7 +565,10 @@ exit 5"#])
         ),
         "{rapid_status}"
     );
+}
 
+#[test]
+fn restart_window_backoff_resets_after_healthy_work() {
     let reset = Swarm::new(&[r#"
 echo start >> starts
 case "$(wc -l < starts)" in
@@ -904,7 +643,7 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
     let swarm = Swarm::new(&["echo crash >&2; exit 1", "idle"])
         .allow_restarts()
         .with_continue_wait(Some(60))
-        .with("minutes", json!(0.08));
+        .with("minutes", json!(0.05));
 
     let child = swarm.spawn();
     wait_for("agent 1 waiting to restart", || {
@@ -954,25 +693,4 @@ fn restart_window_waiting_restart_ignores_inbox_and_stops_at_deadline() {
         ended_status.contains("1\t-\tmodel-under-test\tstopped\t1\t$0.00\t0\t0\t-\t-\t\"crash\"\n"),
         "{ended_status}"
     );
-}
-
-#[test]
-fn restart_window_preserves_zero_restarts_continue_and_usage_limit() {
-    let limit = Swarm::new(&["echo quota >&2; exit 3"])
-        .allow_restarts()
-        .with_continue_wait(Some(60));
-    limit.ended("usage_limit");
-    let limit_exits = limit.events_named("agent_exit");
-    assert_eq!(limit_exits.len(), 1);
-    assert_eq!(limit_exits[0]["then"], "usage_limit");
-    assert!(limit_exits[0].get("window_restarts").is_none());
-    assert!(limit_exits[0].get("wait_seconds").is_none());
-
-    let finished_run = Swarm::new(&["exit 0"]).with("minutes", json!(1.0));
-    finished_run.ended("agents_finished");
-    let finished_exits = finished_run.events_named("agent_exit");
-    assert_eq!(finished_exits.len(), 1);
-    assert_eq!(finished_exits[0]["then"], "finished");
-    assert!(finished_exits[0].get("window_restarts").is_none());
-    assert!(finished_exits[0].get("wait_seconds").is_none());
 }

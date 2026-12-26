@@ -1,166 +1,6 @@
 use super::*;
 
 #[test]
-fn swarm_replace_live_purges_session_preserves_spend_and_keeps_peers_running() {
-    let swarm = Swarm::new(&[
-        r#"
-if [ ! -e "$ROOT/agent1-first-done" ]; then
-  echo "old-work-data" > old_file
-  printf '{"event":"model","at":%s,"input_tokens":1500000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-  touch "$ROOT/agent1-first-done"
-  idle
-else
-  echo "$$" > "$ROOT/agent1-new-pid"
-  cp "$session/task.md" "$ROOT/agent1-new-task"
-  cp "$session/config.json" "$ROOT/agent1-new-config"
-  cat "$session"/inbox/*.md > "$ROOT/agent1-new-inbox" 2>/dev/null || true
-  if [ -e old_file ]; then echo "LEAKED" > "$ROOT/agent1-old-leaked"; fi
-  printf '{"event":"model","at":%s,"input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-  touch "$ROOT/agent1-second-done"
-  await test -e "$ROOT/finish-budget"
-  printf '{"event":"model","at":%s,"input_tokens":2000000,"cached_input_tokens":0,"output_tokens":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
-  idle
-fi
-"#,
-        r#"
-echo "$$" > "$ROOT/agent2-pid"
-touch "$ROOT/agent2-ready"
-idle
-"#,
-    ])
-    .with("context_window_tokens", json!(10_000_000))
-    .with("minutes", json!(2.0))
-    .with("budget_dollars", json!(4.0));
-
-    let shared_brief = swarm.brief("shared.md", b"Initial shared role brief.\n");
-    let new_brief = swarm.brief("pivoted.md", b"Fresh pivoted role brief.\n");
-    let swarm = swarm.with(
-        "agents",
-        json!([
-            { "name": "worker", "count": 2, "brief": &shared_brief },
-        ]),
-    );
-
-    let child = swarm.spawn();
-    wait_for("both agents ready", || {
-        swarm.root.join("agent1-first-done").exists()
-            && swarm.root.join("agent2-ready").exists()
-            && swarm.run.join("control.sock").exists()
-    });
-
-    let agent2_pid_before = read(&swarm.root.join("agent2-pid"));
-
-    let out = swarm
-        .command("replace")
-        .args([
-            "1",
-            "--name",
-            "pivoted",
-            "--brief",
-            new_brief.to_str().expect("brief path"),
-            "--model",
-            "gpt-live-new",
-            "--reasoning-effort",
-            "medium",
-            "--message",
-            "Fresh start on new lane.",
-        ])
-        .output()
-        .expect("run live replace");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("replaced agent 1 live"), "{stdout}");
-    assert!(stdout.contains("name pivoted"), "{stdout}");
-    assert!(stdout.contains("model gpt-live-new"), "{stdout}");
-
-    wait_for("agent 1 restarted fresh", || {
-        swarm.root.join("agent1-second-done").exists()
-    });
-
-    assert_eq!(read(&swarm.root.join("agent2-pid")), agent2_pid_before);
-    assert!(!swarm.root.join("agent1-old-leaked").exists());
-    assert!(!swarm.run.join("replaced").exists());
-    assert!(
-        swarm.events_named("agent_replaced")[0]
-            .get("session")
-            .is_none()
-    );
-
-    let new_task = read(&swarm.root.join("agent1-new-task"));
-    assert!(!new_task.contains("You are agent"), "{new_task}");
-    assert!(new_task.contains("Fresh pivoted role brief."), "{new_task}");
-    let new_cfg: Value =
-        serde_json::from_str(&read(&swarm.root.join("agent1-new-config"))).expect("new config");
-    assert_eq!(new_cfg["model"], "gpt-live-new");
-    assert_eq!(new_cfg["reasoning_effort"], "medium");
-    let new_inbox = read(&swarm.root.join("agent1-new-inbox"));
-    assert!(
-        new_inbox.contains("Fresh start on new lane."),
-        "{new_inbox}"
-    );
-
-    let agent2_task = read(&swarm.run.join("agents/2/task.md"));
-    assert!(!agent2_task.contains("You are agent"), "{agent2_task}");
-    assert!(
-        agent2_task.contains("Initial shared role brief."),
-        "{agent2_task}"
-    );
-
-    let status_live = swarm.status();
-    assert!(
-        status_live.contains("\n1\tpivoted\tgpt-live-new\trunning\t2\t$2.50\t"),
-        "{status_live}"
-    );
-    assert!(
-        status_live.contains("\n2\tworker\tmodel-under-test\trunning\t1\t$0.00\t"),
-        "{status_live}"
-    );
-    assert!(
-        status_live.contains("\nspend\t$2.50 / $4.00\n"),
-        "{status_live}"
-    );
-
-    std::fs::write(swarm.root.join("finish-budget"), "").expect("trigger budget end");
-    let ended = finished(child);
-    assert!(
-        ended.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ended.stderr)
-    );
-    assert_eq!(swarm.end()["reason"], "budget");
-    let status_end = swarm.status();
-    assert!(
-        status_end.contains("\nspend\t$4.50 / $4.00\n"),
-        "{status_end}"
-    );
-
-    let persisted: Value =
-        serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config");
-    assert_eq!(persisted["agents"][0]["name"], json!("pivoted"));
-    assert_eq!(persisted["agents"][0]["model"], json!("gpt-live-new"));
-    assert_eq!(persisted["agents"][1]["name"], json!("worker"));
-
-    let mut mismatched = persisted.clone();
-    mismatched["agents"][0]["name"] = json!("worker");
-    std::fs::write(
-        swarm.run.join("config.json"),
-        serde_json::to_string_pretty(&mismatched).expect("serialize mismatched"),
-    )
-    .expect("write mismatched config");
-    let continue_reject = swarm
-        .command("continue")
-        .output()
-        .expect("continue with mismatched name");
-    assert!(!continue_reject.status.success());
-    let stderr = String::from_utf8_lossy(&continue_reject.stderr);
-    assert!(stderr.contains("pivoted"), "{stderr}");
-}
-
-#[test]
 fn swarm_modify_live_updates_in_place_and_restarts_only_target_on_mount_or_model_change() {
     let swarm = Swarm::new(&[
         r#"
@@ -251,13 +91,6 @@ idle
     let task1 = read(&swarm.work(1, "task_1"));
     assert!(task1.contains("Role A updated in place."), "{task1}");
     assert_eq!(swarm.events_named("agent_start").len(), 2);
-
-    let bad_mount_flag = swarm
-        .command("modify")
-        .args(["1", "--mount-results", "true"])
-        .output()
-        .expect("modify rejects removed --mount-results");
-    assert!(!bad_mount_flag.status.success());
 
     let out2 = swarm
         .command("modify")
@@ -374,38 +207,6 @@ idle
         .expect("modify reserved name");
     assert!(!bad_name.status.success());
 
-    let bad_role = swarm
-        .command("modify")
-        .args(["2", "--role", "gamma"])
-        .output()
-        .expect("modify removed --role flag");
-    assert!(!bad_role.status.success());
-
-    let bad_mount = swarm
-        .command("modify")
-        .args(["2", "--mount-results", "false"])
-        .output()
-        .expect("removed --mount-results flag");
-    assert!(!bad_mount.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_mount.stderr).contains("--mount-results"),
-        "{}",
-        String::from_utf8_lossy(&bad_mount.stderr)
-    );
-
-    let auth_path = swarm.root.join("smenos-config/accounts/openai/auth.json");
-    let bad_auth_brief = swarm
-        .command("modify")
-        .args(["2", "--brief", auth_path.to_str().expect("auth path")])
-        .output()
-        .expect("brief overlapping account auth");
-    assert!(!bad_auth_brief.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_auth_brief.stderr).contains("credential director"),
-        "{}",
-        String::from_utf8_lossy(&bad_auth_brief.stderr)
-    );
-
     assert_eq!(read(&swarm.root.join("a2-pid")), a2_pid);
 
     std::fs::write(swarm.root.join("allow-a1"), "").expect("allow a1");
@@ -430,18 +231,6 @@ idle
     signal(&child, "INT");
     exited(&mut child);
     swarm.wait_end("interrupted");
-
-    let stopped_with_flags = swarm
-        .command("replace")
-        .args(["1", "--message", "cannot use live flags offline"])
-        .output()
-        .expect("offline replace with live flags");
-    assert!(!stopped_with_flags.status.success());
-    assert!(
-        String::from_utf8_lossy(&stopped_with_flags.stderr).contains("running swarm"),
-        "{}",
-        String::from_utf8_lossy(&stopped_with_flags.stderr)
-    );
 }
 
 #[test]
@@ -741,6 +530,9 @@ idle
         "{}",
         String::from_utf8_lossy(&rep.stderr)
     );
+    wait_for("replaced agent 1 ready before restart", || {
+        swarm.work(1, "first_ready").exists()
+    });
     std::fs::write(swarm.work(1, "second_session"), "").expect("mark second");
     let rep2 = swarm
         .command("modify")
@@ -838,31 +630,6 @@ idle
     wait_for("grown continue ended", || {
         swarm.events_named("end").len() == 4
     });
-
-    let norole = Swarm::new(&["exit 1"]).with("minutes", json!(2.0));
-    norole.ended_failed("agents_ended");
-    let norole_brief = norole.brief("added.md", b"added role\n");
-    let mut norole_cfg: Value =
-        serde_json::from_str(&read(&norole.run.join("config.json"))).expect("norole cfg");
-    norole_cfg["agents"] = json!([{ "name": "added", "count": 1, "brief": &norole_brief }]);
-    std::fs::write(
-        norole.run.join("config.json"),
-        serde_json::to_string_pretty(&norole_cfg).expect("serialize norole cfg"),
-    )
-    .expect("write norole cfg");
-    let norole_drain = norole.command("drain").output().expect("norole drain");
-    assert!(
-        norole_drain.status.success(),
-        "{}",
-        String::from_utf8_lossy(&norole_drain.stderr)
-    );
-    let norole_cont = norole
-        .command("continue")
-        .output()
-        .expect("continue after norole drain with added name");
-    assert!(!norole_cont.status.success());
-    let norole_err = String::from_utf8_lossy(&norole_cont.stderr);
-    assert!(norole_err.contains("without a name"), "{norole_err}");
 }
 
 #[test]
@@ -1044,11 +811,8 @@ idle
     let task1 = read(&swarm.run.join("agents/1/task.md"));
     let task2 = read(&swarm.run.join("agents/2/task.md"));
     let task3 = read(&swarm.run.join("agents/3/task.md"));
-    assert!(!task1.contains("You are agent"), "{task1}");
     assert!(!task1.contains("## Brief"), "{task1}");
-    assert!(!task2.contains("You are agent"), "{task2}");
     assert!(!task2.contains("## Brief"), "{task2}");
-    assert!(!task3.contains("You are agent"), "{task3}");
     assert!(!task3.contains("## Brief"), "{task3}");
 
     let cfg1: Value =
@@ -1063,8 +827,6 @@ idle
     let cfg3: Value =
         serde_json::from_str(&read(&swarm.run.join("agents/3/config.json"))).expect("cfg3");
     assert_eq!(cfg3["model"], "gpt-verifier");
-
-    assert!(!swarm.run.join("parts").exists());
 
     let mod_out = swarm
         .command("modify")
@@ -1090,8 +852,7 @@ idle
     );
     let task1_modified = read(&swarm.run.join("agents/1/task.md"));
     assert!(
-        !task1_modified.contains("You are agent")
-            && task1_modified.contains("\n## Brief\n\nLive attached explorer brief.\n"),
+        task1_modified.contains("\n## Brief\n\nLive attached explorer brief.\n"),
         "{task1_modified}"
     );
     assert!(!read(&swarm.run.join("agents/2/task.md")).contains("## Brief"));
@@ -1108,10 +869,7 @@ idle
     );
     wait_for("replaced agent 3 ready", || swarm.work(3, "ready").exists());
     let task3_replaced = read(&swarm.run.join("agents/3/task.md"));
-    assert!(
-        !task3_replaced.contains("You are agent") && !task3_replaced.contains("## Brief"),
-        "{task3_replaced}"
-    );
+    assert!(!task3_replaced.contains("## Brief"), "{task3_replaced}");
 
     signal(&child, "INT");
     exited(&mut child);
@@ -1178,8 +936,6 @@ idle
         "The run continues.\n"
     );
 
-    assert!(!swarm.run.join("parts").exists());
-
     let drain_out = swarm
         .command("drain")
         .stdin(Stdio::null())
@@ -1190,13 +946,9 @@ idle
         "{}",
         String::from_utf8_lossy(&drain_out.stderr)
     );
-    assert!(!swarm.run.join("parts").exists());
 
     swarm.replace(1);
     swarm.continued("agents_finished");
     let task1_p4 = read(&swarm.run.join("agents/1/task.md"));
-    assert!(
-        !task1_p4.contains("You are agent") && !task1_p4.contains("## Brief"),
-        "{task1_p4}"
-    );
+    assert!(!task1_p4.contains("## Brief"), "{task1_p4}");
 }

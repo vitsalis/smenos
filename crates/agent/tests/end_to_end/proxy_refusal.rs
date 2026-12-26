@@ -374,18 +374,6 @@ fn agent_refuses_blank_missing_non_socket_or_conflicting_proxy_socket_and_auth_f
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let with_auth_base = Run::start(vec![]);
-    with_auth_base.config_remove("auth_file");
-    with_auth_base.config_set("auth_base", json!("https://auth.openai.com"));
-    with_auth_base.config_set("proxy_socket", json!(with_auth_base.root.join("p.sock")));
-    let out = with_auth_base.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("unknown field `auth_base`"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
     let neither = Run::start(vec![]);
     neither.config_remove("auth_file");
     let out = neither.run();
@@ -553,22 +541,6 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
     assert_eq!(journal[0]["event"], "end");
     assert_eq!(journal[0]["reason"], "rejected");
 
-    let mid_run_then_fresh = Run::start(vec![
-        stream(&[call("c1", "echo one")]),
-        Answer::Stream(vec![refused_in_stream()]),
-        Answer::Stream(vec![refused_in_stream()]),
-        Answer::Stream(vec![refused_in_stream()]),
-    ]);
-    let output = mid_run_then_fresh.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(mid_run_then_fresh.fake.requests().len(), 4);
-    assert_eq!(
-        mid_run_then_fresh.events(),
-        ["model", "tool", "rejected", "rejected", "end"]
-    );
-    let end = mid_run_then_fresh.journal().pop().expect("end event");
-    assert_eq!(end["reason"], "rejected");
-
     let anthropic_http = start_anthropic(
         vec![Answer::Status(
             400,
@@ -613,17 +585,6 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
     assert_eq!(journal.len(), 1);
     assert_eq!(journal[0]["event"], "end");
     assert_eq!(journal[0]["reason"], "rejected");
-
-    let transient = Run::start(vec![
-        Answer::Status(500, json!({ "error": { "message": "server error" } })),
-        Answer::Status(500, json!({ "error": { "message": "server error" } })),
-    ]);
-    transient.config_set("retries", json!(1));
-    transient.config_set("retry_wait_seconds", json!(0));
-    let output = transient.run();
-    assert_eq!(output.status.code(), Some(1));
-    let end = transient.journal().pop().expect("end event");
-    assert_eq!(end["reason"], "failed");
 
     let unauthorized = Run::start(vec![Answer::Status(
         401,

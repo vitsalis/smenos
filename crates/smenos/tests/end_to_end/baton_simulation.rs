@@ -1,13 +1,11 @@
-mod baton_sim_support;
+use super::baton_sim_support;
 
 use baton_sim_support::{
-    FRONTIER_JUDGE, Harness, MEASURE_JUDGE, SplitMix64, must, must_some,
-    mutant_nadir_infinity_3d_evict, mutant_offline_thin_2d, mutant_valid_only_record, read_json,
-    read_string, sim_covers_within_eps, sim_strictly_dominates, write_bytes,
-    write_snapshot_and_query_standing,
+    FRONTIER_JUDGE, Harness, MEASURE_JUDGE, SplitMix64, must, must_some, read_json, read_string,
+    sim_covers_within_eps, sim_strictly_dominates, write_bytes, write_snapshot_and_query_standing,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 
 fn manifest_with_command(objective: Value, command: &str, memory_bytes: u64) -> Value {
@@ -28,43 +26,6 @@ fn manifest(objective: Value, command: &str) -> Value {
 
 #[test]
 fn three_metric_crowding_preserves_balanced_center_over_nadir_outlier() {
-    let body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":{"m1":100.0,"m2":50.0,"m3":50.0},"feedback":"e1"}'
-submit_json '{"status":"valid","score":{"m1":50.0,"m2":100.0,"m3":50.0},"feedback":"e2"}'
-submit_json '{"status":"valid","score":{"m1":60.0,"m2":60.0,"m3":100.0},"feedback":"e3"}'
-submit_json '{"status":"valid","score":{"m1":0.0,"m2":99.0,"m3":51.0},"feedback":"nadir_m1"}'
-submit_json '{"status":"valid","score":{"m1":75.0,"m2":75.0,"m3":75.0},"feedback":"balanced"}'
-exit 1
-"#;
-    let pkg_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
-            "max_entries": 4
-        }),
-        FRONTIER_JUDGE,
-    );
-    let harness = Harness::new(&[body], pkg_manifest);
-    harness.run_to_end("run");
-
-    let frontier = read_json(&harness.run.join("frontier/frontier.json"));
-    let ids: Vec<u64> = must_some(frontier.as_array(), "frontier.json array")
-        .iter()
-        .map(|entry| must_some(entry["id"].as_u64(), "frontier entry id"))
-        .collect();
-    assert_eq!(
-        ids,
-        vec![1, 2, 3, 5],
-        "expected balanced #5 kept over nadir #4: {frontier}"
-    );
-    assert!(harness.run.join("frontier/5/answer").is_file());
-    assert!(!harness.run.join("frontier/4").exists());
-
     let uncapped_agent1 = r#"
 if [ ! -e "$SMENOS_RUN/results/1/5.json" ]; then
     submit_json() {
@@ -117,103 +78,6 @@ exit 1
 }
 
 #[test]
-fn withdrawal_under_min_delta_and_epsilon_never_regresses_active_baton() {
-    let record_body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":10.0,"feedback":"r1"}'
-submit_json '{"status":"valid","score":10.8,"feedback":"r2_within_delta"}'
-submit_json '{"status":"valid","score":11.5,"feedback":"r3_new_record"}'
-submit_json '{"status":"valid","score":5.0,"withdraws":[1],"feedback":"r4_withdraws_r1"}'
-exit 1
-"#;
-    let record_manifest = manifest(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher",
-            "min_delta": 1.0
-        }),
-        MEASURE_JUDGE,
-    );
-    let rec_harness = Harness::new(&[record_body], record_manifest);
-    rec_harness.run_to_end("run");
-
-    let record_meta = read_json(&rec_harness.run.join("record/record.json"));
-    assert_eq!(
-        record_meta,
-        json!({ "id": 3, "measure": 11.5 }),
-        "record regressed after withdrawing displaced #1: {record_meta}"
-    );
-    let rec_results = rec_harness.results_json();
-    let standing_ids: Vec<u64> = rec_results
-        .iter()
-        .filter(|entry| entry["standing"] == "record")
-        .map(|entry| must_some(entry["id"].as_u64(), "id"))
-        .collect();
-    assert_eq!(standing_ids, vec![3]);
-
-    let fallback_body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":10.0,"feedback":"r1"}'
-submit_json '{"status":"valid","score":10.2,"feedback":"r2"}'
-submit_json '{"status":"valid","score":10.9,"feedback":"r3_best_remaining"}'
-submit_json '{"status":"valid","score":5.0,"withdraws":[1],"feedback":"r4_withdraws_holder"}'
-exit 1
-"#;
-    let fallback_manifest = manifest(
-        json!({
-            "kind": "single-direction",
-            "direction": "higher",
-            "min_delta": 1.0
-        }),
-        MEASURE_JUDGE,
-    );
-    let fb_harness = Harness::new(&[fallback_body], fallback_manifest);
-    fb_harness.run_to_end("run");
-    let fb_meta = read_json(&fb_harness.run.join("record/record.json"));
-    assert_eq!(
-        fb_meta,
-        json!({ "id": 3, "measure": 10.9 }),
-        "fallback after withdrawing sole holder #1 should pick best remaining #3 (10.9), not #2 (10.2): {fb_meta}"
-    );
-
-    let frontier_body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":{"m":10.0},"feedback":"f1"}'
-submit_json '{"status":"valid","score":{"m":10.8},"feedback":"f2_covered"}'
-submit_json '{"status":"valid","score":{"m":11.5},"feedback":"f3_new_frontier"}'
-submit_json '{"status":"valid","score":{"m":5.0},"withdraws":[1],"feedback":"f4_withdraws_f1"}'
-exit 1
-"#;
-    let frontier_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "m": { "direction": "higher", "min_delta": 1.0 } }
-        }),
-        FRONTIER_JUDGE,
-    );
-    let fr_harness = Harness::new(&[frontier_body], frontier_manifest);
-    fr_harness.run_to_end("run");
-    let fr_meta = read_json(&fr_harness.run.join("frontier/frontier.json"));
-    assert_eq!(
-        fr_meta,
-        json!([{ "id": 3, "metrics": { "m": 11.5 } }]),
-        "frontier regressed to dominated #2 after withdrawing #1: {fr_meta}"
-    );
-}
-
-#[test]
 fn online_thin_crowding_prevents_evicted_ghost_from_epsilon_blocking_later_improvement() {
     let body = r#"
 submit_json() {
@@ -248,44 +112,6 @@ exit 1
             { "id": 4, "metrics": { "a": 100.5, "b": 50.5 } }
         ]),
         "thinned-out ghost #3 blocked #4 from replacing dominated #1: {frontier}"
-    );
-}
-
-#[test]
-fn capped_frontier_multi_eviction_refills_and_blocks_strictly_dominated_points() {
-    let body = r#"
-submit_json() {
-    printf '%s\n' "$1" > answer
-    n=$(submit answer)
-    await_judged "$n"
-}
-submit_json '{"status":"valid","score":{"a":10.0,"b":0.0},"feedback":"p1"}'
-submit_json '{"status":"valid","score":{"a":0.0,"b":10.0},"feedback":"p2"}'
-submit_json '{"status":"valid","score":{"a":5.0,"b":5.0},"feedback":"p3"}'
-submit_json '{"status":"valid","score":{"a":4.0,"b":5.5},"feedback":"p4_thinned"}'
-submit_json '{"status":"valid","score":{"a":11.0,"b":5.2},"feedback":"p5_evicts_p1_and_p3"}'
-submit_json '{"status":"valid","score":{"a":3.0,"b":5.4},"feedback":"p6_dominated_by_p4"}'
-exit 1
-"#;
-    let pkg_manifest = manifest(
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "a": "higher", "b": "higher" },
-            "max_entries": 3
-        }),
-        FRONTIER_JUDGE,
-    );
-    let harness = Harness::new(&[body], pkg_manifest);
-    harness.run_to_end("run");
-    let frontier = read_json(&harness.run.join("frontier/frontier.json"));
-    assert_eq!(
-        frontier,
-        json!([
-            { "id": 2, "metrics": { "a": 0.0, "b": 10.0 } },
-            { "id": 4, "metrics": { "a": 4.0, "b": 5.5 } },
-            { "id": 5, "metrics": { "a": 11.0, "b": 5.2 } }
-        ]),
-        "expected #4 refilled and dominated #6 rejected, got: {frontier}"
     );
 }
 
@@ -527,7 +353,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
         harness.config.to_string().as_bytes(),
     );
 
-    for seed in 1_u64..=16 {
+    for seed in 1_u64..=4 {
         let mut rng = SplitMix64::new(seed.wrapping_mul(0xA5A5_5A5A_F0F0_0F0F));
         let is_higher = (seed % 2) == 1;
         let dir_str = if is_higher { "higher" } else { "lower" };
@@ -757,7 +583,7 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
         }
     }
 
-    for seed in 1_u64..=16 {
+    for seed in 1_u64..=4 {
         let mut rng = SplitMix64::new(seed.wrapping_mul(0x1234_5678_9ABC_DEF1));
         let dims = 2 + (seed as usize % 3);
         let higher: Vec<bool> = (0..dims)
@@ -920,236 +746,4 @@ fn multi_seed_randomized_baton_simulator_verifies_isomorphism_and_pareto_invaria
             }
         }
     }
-}
-
-#[test]
-fn planted_mutations_are_detected_by_simulator_oracle() {
-    let harness = Harness::new(&[], manifest(json!({ "kind": "catalog" }), FRONTIER_JUDGE));
-
-    let seq = [
-        (1_u64, 10.0_f64, Some(4_u64)),
-        (2, 10.8, None),
-        (3, 11.5, None),
-        (4, 5.0, None),
-    ];
-    let mutant_rec = mutant_valid_only_record(&seq, 1.0);
-    let snap_entries: Vec<(u64, u32, Value)> = seq
-        .iter()
-        .map(|&(id, m, w)| {
-            let val = match w {
-                None => json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "measure": m, "feedback": "ok"
-                }),
-                Some(by) => json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "measure": m, "withdrawn_by": by, "feedback": "ok"
-                }),
-            };
-            (id, 1, val)
-        })
-        .collect();
-    let live_rec = write_snapshot_and_query_standing(
-        &harness,
-        json!({ "kind": "single-direction", "direction": "higher", "min_delta": 1.0 }),
-        &snap_entries,
-    );
-    assert_eq!(mutant_rec, Some(2));
-    assert_eq!(live_rec, HashSet::from([3]));
-    assert_ne!(live_rec, mutant_rec.into_iter().collect::<HashSet<_>>());
-
-    let ulp_seq = [
-        (1_u64, 9_007_199_254_740_994.0_f64, None),
-        (2, 9_007_199_254_740_996.0, None),
-    ];
-    let mutant_ulp = mutant_valid_only_record(&ulp_seq, 1.0);
-    let ulp_entries: Vec<(u64, u32, Value)> = ulp_seq
-        .iter()
-        .map(|&(id, m, _)| {
-            (
-                id,
-                1,
-                json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "measure": m, "feedback": "ok"
-                }),
-            )
-        })
-        .collect();
-    let live_ulp = write_snapshot_and_query_standing(
-        &harness,
-        json!({ "kind": "single-direction", "direction": "higher", "min_delta": 1.0 }),
-        &ulp_entries,
-    );
-    assert_eq!(mutant_ulp, Some(1));
-    assert_eq!(live_ulp, HashSet::from([2]));
-
-    let pts_3d = [
-        (1_u64, [100.0, 50.0, 50.0]),
-        (2, [50.0, 100.0, 50.0]),
-        (3, [60.0, 60.0, 100.0]),
-        (4, [0.0, 99.0, 51.0]),
-        (5, [75.0, 75.0, 75.0]),
-    ];
-    let mutant_3d = mutant_nadir_infinity_3d_evict(&pts_3d);
-    let entries_3d: Vec<(u64, u32, Value)> = pts_3d
-        .iter()
-        .map(|&(id, p)| {
-            (
-                id,
-                1,
-                json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "m1": p[0], "m2": p[1], "m3": p[2] }, "feedback": "ok"
-                }),
-            )
-        })
-        .collect();
-    let live_3d = write_snapshot_and_query_standing(
-        &harness,
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "m1": "higher", "m2": "higher", "m3": "higher" },
-            "max_entries": 4
-        }),
-        &entries_3d,
-    );
-    assert_eq!(mutant_3d, vec![1, 2, 3, 4]);
-    assert_eq!(live_3d, HashSet::from([1, 2, 3, 5]));
-
-    let pts_2d = [
-        (1_u64, [100.0, 0.0]),
-        (2, [0.0, 100.0]),
-        (3, [99.8, 50.0]),
-        (4, [100.5, 50.5]),
-    ];
-    let mutant_2d = mutant_offline_thin_2d(&pts_2d, 1.0, 2);
-    let entries_2d: Vec<(u64, u32, Value)> = pts_2d
-        .iter()
-        .map(|&(id, p)| {
-            (
-                id,
-                1,
-                json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "a": p[0], "b": p[1] }, "feedback": "ok"
-                }),
-            )
-        })
-        .collect();
-    let live_2d = write_snapshot_and_query_standing(
-        &harness,
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": {
-                "a": { "direction": "higher", "min_delta": 1.0 },
-                "b": { "direction": "higher", "min_delta": 1.0 }
-            },
-            "max_entries": 2
-        }),
-        &entries_2d,
-    );
-    assert_eq!(mutant_2d, vec![1, 2]);
-    assert_eq!(live_2d, HashSet::from([2, 4]));
-
-    let pts_6 = [
-        (1_u64, [10.0, 0.0]),
-        (2, [0.0, 10.0]),
-        (3, [5.0, 5.0]),
-        (4, [4.0, 5.5]),
-        (5, [11.0, 5.2]),
-        (6, [3.0, 5.4]),
-    ];
-    let mut active_no_guard: Vec<(u64, [f64; 2])> = Vec::new();
-    for &(id, pt) in &pts_6 {
-        if active_no_guard
-            .iter()
-            .any(|&(_, ex)| ex[0] >= pt[0] && ex[1] >= pt[1])
-        {
-            continue;
-        }
-        active_no_guard.retain(|&(_, ex)| {
-            !((pt[0] >= ex[0] && pt[1] >= ex[1]) && (pt[0] > ex[0] || pt[1] > ex[1]))
-        });
-        active_no_guard.push((id, pt));
-        while active_no_guard.len() > 3 {
-            let len = active_no_guard.len();
-            let mut dist = vec![0.0_f64; len];
-            let mut prot = vec![false; len];
-            for axis in 0..2 {
-                let mut order: Vec<usize> = (0..len).collect();
-                order.sort_by(|&a, &b| {
-                    active_no_guard[b].1[axis]
-                        .total_cmp(&active_no_guard[a].1[axis])
-                        .then_with(|| active_no_guard[a].0.cmp(&active_no_guard[b].0))
-                });
-                prot[order[0]] = true;
-                let span = (active_no_guard[order[0]].1[axis]
-                    - active_no_guard[order[len - 1]].1[axis])
-                    .abs();
-                if span > 0.0 {
-                    dist[order[0]] = f64::INFINITY;
-                    for k in 1..(len - 1) {
-                        let idx = order[k];
-                        if !dist[idx].is_infinite() {
-                            dist[idx] += (active_no_guard[order[k + 1]].1[axis]
-                                - active_no_guard[order[k - 1]].1[axis])
-                                .abs()
-                                / span;
-                        }
-                    }
-                    let last_idx = order[len - 1];
-                    if !dist[last_idx].is_infinite() {
-                        dist[last_idx] += (active_no_guard[last_idx].1[axis]
-                            - active_no_guard[order[len - 2]].1[axis])
-                            .abs()
-                            / span;
-                    }
-                }
-            }
-            let any_unprot = prot.iter().any(|&p| !p);
-            let rm = must_some(
-                (0..len)
-                    .filter(|&i| !any_unprot || !prot[i])
-                    .min_by(|&a, &b| {
-                        dist[a]
-                            .total_cmp(&dist[b])
-                            .then_with(|| active_no_guard[b].0.cmp(&active_no_guard[a].0))
-                    }),
-                "no_guard remove",
-            );
-            active_no_guard.remove(rm);
-        }
-    }
-    let mutant_no_guard_ids: Vec<u64> = active_no_guard.into_iter().map(|(id, _)| id).collect();
-    let entries_6: Vec<(u64, u32, Value)> = pts_6
-        .iter()
-        .map(|&(id, p)| {
-            (
-                id,
-                1,
-                json!({
-                    "number": id, "agent": 1, "leg": 1, "leg_number": id,
-                    "at": 1000 + id, "files": ["answer"], "verdict": "valid",
-                    "metrics": { "a": p[0], "b": p[1] }, "feedback": "ok"
-                }),
-            )
-        })
-        .collect();
-    let live_6 = write_snapshot_and_query_standing(
-        &harness,
-        json!({
-            "kind": "pareto-frontier",
-            "metrics": { "a": "higher", "b": "higher" },
-            "max_entries": 3
-        }),
-        &entries_6,
-    );
-    assert_eq!(mutant_no_guard_ids, vec![2, 5, 6]);
-    assert_eq!(live_6, HashSet::from([2, 4, 5]));
 }

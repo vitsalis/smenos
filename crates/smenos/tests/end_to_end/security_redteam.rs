@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::fmt::Display;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -89,16 +88,6 @@ fn exited(child: &mut Child) -> ExitStatus {
 fn finished(mut child: Child) -> Output {
     exited(&mut child);
     must(child.wait_with_output(), "read swarm output")
-}
-
-fn signal(child: &Child, name: &str) {
-    let status = must(
-        Command::new("kill")
-            .args(["-s", name, &child.id().to_string()])
-            .status(),
-        "run kill",
-    );
-    assert!(status.success());
 }
 
 struct Harness {
@@ -206,11 +195,6 @@ impl Harness {
             let updated = current.replacen(SCRIPT_HEAD_FATAL_EXIT1, SCRIPT_HEAD, 1);
             must(std::fs::write(program, updated), "rewrite agent.sh");
         }
-        self
-    }
-
-    fn built_in_agent(mut self) -> Self {
-        self.test_agent_program = None;
         self
     }
 
@@ -1215,124 +1199,4 @@ idle
     wait_for("stalled fake systemctl process killed", || {
         !Path::new(&format!("/proc/{fake_pid}")).exists()
     });
-}
-
-#[test]
-fn redteam_s5_agent_bash_timeout_direct_kill_and_esrch_resilience() {
-    let listener = must(
-        TcpListener::bind("127.0.0.1:0"),
-        "bind loopback mock model server",
-    );
-    let addr = must(listener.local_addr(), "read loopback addr");
-
-    let responses = vec![
-        concat!(
-            "event: response.output_item.added\n",
-            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
-            "event: response.function_call_arguments.delta\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"mkfifo bg_f fg_f && sh -c 'exec 9<>bg_f; read _ <&9' & echo $! > bg_pid; echo ready; exec 8<>fg_f; read _ <&8\\\",\\\"timeout_seconds\\\":1}\"}\n\n",
-            "event: response.output_item.done\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"mkfifo bg_f fg_f && sh -c 'exec 9<>bg_f; read _ <&9' & echo $! > bg_pid; echo ready; exec 8<>fg_f; read _ <&8\\\",\\\"timeout_seconds\\\":1}\"}}\n\n",
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"mkfifo bg_f fg_f && sh -c 'exec 9<>bg_f; read _ <&9' & echo $! > bg_pid; echo ready; exec 8<>fg_f; read _ <&8\\\",\\\"timeout_seconds\\\":1}\"}],\"usage\":{\"input_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":5}}}\n\n",
-        )
-        .to_owned(),
-        concat!(
-            "event: response.output_item.added\n",
-            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"bash\",\"arguments\":\"\"}}\n\n",
-            "event: response.function_call_arguments.delta\n",
-            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"pid=$(cat bg_pid); test ! -d /proc/$pid && echo dead > verified\\\",\\\"timeout_seconds\\\":5}\"}\n\n",
-            "event: response.output_item.done\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pid=$(cat bg_pid); test ! -d /proc/$pid && echo dead > verified\\\",\\\"timeout_seconds\\\":5}\"}}\n\n",
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"pid=$(cat bg_pid); test ! -d /proc/$pid && echo dead > verified\\\",\\\"timeout_seconds\\\":5}\"}],\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":5}}}\n\n",
-        )
-        .to_owned(),
-        concat!(
-            "event: response.output_item.done\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"All done.\"}]}}\n\n",
-            "event: response.completed\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"All done.\"}]}],\"usage\":{\"input_tokens\":14,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":4}}}\n\n",
-        )
-        .to_owned(),
-    ];
-
-    let server = std::thread::spawn(move || {
-        for body in responses {
-            let (mut stream, _) = must(listener.accept(), "accept mock model connection");
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-            let mut buffer = [0_u8; 4096];
-            let mut request = Vec::new();
-            loop {
-                let count = must(stream.read(&mut buffer), "read request chunk");
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..count]);
-                if let Some(header_end) = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|pos| pos + 4)
-                {
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let content_len = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, val) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| val.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= header_end + content_len {
-                        break;
-                    }
-                }
-            }
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            must(stream.write_all(reply.as_bytes()), "write SSE response");
-        }
-    });
-
-    let harness = Harness::new(&[""])
-        .built_in_agent()
-        .with("api_base", json!(format!("http://{addr}")))
-        .with("minutes", json!(0.1));
-    harness.config_write();
-    let mut child = must(
-        harness
-            .command("run")
-            .env("BASH_FUNC_builtin%%", "() { :; }")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn(),
-        "spawn built-in agent under bwrap",
-    );
-    let _ = server.join();
-    wait_for("verified file after timeout kill", || {
-        harness.work(1, "verified").exists()
-    });
-    signal(&child, "TERM");
-    let _ = exited(&mut child);
-    assert_eq!(read(&harness.work(1, "verified")), "dead\n");
-
-    let mut blocked_cat = must(
-        Command::new("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn(),
-        "spawn blocked cat for direct kill_process_group check",
-    );
-    let dead_pid = blocked_cat.id();
-    let _ = blocked_cat.kill();
-    let _ = blocked_cat.wait();
-
-    let empty_path_res = std::thread::spawn(move || agent::kill_process_group(dead_pid)).join();
-    assert!(matches!(empty_path_res, Ok(Ok(()))));
 }

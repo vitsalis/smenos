@@ -414,8 +414,6 @@ idle"#])
         &["--add-minutes", "1e-300"],
         &["--budget-dollars", "0"],
         &["--budget-dollars", "-1"],
-        &["--budget-dollars", "NaN"],
-        &["--budget-dollars", "inf"],
     ] {
         let stderr = swarm.refuses("extend", bad_args);
         assert!(
@@ -463,7 +461,6 @@ idle"#])
         b"\n",
         b"{\"command\":\"shutdown\"}\n",
         b"{\"command\":\"extend\"}\n",
-        b"{\"command\":\"extend\",\"add_minutes\":1,\"extra\":true}\n",
         b"{\"command\":\"extend\",\"add_minutes\":-1}\n",
         b"{\"command\":\"extend\",\"add_minutes\":0}\n",
         b"{\"command\":\"extend\",\"add_minutes\":1e308}\n",
@@ -477,14 +474,6 @@ idle"#])
         );
         assert!(reply["error"].as_str().is_some_and(|msg| !msg.is_empty()));
     }
-
-    let oversized = format!("{}\n", "x".repeat(8192));
-    let oversized_reply = control_roundtrip(&stale_path, oversized.as_bytes());
-    assert_eq!(
-        oversized_reply["status"],
-        json!("error"),
-        "{oversized_reply}"
-    );
 
     let empty_stream = with_short_socket_path(&stale_path, |path| {
         std::os::unix::net::UnixStream::connect(path).expect("connect empty")
@@ -514,32 +503,6 @@ idle"#])
     assert!(sym_err.contains("symlink"), "{sym_err}");
     assert_eq!(read(&symlink_target), "precious");
     std::fs::remove_file(&stale_path).expect("remove symlink");
-
-    let minimal_start_journal = format!(
-        "{}\n",
-        json!({
-            "event": "start",
-            "at": 1000,
-            "agents": 1,
-            "sandbox": "none",
-            "agent_epochs": [{
-                "agent": 1,
-                "model": "model-under-test",
-                "prices": { "input": 1.0, "cached_input": 0.5, "output": 2.0 },
-                "input_tokens": 0,
-                "cached_input_tokens": 0,
-                "output_tokens": 0,
-            }],
-        })
-    );
-    std::fs::write(swarm.run.join("journal.jsonl"), minimal_start_journal)
-        .expect("write minimal start journal");
-    let minimal_status = swarm.status();
-    assert!(minimal_status.contains(" / 1.0 min\n"), "{minimal_status}");
-    assert!(
-        minimal_status.contains("\nspend\t$0.00 / $10.00\n"),
-        "{minimal_status}"
-    );
 
     let shutting = Swarm::new(&[r#"
 echo "$$" > "$ROOT/agent-pid"

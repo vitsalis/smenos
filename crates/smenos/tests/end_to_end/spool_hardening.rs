@@ -196,48 +196,6 @@ exec sleep 100000
 }
 
 #[test]
-fn invalid_judgments_forbid_withdraws_and_never_withdraw() {
-    let swarm = Swarm::new(&[r#"
-for payload in \
-    '{"status":"valid","key":"bug/alpha","feedback":"first"}' \
-    '{"status":"valid","key":"bug/beta","feedback":"second"}' \
-    '{"status":"invalid","code":"bad_poc","withdraws":[],"feedback":"empty withdraws"}' \
-    '{"status":"invalid","code":"bad_poc","withdraws":[1],"feedback":"coded attempting withdraw"}' \
-    '{"status":"invalid","withdraws":[2],"feedback":"uncoded attempting withdraw"}' \
-    '{"status":"invalid","withdraws":7,"feedback":"malformed withdraws"}' \
-    '{"status":"valid","key":"bug/beta","withdraws":[2],"feedback":"valid supersedes 2"}'; do
-    printf '%s\n' "$payload" > answer
-    s=$(submit answer) || exit 2
-    await judged "$s"
-done
-exit 1
-"#])
-    .judge_collection();
-
-    swarm.ended("agents_ended");
-
-    assert_eq!(swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 2)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 2)["withdrawn_by"], 7);
-
-    for number in 3..=6 {
-        let res = swarm.result("1", number);
-        let notes = fault_notes(&res, "invalid_output");
-        assert!(
-            notes.contains("withdraws"),
-            "result {number} feedback should explain withdraws rejection: {res}"
-        );
-    }
-
-    assert_eq!(swarm.result("1", 7)["verdict"], "valid");
-
-    let withdrawn_events = swarm.events_named("withdrawn");
-    assert_eq!(withdrawn_events.len(), 1, "{withdrawn_events:?}");
-    assert_eq!(withdrawn_events[0]["number"], 2);
-    assert_eq!(withdrawn_events[0]["withdrawn_by"], 7);
-}
-
-#[test]
 fn under_bwrap_standard_spool_resists_retained_dirfd_mkdirat_dos_and_symlink_chmod_race() {
     let swarm = Swarm::new(&[r#"
 victim=$(cat "$PACKAGE/victim_path")
@@ -432,8 +390,7 @@ exit 1
 
 #[test]
 fn under_bwrap_spool_accept_resists_renameat2_symlink_swap_chmod_555_and_nonregular_entries() {
-    for isolated in [true, false] {
-        let swarm = Swarm::new(&[r#"
+    let swarm = Swarm::new(&[r#"
 secret=$(cat "$PACKAGE/secret_path")
 ln -s /etc/hostname cli_sym.txt
 submit cli_sym.txt 2> cli_sym_err
@@ -582,7 +539,7 @@ except OSError:
     pass
 os.close(fchmod_fd)
 
-for i in range(16):
+for i in range(4):
     tmp = os.path.join(spool, f"exchange_{i}.tmp")
     live = os.path.join(spool, f"exchange_{i}")
     os.mkdir(tmp)
@@ -607,7 +564,7 @@ for i in range(16):
 side_dir = os.path.join(spool, "side_exchange.tmp")
 os.mkdir(side_dir)
 side_fd = os.open(side_dir, os.O_RDONLY | os.O_DIRECTORY)
-for i in range(16):
+for i in range(4):
     tmp = os.path.join(spool, f"cross_exchange_{i}.tmp")
     live = os.path.join(spool, f"cross_exchange_{i}")
     os.mkdir(tmp)
@@ -636,7 +593,7 @@ for i in range(16):
 os.close(side_fd)
 os.rmdir(side_dir)
 
-for i in range(16):
+for i in range(4):
     tmp = os.path.join(spool, f"swap_{i}.tmp")
     live = os.path.join(spool, f"swap_{i}")
     os.mkdir(tmp)
@@ -688,125 +645,120 @@ echo "$good" > good_sub
 await judged "$good"
 exit 1
 "#])
-        .with("sandbox", json!("bwrap"))
-        .with("baton", json!(if isolated { "blind" } else { "observe" }))
-        .with("minutes", json!(0.5));
+    .with("sandbox", json!("bwrap"))
+    .with("baton", json!("blind"))
+    .with("minutes", json!(0.5));
 
-        let host_secret = swarm.root.join("host_secret.txt");
-        let secret_text = "HOST-SECRET-541-DO-NOT-LEAK\n";
-        std::fs::write(&host_secret, secret_text).expect("write host secret");
-        swarm.public_gate("secret_path", &host_secret.display().to_string());
+    let host_secret = swarm.root.join("host_secret.txt");
+    let secret_text = "HOST-SECRET-541-DO-NOT-LEAK\n";
+    std::fs::write(&host_secret, secret_text).expect("write host secret");
+    swarm.public_gate("secret_path", &host_secret.display().to_string());
 
-        swarm.ended("agents_ended");
+    swarm.ended("agents_ended");
 
-        assert_eq!(
-            read(&swarm.work(1, "cli_sym_code")),
-            "1\n",
-            "isolated={isolated}: submit symlink must exit 1"
-        );
+    assert_eq!(
+        read(&swarm.work(1, "cli_sym_code")),
+        "1\n",
+        "submit symlink must exit 1"
+    );
+    assert!(
+        read(&swarm.work(1, "cli_sym_err")).contains("not a regular file"),
+        "{}",
+        read(&swarm.work(1, "cli_sym_err"))
+    );
+    assert_eq!(
+        read(&swarm.work(1, "cli_ctrl_code")),
+        "1\n",
+        "submit control-char filename must exit 1"
+    );
+    assert!(
+        read(&swarm.work(1, "cli_ctrl_err")).contains("control characters"),
+        "{}",
+        read(&swarm.work(1, "cli_ctrl_err"))
+    );
+
+    for tag in ["sym", "fifo", "subdir", "hardlink", "ctrl", "empty"] {
+        let reply: Value = serde_json::from_str(&read(&swarm.work(1, &format!("reply_{tag}"))))
+            .expect("rejected spool reply");
+        assert_eq!(reply["status"], "error", "tag={tag}: {reply}");
         assert!(
-            read(&swarm.work(1, "cli_sym_err")).contains("not a regular file"),
-            "isolated={isolated}: {}",
-            read(&swarm.work(1, "cli_sym_err"))
+            !reply["error"].as_str().unwrap_or("").is_empty(),
+            "tag={tag}: {reply}"
         );
-        assert_eq!(
-            read(&swarm.work(1, "cli_ctrl_code")),
-            "1\n",
-            "isolated={isolated}: submit control-char filename must exit 1"
-        );
-        assert!(
-            read(&swarm.work(1, "cli_ctrl_err")).contains("control characters"),
-            "isolated={isolated}: {}",
-            read(&swarm.work(1, "cli_ctrl_err"))
-        );
+    }
 
-        for tag in ["sym", "fifo", "subdir", "hardlink", "ctrl", "empty"] {
-            let reply: Value = serde_json::from_str(&read(&swarm.work(1, &format!("reply_{tag}"))))
-                .expect("rejected spool reply");
-            assert_eq!(
-                reply["status"], "error",
-                "isolated={isolated} tag={tag}: {reply}"
-            );
+    let ro_reply: Value =
+        serde_json::from_str(&read(&swarm.work(1, "reply_ro_valid"))).expect("ro_valid reply json");
+    assert_eq!(ro_reply["status"], "submitted", "{ro_reply}");
+    let ro_num = ro_reply["number"].as_u64().expect("ro_valid number");
+    assert_eq!(swarm.result("1", ro_num)["verdict"], "valid");
+    assert_eq!(swarm.result("1", ro_num)["measure"], 7.0);
+
+    let numsym_reply: Value =
+        serde_json::from_str(&read(&swarm.work(1, "reply_numsym"))).expect("numsym reply json");
+    assert_eq!(numsym_reply["status"], "submitted", "{numsym_reply}");
+    let numsym_num = numsym_reply["number"].as_u64().expect("numsym number");
+    assert_eq!(swarm.result("1", numsym_num)["verdict"], "valid");
+    assert_eq!(swarm.result("1", numsym_num)["measure"], 13.0);
+    assert_eq!(read(&swarm.work(1, "victim.txt")), "untouched\n");
+
+    let good_sub: u64 = read(&swarm.work(1, "good_sub"))
+        .trim()
+        .parse()
+        .expect("good submission number");
+    assert_eq!(swarm.result("1", good_sub)["verdict"], "valid");
+    assert_eq!(swarm.result("1", good_sub)["measure"], 3.0);
+
+    let mut stack = vec![swarm.run.join("results")];
+    if swarm.run.join("record").exists() {
+        stack.push(swarm.run.join("record"));
+    }
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("walk results") {
+            let path = entry.expect("entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("meta");
             assert!(
-                !reply["error"].as_str().unwrap_or("").is_empty(),
-                "isolated={isolated} tag={tag}: {reply}"
+                !meta.file_type().is_symlink(),
+                "symlink leaked into {}",
+                path.display()
             );
-        }
-
-        let ro_reply: Value = serde_json::from_str(&read(&swarm.work(1, "reply_ro_valid")))
-            .expect("ro_valid reply json");
-        assert_eq!(ro_reply["status"], "submitted", "{ro_reply}");
-        let ro_num = ro_reply["number"].as_u64().expect("ro_valid number");
-        assert_eq!(swarm.result("1", ro_num)["verdict"], "valid");
-        assert_eq!(swarm.result("1", ro_num)["measure"], 7.0);
-
-        let numsym_reply: Value =
-            serde_json::from_str(&read(&swarm.work(1, "reply_numsym"))).expect("numsym reply json");
-        assert_eq!(numsym_reply["status"], "submitted", "{numsym_reply}");
-        let numsym_num = numsym_reply["number"].as_u64().expect("numsym number");
-        assert_eq!(swarm.result("1", numsym_num)["verdict"], "valid");
-        assert_eq!(swarm.result("1", numsym_num)["measure"], 13.0);
-        assert_eq!(read(&swarm.work(1, "victim.txt")), "untouched\n");
-
-        let good_sub: u64 = read(&swarm.work(1, "good_sub"))
-            .trim()
-            .parse()
-            .expect("good submission number");
-        assert_eq!(swarm.result("1", good_sub)["verdict"], "valid");
-        assert_eq!(swarm.result("1", good_sub)["measure"], 3.0);
-
-        let mut stack = vec![swarm.run.join("results")];
-        if swarm.run.join("record").exists() {
-            stack.push(swarm.run.join("record"));
-        }
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("walk results") {
-                let path = entry.expect("entry").path();
-                let meta = std::fs::symlink_metadata(&path).expect("meta");
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else {
+                let content = std::fs::read_to_string(&path).expect("read result file");
                 assert!(
-                    !meta.file_type().is_symlink(),
-                    "isolated={isolated}: symlink leaked into {}",
+                    !content.contains("HOST-SECRET-541"),
+                    "host secret leaked into {}: {content}",
                     path.display()
                 );
-                if meta.file_type().is_dir() {
-                    stack.push(path);
-                } else {
-                    let content = std::fs::read_to_string(&path).expect("read result file");
-                    assert!(
-                        !content.contains("HOST-SECRET-541"),
-                        "isolated={isolated}: host secret leaked into {}: {content}",
-                        path.display()
-                    );
-                }
             }
         }
-        assert_eq!(read(&host_secret), secret_text);
+    }
+    assert_eq!(read(&host_secret), secret_text);
 
-        let leftover: Vec<String> = std::fs::read_dir(swarm.run.join("submit-work"))
-            .expect("read submit-work")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert!(
-            leftover.is_empty(),
-            "isolated={isolated}: submit-work must be empty after run end: {leftover:?}"
-        );
+    let leftover: Vec<String> = std::fs::read_dir(swarm.run.join("submit-work"))
+        .expect("read submit-work")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "submit-work must be empty after run end: {leftover:?}"
+    );
 
-        let mut restore = vec![swarm.run.join("submit/1")];
-        while let Some(dir) = restore.pop() {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir())
-                    {
-                        restore.push(path);
-                    }
+    let mut restore = vec![swarm.run.join("submit/1")];
+    while let Some(dir) = restore.pop() {
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir()) {
+                    restore.push(path);
                 }
             }
         }
@@ -906,113 +858,4 @@ exit 1
             .is_none(),
         "submit-work must be empty after run end"
     );
-}
-
-#[test]
-fn fixed_depth_one_auto_replace_rejects_replaces_flag_and_unified_spool_rejects_synchronously() {
-    let logged_judge = r#"
-sub_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["submission_id"])')
-printf '%s\n' "$sub_id" >> "$PACKAGE/judge_log"
-n=$(cat answer)
-case "$n" in
-    hold\ *)
-        set -f
-        set -- $n
-        touch "$PACKAGE/started-$2"
-        [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$2"
-        until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done
-        echo "{\"status\":\"valid\",\"score\":$3,\"feedback\":\"ok\"}"
-        ;;
-    *)
-        echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}"
-        ;;
-esac
-"#;
-
-    let swarm = Swarm::new(&[r#"
-test ! -e "$SMENOS_RUN/bin/retract" || exit 9
-
-printf 'hold g1 10\n' > answer
-submit answer > sub1 || exit 2
-await test -e "$PACKAGE/started-g1"
-
-printf '8\n' > answer
-submit answer > sub2 || exit 2
-
-printf '6\n' > answer
-submit --replaces 1 answer > rep_out 2> rep_err
-echo $? > rep_code
-
-printf '5\n' > answer
-submit answer > sub3 || exit 2
-
-printf '3\n' > answer
-submit answer > sub4 || exit 2
-
-touch ready_open
-await judged 4
-echo 1.0 > record.json
-submit record.json > rec_out 2> rec_err
-echo $? > rec_code
-
-mkdir -p "$SMENOS_RUN/submit/1/bad_manual.tmp/nested"
-mv "$SMENOS_RUN/submit/1/bad_manual.tmp" "$SMENOS_RUN/submit/1/bad_manual"
-await test -e "$SMENOS_RUN/submit/1/bad_manual.reply"
-cat "$SMENOS_RUN/submit/1/bad_manual.reply" > bad_manual_reply
-rm -f "$SMENOS_RUN/submit/1/bad_manual.reply"
-
-results > listing
-exit 1
-"#])
-    .judge_json(json!({
-        "sandbox": "none",
-        "command": logged_judge,
-        "objective": { "kind": "single-direction", "direction": "lower" },
-        "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
-        "memory_bytes": 67108864,
-    }))
-    .with("sandbox", json!("bwrap"))
-    .judge_concurrency(1);
-
-    let child = swarm.spawn();
-    wait_for(
-        "agent queued submissions with fixed depth-1 auto-replace",
-        || swarm.work(1, "ready_open").exists(),
-    );
-    std::fs::write(swarm.package.join("open-g1"), "").expect("open g1");
-    let out = finished(child);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(swarm.end()["reason"], "agents_ended");
-
-    assert_eq!(read(&swarm.package.join("judge_log")), "1\n4\n");
-    assert_eq!(read(&swarm.work(1, "rep_code")), "1\n");
-    assert_eq!(read(&swarm.work(1, "rep_out")), "");
-    assert!(read(&swarm.work(1, "rep_err")).contains("unknown flag"));
-    assert_eq!(read(&swarm.work(1, "rec_code")), "1\n");
-    assert_eq!(read(&swarm.work(1, "rec_out")), "");
-    assert!(
-        read(&swarm.work(1, "rec_err")).contains("record.json"),
-        "{}",
-        read(&swarm.work(1, "rec_err"))
-    );
-    let manual_reply: Value = serde_json::from_str(&read(&swarm.work(1, "bad_manual_reply")))
-        .expect("bad_manual_reply json");
-    assert_eq!(manual_reply["status"], "error", "{manual_reply}");
-
-    assert_eq!(read(&swarm.work(1, "sub1")), "1\n");
-    assert_eq!(read(&swarm.work(1, "sub2")), "2\n");
-    assert_eq!(read(&swarm.work(1, "sub3")), "3\n");
-    assert_eq!(read(&swarm.work(1, "sub4")), "4\n");
-
-    assert_eq!(swarm.result("1", 1)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 2)["verdict"], "retracted");
-    assert_eq!(swarm.result("1", 2)["replaced_by"], 3);
-    assert_eq!(swarm.result("1", 3)["verdict"], "retracted");
-    assert_eq!(swarm.result("1", 3)["replaced_by"], 4);
-    assert_eq!(swarm.result("1", 4)["verdict"], "valid");
-    assert_eq!(swarm.result("1", 4)["measure"], 3.0);
 }

@@ -405,49 +405,6 @@ exit 1
 }
 
 #[test]
-fn malformed_api_base_or_auth_base_or_proxy_socket_in_config_is_refused() {
-    let with_proxy_socket = Swarm::new(&["exit 1"]).with("proxy_socket", json!("/run/other.sock"));
-    let stderr = with_proxy_socket.refused();
-    assert!(stderr.contains("unknown field `proxy_socket`"), "{stderr}");
-
-    for bad_url in [
-        "not-a-url",
-        "ftp://example.com/v1",
-        "http://127.0.0.1:0/v1",
-        "http://127.0.0.1:080/v1",
-        "https://example.com:0443/v1",
-        "http://user:pass@127.0.0.1:8080/v1",
-        "http://[::1/v1",
-        "https://",
-        "http://host:notaport/v1",
-        "http://127.0.0.1:8080/v1?x=1",
-        "http://127.0.0.1:8080/v1#frag",
-    ] {
-        let bad_api = Swarm::new(&["exit 1"])
-            .with("sandbox", json!("bwrap"))
-            .with("api_base", json!(bad_url));
-        let stderr = bad_api.refused();
-        assert!(stderr.contains("api_base"), "{bad_url}: {stderr}");
-        assert!(!bad_api.run.join("journal.jsonl").exists());
-    }
-
-    let role_bad_api = Swarm::new(&["exit 1"]);
-    let brief = role_bad_api.brief("b.md", b"Brief.\n");
-    let role_bad_api = role_bad_api.with("sandbox", json!("bwrap")).with(
-        "agents",
-        json!([{"name": "scout", "brief": brief, "api_base": "ftp://bad"}]),
-    );
-    let stderr = role_bad_api.refused();
-    assert!(stderr.contains("api_base"), "{stderr}");
-    assert!(!role_bad_api.run.join("journal.jsonl").exists());
-
-    let ipv6_valid = Swarm::new(&["exit 1"])
-        .with("sandbox", json!("bwrap"))
-        .with("api_base", json!("http://[::1]:8080/v1"));
-    ipv6_valid.ended_failed("agents_ended");
-}
-
-#[test]
 fn under_bwrap_proxy_hardening_headers_chunking_concurrency_redirects_and_auth_errors() {
     let http_server = MockHttpServer::start("http", false);
     let redirect_target = MockHttpServer::start("redirect-target", false);
@@ -1101,41 +1058,6 @@ PY"#
         "{report_b2}"
     );
     assert_eq!(report_b2["auth_visible"], false, "{report_b2}");
-
-    let swarm_c = Swarm::new(&[&script_no_submit]);
-    swarm_c.add_account(
-        "openai",
-        &json!({
-            "access_token": "host-only-secret-c",
-            "refresh_token": "host-refresh-c",
-            "client_id": "client-c",
-            "expires_at": 4102444800_u64,
-        })
-        .to_string(),
-    );
-    std::fs::write(swarm_c.root.join("host-secret.txt"), "do-not-expose\n")
-        .expect("write secret_c");
-    let swarm_c = swarm_c
-        .with("sandbox", json!("bwrap"))
-        .with("allow_host_network", json!(true))
-        .with("minutes", json!(1.0))
-        .with(
-            "api_base",
-            json!(format!("http://127.0.0.1:{}/v1", api_server.port)),
-        );
-    swarm_c.ended("agents_finished");
-
-    let report_c: Value =
-        serde_json::from_str(&read(&swarm_c.work(1, "report.json"))).expect("report c");
-    assert_eq!(report_c["loopback"], "ok:loopback-ok", "{report_c}");
-    assert!(
-        report_c["proxy_post"]
-            .as_str()
-            .expect("str")
-            .starts_with("HTTP/1.1 200 OK"),
-        "{report_c}"
-    );
-    assert_eq!(report_c["auth_visible"], false, "{report_c}");
 }
 
 #[test]

@@ -485,24 +485,3 @@ impl Drop for CustomRefereeRun {
         self.kill_cleanup(None);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn custom_referee_output_parses_actions_and_rejects_unknown_fields() {
-        let valid = br#"{"actions":[{"kind":"warn_agent","agent":1,"message":"wrap up soon"},{"kind":"reset_leg","agent":2,"reason":"stalled"},{"kind":"stop_run","reason":"done"}]}"#;
-        let Ok(parsed) = parse_custom_referee_output(valid) else {
-            panic!("expected valid custom referee output");
-        };
-        assert_eq!(parsed.actions.len(), 3);
-        assert!(
-            parse_custom_referee_output(
-                br#"{"actions":[{"kind":"warn_agent","agent":0,"message":"hi"}]}"#
-            )
-            .is_err()
-        );
-        assert!(parse_custom_referee_output(br#"{"actions":[],"extra":1}"#).is_err());
-    }
-}

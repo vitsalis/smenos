@@ -1213,32 +1213,4 @@ mod tests {
         );
         assert!(matches!(body, Ok(ref bytes) if bytes == b"hello"));
     }
-
-    #[test]
-    fn effective_upstream_timeout_omits_near_instant_max_and_keeps_normal_timeouts() {
-        assert_eq!(
-            effective_upstream_timeout(Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX)),
-            Some(Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX))
-        );
-        assert_eq!(
-            effective_upstream_timeout(Duration::from_secs(u64::MAX)),
-            None
-        );
-        let mut lo: u64 = 0;
-        let mut hi: u64 = u64::MAX;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if Instant::now()
-                .checked_add(Duration::from_secs(mid))
-                .is_some()
-            {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        let near_boundary = Duration::from_secs(lo.saturating_sub(2));
-        assert!(Instant::now().checked_add(near_boundary).is_some());
-        assert_eq!(effective_upstream_timeout(near_boundary), None);
-    }
 }

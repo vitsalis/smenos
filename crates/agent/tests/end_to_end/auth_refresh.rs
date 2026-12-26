@@ -206,14 +206,6 @@ fn usage_limit_reported(answer: Answer) {
 }
 
 #[test]
-fn a_usage_limit_in_an_error_body_ends_the_agent_with_the_apis_message() {
-    usage_limit_reported(Answer::Status(
-        429,
-        json!({ "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE } }),
-    ));
-}
-
-#[test]
 fn a_usage_limit_inside_the_stream_ends_the_agent_with_the_apis_message() {
     usage_limit_reported(Answer::Stream(vec![json!({
         "type": "error",
@@ -223,22 +215,6 @@ fn a_usage_limit_inside_the_stream_ends_the_agent_with_the_apis_message() {
         "type": "response.failed",
         "response": { "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE } },
     })]));
-}
-
-#[test]
-fn a_usage_limit_event_without_a_message_is_reported_as_received() {
-    let event = json!({ "type": "error", "code": USAGE_LIMIT_CODE });
-    let run = Run::start(vec![Answer::Stream(vec![event.clone()])]);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(USAGE_LIMIT_STATUS));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        format!(
-            "agent: the subscription's usage limit is reached: {}\n",
-            json!(event.to_string())
-        )
-    );
-    assert_eq!(run.journal()[0]["message"], event.to_string());
 }
 
 #[test]

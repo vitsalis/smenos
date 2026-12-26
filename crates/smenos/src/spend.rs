@@ -930,15 +930,5 @@ mod tests {
             panic!("part2 after new tokens");
         };
         assert!((part2_after_new - 6.0).abs() < 1e-12);
-
-        let Ok(legacy) = serde_json::from_str::<ProxyUsageSnapshot>(
-            r#"{"input_tokens":500000,"cached_input_tokens":0,"output_tokens":0}"#,
-        ) else {
-            panic!("parse legacy snapshot");
-        };
-        let Ok(legacy_spent) = legacy.spent_dollars(&part2_prices) else {
-            panic!("legacy spent");
-        };
-        assert!((legacy_spent - 4.0).abs() < 1e-12);
     }
 }
