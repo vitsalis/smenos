@@ -4,7 +4,7 @@ mod validation;
 use crate::auth::{default_account_for_provider, resolve_account_auth_file, validate_account_name};
 use crate::fs_safe::{
     copy_regular_file, create_dir_all_regular, open_dir_nofollow, read_dir_at, read_regular_capped,
-    symlink_metadata_nofollow,
+    read_regular_nofollow,
 };
 pub use manifest::{BatonMode, Judge, MetricSpec, Objective, Package, RefereeSpec, Requires};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -439,10 +439,6 @@ pub struct Config {
 
 pub fn file_read(path: &Path) -> Result<Vec<u8>, String> {
     read_regular_capped(path, CONFIG_READ_BYTES_MAX)
-}
-
-pub fn text_read(path: &Path) -> Result<String, String> {
-    String::from_utf8(file_read(path)?).map_err(|_| format!("{} is not UTF-8 text", path.display()))
 }
 
 pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1153,22 +1149,14 @@ impl Config {
             if let Some(brief) = &slot.brief
                 && !texts.contains_key(brief)
             {
-                if let Ok(metadata) = symlink_metadata_nofollow(brief) {
-                    if metadata.file_type().is_symlink() {
-                        return Err(format!(
-                            "{} is a symlink; give {label} a regular UTF-8 brief file",
-                            brief.display()
-                        ));
-                    }
-                    if !metadata.file_type().is_file() {
-                        return Err(format!(
-                            "{} is not a regular file; give {label} a regular UTF-8 brief file",
-                            brief.display()
-                        ));
-                    }
-                }
-                let text = text_read(brief)
+                let bytes = read_regular_nofollow(brief, CONFIG_READ_BYTES_MAX)
                     .map_err(|error| format!("{error}; give {label} a readable UTF-8 brief"))?;
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    format!(
+                        "{} is not UTF-8 text; give {label} a readable UTF-8 brief",
+                        brief.display()
+                    )
+                })?;
                 if text.trim().is_empty() {
                     return Err(format!(
                         "{} is blank; write the brief of {label} in it",

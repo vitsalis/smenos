@@ -1346,3 +1346,69 @@ idle
         "expected custom referee leg_reset in journal: {events:?}"
     );
 }
+
+#[test]
+fn manifest_and_config_reject_duplicate_keys_in_metric_spec_and_referee() {
+    let ws = Workspace::new("dup-keys");
+    write_bytes(&ws.package.join("brief.md"), b"Brief.\n");
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "metric-spec-dup-direction",
+            r#"{"objective":{"kind":"pareto-frontier","metrics":{"score":{"direction":"higher","direction":"lower"}}},"judge":{"command":"echo ok","sandbox":"none","time_limit_seconds":30,"memory_bytes":67108864}}"#,
+        ),
+        (
+            "metric-spec-dup-min-delta",
+            r#"{"objective":{"kind":"catalog","rank":{"direction":"higher","min_delta":0.1,"min_delta":0.2}},"judge":{"command":"echo ok","sandbox":"none","time_limit_seconds":30,"memory_bytes":67108864}}"#,
+        ),
+        (
+            "referee-dup-sandbox",
+            r#"{"objective":{"kind":"single-direction","direction":"higher"},"judge":{"command":"echo ok","sandbox":"none","time_limit_seconds":30,"memory_bytes":67108864},"referee":{"command":"echo ok","sandbox":"bwrap","sandbox":"none"}}"#,
+        ),
+        (
+            "referee-dup-check-every-turns",
+            r#"{"objective":{"kind":"single-direction","direction":"higher"},"judge":{"command":"echo ok","sandbox":"none","time_limit_seconds":30,"memory_bytes":67108864},"referee":{"kind":"plateau","check_every_turns":5,"check_every_turns":10}}"#,
+        ),
+    ];
+
+    for (label, raw_manifest) in cases {
+        write_bytes(&ws.package.join("manifest.json"), raw_manifest.as_bytes());
+        let out = must(
+            Command::new(env!("CARGO_BIN_EXE_smenos"))
+                .env("SMENOS_CONFIG_DIR", &ws.config_dir)
+                .args(["check"])
+                .arg(&ws.package)
+                .output(),
+            label,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label} must fail check; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("duplicate field"), "{label}: {err}");
+    }
+
+    write_bytes(
+        &ws.package.join("manifest.json"),
+        br#"{"objective":{"kind":"single-direction","direction":"higher"},"judge":{"command":"echo ok","sandbox":"none","time_limit_seconds":30,"memory_bytes":67108864}}"#,
+    );
+    let raw_cfg = format!(
+        r#"{{"package":{},"agents":1,"model":"gpt-5","minutes":5.0,"budget_dollars":5.0,"sandbox":"none","api_base":"http://127.0.0.1:9","prices":{{"input":1.0,"cached_input":0.1,"output":2.0}},"referee":{{"command":"echo ok","sandbox":"bwrap","sandbox":"none"}}}}"#,
+        json!(ws.package),
+    );
+    write_bytes(&ws.run.join("config.json"), raw_cfg.as_bytes());
+    let cfg_out = must(
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env("SMENOS_CONFIG_DIR", &ws.config_dir)
+            .args(["check"])
+            .arg(&ws.run)
+            .output(),
+        "config referee dup sandbox",
+    );
+    assert_eq!(cfg_out.status.code(), Some(1));
+    let cfg_err = String::from_utf8_lossy(&cfg_out.stderr);
+    assert!(cfg_err.contains("duplicate field"), "{cfg_err}");
+}

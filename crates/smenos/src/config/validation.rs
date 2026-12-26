@@ -383,6 +383,12 @@ impl Config {
         if self.bash_timeout_seconds == 0 {
             return Err("bash_timeout_seconds is 0; give seconds above zero".to_owned());
         }
+        if !duration_fits_instant(Duration::from_secs(self.bash_timeout_seconds)) {
+            return Err(format!(
+                "bash_timeout_seconds is {}, which is too large to time; give fewer",
+                self.bash_timeout_seconds
+            ));
+        }
         if self.context_window_tokens_override == Some(0) {
             return Err("context_window_tokens is 0; give tokens above zero".to_owned());
         }

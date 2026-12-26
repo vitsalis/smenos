@@ -1164,3 +1164,330 @@ echo '{"status":"valid","score":3,"feedback":"ok"}'"#,
         "smenos: the run ended: interrupted\n"
     );
 }
+
+#[test]
+fn scaffolded_judges_reject_control_chars_nul_and_huge_ints_as_invalid_not_fault() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .canonicalize()
+        .expect("canonical tmpdir")
+        .join(format!(
+            "scaffold-judge-edge-{}-{}",
+            std::process::id(),
+            DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+        ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cfg_dir = root.join("cfg");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+
+    let run_smenos = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .env("SMENOS_CONFIG_DIR", &cfg_dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run smenos")
+    };
+
+    let cat_pkg = root.join("cat-pkg");
+    let init_cat = run_smenos(&[
+        "init-package",
+        cat_pkg.to_str().expect("utf8"),
+        "--objective",
+        "catalog",
+    ]);
+    assert!(
+        init_cat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_cat.stderr)
+    );
+    let mut cat_manifest: Value =
+        serde_json::from_str(&read(&cat_pkg.join("manifest.json"))).expect("parse cat manifest");
+    cat_manifest["judge"]["sandbox"] = json!("none");
+    std::fs::write(cat_pkg.join("manifest.json"), cat_manifest.to_string())
+        .expect("write cat manifest");
+
+    for (label, payload) in [
+        ("bel-key", r#"{"key":"bug\u0007bell","summary":"ok"}"#),
+        ("del-key", r#"{"key":"bug\u007fdel","summary":"ok"}"#),
+        (
+            "nul-summary",
+            r#"{"key":"auth/bypass","summary":"nul\u0000byte"}"#,
+        ),
+    ] {
+        let sub = root.join(format!("sub-{label}"));
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(sub.join("finding.json"), payload).expect("write finding");
+        let out = run_smenos(&[
+            "test-judge",
+            cat_pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse cat verdict");
+        assert_eq!(parsed["judge"], "invalid", "{label}: {parsed}");
+    }
+
+    let huge_int = format!("1{}", "0".repeat(309));
+    for (obj, sub_name, json_body) in [
+        (
+            "single-direction",
+            "sub-single-huge",
+            format!("{{\"value\": {huge_int}}}"),
+        ),
+        (
+            "pareto-frontier",
+            "sub-pareto-huge",
+            format!("{{\"quality\": {huge_int}, \"cost\": 1}}"),
+        ),
+    ] {
+        let pkg = root.join(format!("pkg-{obj}"));
+        let init_out = run_smenos(&[
+            "init-package",
+            pkg.to_str().expect("utf8"),
+            "--objective",
+            obj,
+        ]);
+        assert!(
+            init_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&init_out.stderr)
+        );
+        let mut manifest: Value =
+            serde_json::from_str(&read(&pkg.join("manifest.json"))).expect("parse manifest");
+        manifest["judge"]["sandbox"] = json!("none");
+        std::fs::write(pkg.join("manifest.json"), manifest.to_string()).expect("write manifest");
+        let sub = root.join(sub_name);
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        std::fs::write(sub.join("solution.json"), json_body).expect("write solution");
+        let out = run_smenos(&[
+            "test-judge",
+            pkg.to_str().expect("utf8"),
+            sub.to_str().expect("utf8"),
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse numeric verdict");
+        assert_eq!(
+            parsed["judge"], "invalid",
+            "{obj} huge integer must be invalid, not judge_fault: {parsed}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_package_allows_symlink_git_for_sandbox_none_and_check_run_rejects_accounts_brief() {
+    let swarm = Swarm::new(&["exit 1"]);
+    let ext_git = swarm.root.join("ext-git");
+    std::fs::create_dir_all(&ext_git).expect("mkdir ext-git");
+    std::os::unix::fs::symlink(&ext_git, swarm.package.join(".git")).expect("symlink .git");
+
+    let pkg_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .args(["check"])
+        .arg(&swarm.package)
+        .output()
+        .expect("check package with judge.sandbox=none and symlink .git");
+    assert!(
+        pkg_out.status.success(),
+        "judge.sandbox=none package with symlink .git should pass check: {}",
+        String::from_utf8_lossy(&pkg_out.stderr)
+    );
+
+    let overlap_swarm = Swarm::new(&["exit 1"]);
+    let brief_in_accounts = overlap_swarm
+        .root
+        .join("smenos-config/accounts/openai/leaked-brief.md");
+    std::fs::write(&brief_in_accounts, "secret brief\n").expect("write brief in accounts");
+    let overlap_swarm = overlap_swarm.with(
+        "agents",
+        json!([{ "name": "worker", "count": 1, "brief": &brief_in_accounts }]),
+    );
+    overlap_swarm.config_write();
+    let run_check = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env(
+            "SMENOS_CONFIG_DIR",
+            overlap_swarm.root.join("smenos-config"),
+        )
+        .args(["check"])
+        .arg(&overlap_swarm.run)
+        .output()
+        .expect("check run with brief inside accounts");
+    assert_eq!(run_check.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&run_check.stderr);
+    assert!(
+        err.contains("overlaps the protected accounts directory"),
+        "expected accounts_dir brief overlap error in smenos check <run>, got: {err}"
+    );
+}
+
+#[test]
+fn cli_usage_non_utf8_args_double_dash_equals_and_test_judge_signal_reporting() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let help_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["results", "--help"])
+        .output()
+        .expect("results --help");
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(
+        help_text.contains("smenos results <run> [--valid | --invalid | --id <n>] [--json]"),
+        "{help_text}"
+    );
+
+    let bad_arg = OsStr::from_bytes(b"/tmp/smenos-non-utf8-\xff-arg");
+    let non_utf8_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .arg("check")
+        .arg(bad_arg)
+        .output()
+        .expect("check with non-utf8 arg");
+    assert_eq!(non_utf8_out.status.code(), Some(1));
+    let non_utf8_err = String::from_utf8_lossy(&non_utf8_out.stderr);
+    assert!(non_utf8_err.contains("UTF-8"), "{non_utf8_err}");
+    assert!(!non_utf8_err.contains("panicked"), "{non_utf8_err}");
+
+    let swarm = Swarm::new(&["exit 1"]);
+    let ddeq_check = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["check", swarm.package.to_str().expect("utf8"), "--=foo"])
+        .output()
+        .expect("check --=foo");
+    assert_eq!(ddeq_check.status.code(), Some(1));
+    let ddeq_check_err = String::from_utf8_lossy(&ddeq_check.stderr);
+    assert!(
+        !ddeq_check_err.contains("-- does not take a value")
+            && !ddeq_check_err.contains("unknown flag \"--\""),
+        "{ddeq_check_err}"
+    );
+
+    let ddeq_auth = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["auth", "login", "openai", "--=foo"])
+        .output()
+        .expect("auth login --=foo");
+    assert_eq!(ddeq_auth.status.code(), Some(1));
+    let ddeq_auth_err = String::from_utf8_lossy(&ddeq_auth.stderr);
+    assert!(
+        !ddeq_auth_err.contains("unknown flag \"--\""),
+        "{ddeq_auth_err}"
+    );
+
+    let kill_pkg = swarm.root.join("kill-worker-pkg");
+    let kill_sub = swarm.root.join("kill-worker-sub");
+    std::fs::create_dir_all(&kill_pkg).expect("mkdir kill_pkg");
+    std::fs::create_dir_all(&kill_sub).expect("mkdir kill_sub");
+    std::fs::write(kill_pkg.join("brief.md"), "Brief.\n").expect("write brief");
+    std::fs::write(kill_sub.join("answer"), "1\n").expect("write answer");
+    let kill_cmd = r#"python3 -c 'import os, pathlib, signal
+pid = os.getpid()
+for _ in range(16):
+    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    ppid = int(stat.rsplit(")", 1)[1].split()[1])
+    if ppid <= 1:
+        break
+    cmd = pathlib.Path(f"/proc/{ppid}/cmdline").read_bytes()
+    if b"supervise\x00test-judge" in cmd:
+        os.kill(ppid, signal.SIGKILL)
+        break
+    pid = ppid'"#;
+    std::fs::write(
+        kill_pkg.join("manifest.json"),
+        json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "command": kill_cmd,
+                "sandbox": "none",
+                "time_limit_seconds": 30,
+                "memory_bytes": 67_108_864
+            }
+        })
+        .to_string(),
+    )
+    .expect("write kill manifest");
+    let sig_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .args([
+            "test-judge",
+            kill_pkg.to_str().expect("utf8"),
+            kill_sub.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run test-judge killed by signal");
+    assert_eq!(sig_out.status.code(), Some(1));
+    let sig_err = String::from_utf8_lossy(&sig_out.stderr);
+    assert!(
+        sig_err.contains("test-judge worker ended with") && sig_err.contains("signal"),
+        "expected signal diagnostic on stderr, got: {sig_err}"
+    );
+}
+
+#[test]
+fn check_run_uses_effective_referee_and_checks_system_overlap_for_bwrap_judge() {
+    let swarm = Swarm::new(&["exit 1"])
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "higher" },
+            "judge": {
+                "command": "echo '{\"status\":\"valid\",\"score\":1}'",
+                "sandbox": "none",
+                "time_limit_seconds": 30,
+                "memory_bytes": 67_108_864
+            },
+            "referee": {
+                "command": "echo '{\"action\":\"continue\"}'",
+                "sandbox": "bwrap",
+                "time_limit_seconds": 15,
+                "memory_bytes": 67_108_864
+            }
+        }))
+        .with("sandbox", json!("none"))
+        .with("referee", json!("relay"));
+    std::fs::create_dir_all(swarm.package.join("judge")).expect("mkdir judge");
+    std::fs::create_dir_all(swarm.package.join("referee")).expect("mkdir referee");
+    let secret = swarm.package.join("judge/secret.txt");
+    std::fs::write(&secret, "secret\n").expect("write secret");
+    std::fs::hard_link(&secret, swarm.package.join("referee/hl.txt"))
+        .expect("hardlink referee -> judge");
+    swarm.config_write();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .args(["check"])
+        .arg(&swarm.run)
+        .output()
+        .expect("check run overriding bwrap referee with relay");
+    assert!(
+        out.status.success(),
+        "effective referee is relay so bwrap referee bind check must not fail: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let pkg_bwrap_ref = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["check"])
+        .arg(&swarm.package)
+        .output()
+        .expect("check package with bwrap referee");
+    assert_eq!(pkg_bwrap_ref.status.code(), Some(1));
+
+    let mut manifest: Value =
+        serde_json::from_str(&read(&swarm.package.join("manifest.json"))).expect("parse manifest");
+    manifest["referee"] = json!("relay");
+    std::fs::write(swarm.package.join("manifest.json"), manifest.to_string())
+        .expect("write relay manifest");
+    let pkg_relay_ref = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .args(["check"])
+        .arg(&swarm.package)
+        .output()
+        .expect("check package with relay referee");
+    assert!(
+        pkg_relay_ref.status.success(),
+        "relay manifest referee must not run bwrap referee bind check: {}",
+        String::from_utf8_lossy(&pkg_relay_ref.stderr)
+    );
+}
