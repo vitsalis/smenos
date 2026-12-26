@@ -6,12 +6,13 @@ use crate::auth::{AuthError, classify_transport_error};
 use crate::session::{Config, Provider, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader};
 use std::time::{Duration, Instant};
 
 const BODY_BYTES_MAX: u64 = 10 * 1024 * 1024;
-
-pub(super) const REJECTION_TYPES: [&str; 2] = ["invalid_request", "invalid_request_error"];
-pub(super) const REJECTION_CODES: [&str; 7] = [
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const REJECTION_TYPES: [&str; 2] = ["invalid_request", "invalid_request_error"];
+const REJECTION_CODES: [&str; 7] = [
     "invalid_request",
     "invalid_request_error",
     "context_length_exceeded",
@@ -20,7 +21,7 @@ pub(super) const REJECTION_CODES: [&str; 7] = [
     "content_policy_violation",
     "cyber_policy",
 ];
-pub(super) const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
+const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 const PROXY_ERROR_HEADER: &str = "x-smenos-proxy-error";
 
 pub enum Target<'a> {
@@ -67,29 +68,29 @@ pub struct Reply {
     pub incomplete: Option<Value>,
 }
 
-pub enum ToolArguments {
+pub(crate) enum ToolArguments {
     JsonString(String),
     JsonValue(Value),
 }
 
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: ToolArguments,
+pub(crate) struct ToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: ToolArguments,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetryKind {
+pub(crate) enum RetryKind {
     Transient,
     Refused,
 }
 
 pub struct RetryFailure {
-    pub kind: RetryKind,
+    pub(crate) kind: RetryKind,
     pub reason: String,
-    pub retry_after_seconds: Option<u64>,
+    pub(crate) retry_after_seconds: Option<u64>,
     pub usage: Option<Usage>,
-    pub seconds: f64,
+    pub(crate) seconds: f64,
 }
 
 pub enum Failure {
@@ -101,7 +102,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    pub fn retry(reason: impl Into<String>) -> Self {
+    pub(crate) fn retry(reason: impl Into<String>) -> Self {
         Failure::Retry(RetryFailure {
             kind: RetryKind::Transient,
             reason: reason.into(),
@@ -111,7 +112,7 @@ impl Failure {
         })
     }
 
-    pub fn retry_after(reason: impl Into<String>, retry_after_seconds: Option<u64>) -> Self {
+    pub(crate) fn retry_after(reason: impl Into<String>, retry_after_seconds: Option<u64>) -> Self {
         Failure::Retry(RetryFailure {
             kind: RetryKind::Transient,
             reason: reason.into(),
@@ -121,7 +122,11 @@ impl Failure {
         })
     }
 
-    pub fn retry_billed(reason: impl Into<String>, usage: Option<Usage>, seconds: f64) -> Self {
+    pub(crate) fn retry_billed(
+        reason: impl Into<String>,
+        usage: Option<Usage>,
+        seconds: f64,
+    ) -> Self {
         Failure::Retry(RetryFailure {
             kind: RetryKind::Transient,
             reason: reason.into(),
@@ -131,7 +136,7 @@ impl Failure {
         })
     }
 
-    pub fn refused(reason: impl Into<String>, usage: Option<Usage>, seconds: f64) -> Self {
+    pub(crate) fn refused(reason: impl Into<String>, usage: Option<Usage>, seconds: f64) -> Self {
         Failure::Retry(RetryFailure {
             kind: RetryKind::Refused,
             reason: reason.into(),
@@ -152,7 +157,46 @@ impl From<AuthError> for Failure {
     }
 }
 
-pub(super) fn usage_limit(received: &str, holders: &[&Value]) -> Failure {
+fn holder_has_usage_limit(holder: &Value) -> bool {
+    let error = &holder["error"];
+    holder["code"].as_str() == Some(USAGE_LIMIT_CODE)
+        || error["code"].as_str() == Some(USAGE_LIMIT_CODE)
+        || error["type"].as_str() == Some(USAGE_LIMIT_CODE)
+        || holder["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(USAGE_LIMIT_CODE))
+        || error["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains(USAGE_LIMIT_CODE))
+}
+
+fn holder_is_rejected(holder: &Value) -> bool {
+    let error = &holder["error"];
+    let kind = error["type"].as_str();
+    let code_str = error["code"].as_str().or_else(|| holder["code"].as_str());
+    let code_u64 = error["code"].as_u64().or_else(|| holder["code"].as_u64());
+    kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind))
+        || code_str.is_some_and(|code| {
+            REJECTION_CODES.contains(&code) || matches!(code, "400" | "413" | "422")
+        })
+        || matches!(code_u64, Some(400 | 413 | 422))
+}
+
+fn holder_is_fatal(holder: &Value) -> bool {
+    let error = &holder["error"];
+    let kind = error["type"].as_str();
+    let code_str = error["code"].as_str().or_else(|| holder["code"].as_str());
+    let code_u64 = error["code"].as_u64().or_else(|| holder["code"].as_u64());
+    matches!(
+        kind,
+        Some("authentication_error" | "permission_error" | "not_found_error")
+    ) || matches!(
+        code_str,
+        Some("invalid_api_key" | "model_not_found" | "401" | "403" | "404")
+    ) || matches!(code_u64, Some(401 | 403 | 404))
+}
+
+fn usage_limit(received: &str, holders: &[&Value]) -> Failure {
     let message = holders
         .iter()
         .find_map(|holder| {
@@ -164,18 +208,36 @@ pub(super) fn usage_limit(received: &str, holders: &[&Value]) -> Failure {
     Failure::UsageLimit(message.to_owned())
 }
 
-pub fn transport_failure(what: &str, error: ureq::Error) -> Failure {
+pub(super) fn classify_api_error(provider: Provider, raw: &str, holders: &[&Value]) -> Failure {
+    let is_usage_limit = match provider {
+        Provider::OpenAiResponses => holders.iter().copied().any(holder_has_usage_limit),
+        Provider::OpenRouter => holders.iter().copied().any(|holder| {
+            holder["error"]["code"].as_u64() == Some(402)
+                || holder["error"]["code"].as_str() == Some("402")
+        }),
+        Provider::Anthropic => false,
+    };
+    if is_usage_limit {
+        usage_limit(raw, holders)
+    } else if holders.iter().copied().any(holder_is_rejected) {
+        Failure::Rejected(raw.to_owned())
+    } else if holders.iter().copied().any(holder_is_fatal) {
+        Failure::Fatal(format!("the model API reported {raw}"))
+    } else {
+        Failure::retry(format!("the model API reported {raw}"))
+    }
+}
+
+fn transport_failure(what: &str, error: ureq::Error) -> Failure {
     Failure::from(classify_transport_error(what, error))
 }
 
-pub(super) enum ReplyEncoding {
+enum ReplyEncoding {
     Sse,
     Json,
 }
 
-pub(super) fn reply_encoding(
-    response: &ureq::http::Response<ureq::Body>,
-) -> Result<ReplyEncoding, Failure> {
+fn reply_encoding(response: &ureq::http::Response<ureq::Body>) -> Result<ReplyEncoding, Failure> {
     let Some(header) = response.headers().get("content-type") else {
         return Ok(ReplyEncoding::Sse);
     };
@@ -192,9 +254,7 @@ pub(super) fn reply_encoding(
     }
 }
 
-pub(super) fn parse_retry_after_seconds(
-    response: &ureq::http::Response<ureq::Body>,
-) -> Option<u64> {
+fn parse_retry_after_seconds(response: &ureq::http::Response<ureq::Body>) -> Option<u64> {
     response
         .headers()
         .get("retry-after")
@@ -221,14 +281,14 @@ fn bash_schema() -> Value {
     })
 }
 
-pub(super) fn request_url(target: &Target, api_base: &str, suffix: &str) -> String {
+fn request_url(target: &Target, api_base: &str, suffix: &str) -> String {
     match target {
         Target::Direct { .. } => format!("{}{suffix}", api_base.trim_end_matches('/')),
         Target::Proxy { base_url } => format!("{base_url}{suffix}"),
     }
 }
 
-pub(super) fn proxy_error_kind(
+fn proxy_error_kind(
     target: &Target,
     response: &ureq::http::Response<ureq::Body>,
 ) -> Option<String> {
@@ -242,7 +302,7 @@ pub(super) fn proxy_error_kind(
         .map(str::to_ascii_lowercase)
 }
 
-pub(super) fn proxy_error_failure(
+fn proxy_error_failure(
     kind: Option<&str>,
     status: u16,
     body: &str,
@@ -268,7 +328,7 @@ fn duration_fits_instant(duration: Duration) -> bool {
         .is_some()
 }
 
-pub(super) fn build_post(
+fn build_post(
     http: &ureq::Agent,
     url: &str,
     timeout: Option<Duration>,
@@ -279,7 +339,7 @@ pub(super) fn build_post(
     }
 }
 
-pub(super) fn read_body_lossy(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
+fn read_body_lossy(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
     let bytes = body
         .with_config()
         .limit(BODY_BYTES_MAX)
@@ -288,7 +348,7 @@ pub(super) fn read_body_lossy(mut body: ureq::Body, what: &str) -> Result<String
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(super) fn read_body_utf8(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
+fn read_body_utf8(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
     let bytes = body
         .with_config()
         .limit(BODY_BYTES_MAX)
@@ -296,6 +356,141 @@ pub(super) fn read_body_utf8(mut body: ureq::Body, what: &str) -> Result<String,
         .map_err(|error| transport_failure(what, error))?;
     String::from_utf8(bytes)
         .map_err(|error| Failure::retry(format!("the reply was not UTF-8: {error}")))
+}
+
+pub(super) enum ModelResponse {
+    Json(String),
+    Sse(ureq::Body),
+}
+
+pub(super) fn send_model_request(
+    http: &ureq::Agent,
+    request: &Request<'_>,
+    target: &Target<'_>,
+    body: Value,
+) -> Result<(ModelResponse, Instant), Failure> {
+    let url = request_url(target, request.api_base, request.provider.endpoint_path());
+    let started = Instant::now();
+    let mut http_request = build_post(http, &url, request.timeout)
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream");
+    match request.provider {
+        Provider::OpenAiResponses => {
+            if let Some(session_id) = request.session_id {
+                http_request = http_request.header("session_id", session_id);
+            }
+            if let Target::Direct { token } = target {
+                http_request = http_request.header("Authorization", format!("Bearer {token}"));
+            }
+        }
+        Provider::Anthropic => {
+            http_request = http_request.header("anthropic-version", ANTHROPIC_VERSION);
+            if let Target::Direct { token } = target {
+                http_request = http_request.header("x-api-key", *token);
+            }
+        }
+        Provider::OpenRouter => {
+            if let Target::Direct { token } = target {
+                http_request = http_request.header("Authorization", format!("Bearer {token}"));
+            }
+        }
+    }
+    let response = http_request
+        .send(body.to_string())
+        .map_err(|error| transport_failure(&format!("the request to {url} failed"), error))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        let proxy_kind = proxy_error_kind(target, &response);
+        let retry_after = parse_retry_after_seconds(&response);
+        let body = read_body_lossy(
+            response.into_body(),
+            &format!("status {status}, body unread"),
+        )?;
+        if let Some(failure) =
+            proxy_error_failure(proxy_kind.as_deref(), status, &body, retry_after)
+        {
+            return Err(failure);
+        }
+        let parsed = serde_json::from_str(&body).unwrap_or(Value::Null);
+        match request.provider {
+            Provider::OpenAiResponses => {
+                let is_usage_limit = status == 402
+                    || (parsed.is_object()
+                        && (holder_has_usage_limit(&parsed)
+                            || holder_has_usage_limit(&parsed["response"])))
+                    || body.contains(USAGE_LIMIT_CODE);
+                if is_usage_limit {
+                    return Err(usage_limit(&body, &[&parsed, &parsed["response"]]));
+                }
+            }
+            Provider::Anthropic => {
+                if status == 402 {
+                    return Err(usage_limit(&body, &[&parsed]));
+                }
+            }
+            Provider::OpenRouter => {
+                let is_usage_limit = status == 402
+                    || parsed["error"]["code"].as_u64() == Some(402)
+                    || parsed["error"]["code"].as_str() == Some("402");
+                if is_usage_limit {
+                    return Err(usage_limit(&body, &[&parsed]));
+                }
+            }
+        }
+        return Err(if status == 400 || status == 413 || status == 422 {
+            Failure::Rejected(format!("status {status}: {body}"))
+        } else if status == 408 || status == 429 || status >= 500 {
+            Failure::retry_after(format!("status {status}: {body}"), retry_after)
+        } else {
+            Failure::Fatal(format!("the model API answered {status}: {body}"))
+        });
+    }
+    let encoded = match reply_encoding(&response)? {
+        ReplyEncoding::Json => ModelResponse::Json(read_body_utf8(
+            response.into_body(),
+            "the reply body broke",
+        )?),
+        ReplyEncoding::Sse => ModelResponse::Sse(response.into_body()),
+    };
+    Ok((encoded, started))
+}
+
+pub(super) fn read_sse_events<T>(
+    body: ureq::Body,
+    mut on_data: impl FnMut(&str, bool) -> Result<Option<T>, Failure>,
+) -> Result<Option<T>, Failure> {
+    let mut data = String::new();
+    for line in BufReader::new(body.into_reader()).lines() {
+        let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.trim_start());
+            continue;
+        }
+        if !line.is_empty() || data.is_empty() {
+            continue;
+        }
+        if let Some(done) = on_data(&data, false)? {
+            return Ok(Some(done));
+        }
+        data.clear();
+    }
+    if !data.is_empty() {
+        return on_data(&data, true);
+    }
+    Ok(None)
+}
+
+pub(super) fn parse_sse_json(data: &str, at_eof: bool) -> Result<Option<Value>, Failure> {
+    match serde_json::from_str(data) {
+        Ok(event) => Ok(Some(event)),
+        Err(_) if at_eof => Ok(None),
+        Err(error) => Err(Failure::retry(format!(
+            "a stream event was not JSON: {error}"
+        ))),
+    }
 }
 
 pub(super) fn append_string_field(block: &mut Value, field: &str, delta: &str) {
@@ -351,7 +546,7 @@ pub(crate) fn call(
     call_request(http, &request, target)
 }
 
-pub fn tool_calls(provider: Provider, items: &[Value]) -> Vec<ToolCall> {
+pub(crate) fn tool_calls(provider: Provider, items: &[Value]) -> Vec<ToolCall> {
     match provider {
         Provider::OpenAiResponses => items
             .iter()

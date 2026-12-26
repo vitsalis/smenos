@@ -1,13 +1,10 @@
 use super::{
-    Failure, REJECTION_CODES, REJECTION_TYPES, Reply, ReplyEncoding, Request, Target, Usage,
-    append_string_field, build_post, is_valid_json_object_str, parse_retry_after_seconds,
-    proxy_error_failure, proxy_error_kind, read_body_lossy, read_body_utf8, reply_encoding,
-    reply_text, request_url, tool_calls, transport_failure, usage_limit,
+    Failure, ModelResponse, Reply, Request, Target, Usage, append_string_field, classify_api_error,
+    is_valid_json_object_str, parse_sse_json, read_sse_events, reply_text, send_model_request,
 };
 use crate::session::Provider;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 use std::time::Instant;
 
 fn openrouter_request_body(request: &Request<'_>) -> Value {
@@ -49,32 +46,6 @@ struct OpenRouterToolCall {
     kind: String,
     name: String,
     arguments: String,
-}
-
-fn openrouter_stream_error(data: &str, event: &Value) -> Failure {
-    let error = &event["error"];
-    let code_u64 = error["code"].as_u64();
-    let code_str = error["code"].as_str();
-    let kind = error["type"].as_str();
-    if code_u64 == Some(402) || code_str == Some("402") {
-        usage_limit(data, &[event])
-    } else if matches!(code_u64, Some(400 | 413 | 422))
-        || matches!(code_str, Some("400" | "413" | "422"))
-        || kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind))
-        || code_str.is_some_and(|code| REJECTION_CODES.contains(&code))
-    {
-        Failure::Rejected(data.to_owned())
-    } else if matches!(code_u64, Some(401 | 403 | 404))
-        || matches!(code_str, Some("401" | "403" | "404"))
-        || matches!(
-            kind,
-            Some("authentication_error" | "permission_error" | "not_found_error")
-        )
-    {
-        Failure::Fatal(format!("the model API reported {data}"))
-    } else {
-        Failure::retry(format!("the model API reported {data}"))
-    }
 }
 
 fn openrouter_merge_reasoning_details(accumulated: &mut Vec<Value>, incoming: &[Value]) {
@@ -196,7 +167,7 @@ struct OpenRouterStream {
 impl OpenRouterStream {
     fn push_event(&mut self, data: &str, event: Value) -> Result<(), Failure> {
         if event.get("error").is_some_and(|error| !error.is_null()) {
-            return Err(openrouter_stream_error(data, &event));
+            return Err(classify_api_error(Provider::OpenRouter, data, &[&event]));
         }
         if event.get("usage").is_some_and(Value::is_object) {
             self.raw_usage = Some(event["usage"].clone());
@@ -264,24 +235,13 @@ impl OpenRouterStream {
         }
         Ok(())
     }
-
-    fn push_data(&mut self, data: &str) -> Result<bool, Failure> {
-        if data.trim() == "[DONE]" {
-            self.saw_done = true;
-            return Ok(true);
-        }
-        let event: Value = serde_json::from_str(data)
-            .map_err(|error| Failure::retry(format!("a stream event was not JSON: {error}")))?;
-        self.push_event(data, event)?;
-        Ok(false)
-    }
 }
 
 fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure> {
     let parsed: Value = serde_json::from_str(body)
         .map_err(|error| Failure::retry(format!("the reply was not JSON: {error}")))?;
     if parsed.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(openrouter_stream_error(body, &parsed));
+        return Err(classify_api_error(Provider::OpenRouter, body, &[&parsed]));
     }
     let elapsed = started.elapsed().as_secs_f64();
     let parsed_usage = openrouter_usage(&parsed["usage"]);
@@ -306,6 +266,7 @@ fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure>
         _ => None,
     };
     let is_incomplete = incomplete.is_some();
+    let mut has_calls = false;
     let items = if let Some(object) = choice["message"].as_object() {
         let mut assistant_map = object.clone();
         assistant_map.insert("role".to_owned(), Value::String("assistant".to_owned()));
@@ -345,24 +306,13 @@ fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure>
                 ));
             }
         }
-        if !is_incomplete
-            && matches!(finish_reason, Some("tool_calls" | "function_call"))
-            && kept_calls.is_empty()
-        {
-            return Err(Failure::retry_billed(
-                "the model API finished with tool_calls but sent no tool calls",
-                Some(usage),
-                elapsed,
-            ));
-        }
+        has_calls = !kept_calls.is_empty();
         if kept_calls.is_empty() {
             assistant_map.remove("tool_calls");
         } else {
             assistant_map.insert("tool_calls".to_owned(), Value::Array(kept_calls));
         }
         let assistant = Value::Object(assistant_map);
-        let has_calls =
-            !tool_calls(Provider::OpenRouter, std::slice::from_ref(&assistant)).is_empty();
         let has_text = !reply_text(Provider::OpenRouter, std::slice::from_ref(&assistant))
             .trim()
             .is_empty();
@@ -371,15 +321,17 @@ fn openrouter_json_reply(body: &str, started: Instant) -> Result<Reply, Failure>
         } else {
             Vec::new()
         }
-    } else if !is_incomplete && matches!(finish_reason, Some("tool_calls" | "function_call")) {
+    } else {
+        Vec::new()
+    };
+    if !is_incomplete && matches!(finish_reason, Some("tool_calls" | "function_call")) && !has_calls
+    {
         return Err(Failure::retry_billed(
             "the model API finished with tool_calls but sent no tool calls",
             Some(usage),
             elapsed,
         ));
-    } else {
-        Vec::new()
-    };
+    }
     Ok(Reply {
         items,
         usage,
@@ -393,78 +345,24 @@ pub(super) fn call_openrouter(
     request: &Request<'_>,
     target: &Target<'_>,
 ) -> Result<Reply, Failure> {
-    let url = request_url(target, request.api_base, "/chat/completions");
-    let started = Instant::now();
-    let mut http_request = build_post(http, &url, request.timeout)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
-    if let Target::Direct { token } = target {
-        http_request = http_request.header("Authorization", format!("Bearer {token}"));
-    }
-    let response = http_request
-        .send(openrouter_request_body(request).to_string())
-        .map_err(|error| transport_failure(&format!("the request to {url} failed"), error))?;
-    let status = response.status().as_u16();
-    if status != 200 {
-        let proxy_kind = proxy_error_kind(target, &response);
-        let retry_after = parse_retry_after_seconds(&response);
-        let body = read_body_lossy(
-            response.into_body(),
-            &format!("status {status}, body unread"),
-        )?;
-        if let Some(failure) =
-            proxy_error_failure(proxy_kind.as_deref(), status, &body, retry_after)
-        {
-            return Err(failure);
-        }
-        let parsed = serde_json::from_str(&body).unwrap_or(Value::Null);
-        let is_usage_limit = status == 402
-            || parsed["error"]["code"].as_u64() == Some(402)
-            || parsed["error"]["code"].as_str() == Some("402");
-        return Err(if is_usage_limit {
-            usage_limit(&body, &[&parsed])
-        } else if status == 400 || status == 413 || status == 422 {
-            Failure::Rejected(format!("status {status}: {body}"))
-        } else if status == 408 || status == 429 || status >= 500 {
-            Failure::retry_after(format!("status {status}: {body}"), retry_after)
-        } else {
-            Failure::Fatal(format!("the model API answered {status}: {body}"))
-        });
-    }
-    if matches!(reply_encoding(&response)?, ReplyEncoding::Json) {
-        let body = read_body_utf8(response.into_body(), "the reply body broke")?;
-        return openrouter_json_reply(&body, started);
-    }
+    let (response, started) =
+        send_model_request(http, request, target, openrouter_request_body(request))?;
+    let body = match response {
+        ModelResponse::Json(body) => return openrouter_json_reply(&body, started),
+        ModelResponse::Sse(body) => body,
+    };
     let mut state = OpenRouterStream::default();
-    let mut data = String::new();
-    for line in BufReader::new(response.into_body().into_reader()).lines() {
-        let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest.trim_start());
-            continue;
-        }
-        if !line.is_empty() || data.is_empty() {
-            continue;
-        }
-        let done = state.push_data(&data)?;
-        data.clear();
-        if done {
-            break;
-        }
-    }
-    if !state.saw_done && !data.is_empty() {
+    read_sse_events(body, |data, at_eof| {
         if data.trim() == "[DONE]" {
             state.saw_done = true;
-        } else if let Ok(event) = serde_json::from_str::<Value>(&data) {
-            state.push_event(&data, event)?;
+            return Ok(Some(()));
         }
-    }
+        let Some(event) = parse_sse_json(data, at_eof)? else {
+            return Ok(None);
+        };
+        state.push_event(data, event)?;
+        Ok(None)
+    })?;
     if !state.saw_done {
         return Err(Failure::Connection(
             "the stream ended before [DONE]".to_owned(),

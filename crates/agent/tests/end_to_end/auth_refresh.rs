@@ -130,11 +130,7 @@ fn an_agent_killed_during_a_command_resumes() {
         stream(std::slice::from_ref(&waiting)),
         stream(&[message("Done.")]),
     ]);
-    let mut agent = run.agent().spawn().expect("start the agent");
-    let process = run.wait_for_started();
-    agent.kill().expect("kill the agent");
-    agent.wait().expect("wait for the agent");
-    run.release(&process);
+    run.kill_during_command();
     assert_eq!(run.transcript(), vec![user(TASK), sent(waiting.clone())]);
     run.run_to_reply();
     let inputs = run.inputs();
@@ -156,10 +152,7 @@ fn an_agent_killed_during_a_command_resumes() {
     let transcript = run.transcript();
     assert_eq!(transcript.len(), 4);
     assert_eq!(transcript[3], sent(message("Done.")));
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["turns"], 2);
     assert_eq!(state["input_tokens"], 200);
     assert_eq!(state["cached_input_tokens"], 80);
@@ -168,25 +161,14 @@ fn an_agent_killed_during_a_command_resumes() {
 
 #[test]
 fn the_usage_limit_ends_the_run_with_its_own_status() {
-    let run = Run::start(vec![Answer::Status(
-        429,
-        json!({ "error": { "code": USAGE_LIMIT_CODE } }),
-    )]);
-    let output = run.run();
-    assert_eq!(output.status.code(), Some(USAGE_LIMIT_STATUS));
-    assert_eq!(run.fake.requests().len(), 1);
-    let journal = run.journal();
-    assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], "end");
-    assert_eq!(journal[0]["reason"], "usage_limit");
-    assert_eq!(
-        journal[0]["message"],
-        r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#
+    usage_limit_reported(
+        Answer::Status(429, json!({ "error": { "code": USAGE_LIMIT_CODE } })),
+        r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#,
     );
-    assert!(!run.session.join("result.md").exists());
 }
 
-fn usage_limit_reported(answer: Answer) {
+#[track_caller]
+fn usage_limit_reported(answer: Answer, expected_message: &str) {
     let run = Run::start(vec![answer]);
     let output = run.run();
     assert_eq!(output.status.code(), Some(USAGE_LIMIT_STATUS));
@@ -194,7 +176,7 @@ fn usage_limit_reported(answer: Answer) {
         String::from_utf8_lossy(&output.stderr),
         format!(
             "agent: the subscription's usage limit is reached: {}\n",
-            json!(USAGE_LIMIT_MESSAGE)
+            json!(expected_message)
         )
     );
     assert_eq!(run.fake.requests().len(), 1);
@@ -202,19 +184,26 @@ fn usage_limit_reported(answer: Answer) {
     assert_eq!(journal.len(), 1);
     assert_eq!(journal[0]["event"], "end");
     assert_eq!(journal[0]["reason"], "usage_limit");
-    assert_eq!(journal[0]["message"], USAGE_LIMIT_MESSAGE);
+    assert_eq!(journal[0]["message"], expected_message);
+    assert!(!run.session.join("result.md").exists());
 }
 
 #[test]
 fn a_usage_limit_inside_the_stream_ends_the_agent_with_the_apis_message() {
-    usage_limit_reported(Answer::Stream(vec![json!({
-        "type": "error",
-        "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE },
-    })]));
-    usage_limit_reported(Answer::Stream(vec![json!({
-        "type": "response.failed",
-        "response": { "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE } },
-    })]));
+    usage_limit_reported(
+        Answer::Stream(vec![json!({
+            "type": "error",
+            "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE },
+        })]),
+        USAGE_LIMIT_MESSAGE,
+    );
+    usage_limit_reported(
+        Answer::Stream(vec![json!({
+            "type": "response.failed",
+            "response": { "error": { "code": USAGE_LIMIT_CODE, "message": USAGE_LIMIT_MESSAGE } },
+        })]),
+        USAGE_LIMIT_MESSAGE,
+    );
 }
 
 #[test]
@@ -263,10 +252,7 @@ fn openai_static_api_key_runs_without_refresh_and_rejects_expired_or_mixed_login
         json!({ "api_key": "sk-proj-lib-key", "expires_at": unix_seconds() + 3600 }).to_string(),
     )
     .expect("write static openai api_key with future expiry");
-    assert_eq!(
-        agent::run_session_cli(&lib_run.session),
-        std::process::ExitCode::SUCCESS
-    );
+    lib_run.run_to_reply();
     assert_eq!(lib_run.result(), "Library run_session ok.");
 
     let expired_run = Run::start(vec![]);

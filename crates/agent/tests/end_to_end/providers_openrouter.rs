@@ -133,10 +133,7 @@ fn openrouter_api_key_runs_tools_preserves_reasoning_and_counts_usage() {
             openrouter_user(TASK),
         ])
     );
-    let second_messages = requests[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = requests[1].messages();
     assert_eq!(second_messages.len(), 4);
     assert_eq!(
         second_messages[0],
@@ -397,10 +394,7 @@ fn openrouter_truncated_reply_drops_incomplete_tool_call_and_continues() {
     assert!(run.workdir.join("ran_good").exists());
     assert!(!run.workdir.join("ran_bad").exists());
     assert!(!run.workdir.join("never").exists());
-    let second = run.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second = run.fake.requests()[1].messages();
     assert_eq!(
         second[2],
         json!({
@@ -419,10 +413,7 @@ fn openrouter_truncated_reply_drops_incomplete_tool_call_and_continues() {
         second[4],
         openrouter_user("[agent] the model's reply was cut off: {\"reason\":\"length\"}")
     );
-    let third = run.fake.requests()[2].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let third = run.fake.requests()[2].messages();
     assert_eq!(third.len(), 6);
     assert_eq!(
         third[4],
@@ -535,10 +526,7 @@ fn empty_and_cut_off_nothing_kept_replies_are_bounded_across_providers() {
     );
     openrouter_recovered.run_to_reply();
     assert_eq!(openrouter_recovered.result(), "Recovered OpenRouter.");
-    let second_messages = openrouter_recovered.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = openrouter_recovered.fake.requests()[1].messages();
     assert!(
         second_messages
             .iter()
@@ -804,10 +792,7 @@ fn openrouter_adversarial_stream_tool_calls_reasoning_and_auth_regressions() {
         json!({ "api_key": "sk-or-v1-fixture" }),
     );
     run_reasoning.run_to_reply();
-    let second_messages = run_reasoning.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = run_reasoning.fake.requests()[1].messages();
     assert_eq!(
         second_messages[2]["reasoning_details"],
         json!([
@@ -838,7 +823,12 @@ fn openrouter_adversarial_stream_tool_calls_reasoning_and_auth_regressions() {
         ])
     );
 
-    for bad_token in ["   ", "sk-or-v1 with space", "sk-or-v1-nonascii-\u{00e9}"] {
+    for bad_token in [
+        "   ",
+        "sk-or-v1 with space",
+        "sk-or-v1-bad\n",
+        "sk-or-v1-nonascii-\u{00e9}",
+    ] {
         let bad_run = start_openrouter(vec![], json!({ "api_key": bad_token }));
         let output = bad_run.run();
         assert_eq!(output.status.code(), Some(1));

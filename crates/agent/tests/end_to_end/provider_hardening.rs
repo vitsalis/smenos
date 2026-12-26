@@ -95,23 +95,15 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
     assert_eq!(run.result(), "Anthropic JSON complete.");
     let requests = run.fake.requests();
     assert_eq!(requests.len(), 6);
-    let first_user_blocks = requests[0].json()["messages"][0]["content"]
-        .as_array()
-        .expect("first user blocks")
-        .clone();
     assert_eq!(
-        first_user_blocks,
-        vec![
-            json!({ "type": "text", "text": TASK }),
-            json!({ "type": "text", "text": "Check carefully." }),
-        ]
+        requests[0].json()["messages"][0]["content"],
+        json!([
+            { "type": "text", "text": TASK },
+            { "type": "text", "text": "Check carefully." },
+        ])
     );
-    let after_tool_messages = requests[4].json()["messages"]
-        .as_array()
-        .expect("messages after tool")
-        .clone();
     assert_eq!(
-        after_tool_messages[1]["content"],
+        requests[4].json()["messages"][1]["content"],
         json!([
             { "type": "thinking", "thinking": "Signed kept.", "signature": "sig-kept" },
             {
@@ -122,12 +114,8 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
             }
         ])
     );
-    let after_refusal_messages = requests[5].json()["messages"]
-        .as_array()
-        .expect("messages after refusal rollback")
-        .clone();
     assert_eq!(
-        after_refusal_messages[2]["content"][0]["content"],
+        requests[5].json()["messages"][2]["content"][0]["content"],
         ROLLBACK_OUTPUT_STUB
     );
     assert_eq!(
@@ -137,25 +125,15 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
             "model", "end"
         ]
     );
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["input_tokens"], 240);
     assert_eq!(state["cached_input_tokens"], 60);
     assert_eq!(state["output_tokens"], 120);
 
     let fresh_recovered = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Recovered from fresh refusal." })],
-                "end_turn",
-                25,
-                0,
-                0,
-                10,
-            )),
+            Answer::Stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
+            anthropic_text_reply("Recovered from fresh refusal.", 25, 0, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -165,8 +143,8 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
 
     let fresh_sse_refusal = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
-            anthropic_stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
+            Answer::Stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
+            Answer::Stream(anthropic_reply_events(&[], "refusal", 20, 0, 0, 5)),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -182,16 +160,13 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
     let end_event = refusal_journal.last().expect("end event");
     assert_eq!(end_event["reason"], "failed");
     assert!(end_event.get("fatal").is_none());
-    let refusal_state: Value = serde_json::from_slice(
-        &std::fs::read(fresh_sse_refusal.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let refusal_state = fresh_sse_refusal.state();
     assert_eq!(refusal_state["input_tokens"], 40);
     assert_eq!(refusal_state["output_tokens"], 10);
 
     let post_overflow_refusal = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "tool_use",
                     "id": "toolu_ov",
@@ -204,15 +179,8 @@ fn anthropic_json_reply_filters_thinking_whitespace_and_validates_tool_use_and_r
                 0,
                 OVERFLOWING_OUTPUT_TOKENS,
             )),
-            anthropic_stream(anthropic_reply_events(&[], "refusal", 30, 0, 0, 5)),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Recovered after overflow refusal." })],
-                "end_turn",
-                30,
-                0,
-                0,
-                10,
-            )),
+            Answer::Stream(anthropic_reply_events(&[], "refusal", 30, 0, 0, 5)),
+            anthropic_text_reply("Recovered after overflow refusal.", 30, 0, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -289,7 +257,11 @@ fn openai_json_reply_avoids_usage_limit_false_positive_classifies_errors_extract
     let out = json_fatal.run();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(json_fatal.fake.requests().len(), 1);
-    assert!(!json_fatal.events().contains(&"retry".to_owned()));
+    let fatal_journal = json_fatal.journal();
+    assert_eq!(fatal_journal.len(), 1);
+    assert_eq!(fatal_journal[0]["event"], "end");
+    assert_eq!(fatal_journal[0]["reason"], "failed");
+    assert_eq!(fatal_journal[0]["fatal"], true);
 
     let refusal_part_run = Run::start(vec![Answer::Json(json!({
         "status": "completed",
@@ -443,20 +415,17 @@ fn openrouter_json_and_sse_validate_error_finish_reason_and_malformed_tool_call_
     );
     run.run_to_reply();
     assert_eq!(run.result(), "OpenRouter validated.");
-    let final_messages = run.fake.requests()[4].json()["messages"]
-        .as_array()
-        .expect("openrouter messages")
-        .clone();
-    assert_eq!(final_messages[3]["tool_call_id"], "call_bad_json");
+    let final_body = run.fake.requests()[4].json();
+    assert_eq!(final_body["messages"][3]["tool_call_id"], "call_bad_json");
     assert!(
-        final_messages[3]["content"]
+        final_body["messages"][3]["content"]
             .as_str()
             .expect("json bad args feedback")
             .starts_with("[agent] the arguments were not accepted:")
     );
-    assert_eq!(final_messages[5]["tool_call_id"], "call_bad_sse");
+    assert_eq!(final_body["messages"][5]["tool_call_id"], "call_bad_sse");
     assert!(
-        final_messages[5]["content"]
+        final_body["messages"][5]["content"]
             .as_str()
             .expect("sse bad args feedback")
             .starts_with("[agent] the arguments were not accepted:")
@@ -501,7 +470,7 @@ fn unexpected_content_type_and_incomplete_terminal_sse_frames_are_bounded_protoc
     );
 
     let anthropic_no_delta = || {
-        anthropic_stream(vec![
+        Answer::Stream(vec![
             json!({
                 "type": "message_start",
                 "message": { "id": "msg_1", "type": "message", "role": "assistant", "content": [], "usage": { "input_tokens": 10, "output_tokens": 1 } },
@@ -557,17 +526,23 @@ fn retry_after_header_is_honored_and_capped_by_model_call_seconds_max() {
         LOGIN_LIFETIME_SECONDS,
         1,
     );
+    let _ = agent_binary();
     let started = Instant::now();
     run.run_to_reply();
     let elapsed = started.elapsed();
     assert_eq!(run.result(), "After Retry-After.");
+    let requests = run.fake.requests();
+    assert_eq!(requests.len(), 2);
+    let gap = requests[1]
+        .received_at
+        .duration_since(requests[0].received_at);
     assert!(
-        elapsed >= Duration::from_millis(900),
-        "expected Retry-After wait of ~1s, got {elapsed:?}"
+        gap >= Duration::from_millis(900) && elapsed >= Duration::from_millis(900),
+        "expected Retry-After wait of ~1s, got gap={gap:?} elapsed={elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(10),
-        "expected Retry-After to be capped by model_call_seconds_max=1s, got {elapsed:?}"
+        gap < Duration::from_secs(10) && elapsed < Duration::from_secs(10),
+        "expected Retry-After to be capped by model_call_seconds_max=1s, got gap={gap:?} elapsed={elapsed:?}"
     );
 }
 
@@ -578,11 +553,7 @@ fn resume_reconciles_reused_tool_call_id_across_turns_across_providers() {
         stream(&[call("call_0", WAITING_COMMAND)]),
         stream(&[message("OpenAI resumed reused id.")]),
     ]);
-    let mut child = openai.agent().spawn().expect("spawn openai");
-    let proc_path = openai.wait_for_started();
-    child.kill().expect("kill openai");
-    child.wait().expect("wait openai");
-    openai.release(&proc_path);
+    openai.kill_during_command();
     openai.run_to_reply();
     assert_eq!(openai.result(), "OpenAI resumed reused id.");
     let inputs = openai.inputs();
@@ -593,7 +564,7 @@ fn resume_reconciles_reused_tool_call_id_across_turns_across_providers() {
 
     let anthropic = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "tool_use",
                     "id": "toolu_dup",
@@ -606,7 +577,7 @@ fn resume_reconciles_reused_tool_call_id_across_turns_across_providers() {
                 0,
                 10,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "tool_use",
                     "id": "toolu_dup",
@@ -619,28 +590,14 @@ fn resume_reconciles_reused_tool_call_id_across_turns_across_providers() {
                 0,
                 10,
             )),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Anthropic resumed reused id." })],
-                "end_turn",
-                30,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Anthropic resumed reused id.", 30, 0, 5),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
-    let mut child = anthropic.agent().spawn().expect("spawn anthropic");
-    let proc_path = anthropic.wait_for_started();
-    child.kill().expect("kill anthropic");
-    child.wait().expect("wait anthropic");
-    anthropic.release(&proc_path);
+    anthropic.kill_during_command();
     anthropic.run_to_reply();
     assert_eq!(anthropic.result(), "Anthropic resumed reused id.");
-    let ant_third_messages = anthropic.fake.requests()[2].json()["messages"]
-        .as_array()
-        .expect("anthropic messages")
-        .clone();
+    let ant_third_messages = anthropic.fake.requests()[2].messages();
     assert_eq!(ant_third_messages.len(), 5);
     assert_eq!(
         ant_third_messages[4]["content"][0]["tool_use_id"],
@@ -661,17 +618,10 @@ fn resume_reconciles_reused_tool_call_id_across_turns_across_providers() {
         ],
         json!({ "api_key": "sk-or-v1-fixture" }),
     );
-    let mut child = openrouter.agent().spawn().expect("spawn openrouter");
-    let proc_path = openrouter.wait_for_started();
-    child.kill().expect("kill openrouter");
-    child.wait().expect("wait openrouter");
-    openrouter.release(&proc_path);
+    openrouter.kill_during_command();
     openrouter.run_to_reply();
     assert_eq!(openrouter.result(), "OpenRouter resumed reused id.");
-    let third_messages = openrouter.fake.requests()[2].json()["messages"]
-        .as_array()
-        .expect("openrouter messages")
-        .clone();
+    let third_messages = openrouter.fake.requests()[2].messages();
     assert_eq!(third_messages.len(), 6);
     assert_eq!(third_messages[5]["role"], "tool");
     assert_eq!(third_messages[5]["tool_call_id"], "call_0");
@@ -969,14 +919,7 @@ fn anthropic_and_openai_sse_flush_unflushed_terminal_events_and_preserve_multili
     let ant_truncated = start_anthropic(
         vec![
             Answer::RawStream("data: {\"type\":\"message_stop".to_owned()),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Recovered from truncated ant." })],
-                "end_turn",
-                10,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Recovered from truncated ant.", 10, 0, 5),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -1141,10 +1084,7 @@ fn openrouter_json_reply_normalizes_non_assistant_role_for_text_and_tool_calls()
     assert_eq!(run.result(), "Gemini via OpenRouter.");
     let requests = run.fake.requests();
     assert_eq!(requests.len(), 2);
-    let second_messages = requests[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = requests[1].messages();
     assert_eq!(second_messages[2]["role"], "assistant");
     assert_eq!(second_messages[2]["tool_calls"][0]["id"], "call_model_role");
     assert_eq!(second_messages[3]["role"], "tool");

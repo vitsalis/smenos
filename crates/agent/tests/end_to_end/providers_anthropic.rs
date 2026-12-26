@@ -15,7 +15,7 @@ fn anthropic_api_key_runs_tools_preserves_thinking_and_counts_usage() {
     });
     let run = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[thinking.clone(), tool.clone()],
                 "tool_use",
                 50,
@@ -23,7 +23,7 @@ fn anthropic_api_key_runs_tools_preserves_thinking_and_counts_usage() {
                 120,
                 40,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({ "type": "text", "text": "Counted." })],
                 "end_turn",
                 10,
@@ -68,10 +68,7 @@ fn anthropic_api_key_runs_tools_preserves_thinking_and_counts_usage() {
     assert_eq!(first_body["cache_control"], json!({ "type": "ephemeral" }));
     assert_eq!(first_body["stream"], true);
     assert_eq!(first_body["messages"], json!([anthropic_user(TASK)]));
-    let second_messages = requests[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = requests[1].messages();
     assert_eq!(second_messages.len(), 3);
     assert_eq!(
         second_messages[1],
@@ -110,14 +107,7 @@ fn anthropic_api_key_runs_tools_preserves_thinking_and_counts_usage() {
 fn anthropic_reasoning_effort_off_disables_thinking() {
     for effort in ["none", "off"] {
         let run = start_anthropic(
-            vec![anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Done." })],
-                "end_turn",
-                20,
-                0,
-                0,
-                5,
-            ))],
+            vec![anthropic_text_reply("Done.", 20, 0, 5)],
             json!({ "api_key": "sk-ant-api03-fixture" }),
         );
         run.config_set("reasoning_effort", json!(effort));
@@ -136,14 +126,7 @@ fn anthropic_usage_limit_402_exits_3_while_429_retries() {
                 429,
                 json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "Per-minute limit" } }),
             ),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Retried." })],
-                "end_turn",
-                10,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Retried.", 10, 0, 5),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -217,25 +200,15 @@ fn anthropic_truncated_reply_drops_incomplete_tool_use_and_continues() {
     ];
     let run = start_anthropic(
         vec![
-            anthropic_stream(truncated),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Finished." })],
-                "end_turn",
-                30,
-                0,
-                20,
-                10,
-            )),
+            Answer::Stream(truncated),
+            anthropic_text_reply("Finished.", 30, 20, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
     run.run_to_reply();
     assert_eq!(run.result(), "Finished.");
     assert!(!run.workdir.join("ran").exists());
-    let second = run.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second = run.fake.requests()[1].messages();
     assert_eq!(
         second[1],
         json!({ "role": "assistant", "content": [{ "type": "text", "text": "Partial answer." }] })
@@ -251,13 +224,7 @@ fn anthropic_truncated_reply_drops_incomplete_tool_use_and_continues() {
 #[test]
 fn anthropic_config_validation_and_provider_mismatch_are_rejected() {
     let missing_max = start_anthropic(vec![], json!({ "api_key": "sk-ant-api03-fixture" }));
-    let path = missing_max.session.join("config.json");
-    let mut cfg: Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-    cfg.as_object_mut()
-        .expect("object")
-        .remove("max_output_tokens");
-    std::fs::write(&path, cfg.to_string()).expect("write");
+    missing_max.config_remove("max_output_tokens");
     let output = missing_max.run();
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -273,12 +240,8 @@ fn anthropic_config_validation_and_provider_mismatch_are_rejected() {
 
     let switched = Run::start(vec![stream(&[message("First.")])]);
     switched.run_to_reply();
-    let path = switched.session.join("config.json");
-    let mut cfg: Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-    cfg["provider"] = json!("anthropic");
-    cfg["max_output_tokens"] = json!(4096);
-    std::fs::write(&path, cfg.to_string()).expect("write");
+    switched.config_set("provider", json!("anthropic"));
+    switched.config_set("max_output_tokens", json!(4096));
     let output = switched.run();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("this session ran with provider"));
@@ -339,28 +302,18 @@ fn anthropic_adversarial_stream_and_credential_edge_cases() {
     ];
     let run = start_anthropic(
         vec![
-            anthropic_stream(null_signature_and_empty_text),
+            Answer::Stream(null_signature_and_empty_text),
             Answer::Status(
                 413,
                 json!({ "type": "error", "error": { "type": "request_too_large", "message": "too large" } }),
             ),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Done." })],
-                "end_turn",
-                15,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Done.", 15, 0, 5),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
     run.run_to_reply();
     assert_eq!(run.result(), "Done.");
-    let second_messages = run.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = run.fake.requests()[1].messages();
     assert_eq!(
         second_messages[1]["content"],
         json!([
@@ -423,7 +376,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
     let partial = json!({ "type": "text", "text": "Partial draft." });
     let with_text = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[thinking.clone(), partial.clone()],
                 "pause_turn",
                 50,
@@ -431,14 +384,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
                 10,
                 30,
             )),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Complete answer." })],
-                "end_turn",
-                60,
-                0,
-                20,
-                15,
-            )),
+            anthropic_text_reply("Complete answer.", 60, 20, 15),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -451,10 +397,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
     assert_eq!(with_text.result(), "Complete answer.");
     let requests = with_text.fake.requests();
     assert_eq!(requests.len(), 2);
-    let second_messages = requests[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = requests[1].messages();
     assert_eq!(second_messages.len(), 3);
     assert_eq!(
         second_messages[1],
@@ -481,7 +424,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
     });
     let empty_pause = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 std::slice::from_ref(&thinking_only_pause),
                 "pause_turn",
                 40,
@@ -489,23 +432,13 @@ fn anthropic_pause_turn_continues_and_recovers() {
                 0,
                 25,
             )),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Resumed after pause." })],
-                "end_turn",
-                50,
-                0,
-                0,
-                10,
-            )),
+            anthropic_text_reply("Resumed after pause.", 50, 0, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
     empty_pause.run_to_reply();
     assert_eq!(empty_pause.result(), "Resumed after pause.");
-    let second_messages = empty_pause.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = empty_pause.fake.requests()[1].messages();
     assert_eq!(second_messages.len(), 1);
     assert_eq!(second_messages[0]["role"], "user");
     let merged = second_messages[0]["content"]
@@ -520,7 +453,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
 
     let exhausted = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 std::slice::from_ref(&thinking_only_pause),
                 "pause_turn",
                 40,
@@ -528,7 +461,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
                 0,
                 25,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 std::slice::from_ref(&thinking_only_pause),
                 "pause_turn",
                 45,
@@ -536,7 +469,7 @@ fn anthropic_pause_turn_continues_and_recovers() {
                 0,
                 25,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 std::slice::from_ref(&thinking_only_pause),
                 "pause_turn",
                 50,
@@ -563,25 +496,15 @@ fn anthropic_pause_turn_continues_and_recovers() {
 fn anthropic_turn_one_empty_reply_retries_and_fails_when_exhausted() {
     let recovered = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(&[], "end_turn", 30, 0, 0, 0)),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Recovered on turn 2." })],
-                "end_turn",
-                35,
-                0,
-                20,
-                12,
-            )),
+            Answer::Stream(anthropic_reply_events(&[], "end_turn", 30, 0, 0, 0)),
+            anthropic_text_reply("Recovered on turn 2.", 35, 20, 12),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
     recovered.run_to_reply();
     assert_eq!(recovered.result(), "Recovered on turn 2.");
     assert_eq!(recovered.fake.requests().len(), 2);
-    let second_messages = recovered.fake.requests()[1].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let second_messages = recovered.fake.requests()[1].messages();
     assert_eq!(second_messages.len(), 1);
     assert_eq!(second_messages[0]["role"], "user");
     let merged = second_messages[0]["content"]
@@ -600,9 +523,9 @@ fn anthropic_turn_one_empty_reply_retries_and_fails_when_exhausted() {
 
     let exhausted = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(&[], "end_turn", 30, 0, 0, 0)),
-            anthropic_stream(anthropic_reply_events(&[], "end_turn", 35, 0, 0, 0)),
-            anthropic_stream(anthropic_reply_events(&[], "end_turn", 40, 0, 0, 0)),
+            Answer::Stream(anthropic_reply_events(&[], "end_turn", 30, 0, 0, 0)),
+            Answer::Stream(anthropic_reply_events(&[], "end_turn", 35, 0, 0, 0)),
+            Answer::Stream(anthropic_reply_events(&[], "end_turn", 40, 0, 0, 0)),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -618,7 +541,7 @@ fn anthropic_turn_one_empty_reply_retries_and_fails_when_exhausted() {
     assert_eq!(exhausted.journal()[3]["reason"], "failed");
 
     let zero_retries = start_anthropic(
-        vec![anthropic_stream(anthropic_reply_events(
+        vec![Answer::Stream(anthropic_reply_events(
             &[],
             "end_turn",
             30,
@@ -653,7 +576,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
     });
     let run = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[
                     json!({ "type": "thinking", "thinking": "Run first check.", "signature": "sig-1" }),
                     tool_one,
@@ -664,7 +587,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                 0,
                 30,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "thinking",
                     "thinking": "Long internal reasoning without text or tool call.",
@@ -676,7 +599,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                 20,
                 250,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[
                     json!({ "type": "thinking", "thinking": "Whitespace only.", "signature": "sig-3" }),
                     json!({ "type": "text", "text": "   \n\t " }),
@@ -687,7 +610,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                 20,
                 80,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[
                     json!({ "type": "thinking", "thinking": "Now call bash.", "signature": "sig-4" }),
                     tool_two,
@@ -698,7 +621,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                 20,
                 35,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({ "type": "redacted_thinking", "data": "opaque-block" })],
                 "end_turn",
                 90,
@@ -706,14 +629,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                 20,
                 120,
             )),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "All done." })],
-                "end_turn",
-                100,
-                0,
-                20,
-                15,
-            )),
+            anthropic_text_reply("All done.", 100, 20, 15),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -722,10 +638,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
     assert_eq!(run.result(), "All done.");
     let requests = run.fake.requests();
     assert_eq!(requests.len(), 6);
-    let after_thinking = requests[2].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let after_thinking = requests[2].messages();
     assert_eq!(after_thinking.len(), 3);
     assert_eq!(after_thinking[2]["role"], "user");
     assert!(
@@ -739,15 +652,9 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
                     .is_some_and(|t| t.contains("no text or tool call"))
             })
     );
-    let after_whitespace = requests[3].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let after_whitespace = requests[3].messages();
     assert_eq!(after_whitespace.len(), 3);
-    let after_redacted = requests[5].json()["messages"]
-        .as_array()
-        .expect("messages")
-        .clone();
+    let after_redacted = requests[5].messages();
     assert_eq!(after_redacted.len(), 5);
     assert_eq!(after_redacted[4]["role"], "user");
     let journal = run.journal();
@@ -767,7 +674,7 @@ fn anthropic_mid_run_thinking_only_reply_continues_without_empty_exit() {
 fn anthropic_tool_use_stop_reason_without_tool_block_retries() {
     let run = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({ "type": "text", "text": "About to call tool" })],
                 "tool_use",
                 20,
@@ -775,24 +682,14 @@ fn anthropic_tool_use_stop_reason_without_tool_block_retries() {
                 0,
                 10,
             )),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Finished." })],
-                "end_turn",
-                20,
-                0,
-                0,
-                10,
-            )),
+            anthropic_text_reply("Finished.", 20, 0, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
     run.run_to_reply();
     assert_eq!(run.result(), "Finished.");
     assert_eq!(run.events(), ["model", "retry", "model", "end"]);
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["input_tokens"], 40);
     assert_eq!(state["output_tokens"], 20);
 }

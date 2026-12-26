@@ -36,8 +36,6 @@ pub(crate) const OVERFLOWING_OUTPUT_TOKENS: u64 = 20;
 
 pub(crate) const REFUSED_MESSAGE: &str = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier, and note that some cybersecurity requests are still limited, even when Daybreak is on.";
 
-pub(crate) const REFUSED_EVENT: &str = r#"{"type":"error","sequence_number":3,"error":{"message":"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. Otherwise, confirm that the access_programs.cyber parameter is set to the appropriate tier, and note that some cybersecurity requests are still limited, even when Daybreak is on.","type":"invalid_request","param":null,"code":"cyber_policy"}}"#;
-
 pub(crate) const WAITING_COMMAND: &str =
     "echo $$ > started; until [ -e release ]; do sleep 0.05; done";
 
@@ -115,16 +113,17 @@ pub(crate) fn message(text: &str) -> Value {
     })
 }
 
-pub(crate) fn stream(items: &[Value]) -> Answer {
+fn response_stream(items: &[Value], kind: &str, response: Value) -> Answer {
     let mut events: Vec<Value> = items
         .iter()
         .map(|item| json!({ "type": "response.output_item.done", "item": item }))
         .collect();
-    events.push(json!({
-        "type": "response.completed",
-        "response": { "usage": usage() },
-    }));
+    events.push(json!({ "type": kind, "response": response }));
     Answer::Stream(events)
+}
+
+pub(crate) fn stream(items: &[Value]) -> Answer {
+    response_stream(items, "response.completed", json!({ "usage": usage() }))
 }
 
 pub(crate) fn usage() -> Value {
@@ -203,24 +202,25 @@ impl Run {
         }
     }
 
-    pub(crate) fn config_set(&self, key: &str, value: Value) {
+    fn config_update(&self, mutate: impl FnOnce(&mut serde_json::Map<String, Value>)) {
         let path = self.session.join("config.json");
         let mut config: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
                 .expect("a JSON config");
-        config[key] = value;
+        mutate(config.as_object_mut().expect("a JSON config object"));
         std::fs::write(&path, config.to_string()).expect("write the config");
     }
 
+    pub(crate) fn config_set(&self, key: &str, value: Value) {
+        self.config_update(|fields| {
+            fields.insert(key.to_owned(), value);
+        });
+    }
+
     pub(crate) fn config_remove(&self, key: &str) {
-        let path = self.session.join("config.json");
-        let mut config: Value =
-            serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
-                .expect("a JSON config");
-        if let Some(fields) = config.as_object_mut() {
+        self.config_update(|fields| {
             fields.remove(key);
-        }
-        std::fs::write(&path, config.to_string()).expect("write the config");
+        });
     }
 
     pub(crate) fn use_proxy_socket(&self, socket: impl Into<Value>) {
@@ -231,8 +231,6 @@ impl Run {
     pub(crate) fn agent(&self) -> Command {
         let mut command = Command::new(agent_binary());
         command
-            .arg("agent")
-            .arg("run")
             .arg(&self.session)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").expect("a PATH"))
@@ -298,6 +296,13 @@ impl Run {
         std::fs::read_to_string(self.session.join("result.md")).expect("read the result")
     }
 
+    pub(crate) fn state(&self) -> Value {
+        serde_json::from_slice(
+            &std::fs::read(self.session.join("state/state.json")).expect("read state"),
+        )
+        .expect("state json")
+    }
+
     pub(crate) fn wait_for_started(&self) -> PathBuf {
         let started = self.workdir.join("started");
         wait_for("the command to start", || {
@@ -311,15 +316,28 @@ impl Run {
         std::fs::write(self.workdir.join("release"), "").expect("release the command");
         wait_for("the command to end", || !process.exists());
     }
+
+    pub(crate) fn kill_during_command(&self) {
+        let mut child = self.agent().spawn().expect("start the agent");
+        let process = self.wait_for_started();
+        child.kill().expect("kill the agent");
+        child.wait().expect("wait for the agent");
+        self.release(&process);
+    }
 }
 
 pub(crate) fn bwrap_agent(run: &Run) -> Command {
+    bwrap_agent_with_ro_binds(run, &[])
+}
+
+pub(crate) fn bwrap_agent_with_ro_binds(run: &Run, ro_binds: &[(&Path, &Path)]) -> Command {
     let mut bwrap = Command::new("bwrap");
+    bwrap.args(["--dev-bind", "/", "/"]);
+    for (src, dst) in ro_binds {
+        bwrap.arg("--ro-bind").arg(src).arg(dst);
+    }
     bwrap
         .args([
-            "--dev-bind",
-            "/",
-            "/",
             "--unshare-pid",
             "--die-with-parent",
             "--proc",
@@ -327,8 +345,6 @@ pub(crate) fn bwrap_agent(run: &Run) -> Command {
             "--",
         ])
         .arg(agent_binary())
-        .arg("agent")
-        .arg("run")
         .arg(&run.session)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").expect("a PATH"))
@@ -340,15 +356,49 @@ pub(crate) fn bwrap_agent(run: &Run) -> Command {
 }
 
 pub(crate) fn wait_for_exit(command: &mut Command, limit: Duration) -> Output {
+    use std::io::Read;
     let mut child = command.spawn().expect("start the process");
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).expect("read child stdout");
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).expect("read child stderr");
+            buf
+        })
+    });
+    let mut exited = None;
     if !poll_until(limit, || {
-        child.try_wait().expect("poll the process").is_some()
+        exited = child.try_wait().expect("poll the process");
+        exited.is_some()
     }) {
         let _ = child.kill();
         let _ = child.wait();
+        if let Some(handle) = stdout_reader {
+            let _ = handle.join();
+        }
+        if let Some(handle) = stderr_reader {
+            let _ = handle.join();
+        }
         panic!("process did not exit within {limit:?}");
     }
-    child.wait_with_output().expect("read process output")
+    let status = exited.expect("exited status");
+    let stdout = stdout_reader
+        .map(|handle| handle.join().expect("join stdout reader"))
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .map(|handle| handle.join().expect("join stderr reader"))
+        .unwrap_or_default();
+    Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 pub(crate) fn reasoning() -> Value {
@@ -361,7 +411,16 @@ pub(crate) fn reasoning() -> Value {
 }
 
 pub(crate) fn refused_in_stream() -> Value {
-    serde_json::from_str(REFUSED_EVENT).expect("the recorded event")
+    json!({
+        "type": "error",
+        "sequence_number": 3,
+        "error": {
+            "message": REFUSED_MESSAGE,
+            "type": "invalid_request",
+            "param": null,
+            "code": "cyber_policy",
+        },
+    })
 }
 
 pub(crate) fn half_stalled() -> Answer {
@@ -377,15 +436,11 @@ pub(crate) fn half() -> Answer {
 }
 
 pub(crate) fn cut_off(items: &[Value], details: &Value) -> Answer {
-    let mut events: Vec<Value> = items
-        .iter()
-        .map(|item| json!({ "type": "response.output_item.done", "item": item }))
-        .collect();
-    events.push(json!({
-        "type": "response.incomplete",
-        "response": { "status": "incomplete", "incomplete_details": details, "usage": usage() },
-    }));
-    Answer::Stream(events)
+    response_stream(
+        items,
+        "response.incomplete",
+        json!({ "status": "incomplete", "incomplete_details": details, "usage": usage() }),
+    )
 }
 
 pub(crate) fn trace(output: &Output) -> Vec<Value> {
@@ -412,19 +467,15 @@ pub(crate) fn traced_inputs(lines: &[Value]) -> Vec<Vec<Value>> {
 }
 
 pub(crate) fn stream_using(items: &[Value], input_tokens: u64, output_tokens: u64) -> Answer {
-    let mut events: Vec<Value> = items
-        .iter()
-        .map(|item| json!({ "type": "response.output_item.done", "item": item }))
-        .collect();
-    events.push(json!({
-        "type": "response.completed",
-        "response": { "usage": {
+    response_stream(
+        items,
+        "response.completed",
+        json!({ "usage": {
             "input_tokens": input_tokens,
             "input_tokens_details": { "cached_tokens": 0 },
             "output_tokens": output_tokens,
-        } },
-    }));
-    Answer::Stream(events)
+        } }),
+    )
 }
 
 pub(crate) fn overflowing(items: &[Value]) -> Answer {
@@ -439,20 +490,15 @@ pub(crate) fn kept_transcript_path(run: &Run, turn: u64) -> PathBuf {
 }
 
 pub(crate) fn kept_transcript(run: &Run, turn: u64) -> Vec<Value> {
-    let text =
-        std::fs::read_to_string(kept_transcript_path(run, turn)).expect("read a kept transcript");
-    serde_json::from_str::<Value>(&text).expect("a JSON transcript")["items"]
-        .as_array()
-        .expect("the items")
-        .clone()
+    kept_transcript_named(run, &format!("{turn}.json"))
 }
 
-pub(crate) fn kept_transcripts(run: &Run) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(run.session.join("transcripts"))
-        .expect("list the kept transcripts")
+pub(crate) fn dir_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list directory entries")
         .map(|entry| {
             entry
-                .expect("a kept transcript")
+                .expect("a directory entry")
                 .file_name()
                 .into_string()
                 .expect("a UTF-8 name")
@@ -460,6 +506,10 @@ pub(crate) fn kept_transcripts(run: &Run) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+pub(crate) fn kept_transcripts(run: &Run) -> Vec<String> {
+    dir_file_names(&run.session.join("transcripts"))
 }
 
 pub(crate) fn started_again(run: &Run, turn: u64) -> Value {
@@ -474,8 +524,20 @@ pub(crate) fn anthropic_user(text: &str) -> Value {
     json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
 }
 
-pub(crate) fn anthropic_stream(events: Vec<Value>) -> Answer {
-    Answer::Stream(events)
+pub(crate) fn anthropic_text_reply(
+    text: &str,
+    uncached_input: u64,
+    cache_read: u64,
+    output: u64,
+) -> Answer {
+    Answer::Stream(anthropic_reply_events(
+        &[json!({ "type": "text", "text": text })],
+        "end_turn",
+        uncached_input,
+        0,
+        cache_read,
+        output,
+    ))
 }
 
 pub(crate) fn anthropic_reply_events(
@@ -527,7 +589,6 @@ pub(crate) fn anthropic_reply_events(
                         "delta": { "type": "signature_delta", "signature": signature },
                     }));
                 }
-                events.push(json!({ "type": "content_block_stop", "index": index }));
             }
             "text" => {
                 events.push(json!({
@@ -543,7 +604,6 @@ pub(crate) fn anthropic_reply_events(
                         "delta": { "type": "text_delta", "text": text },
                     }));
                 }
-                events.push(json!({ "type": "content_block_stop", "index": index }));
             }
             "tool_use" => {
                 events.push(json!({
@@ -557,7 +617,7 @@ pub(crate) fn anthropic_reply_events(
                     },
                 }));
                 let serialized = block["input"].to_string();
-                let split = serialized.len() / 2;
+                let split = serialized.floor_char_boundary(serialized.len() / 2);
                 events.push(json!({
                     "type": "content_block_delta",
                     "index": index,
@@ -568,7 +628,6 @@ pub(crate) fn anthropic_reply_events(
                     "index": index,
                     "delta": { "type": "input_json_delta", "partial_json": &serialized[split..] },
                 }));
-                events.push(json!({ "type": "content_block_stop", "index": index }));
             }
             _ => {
                 events.push(json!({
@@ -576,9 +635,9 @@ pub(crate) fn anthropic_reply_events(
                     "index": index,
                     "content_block": block,
                 }));
-                events.push(json!({ "type": "content_block_stop", "index": index }));
             }
         }
+        events.push(json!({ "type": "content_block_stop", "index": index }));
     }
     events.push(json!({ "type": "ping" }));
     events.push(json!({
@@ -592,13 +651,9 @@ pub(crate) fn anthropic_reply_events(
 
 pub(crate) fn start_anthropic(answers: Vec<Answer>, login: Value) -> Run {
     let run = Run::start(answers);
-    let path = run.session.join("config.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
-        .expect("a JSON config");
-    config["provider"] = json!("anthropic");
-    config["model"] = json!("claude-opus-5-5");
-    config["max_output_tokens"] = json!(16384);
-    std::fs::write(&path, config.to_string()).expect("write the config");
+    run.config_set("provider", json!("anthropic"));
+    run.config_set("model", json!("claude-opus-5-5"));
+    run.config_set("max_output_tokens", json!(16384));
     std::fs::write(run.root.join("auth.json"), login.to_string()).expect("write anthropic login");
     run
 }
@@ -667,12 +722,8 @@ pub(crate) fn openrouter_text_reply(
 
 pub(crate) fn start_openrouter(answers: Vec<Answer>, login: Value) -> Run {
     let run = Run::start(answers);
-    let path = run.session.join("config.json");
-    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the config"))
-        .expect("a JSON config");
-    config["provider"] = json!("openrouter");
-    config["model"] = json!("deepseek/deepseek-v1.4-flash-1017");
-    std::fs::write(&path, config.to_string()).expect("write the config");
+    run.config_set("provider", json!("openrouter"));
+    run.config_set("model", json!("deepseek/deepseek-v1.4-flash-1017"));
     std::fs::write(run.root.join("auth.json"), login.to_string()).expect("write openrouter login");
     run
 }

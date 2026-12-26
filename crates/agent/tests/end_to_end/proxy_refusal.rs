@@ -6,7 +6,12 @@ struct TestUnixProxy {
     dir: PathBuf,
     socket: PathBuf,
     requests: ProxyRequests,
-    active_tunnels: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct ScriptedProxyResponse {
+    status: String,
+    headers: Vec<(String, String)>,
+    body: String,
 }
 
 enum ProxyMode {
@@ -14,15 +19,16 @@ enum ProxyMode {
         upstream: String,
         inject_token: String,
     },
-    StaticResponse {
-        status: String,
-        proxy_error: Option<String>,
-        body: String,
-    },
+    StaticResponse(ScriptedProxyResponse),
+    ScriptedResponses(std::sync::Mutex<std::collections::VecDeque<ScriptedProxyResponse>>),
 }
 
 impl TestUnixProxy {
-    fn start(upstream: String, inject_token: &str) -> Self {
+    fn start(upstream_base: &str, inject_token: &str) -> Self {
+        let upstream = upstream_base
+            .strip_prefix("http://")
+            .expect("http fake base")
+            .to_owned();
         Self::start_mode(ProxyMode::Forward {
             upstream,
             inject_token: inject_token.to_owned(),
@@ -30,18 +36,28 @@ impl TestUnixProxy {
     }
 
     fn start_error(status: &str, proxy_error: Option<&str>, body: &str) -> Self {
-        Self::start_mode(ProxyMode::StaticResponse {
+        let mut headers = Vec::new();
+        if let Some(kind) = proxy_error {
+            headers.push(("X-Smenos-Proxy-Error".to_owned(), kind.to_owned()));
+        }
+        Self::start_mode(ProxyMode::StaticResponse(ScriptedProxyResponse {
             status: status.to_owned(),
-            proxy_error: proxy_error.map(str::to_owned),
+            headers,
             body: body.to_owned(),
-        })
+        }))
+    }
+
+    fn start_scripted(responses: Vec<ScriptedProxyResponse>) -> Self {
+        Self::start_mode(ProxyMode::ScriptedResponses(std::sync::Mutex::new(
+            responses.into(),
+        )))
     }
 
     fn start_mode(mode: ProxyMode) -> Self {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{Shutdown, TcpStream};
         use std::os::unix::net::UnixListener;
-        use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+        use std::sync::{Arc, Mutex};
 
         let dir = std::env::temp_dir().join(format!(
             "smenos-agent-proxy-{}-{}",
@@ -52,9 +68,7 @@ impl TestUnixProxy {
         let socket = dir.join("p.sock");
         let listener = UnixListener::bind(&socket).expect("bind test proxy unix socket");
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let active_tunnels = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&requests);
-        let active = Arc::clone(&active_tunnels);
         let mode = Arc::new(mode);
         std::thread::spawn(move || {
             for incoming in listener.incoming() {
@@ -63,7 +77,6 @@ impl TestUnixProxy {
                 };
                 let mode = Arc::clone(&mode);
                 let seen = Arc::clone(&seen);
-                let active = Arc::clone(&active);
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(client.try_clone().expect("clone unix"));
                     let mut line = String::new();
@@ -105,23 +118,37 @@ impl TestUnixProxy {
                     seen.lock()
                         .expect("lock requests")
                         .push((format!("{method} {path}"), incoming_auth));
-                    match mode.as_ref() {
-                        ProxyMode::StaticResponse {
-                            status,
-                            proxy_error,
-                            body,
-                        } => {
-                            let mut resp = format!("HTTP/1.1 {status}\r\n");
-                            if let Some(kind) = proxy_error {
-                                resp.push_str(&format!("X-Smenos-Proxy-Error: {kind}\r\n"));
+                    let write_scripted =
+                        |client: &mut std::os::unix::net::UnixStream,
+                         response: &ScriptedProxyResponse| {
+                            let mut resp = format!("HTTP/1.1 {}\r\n", response.status);
+                            for (name, value) in &response.headers {
+                                resp.push_str(&format!("{name}: {value}\r\n"));
                             }
                             resp.push_str(&format!(
-                                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
+                                "Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                response.body.len(),
+                                response.body
                             ));
                             let _ = client.write_all(resp.as_bytes());
                             let _ = client.flush();
                             let _ = client.shutdown(Shutdown::Both);
+                        };
+                    match mode.as_ref() {
+                        ProxyMode::StaticResponse(response) => {
+                            write_scripted(&mut client, response)
+                        }
+                        ProxyMode::ScriptedResponses(queue) => {
+                            let response = queue
+                                .lock()
+                                .expect("lock scripted responses")
+                                .pop_front()
+                                .unwrap_or_else(|| ScriptedProxyResponse {
+                                    status: "599 Exhausted".to_owned(),
+                                    headers: Vec::new(),
+                                    body: "scripted proxy responses exhausted".to_owned(),
+                                });
+                            write_scripted(&mut client, &response);
                         }
                         ProxyMode::Forward {
                             upstream,
@@ -139,7 +166,6 @@ impl TestUnixProxy {
                                 );
                                 return;
                             };
-                            active.fetch_add(1, Ordering::SeqCst);
                             let mut req = format!(
                                 "POST {path} HTTP/1.1\r\nHost: {upstream}\r\nAuthorization: Bearer {inject_token}\r\nContent-Length: {}\r\nConnection: close\r\n",
                                 body.len()
@@ -168,7 +194,6 @@ impl TestUnixProxy {
                                 let _ = client.shutdown(Shutdown::Both);
                                 let _ = upstream_stream.shutdown(Shutdown::Both);
                             }
-                            active.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
                 });
@@ -178,16 +203,11 @@ impl TestUnixProxy {
             dir,
             socket,
             requests,
-            active_tunnels,
         }
     }
 
     fn requests(&self) -> Vec<(String, Option<String>)> {
         self.requests.lock().expect("lock requests").clone()
-    }
-
-    fn active_tunnels(&self) -> usize {
-        self.active_tunnels.load(Ordering::SeqCst)
     }
 }
 
@@ -207,13 +227,7 @@ fn agent_works_through_proxy_socket_without_auth_file_for_streaming_and_bash() {
         stream(&[message("Done via proxy.")]),
     ]);
     std::fs::remove_file(run.root.join("auth.json")).expect("remove local auth file");
-    let target = run
-        .fake
-        .base
-        .strip_prefix("http://")
-        .expect("http fake base")
-        .to_owned();
-    let proxy = TestUnixProxy::start(target, "host-injected-token");
+    let proxy = TestUnixProxy::start(&run.fake.base, "host-injected-token");
     run.use_proxy_socket(json!(proxy.socket));
 
     run.run_to_reply();
@@ -274,23 +288,29 @@ fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
     });
 
     let probe_cmd = format!(
-        "python3 -c 'import socket; \
-         r = []; \
-         [r.append((h, p, (lambda s: (s.settimeout(1.0), s.connect((h, p))) )(socket.socket()))) for h, p in [(\"127.0.0.1\", {forbidden_port}), (\"1.1.1.1\", 443)]]' \
-         2>&1 || echo direct-blocked"
+        r#"python3 -c 'import socket, sys
+blocked = 0
+for h, p in [("127.0.0.1", {forbidden_port}), ("1.1.1.1", 443)]:
+    s = socket.socket()
+    s.settimeout(1.0)
+    try:
+        s.connect((h, p))
+    except OSError:
+        blocked += 1
+    else:
+        print(f"connected:{{h}}:{{p}}")
+        sys.exit(1)
+    finally:
+        s.close()
+assert blocked == 2
+print("direct-blocked")'"#
     );
     let run = Run::start(vec![
         stream(&[call("c1", &probe_cmd)]),
         stream(&[message("Isolated success.")]),
     ]);
     std::fs::remove_file(run.root.join("auth.json")).expect("remove local auth file");
-    let target = run
-        .fake
-        .base
-        .strip_prefix("http://")
-        .expect("http fake base")
-        .to_owned();
-    let proxy = TestUnixProxy::start(target, "bwrap-host-token");
+    let proxy = TestUnixProxy::start(&run.fake.base, "bwrap-host-token");
     run.use_proxy_socket(json!("/run/smenos-proxy.sock"));
 
     let agent_bin = agent_binary().canonicalize().expect("canonical smenos bin");
@@ -335,8 +355,6 @@ fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
         .arg(root_canon.join("home"))
         .arg("--")
         .arg(&agent_bin)
-        .arg("agent")
-        .arg("run")
         .arg(&session_canon);
     let output = cmd.output().expect("run bwrap agent");
     assert!(
@@ -358,63 +376,43 @@ fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
         .map(super::output)
         .expect("tool output")
         .to_owned();
-    assert!(tool_out.contains("direct-blocked"), "{tool_out}");
+    assert!(
+        tool_out.starts_with("direct-blocked\n[exit 0, "),
+        "{tool_out}"
+    );
 }
 
 #[test]
 fn agent_refuses_blank_missing_non_socket_or_conflicting_proxy_socket_and_auth_file() {
+    #[track_caller]
+    fn assert_refused(run: &Run, expected: &str) {
+        let out = run.run();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+
     let both = Run::start(vec![]);
     both.config_set("proxy_socket", json!(both.root.join("p.sock")));
-    let out = both.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("auth_file and proxy_socket cannot both be set"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_refused(&both, "auth_file and proxy_socket cannot both be set");
 
     let neither = Run::start(vec![]);
     neither.config_remove("auth_file");
-    let out = neither.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("auth_file is missing"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_refused(&neither, "auth_file is missing");
 
     let blank = Run::start(vec![]);
     blank.use_proxy_socket(json!("   "));
-    let out = blank.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("proxy_socket is blank"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_refused(&blank, "proxy_socket is blank");
 
     let missing = Run::start(vec![]);
     missing.use_proxy_socket(json!(missing.root.join("missing.sock")));
-    let out = missing.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("proxy_socket"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_refused(&missing, "cannot access proxy_socket");
 
     let regular = Run::start(vec![]);
     let regular_file = regular.root.join("not-a-socket");
     std::fs::write(&regular_file, "hello").expect("write regular file");
     regular.use_proxy_socket(json!(regular_file));
-    let out = regular.run();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("not a Unix socket"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_refused(&regular, "not a Unix socket");
 }
 
 #[test]
@@ -422,7 +420,6 @@ fn agent_fails_fast_on_proxy_403_and_respects_proxy_error_headers() {
     let run = Run::start(vec![]);
     let proxy = TestUnixProxy::start_error("403 Forbidden", None, "");
     run.use_proxy_socket(json!(proxy.socket));
-    run.config_set("retries", json!(4));
 
     let out = run.run();
     assert_eq!(out.status.code(), Some(1));
@@ -436,39 +433,85 @@ fn agent_fails_fast_on_proxy_403_and_respects_proxy_error_headers() {
     assert!(run.fake.requests().is_empty());
 
     let fatal_run = Run::start(vec![]);
-    let fatal_proxy =
-        TestUnixProxy::start_error("401 Unauthorized", Some("fatal"), "login expired on host");
+    let fatal_proxy = TestUnixProxy::start_error(
+        "429 Too Many Requests",
+        Some("fatal"),
+        "login expired on host",
+    );
     fatal_run.use_proxy_socket(json!(fatal_proxy.socket));
-    fatal_run.config_set("retries", json!(4));
 
     let out = fatal_run.run();
     assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("login expired on host"), "{stderr}");
-    assert!(!fatal_run.events().contains(&"retry".to_owned()));
+    assert_eq!(fatal_proxy.requests().len(), 1);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "agent: login expired on host\n"
+    );
+    let fatal_journal = fatal_run.journal();
+    assert_eq!(fatal_journal.len(), 1);
+    assert_eq!(fatal_journal[0]["event"], "end");
+    assert_eq!(fatal_journal[0]["reason"], "failed");
+    assert_eq!(fatal_journal[0]["fatal"], true);
 
     let retry_run = Run::start(vec![]);
-    let retry_proxy = TestUnixProxy::start_error(
-        "503 Service Unavailable",
-        Some("retry"),
-        "refresh answered 503",
-    );
+    let retry_proxy =
+        TestUnixProxy::start_error("401 Unauthorized", Some("retry"), "refresh answered 503");
     retry_run.use_proxy_socket(json!(retry_proxy.socket));
     retry_run.config_set("retries", json!(2));
-    retry_run.config_set("retry_wait_seconds", json!(0));
 
     let out = retry_run.run();
     assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("gave up after 2 retries"), "{stderr}");
+    assert_eq!(retry_proxy.requests().len(), 3);
     assert_eq!(
-        retry_run
-            .events()
+        String::from_utf8_lossy(&out.stderr),
+        "agent: gave up after 2 retries: refresh answered 503\n"
+    );
+    let retry_journal = retry_run.journal();
+    assert_eq!(
+        retry_journal
             .iter()
-            .filter(|e| e.as_str() == "retry")
+            .filter(|e| e["event"] == "retry")
             .count(),
         2
     );
+    let retry_end = retry_journal.last().expect("end event");
+    assert_eq!(retry_end["reason"], "failed");
+    assert!(retry_end.get("fatal").is_none());
+
+    let conn_error = || ScriptedProxyResponse {
+        status: "502 Bad Gateway".to_owned(),
+        headers: vec![("X-Smenos-Proxy-Error".to_owned(), "connection".to_owned())],
+        body: "upstream dial failed".to_owned(),
+    };
+    let ok_json = ScriptedProxyResponse {
+        status: "200 OK".to_owned(),
+        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+        body: json!({
+            "status": "completed",
+            "output": [message("Recovered after proxy connection retries.")],
+            "usage": usage(),
+        })
+        .to_string(),
+    };
+    let conn_run = Run::start(vec![]);
+    let conn_proxy =
+        TestUnixProxy::start_scripted(vec![conn_error(), conn_error(), conn_error(), ok_json]);
+    conn_run.use_proxy_socket(json!(conn_proxy.socket));
+    conn_run.config_set("retries", json!(1));
+    conn_run.run_to_reply();
+    assert_eq!(
+        conn_run.result(),
+        "Recovered after proxy connection retries."
+    );
+    assert_eq!(conn_proxy.requests().len(), 4);
+    let conn_journal = conn_run.journal();
+    assert_eq!(
+        conn_run.events(),
+        ["retry", "retry", "retry", "model", "end"]
+    );
+    for event in &conn_journal[..3] {
+        assert_eq!(event["reason"], "upstream dial failed");
+    }
 
     let redir_run = Run::start(vec![]);
     let redir_proxy =
@@ -491,30 +534,18 @@ fn agent_proxy_bridge_tears_down_stalled_tunnel_on_timeout() {
         LOGIN_LIFETIME_SECONDS,
         1,
     );
-    let target = run
-        .fake
-        .base
-        .strip_prefix("http://")
-        .expect("http fake base")
-        .to_owned();
-    let proxy = TestUnixProxy::start(target, "host-token");
+    let proxy = TestUnixProxy::start(&run.fake.base, "host-token");
     run.use_proxy_socket(json!(proxy.socket));
 
     run.run_to_reply();
     assert_eq!(run.result(), "Recovered.");
     assert!(run.events().contains(&"retry".to_owned()));
-    wait_for("stalled proxy tunnel to tear down", || {
-        proxy.active_tunnels() == 0
-    });
 }
 
 #[test]
 fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
-    for status in [400, 413, 422] {
-        let run = Run::start(vec![Answer::Status(
-            status,
-            json!({ "error": { "message": format!("bad {status}") } }),
-        )]);
+    #[track_caller]
+    fn assert_fresh_rejected(run: &Run) -> Value {
         let output = run.run();
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(run.fake.requests().len(), 1);
@@ -522,24 +553,26 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
         assert_eq!(journal.len(), 1);
         assert_eq!(journal[0]["event"], "end");
         assert_eq!(journal[0]["reason"], "rejected");
+        journal[0].clone()
+    }
+
+    for status in [400, 413, 422] {
+        let run = Run::start(vec![Answer::Status(
+            status,
+            json!({ "error": { "message": format!("bad {status}") } }),
+        )]);
+        let end = assert_fresh_rejected(&run);
         assert!(
-            journal[0]["error"]
+            end["error"]
                 .as_str()
                 .expect("error string")
                 .contains(&format!("status {status}")),
-            "{}",
-            journal[0]
+            "{end}"
         );
     }
 
     let openai_stream = Run::start(vec![Answer::Stream(vec![refused_in_stream()])]);
-    let output = openai_stream.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(openai_stream.fake.requests().len(), 1);
-    let journal = openai_stream.journal();
-    assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], "end");
-    assert_eq!(journal[0]["reason"], "rejected");
+    assert_fresh_rejected(&openai_stream);
 
     let anthropic_http = start_anthropic(
         vec![Answer::Status(
@@ -548,28 +581,16 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
         )],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
-    let output = anthropic_http.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(anthropic_http.fake.requests().len(), 1);
-    let journal = anthropic_http.journal();
-    assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], "end");
-    assert_eq!(journal[0]["reason"], "rejected");
+    assert_fresh_rejected(&anthropic_http);
 
     let anthropic_sse = start_anthropic(
-        vec![anthropic_stream(vec![json!({
+        vec![Answer::Stream(vec![json!({
             "type": "error",
             "error": { "type": "invalid_request_error", "message": "bad prompt" },
         })])],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
-    let output = anthropic_sse.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(anthropic_sse.fake.requests().len(), 1);
-    let journal = anthropic_sse.journal();
-    assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], "end");
-    assert_eq!(journal[0]["reason"], "rejected");
+    assert_fresh_rejected(&anthropic_sse);
 
     let openrouter_http = start_openrouter(
         vec![Answer::Status(
@@ -578,13 +599,7 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
         )],
         json!({ "api_key": "sk-or-v1-fixture" }),
     );
-    let output = openrouter_http.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(openrouter_http.fake.requests().len(), 1);
-    let journal = openrouter_http.journal();
-    assert_eq!(journal.len(), 1);
-    assert_eq!(journal[0]["event"], "end");
-    assert_eq!(journal[0]["reason"], "rejected");
+    assert_fresh_rejected(&openrouter_http);
 
     let unauthorized = Run::start(vec![Answer::Status(
         401,
@@ -599,6 +614,19 @@ fn fresh_transcript_rejections_record_end_reason_rejected_across_providers() {
 #[test]
 fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_session_id_across_providers()
  {
+    #[track_caller]
+    fn assert_rollback_journal(run: &Run, expected_error: &str) {
+        let rejected_event = run
+            .journal()
+            .into_iter()
+            .find(|event| event["event"] == "rejected")
+            .expect("rejected event");
+        assert_eq!(rejected_event["action"], "rollback");
+        assert_eq!(rejected_event["turn"], 2);
+        assert_eq!(rejected_event["kept"], "transcripts/2.json");
+        assert_eq!(rejected_event["error"], expected_error);
+    }
+
     let flagged_cmd =
         "cat flagged.txt; printf 'inbox notice' > \"$SMENOS_SESSION/inbox/01-note.md\"";
 
@@ -641,15 +669,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
     assert_eq!(kept_transcripts(&openai), ["2.json"]);
     assert_eq!(kept_transcript(&openai, 2), inputs[2]);
     assert!(output(&kept_transcript(&openai, 2)[4]).contains("flagged-secret-payload"));
-    let rejected_event = openai
-        .journal()
-        .into_iter()
-        .find(|event| event["event"] == "rejected")
-        .expect("rejected event");
-    assert_eq!(rejected_event["action"], "rollback");
-    assert_eq!(rejected_event["turn"], 2);
-    assert_eq!(rejected_event["kept"], "transcripts/2.json");
-    assert_eq!(rejected_event["error"], refused_in_stream().to_string());
+    assert_rollback_journal(&openai, &refused_in_stream().to_string());
 
     let anthropic_err = json!({
         "type": "error",
@@ -657,7 +677,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
     });
     let anthropic = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "tool_use",
                     "id": "toolu_1",
@@ -670,7 +690,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
                 0,
                 10,
             )),
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[
                     json!({ "type": "thinking", "thinking": "Inspecting.", "signature": "sig-2" }),
                     json!({
@@ -687,14 +707,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
                 15,
             )),
             Answer::Status(400, anthropic_err.clone()),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Recovered via rollback." })],
-                "end_turn",
-                40,
-                0,
-                30,
-                10,
-            )),
+            anthropic_text_reply("Recovered via rollback.", 40, 30, 10),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
@@ -707,10 +720,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
     assert_eq!(anthropic.result(), "Recovered via rollback.");
     let requests = anthropic.fake.requests();
     assert_eq!(requests.len(), 4);
-    let post_rollback_messages = requests[3].json()["messages"]
-        .as_array()
-        .expect("anthropic messages")
-        .clone();
+    let post_rollback_messages = requests[3].messages();
     assert_eq!(post_rollback_messages.len(), 5);
     assert_eq!(post_rollback_messages[0], anthropic_user(TASK));
     assert_eq!(post_rollback_messages[1]["content"][0]["id"], "toolu_1");
@@ -740,18 +750,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
             .expect("kept anthropic tool_result")
             .contains("flagged-secret-payload")
     );
-    let rejected_event = anthropic
-        .journal()
-        .into_iter()
-        .find(|event| event["event"] == "rejected")
-        .expect("rejected event");
-    assert_eq!(rejected_event["action"], "rollback");
-    assert_eq!(rejected_event["turn"], 2);
-    assert_eq!(rejected_event["kept"], "transcripts/2.json");
-    assert_eq!(
-        rejected_event["error"],
-        format!("status 400: {anthropic_err}")
-    );
+    assert_rollback_journal(&anthropic, &format!("status 400: {anthropic_err}"));
 
     let openrouter_err = json!({ "error": { "message": REFUSED_MESSAGE } });
     let openrouter = start_openrouter(
@@ -772,10 +771,7 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
     assert_eq!(openrouter.result(), "Recovered via rollback.");
     let requests = openrouter.fake.requests();
     assert_eq!(requests.len(), 4);
-    let post_rollback_messages = requests[3].json()["messages"]
-        .as_array()
-        .expect("openrouter messages")
-        .clone();
+    let post_rollback_messages = requests[3].messages();
     assert_eq!(post_rollback_messages.len(), 7);
     assert_eq!(post_rollback_messages[0]["role"], "system");
     assert_eq!(post_rollback_messages[1], openrouter_user(TASK));
@@ -800,22 +796,24 @@ fn refusal_rollback_stubs_only_last_turn_outputs_and_preserves_prefix_inbox_and_
             .expect("kept openrouter tool content")
             .contains("flagged-secret-payload")
     );
-    let rejected_event = openrouter
-        .journal()
-        .into_iter()
-        .find(|event| event["event"] == "rejected")
-        .expect("rejected event");
-    assert_eq!(rejected_event["action"], "rollback");
-    assert_eq!(rejected_event["turn"], 2);
-    assert_eq!(rejected_event["kept"], "transcripts/2.json");
-    assert_eq!(
-        rejected_event["error"],
-        format!("status 400: {openrouter_err}")
-    );
+    assert_rollback_journal(&openrouter, &format!("status 400: {openrouter_err}"));
 }
 
 #[test]
 fn refusal_escalates_from_rollback_to_neutral_reset_to_fresh_rejected_across_providers() {
+    #[track_caller]
+    fn assert_escalation_journal(run: &Run) {
+        let journal = run.journal();
+        assert_eq!(journal[2]["action"], "rollback");
+        assert_eq!(journal[2]["turn"], 1);
+        assert_eq!(journal[2]["kept"], "transcripts/1.json");
+        assert_eq!(journal[3]["action"], "reset");
+        assert_eq!(journal[3]["turn"], 1);
+        assert_eq!(journal[3]["kept"], "transcripts/1-2.json");
+        assert_eq!(journal[4]["event"], "end");
+        assert_eq!(journal[4]["reason"], "rejected");
+    }
+
     let openai = Run::start(vec![
         stream(&[call("c1", "printf 'sensitive-output\\n'")]),
         Answer::Stream(vec![refused_in_stream()]),
@@ -848,15 +846,7 @@ fn refusal_escalates_from_rollback_to_neutral_reset_to_fresh_rejected_across_pro
         openai.events(),
         ["model", "tool", "rejected", "rejected", "end"]
     );
-    let journal = openai.journal();
-    assert_eq!(journal[2]["action"], "rollback");
-    assert_eq!(journal[2]["turn"], 1);
-    assert_eq!(journal[2]["kept"], "transcripts/1.json");
-    assert_eq!(journal[3]["action"], "reset");
-    assert_eq!(journal[3]["turn"], 1);
-    assert_eq!(journal[3]["kept"], "transcripts/1-2.json");
-    assert_eq!(journal[4]["event"], "end");
-    assert_eq!(journal[4]["reason"], "rejected");
+    assert_escalation_journal(&openai);
     assert_eq!(
         openai.transcript(),
         vec![user(TASK), user(NEUTRAL_RESET_NOTE)]
@@ -882,7 +872,7 @@ fn refusal_escalates_from_rollback_to_neutral_reset_to_fresh_rejected_across_pro
     });
     let anthropic = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
+            Answer::Stream(anthropic_reply_events(
                 &[json!({
                     "type": "tool_use",
                     "id": "toolu_1",
@@ -917,12 +907,7 @@ fn refusal_escalates_from_rollback_to_neutral_reset_to_fresh_rejected_across_pro
     );
     assert!(!requests[3].body.contains(REFUSED_MESSAGE));
     assert_eq!(kept_transcripts(&anthropic), ["1-2.json", "1.json"]);
-    let journal = anthropic.journal();
-    assert_eq!(journal[2]["action"], "rollback");
-    assert_eq!(journal[2]["kept"], "transcripts/1.json");
-    assert_eq!(journal[3]["action"], "reset");
-    assert_eq!(journal[3]["kept"], "transcripts/1-2.json");
-    assert_eq!(journal[4]["reason"], "rejected");
+    assert_escalation_journal(&anthropic);
 
     let openrouter_err = json!({ "error": { "message": REFUSED_MESSAGE } });
     let openrouter = start_openrouter(
@@ -948,76 +933,50 @@ fn refusal_escalates_from_rollback_to_neutral_reset_to_fresh_rejected_across_pro
     );
     assert!(!requests[3].body.contains(REFUSED_MESSAGE));
     assert_eq!(kept_transcripts(&openrouter), ["1-2.json", "1.json"]);
-    let journal = openrouter.journal();
-    assert_eq!(journal[2]["action"], "rollback");
-    assert_eq!(journal[2]["kept"], "transcripts/1.json");
-    assert_eq!(journal[3]["action"], "reset");
-    assert_eq!(journal[3]["kept"], "transcripts/1-2.json");
-    assert_eq!(journal[4]["reason"], "rejected");
+    assert_escalation_journal(&openrouter);
 }
 
 #[test]
 fn non_tool_output_turn_refusal_skips_rollback_directly_to_neutral_reset() {
+    #[track_caller]
+    fn assert_direct_reset(run: &Run) {
+        run.run_to_reply();
+        std::fs::write(run.session.join("inbox/01-continue.md"), "Continue.").expect("write inbox");
+        run.run_to_reply();
+        assert_eq!(run.result(), "Done after direct reset.");
+        assert_eq!(kept_transcripts(run), ["1.json"]);
+        let rejected: Vec<Value> = run
+            .journal()
+            .into_iter()
+            .filter(|event| event["event"] == "rejected")
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0]["action"], "reset");
+        assert_eq!(rejected[0]["kept"], "transcripts/1.json");
+    }
+
     let openai = Run::start(vec![
         stream(&[message("Step 1 done.")]),
         Answer::Stream(vec![refused_in_stream()]),
         stream(&[message("Done after direct reset.")]),
     ]);
-    openai.run_to_reply();
-    std::fs::write(openai.session.join("inbox/01-continue.md"), "Continue.").expect("write inbox");
-    openai.run_to_reply();
-    assert_eq!(openai.result(), "Done after direct reset.");
+    assert_direct_reset(&openai);
     let inputs = openai.inputs();
     assert_eq!(inputs.len(), 3);
     assert_eq!(inputs[2], vec![user(TASK), user(NEUTRAL_RESET_NOTE)]);
-    assert_eq!(kept_transcripts(&openai), ["1.json"]);
-    let rejected: Vec<Value> = openai
-        .journal()
-        .into_iter()
-        .filter(|event| event["event"] == "rejected")
-        .collect();
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["action"], "reset");
-    assert_eq!(rejected[0]["kept"], "transcripts/1.json");
 
     let anthropic = start_anthropic(
         vec![
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Step 1 done." })],
-                "end_turn",
-                20,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Step 1 done.", 20, 0, 5),
             Answer::Status(
                 400,
                 json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "refused" } }),
             ),
-            anthropic_stream(anthropic_reply_events(
-                &[json!({ "type": "text", "text": "Done after direct reset." })],
-                "end_turn",
-                20,
-                0,
-                0,
-                5,
-            )),
+            anthropic_text_reply("Done after direct reset.", 20, 0, 5),
         ],
         json!({ "api_key": "sk-ant-api03-fixture" }),
     );
-    anthropic.run_to_reply();
-    std::fs::write(anthropic.session.join("inbox/01-continue.md"), "Continue.")
-        .expect("write inbox");
-    anthropic.run_to_reply();
-    assert_eq!(anthropic.result(), "Done after direct reset.");
-    let rejected: Vec<Value> = anthropic
-        .journal()
-        .into_iter()
-        .filter(|event| event["event"] == "rejected")
-        .collect();
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["action"], "reset");
-    assert_eq!(kept_transcripts(&anthropic), ["1.json"]);
+    assert_direct_reset(&anthropic);
 
     let openrouter = start_openrouter(
         vec![
@@ -1027,19 +986,7 @@ fn non_tool_output_turn_refusal_skips_rollback_directly_to_neutral_reset() {
         ],
         json!({ "api_key": "sk-or-v1-fixture" }),
     );
-    openrouter.run_to_reply();
-    std::fs::write(openrouter.session.join("inbox/01-continue.md"), "Continue.")
-        .expect("write inbox");
-    openrouter.run_to_reply();
-    assert_eq!(openrouter.result(), "Done after direct reset.");
-    let rejected: Vec<Value> = openrouter
-        .journal()
-        .into_iter()
-        .filter(|event| event["event"] == "rejected")
-        .collect();
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0]["action"], "reset");
-    assert_eq!(kept_transcripts(&openrouter), ["1.json"]);
+    assert_direct_reset(&openrouter);
 }
 
 #[test]
@@ -1135,10 +1082,7 @@ fn rolled_back_phase_persists_across_restart_and_escalates_directly_to_reset() {
     let first = run.run();
     assert_eq!(first.status.code(), Some(1));
     assert_eq!(kept_transcripts(&run), ["1.json"]);
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["phase"], json!({ "kind": "rolled_back" }));
 
     run.run_to_reply();

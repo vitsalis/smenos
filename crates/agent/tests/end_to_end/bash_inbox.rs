@@ -2,12 +2,7 @@ use super::*;
 
 #[test]
 fn a_task_takes_two_bash_calls_and_a_reply() {
-    let reasoning = json!({
-        "type": "reasoning",
-        "id": "rs_1",
-        "summary": [],
-        "encrypted_content": "sealed",
-    });
+    let reasoning = reasoning();
     let first = call("c1", "echo one > note");
     let second = call("c2", "cat note; echo two >&2; exit 3");
     let run = Run::start(vec![
@@ -110,6 +105,52 @@ fn the_request_has_the_required_fields_and_no_forbidden_ones() {
     }
 }
 
+#[track_caller]
+fn assert_killed_promptly(run: &Run, command: &mut Command, prefix: &str) -> Vec<Vec<Value>> {
+    let output_result = wait_for_exit(command, Duration::from_secs(15));
+    assert!(
+        output_result.status.success(),
+        "the agent under bwrap failed: {}",
+        String::from_utf8_lossy(&output_result.stderr)
+    );
+    assert_eq!(run.result(), "Done.");
+    let inputs = run.inputs();
+    assert!(
+        output(&inputs[1][2]).starts_with(&format!("{prefix}\n[killed after ")),
+        "{}",
+        output(&inputs[1][2])
+    );
+    assert!(output(&inputs[1][2]).ends_with(" s]"));
+    let journal = run.journal();
+    assert_eq!(journal[1]["killed"], true);
+    assert_eq!(journal[1]["exit"], Value::Null);
+    let seconds = journal[1]["seconds"].as_f64().expect("elapsed seconds");
+    assert!(seconds < 10.0, "command took {seconds}s to be killed");
+    inputs
+}
+
+fn bwrap_agent_without_kill(run: &Run) -> Command {
+    let mut masked = std::collections::BTreeSet::new();
+    for candidate in [PathBuf::from("/bin/kill"), PathBuf::from("/usr/bin/kill")] {
+        if let Ok(real) = std::fs::canonicalize(&candidate) {
+            masked.insert(real);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Ok(real) = std::fs::canonicalize(dir.join("kill")) {
+                masked.insert(real);
+            }
+        }
+    }
+    let dev_null = Path::new("/dev/null");
+    let binds: Vec<(&Path, &Path)> = masked
+        .iter()
+        .map(|path| (dev_null, path.as_path()))
+        .collect();
+    bwrap_agent_with_ro_binds(run, &binds)
+}
+
 #[test]
 fn a_command_is_killed_at_its_timeout_inside_bwrap_pid_namespace() {
     let run = Run::start(vec![
@@ -129,12 +170,7 @@ fn a_command_is_killed_at_its_timeout_inside_bwrap_pid_namespace() {
         )]),
         stream(&[message("Done.")]),
     ]);
-    let output_result = wait_for_exit(&mut bwrap_agent(&run), Duration::from_secs(15));
-    assert!(
-        output_result.status.success(),
-        "the agent under bwrap failed: {}",
-        String::from_utf8_lossy(&output_result.stderr)
-    );
+    let inputs = assert_killed_promptly(&run, &mut bwrap_agent(&run), "begun");
     let shell_pid: u32 = std::fs::read_to_string(run.workdir.join("shell_pid"))
         .expect("read shell pid")
         .trim()
@@ -144,60 +180,65 @@ fn a_command_is_killed_at_its_timeout_inside_bwrap_pid_namespace() {
         (2..=64).contains(&shell_pid),
         "expected low pid inside bwrap pid namespace, got {shell_pid}"
     );
-    assert_eq!(run.result(), "Done.");
-    let inputs = run.inputs();
-    assert!(output(&inputs[1][2]).starts_with("begun\n[killed after "));
-    assert!(output(&inputs[1][2]).ends_with(" s]"));
     assert!(output(&inputs[2][4]).starts_with("gone\n[exit 0, "));
-    let journal = run.journal();
-    assert_eq!(journal[1]["killed"], true);
-    assert_eq!(journal[1]["exit"], Value::Null);
-    let seconds = journal[1]["seconds"].as_f64().expect("elapsed seconds");
-    assert!(seconds < 10.0, "command took {seconds}s to be killed");
 }
 
 #[test]
 fn a_timed_out_command_survives_poisoned_env_and_setpgid_escape() {
     let escape = r#"exec python3 -c 'import os, time
-r, w = os.pipe()
+r1, w1 = os.pipe()
+pg_child = os.fork()
+if pg_child == 0:
+    os.close(r1)
+    os.write(w1, str(os.getpid()).encode() + b"\n")
+    os.close(w1)
+    time.sleep(60)
+os.close(w1)
+with open("pg_child_pid", "wb") as f:
+    f.write(os.read(r1, 64))
+os.close(r1)
+r2, w2 = os.pipe()
 p = os.fork()
 if p == 0:
-    os.close(r)
+    os.close(r2)
     os.setpgid(0, 0)
-    os.write(w, b"x")
-    os.close(w)
+    os.write(w2, b"x")
+    os.close(w2)
     time.sleep(60)
-else:
-    os.close(w)
-    os.read(r, 1)
-    os.close(r)
-    os.setpgid(0, p)
-    print("escaped", flush=True)
-    time.sleep(60)'"#;
+os.close(w2)
+os.read(r2, 1)
+os.close(r2)
+os.setpgid(0, p)
+print("escaped", flush=True)
+time.sleep(60)'"#;
+    let check_pg = r#"python3 -c 'import os, sys, time
+pid = open("pg_child_pid").read().strip()
+deadline = time.monotonic() + 2.0
+while os.path.exists(f"/proc/{pid}") and time.monotonic() < deadline:
+    time.sleep(0.01)
+if os.path.exists(f"/proc/{pid}"):
+    print("pg-alive")
+    sys.exit(1)
+print("pg-gone")'"#;
     let run = Run::start(vec![
         stream(&[call_arguments(
             "c1",
             json!({ "command": escape, "timeout_seconds": 1 }),
         )]),
+        stream(&[call_arguments(
+            "c2",
+            json!({ "command": check_pg, "timeout_seconds": 5 }),
+        )]),
         stream(&[message("Done.")]),
     ]);
-    let mut command = bwrap_agent(&run);
+    let mut command = bwrap_agent_without_kill(&run);
     command.env("BASH_FUNC_builtin%%", "() { :; }");
-    let output_result = wait_for_exit(&mut command, Duration::from_secs(15));
+    let inputs = assert_killed_promptly(&run, &mut command, "escaped");
     assert!(
-        output_result.status.success(),
-        "the agent under bwrap failed: {}",
-        String::from_utf8_lossy(&output_result.stderr)
+        output(&inputs[2][4]).starts_with("pg-gone\n[exit 0, "),
+        "{}",
+        output(&inputs[2][4])
     );
-    assert_eq!(run.result(), "Done.");
-    let inputs = run.inputs();
-    assert!(output(&inputs[1][2]).starts_with("escaped\n[killed after "));
-    assert!(output(&inputs[1][2]).ends_with(" s]"));
-    let journal = run.journal();
-    assert_eq!(journal[1]["killed"], true);
-    assert_eq!(journal[1]["exit"], Value::Null);
-    let seconds = journal[1]["seconds"].as_f64().expect("elapsed seconds");
-    assert!(seconds < 10.0, "command took {seconds}s to be killed");
 }
 
 fn cut_line(run: &Run, left_out: u64, name: &str) -> String {
@@ -213,18 +254,7 @@ fn cut_line(run: &Run, left_out: u64, name: &str) -> String {
 }
 
 fn kept_outputs(run: &Run) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(run.session.join("outputs"))
-        .expect("list the outputs")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .into_string()
-                .expect("a UTF-8 name")
-        })
-        .collect();
-    names.sort();
-    names
+    dir_file_names(&run.session.join("outputs"))
 }
 
 #[test]
@@ -287,11 +317,7 @@ fn cut_outputs_of_one_reply_of_later_turns_and_after_a_resume_are_all_kept() {
         stream(&[call("c6", &long("d"))]),
         stream(&[message("Done.")]),
     ]);
-    let mut agent = run.agent().spawn().expect("start the agent");
-    let process = run.wait_for_started();
-    agent.kill().expect("kill the agent");
-    agent.wait().expect("wait for the agent");
-    run.release(&process);
+    run.kill_during_command();
     assert_eq!(kept_outputs(&run), ["1-1", "1-2", "2-2"]);
     run.run_to_reply();
     assert_eq!(kept_outputs(&run), ["1-1", "1-2", "2-2", "4-1"]);
@@ -370,13 +396,8 @@ fn an_invalid_bash_timeout_configuration_is_rejected() {
         ),
     ] {
         let run = Run::start(Vec::new());
-        let config_path = run.session.join("config.json");
-        let mut config: Value =
-            serde_json::from_slice(&std::fs::read(&config_path).expect("read the config"))
-                .expect("a JSON config");
-        config["bash_timeout_seconds"] = json!(timeout);
-        config["bash_timeout_seconds_max"] = json!(timeout_max);
-        std::fs::write(&config_path, config.to_string()).expect("write the config");
+        run.config_set("bash_timeout_seconds", json!(timeout));
+        run.config_set("bash_timeout_seconds_max", json!(timeout_max));
         let output = run.run();
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
@@ -480,24 +501,19 @@ fn inbox_ignores_atomic_write_temp_files() {
 
 #[test]
 fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
-    let sha256_hex = |bytes: &[u8]| -> String {
-        use std::io::Write;
-        let mut child = Command::new("sha256sum")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn sha256sum");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(bytes)
-            .expect("write bytes");
-        let out = child.wait_with_output().expect("wait sha256sum");
-        String::from_utf8_lossy(&out.stdout)[..64].to_owned()
-    };
-
     let warning = "This leg has used 86% of its context window and resets at 100%, wiping your working directory; submit any verified work now with `submit <file>...`.\n";
+    let warning_sha256: String = agent::sha256(warning.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let claim = json!({
+        "committed_items_len": 2,
+        "entries": [{
+            "name": "1-leg_cap_warning.md",
+            "sha256": warning_sha256,
+        }],
+    })
+    .to_string();
 
     let committed = Run::start(vec![stream(&[message("Single warning delivered.")])]);
     std::fs::create_dir_all(committed.session.join("inbox")).expect("create inbox");
@@ -520,18 +536,8 @@ fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
         "The run continues.\n",
     )
     .expect("write subsequent continue notice");
-    let committed_claim = json!({
-        "committed_items_len": 2,
-        "entries": [{
-            "name": "1-leg_cap_warning.md",
-            "sha256": sha256_hex(warning.as_bytes()),
-        }],
-    });
-    std::fs::write(
-        committed.session.join("state/inbox_claim.json"),
-        committed_claim.to_string(),
-    )
-    .expect("write committed inbox claim");
+    std::fs::write(committed.session.join("state/inbox_claim.json"), &claim)
+        .expect("write committed inbox claim");
 
     committed.run_to_reply();
     assert_eq!(committed.result(), "Single warning delivered.");
@@ -566,18 +572,8 @@ fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
         warning,
     )
     .expect("write warning file");
-    let uncommitted_claim = json!({
-        "committed_items_len": 2,
-        "entries": [{
-            "name": "1-leg_cap_warning.md",
-            "sha256": sha256_hex(warning.as_bytes()),
-        }],
-    });
-    std::fs::write(
-        uncommitted.session.join("state/inbox_claim.json"),
-        uncommitted_claim.to_string(),
-    )
-    .expect("write uncommitted inbox claim");
+    std::fs::write(uncommitted.session.join("state/inbox_claim.json"), &claim)
+        .expect("write uncommitted inbox claim");
 
     uncommitted.run_to_reply();
     assert_eq!(uncommitted.result(), "Delivered after pre-save crash.");

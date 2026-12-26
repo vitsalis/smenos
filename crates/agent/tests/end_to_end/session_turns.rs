@@ -40,10 +40,7 @@ fn bash_edits_to_transcript_are_overwritten_and_turns_append_no_meter() {
     assert_eq!(transcript.len(), 6);
     assert_eq!(transcript[..5], inputs[2][..]);
     assert_eq!(transcript[5], sent(message("Done.")));
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["turns"], 3);
     assert_eq!(state["input_tokens"], 300);
     assert_eq!(state["cached_input_tokens"], 120);
@@ -104,9 +101,7 @@ fn failed_calls_are_retried() {
     let run = Run::start(vec![
         Answer::Status(503, json!({ "error": { "message": "overloaded" } })),
         Answer::Status(429, json!({ "error": { "code": "rate_limit_exceeded" } })),
-        Answer::Stream(vec![
-            json!({ "type": "response.output_item.done", "item": message("Half") }),
-        ]),
+        half(),
         Answer::Stream(vec![
             json!({ "type": "response.failed", "response": { "error": { "code": "server_error" } } }),
         ]),
@@ -158,12 +153,7 @@ fn a_lost_connection_is_retried_beyond_the_configured_count() {
 #[test]
 fn a_refused_connection_is_retried_until_the_agent_is_stopped() {
     let run = Run::start(Vec::new());
-    let config_path = run.session.join("config.json");
-    let mut config: Value =
-        serde_json::from_slice(&std::fs::read(&config_path).expect("read the config"))
-            .expect("a JSON config");
-    config["api_base"] = json!(REFUSING_API_BASE);
-    std::fs::write(&config_path, config.to_string()).expect("write the config");
+    run.config_set("api_base", json!(REFUSING_API_BASE));
     let mut agent = run.agent().spawn().expect("start the agent");
     let journal_path = run.session.join("journal.jsonl");
     wait_for("more retries than the configured count", || {
@@ -222,12 +212,10 @@ fn lost_connections_do_not_use_up_the_retries_of_server_errors() {
 
 #[test]
 fn server_errors_among_lost_connections_stop_at_the_configured_count() {
-    let mut answers = vec![Answer::Hangup, half()];
-    for _ in 0..=RETRIES {
-        answers.push(Answer::Status(
-            500,
-            json!({ "error": { "message": "broken" } }),
-        ));
+    let server_500 = || Answer::Status(500, json!({ "error": { "message": "broken" } }));
+    let mut answers = vec![server_500(), Answer::Hangup, server_500(), half()];
+    for _ in 2..=RETRIES {
+        answers.push(server_500());
     }
     let run = Run::start(answers);
     let output = run.run();
@@ -241,12 +229,7 @@ fn server_errors_among_lost_connections_stop_at_the_configured_count() {
 
 #[test]
 fn a_reply_cut_off_keeps_its_complete_items_and_the_run_goes_on() {
-    let reasoning = json!({
-        "type": "reasoning",
-        "id": "rs_1",
-        "summary": [],
-        "encrypted_content": "sealed",
-    });
+    let reasoning = reasoning();
     let mut said = message("The first half is done.");
     said["status"] = json!("completed");
     let mut unfinished = message("The second ha");
@@ -277,18 +260,12 @@ fn a_reply_cut_off_keeps_its_complete_items_and_the_run_goes_on() {
 
 #[test]
 fn a_function_call_cut_off_is_neither_kept_nor_run() {
-    let reasoning = json!({
-        "type": "reasoning",
-        "id": "rs_1",
-        "summary": [],
-        "encrypted_content": "sealed",
-    });
     let mut unfinished = call("c1", "touch ran");
     unfinished["arguments"] = json!(r#"{"command":"touch ran"#);
     unfinished["status"] = json!("incomplete");
     let details = json!({ "reason": "max_output_tokens" });
     let run = Run::start(vec![
-        cut_off(&[reasoning, unfinished], &details),
+        cut_off(&[reasoning(), unfinished], &details),
         stream(&[message("Done.")]),
     ]);
     run.run_to_reply();
@@ -606,10 +583,7 @@ fn usage_and_state_totals_saturate_without_panic_or_overflow_bypass() {
         run.events(),
         ["model", "tool", "model", "tool", "overflow", "model", "end"]
     );
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let state = run.state();
     assert_eq!(state["input_tokens"], json!(u64::MAX));
     assert_eq!(state["output_tokens"], json!(35));
 
@@ -638,10 +612,7 @@ fn usage_and_state_totals_saturate_without_panic_or_overflow_bypass() {
     .expect("write state");
     seeded.run_to_reply();
     assert_eq!(seeded.result(), "Saturated state ok.");
-    let after: Value = serde_json::from_slice(
-        &std::fs::read(seeded.session.join("state/state.json")).expect("read state"),
-    )
-    .expect("state json");
+    let after = seeded.state();
     assert_eq!(after["turns"], json!(u64::MAX));
     assert_eq!(after["input_tokens"], json!(u64::MAX));
     assert_eq!(after["cached_input_tokens"], json!(u64::MAX));
