@@ -5,8 +5,11 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const PROMPT_FILE_NAME: &str = "prompt.md";
@@ -412,28 +415,57 @@ pub fn tool_output_message(provider: Provider, call_id: &str, output: &str) -> V
 }
 
 pub fn file_write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".tmp-{}", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    match std::fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot remove {}: {error}", temporary.display())),
-    }
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true).mode(PRIVATE_MODE);
-    #[cfg(target_os = "linux")]
-    opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    let written = opts
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temporary, path));
-    if let Err(error) = written {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let (temporary, mut file) = loop {
+        let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".smenos-tmp-{pid}-{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true).mode(PRIVATE_MODE);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("cannot write {}: {error}", path.display())),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let committed = written.and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = committed {
         let _ = std::fs::remove_file(&temporary);
         return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn validate_inbox_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|ch| ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}')
+    {
+        return Err(format!(
+            "inbox claim entry name {name:?} is empty or contains control characters"
+        ));
+    }
+    let mut components = Path::new(name).components();
+    if name.contains('/')
+        || !matches!(
+            (components.next(), components.next()),
+            (Some(Component::Normal(_)), None)
+        )
+    {
+        return Err(format!(
+            "inbox claim entry name {name:?} must be a single file name without directory separators"
+        ));
     }
     Ok(())
 }
@@ -783,50 +815,58 @@ impl Session {
             .map_err(|error| format!("cannot open {}: {error}", journal_path.display()))?;
         let state_path = directory.join(STATE_FILE_NAME);
         let transcript_path = directory.join(TRANSCRIPT_FILE_NAME);
-        let known = std::fs::symlink_metadata(&state_path).is_ok();
-        let state: State = if known {
-            let state: State =
-                serde_json::from_slice(&file_read(&state_path)?).map_err(|error| {
+        let state_bytes = file_read_optional_capped(&state_path, SESSION_FILE_BYTES_MAX)?;
+        let known = state_bytes.is_some();
+        let state: State = match state_bytes {
+            Some(bytes) => {
+                let state: State = serde_json::from_slice(&bytes).map_err(|error| {
                     format!("{} is not a valid state: {error}", state_path.display())
                 })?;
-            if state.provider != config.provider {
-                return Err(format!(
-                    "this session ran with provider \"{}\" and config.json sets \"{}\"; keep the same provider or start a fresh session",
-                    state.provider.as_str(),
-                    config.provider.as_str()
-                ));
+                if state.provider != config.provider {
+                    return Err(format!(
+                        "this session ran with provider \"{}\" and config.json sets \"{}\"; keep the same provider or start a fresh session",
+                        state.provider.as_str(),
+                        config.provider.as_str()
+                    ));
+                }
+                state
             }
-            state
-        } else {
-            let seed = format!(
-                "{} {} {:?}",
-                directory.display(),
-                std::process::id(),
-                SystemTime::now()
-            );
-            State {
-                provider: config.provider,
-                session_id: sha256_hex(seed.as_bytes()),
-                turns: 0,
-                input_tokens: 0,
-                cached_input_tokens: 0,
-                cache_write_input_tokens: 0,
-                output_tokens: 0,
-                seconds: 0,
-                phase: TranscriptPhase::Fresh,
+            None => {
+                let seed = format!(
+                    "{} {} {:?}",
+                    directory.display(),
+                    std::process::id(),
+                    SystemTime::now()
+                );
+                State {
+                    provider: config.provider,
+                    session_id: sha256_hex(seed.as_bytes()),
+                    turns: 0,
+                    input_tokens: 0,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 0,
+                    seconds: 0,
+                    phase: TranscriptPhase::Fresh,
+                }
             }
         };
-        let items = if known || std::fs::symlink_metadata(&transcript_path).is_ok() {
+        let items = if known {
             transcript_parse(&file_read_capped(
                 &transcript_path,
                 TRANSCRIPT_FILE_BYTES_MAX,
             )?)
             .map_err(|error| format!("cannot use {}: {error}", transcript_path.display()))?
         } else {
-            vec![user_message(
-                config.provider,
-                &text_read(&directory.join(TASK_FILE_NAME))?,
-            )]
+            match file_read_optional_capped(&transcript_path, TRANSCRIPT_FILE_BYTES_MAX)? {
+                Some(bytes) => transcript_parse(&bytes).map_err(|error| {
+                    format!("cannot use {}: {error}", transcript_path.display())
+                })?,
+                None => vec![user_message(
+                    config.provider,
+                    &text_read(&directory.join(TASK_FILE_NAME))?,
+                )],
+            }
         };
         if let TranscriptPhase::Active { last_accepted_len } = state.phase
             && last_accepted_len > items.len()
@@ -910,7 +950,9 @@ impl Session {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        self.state.seconds = self.seconds_before + self.started.elapsed().as_secs();
+        self.state.seconds = self
+            .seconds_before
+            .saturating_add(self.started.elapsed().as_secs());
         file_write_atomic(
             &self.directory.join(TRANSCRIPT_FILE_NAME),
             &transcript_bytes(&self.items),
@@ -956,19 +998,38 @@ impl Session {
                 claim_path.display()
             )
         })?;
+        for entry in &claim.entries {
+            validate_inbox_entry_name(&entry.name).map_err(|error| {
+                format!(
+                    "{} is not a valid inbox claim: {error}",
+                    claim_path.display()
+                )
+            })?;
+        }
         if self.items.len() == claim.committed_items_len {
-            self.save()?;
             let inbox = self.directory.join(INBOX_DIRECTORY_NAME);
+            let inbox_meta = std::fs::symlink_metadata(&inbox)
+                .map_err(|error| format!("cannot read {}: {error}", inbox.display()))?;
+            if !inbox_meta.file_type().is_dir() {
+                return Err(format!("{} is not a directory", inbox.display()));
+            }
+            self.save()?;
             for entry in &claim.entries {
                 let path = inbox.join(&entry.name);
-                let should_remove = match (
-                    &entry.sha256,
-                    file_read_optional_capped(&path, SESSION_FILE_BYTES_MAX),
-                ) {
-                    (_, Ok(None)) => false,
-                    (Some(expected), Ok(Some(bytes))) => sha256_hex(&bytes) == *expected,
-                    (None, _) => true,
-                    (Some(_), Err(_)) => false,
+                let should_remove = match &entry.sha256 {
+                    Some(expected) => {
+                        match file_read_optional_capped(&path, SESSION_FILE_BYTES_MAX) {
+                            Ok(Some(bytes)) => sha256_hex(&bytes) == *expected,
+                            Ok(None) | Err(_) => false,
+                        }
+                    }
+                    None => match std::fs::symlink_metadata(&path) {
+                        Ok(meta) => meta.file_type().is_file(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => {
+                            return Err(format!("cannot inspect {}: {error}", path.display()));
+                        }
+                    },
                 };
                 if should_remove {
                     match std::fs::remove_file(&path) {
@@ -1117,12 +1178,24 @@ impl Session {
 
     pub fn reply_accept(&mut self, reply: &Reply) -> Result<(), Stop> {
         let last_accepted_len = self.items.len();
-        self.state.turns += 1;
+        self.state.turns = self.state.turns.saturating_add(1);
         self.trace(reply)?;
-        self.state.input_tokens += reply.usage.input_tokens;
-        self.state.cached_input_tokens += reply.usage.cached_input_tokens;
-        self.state.cache_write_input_tokens += reply.usage.cache_write_input_tokens;
-        self.state.output_tokens += reply.usage.output_tokens;
+        self.state.input_tokens = self
+            .state
+            .input_tokens
+            .saturating_add(reply.usage.input_tokens);
+        self.state.cached_input_tokens = self
+            .state
+            .cached_input_tokens
+            .saturating_add(reply.usage.cached_input_tokens);
+        self.state.cache_write_input_tokens = self
+            .state
+            .cache_write_input_tokens
+            .saturating_add(reply.usage.cache_write_input_tokens);
+        self.state.output_tokens = self
+            .state
+            .output_tokens
+            .saturating_add(reply.usage.output_tokens);
         self.journal(JournalEvent::Model {
             turn: self.state.turns,
             input_tokens: reply.usage.input_tokens,
@@ -1145,10 +1218,16 @@ impl Session {
     }
 
     pub fn usage_record(&mut self, usage: Usage, seconds: f64) -> Result<(), Stop> {
-        self.state.input_tokens += usage.input_tokens;
-        self.state.cached_input_tokens += usage.cached_input_tokens;
-        self.state.cache_write_input_tokens += usage.cache_write_input_tokens;
-        self.state.output_tokens += usage.output_tokens;
+        self.state.input_tokens = self.state.input_tokens.saturating_add(usage.input_tokens);
+        self.state.cached_input_tokens = self
+            .state
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens);
+        self.state.cache_write_input_tokens = self
+            .state
+            .cache_write_input_tokens
+            .saturating_add(usage.cache_write_input_tokens);
+        self.state.output_tokens = self.state.output_tokens.saturating_add(usage.output_tokens);
         self.journal(JournalEvent::Model {
             turn: self.state.turns,
             input_tokens: usage.input_tokens,
@@ -1162,15 +1241,16 @@ impl Session {
     }
 
     pub fn overflow(&mut self, usage: &Usage) -> Result<(), Stop> {
-        let context = usage.input_tokens + usage.output_tokens;
+        let total = u128::from(usage.input_tokens) + u128::from(usage.output_tokens);
         let window = self.config.context_window_tokens;
-        if context <= window {
+        if total <= u128::from(window) {
             return Ok(());
         }
+        let context = usage.input_tokens.saturating_add(usage.output_tokens);
         self.start_again(
             |path| {
                 format!(
-                    "[agent] the context was {context} tokens, over the window of {window}: the transcript was started again from the task. The transcript until then is the file {}. Files are untouched.",
+                    "[agent] the context was {total} tokens, over the window of {window}: the transcript was started again from the task. The transcript until then is the file {}. Files are untouched.",
                     path.display()
                 )
             },
@@ -1282,5 +1362,53 @@ impl Session {
         self.state.phase = TranscriptPhase::Fresh;
         self.journal(event(self.state.turns, kept))?;
         self.save().map_err(Stop::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn save_saturates_elapsed_seconds_when_seconds_before_is_u64_max() {
+        let root = std::env::temp_dir().join(format!(
+            "smenos-session-seconds-overflow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let session_dir = root.join("session");
+        let workdir = root.join("work");
+        assert!(std::fs::create_dir_all(&session_dir).is_ok());
+        assert!(std::fs::create_dir_all(&workdir).is_ok());
+        assert!(std::fs::write(session_dir.join("prompt.md"), "prompt").is_ok());
+        assert!(std::fs::write(session_dir.join("task.md"), "task").is_ok());
+        let config = json!({
+            "model": "m",
+            "reasoning_effort": "high",
+            "workdir": workdir,
+            "api_base": "http://127.0.0.1:1",
+            "auth_file": "../auth.json",
+            "bash_timeout_seconds": 30,
+            "bash_timeout_seconds_max": 60,
+            "bash_output_bytes_max": 64,
+            "context_window_tokens": 4000,
+            "model_call_seconds_max": 60,
+            "retries": 1,
+            "retry_wait_seconds": 0,
+            "refusals_max": 1,
+        });
+        assert!(std::fs::write(session_dir.join("config.json"), config.to_string()).is_ok());
+        let Ok(mut session) = Session::open(&session_dir) else {
+            panic!("session must open");
+        };
+        session.seconds_before = u64::MAX;
+        if let Some(earlier) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            session.started = earlier;
+            let result = session.save();
+            assert!(result.is_ok(), "save failed: {result:?}");
+            assert_eq!(session.state.seconds, u64::MAX);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

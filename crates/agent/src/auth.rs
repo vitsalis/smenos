@@ -733,17 +733,19 @@ fn refresh_openai(
     let wrong_message = format!(
         "the login refresh at {url} did not answer with access_token, refresh_token and expires_in"
     );
-    let body = response
+    let body_bytes = response
         .into_body()
         .with_config()
         .limit(1024 * 1024)
-        .read_to_string()
+        .read_to_vec()
         .map_err(|error| {
             classify_transport_error(
                 &format!("the login refresh at {url} failed while reading the reply"),
                 error,
             )
         })?;
+    let body =
+        String::from_utf8(body_bytes).map_err(|_| AuthError::Fatal(wrong_message.clone()))?;
     let (access_token, refresh_token, expires_at) =
         parse_oauth_refresh_response(&body, &login.refresh_token, &wrong_message)
             .map_err(AuthError::Fatal)?;

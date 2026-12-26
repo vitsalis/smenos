@@ -6,7 +6,9 @@ use crate::auth::{AuthError, classify_transport_error};
 use crate::session::{Config, Provider, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const BODY_BYTES_MAX: u64 = 10 * 1024 * 1024;
 
 pub(super) const REJECTION_TYPES: [&str; 2] = ["invalid_request", "invalid_request_error"];
 pub(super) const REJECTION_CODES: [&str; 7] = [
@@ -259,15 +261,41 @@ pub(super) fn proxy_error_failure(
     }
 }
 
+fn duration_fits_instant(duration: Duration) -> bool {
+    Instant::now()
+        .checked_add(duration)
+        .and_then(|deadline| deadline.checked_add(duration))
+        .is_some()
+}
+
 pub(super) fn build_post(
     http: &ureq::Agent,
     url: &str,
     timeout: Option<Duration>,
 ) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-    match timeout {
+    match timeout.filter(|limit| duration_fits_instant(*limit)) {
         Some(limit) => http.post(url).config().timeout_global(Some(limit)).build(),
         None => http.post(url),
     }
+}
+
+pub(super) fn read_body_lossy(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
+    let bytes = body
+        .with_config()
+        .limit(BODY_BYTES_MAX)
+        .read_to_vec()
+        .map_err(|error| transport_failure(what, error))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(super) fn read_body_utf8(mut body: ureq::Body, what: &str) -> Result<String, Failure> {
+    let bytes = body
+        .with_config()
+        .limit(BODY_BYTES_MAX)
+        .read_to_vec()
+        .map_err(|error| transport_failure(what, error))?;
+    String::from_utf8(bytes)
+        .map_err(|error| Failure::retry(format!("the reply was not UTF-8: {error}")))
 }
 
 pub(super) fn append_string_field(block: &mut Value, field: &str, delta: &str) {

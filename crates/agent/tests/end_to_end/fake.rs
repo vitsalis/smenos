@@ -17,6 +17,11 @@ pub enum Answer {
         headers: Vec<(String, String)>,
         body: String,
     },
+    CustomBytes {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
     Stall(Vec<Value>),
     Hangup,
     Silence,
@@ -107,7 +112,7 @@ fn request_read(stream: &TcpStream) -> Request {
 }
 
 fn answer_write(stream: &mut TcpStream, answer: &Answer) {
-    let text = match answer {
+    let bytes: Vec<u8> = match answer {
         Answer::Hangup => return,
         Answer::Silence => {
             let _ = stream.read_to_end(&mut Vec::new());
@@ -121,19 +126,19 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
                 let name = event["type"].as_str().expect("an event type");
                 text.push_str(&format!("event: {name}\ndata: {event}\n\n"));
             }
-            text
+            text.into_bytes()
         }
-        Answer::RawStream(body) => {
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
-            )
-        }
+        Answer::RawStream(body) => format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+        )
+        .into_bytes(),
         Answer::Json(body) => {
             let body = body.to_string();
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
+            .into_bytes()
         }
         Answer::Status(status, body) => {
             let body = body.to_string();
@@ -141,6 +146,7 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
                 "HTTP/1.1 {status} Scripted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
+            .into_bytes()
         }
         Answer::Custom {
             status,
@@ -156,10 +162,27 @@ fn answer_write(stream: &mut TcpStream, answer: &Answer) {
             }
             head.push_str("\r\n");
             head.push_str(body);
-            head
+            head.into_bytes()
+        }
+        Answer::CustomBytes {
+            status,
+            headers,
+            body,
+        } => {
+            let mut head = format!(
+                "HTTP/1.1 {status} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            for (name, value) in headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("\r\n");
+            let mut raw = head.into_bytes();
+            raw.extend_from_slice(body);
+            raw
         }
     };
-    stream.write_all(text.as_bytes()).expect("write the answer");
+    stream.write_all(&bytes).expect("write the answer");
     if matches!(answer, Answer::Stall(_)) {
         let _ = stream.read_to_end(&mut Vec::new());
     }

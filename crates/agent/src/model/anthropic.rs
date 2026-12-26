@@ -1,7 +1,7 @@
 use super::{
     Failure, REJECTION_TYPES, Reply, ReplyEncoding, Request, Target, Usage, append_string_field,
-    build_post, parse_retry_after_seconds, proxy_error_failure, proxy_error_kind, reply_encoding,
-    request_url, transport_failure, usage_limit,
+    build_post, parse_retry_after_seconds, proxy_error_failure, proxy_error_kind, read_body_lossy,
+    read_body_utf8, reply_encoding, request_url, transport_failure, usage_limit,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -86,6 +86,7 @@ struct AnthropicBlock {
 struct AnthropicUsage {
     input_tokens: Option<u64>,
     cache_creation_input_tokens: u64,
+    cache_creation_overflowed: bool,
     cache_read_input_tokens: u64,
     output_tokens: Option<u64>,
 }
@@ -97,17 +98,23 @@ impl AnthropicUsage {
         }
         if let Some(value) = raw["cache_creation_input_tokens"].as_u64() {
             self.cache_creation_input_tokens = value;
+            self.cache_creation_overflowed = false;
         } else if let Some(cc) = raw.get("cache_creation").and_then(Value::as_object) {
             let mut sum: u64 = 0;
             let mut any = false;
+            let mut overflowed = false;
             for val in cc.values() {
                 if let Some(tokens) = val.as_u64() {
-                    sum = sum.saturating_add(tokens);
                     any = true;
+                    match sum.checked_add(tokens) {
+                        Some(next) => sum = next,
+                        None => overflowed = true,
+                    }
                 }
             }
             if any {
                 self.cache_creation_input_tokens = sum;
+                self.cache_creation_overflowed = overflowed;
             }
         }
         if let Some(value) = raw["cache_read_input_tokens"].as_u64() {
@@ -119,6 +126,11 @@ impl AnthropicUsage {
     }
 
     fn finish(self) -> Result<Usage, Failure> {
+        if self.cache_creation_overflowed {
+            return Err(Failure::Fatal(
+                "the reply overflowed input token counts".to_owned(),
+            ));
+        }
         let (Some(uncached), Some(output_tokens)) = (self.input_tokens, self.output_tokens) else {
             return Err(Failure::Fatal(
                 "the reply carried incomplete usage counts".to_owned(),
@@ -138,6 +150,142 @@ impl AnthropicUsage {
             cache_write_input_tokens: self.cache_creation_input_tokens,
             output_tokens,
         })
+    }
+}
+
+#[derive(Default)]
+struct AnthropicStream {
+    blocks: BTreeMap<usize, AnthropicBlock>,
+    usage: AnthropicUsage,
+    stop_reason: Option<String>,
+    saw_message_delta: bool,
+}
+
+impl AnthropicStream {
+    fn push_event(
+        &mut self,
+        data: &str,
+        event: Value,
+        started: Instant,
+    ) -> Result<Option<Reply>, Failure> {
+        match event["type"].as_str() {
+            Some("message_start") => {
+                self.usage.update(&event["message"]["usage"]);
+            }
+            Some("content_block_start") => {
+                if let Some(index) = event["index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                {
+                    self.blocks.insert(
+                        index,
+                        AnthropicBlock {
+                            value: event["content_block"].clone(),
+                            partial_json: String::new(),
+                            stopped: false,
+                            invalid_input: false,
+                        },
+                    );
+                }
+            }
+            Some("content_block_delta") => {
+                if let Some(index) = event["index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    && let Some(block) = self.blocks.get_mut(&index)
+                {
+                    match event["delta"]["type"].as_str() {
+                        Some("text_delta") => {
+                            if let Some(text) = event["delta"]["text"].as_str() {
+                                append_string_field(&mut block.value, "text", text);
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = event["delta"]["thinking"].as_str() {
+                                append_string_field(&mut block.value, "thinking", thinking);
+                            }
+                        }
+                        Some("signature_delta") => {
+                            if let Some(signature) = event["delta"]["signature"].as_str() {
+                                append_string_field(&mut block.value, "signature", signature);
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(partial) = event["delta"]["partial_json"].as_str() {
+                                block.partial_json.push_str(partial);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                if let Some(index) = event["index"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    && let Some(block) = self.blocks.get_mut(&index)
+                {
+                    block.stopped = true;
+                    if block.value["type"] == "tool_use" {
+                        if !block.partial_json.is_empty() {
+                            match serde_json::from_str::<Value>(&block.partial_json) {
+                                Ok(parsed) if parsed.is_object() => {
+                                    block.value["input"] = parsed;
+                                }
+                                Ok(_) | Err(_) => {
+                                    block.invalid_input = true;
+                                }
+                            }
+                        } else if !block.value["input"].is_object() {
+                            block.invalid_input = true;
+                        }
+                    }
+                }
+            }
+            Some("message_delta") => {
+                self.saw_message_delta = true;
+                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
+                    self.stop_reason = Some(reason.to_owned());
+                }
+                self.usage.update(&event["usage"]);
+            }
+            Some("message_stop") => {
+                let usage = std::mem::take(&mut self.usage);
+                if !self.saw_message_delta {
+                    return Err(Failure::retry_billed(
+                        "the model API sent message_stop without message_delta",
+                        usage.finish().ok(),
+                        started.elapsed().as_secs_f64(),
+                    ));
+                }
+                let ordered_blocks: Vec<AnthropicBlock> =
+                    std::mem::take(&mut self.blocks).into_values().collect();
+                return anthropic_finish_blocks(
+                    ordered_blocks,
+                    self.stop_reason.as_deref(),
+                    usage,
+                    started,
+                )
+                .map(Some);
+            }
+            Some("error") => {
+                let kind = event["error"]["type"].as_str();
+                return Err(
+                    if kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind)) {
+                        Failure::Rejected(data.to_owned())
+                    } else if matches!(
+                        kind,
+                        Some("authentication_error" | "permission_error" | "not_found_error")
+                    ) {
+                        Failure::Fatal(format!("the model API reported {data}"))
+                    } else {
+                        Failure::retry(format!("the model API reported {data}"))
+                    },
+                );
+            }
+            _ => {}
+        }
+        Ok(None)
     }
 }
 
@@ -315,12 +463,10 @@ pub(super) fn call_anthropic(
     if status != 200 {
         let proxy_kind = proxy_error_kind(target, &response);
         let retry_after = parse_retry_after_seconds(&response);
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure(&format!("status {status}, body unread"), error))?;
+        let body = read_body_lossy(
+            response.into_body(),
+            &format!("status {status}, body unread"),
+        )?;
         if let Some(failure) =
             proxy_error_failure(proxy_kind.as_deref(), status, &body, retry_after)
         {
@@ -338,18 +484,10 @@ pub(super) fn call_anthropic(
         });
     }
     if matches!(reply_encoding(&response)?, ReplyEncoding::Json) {
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(10 * 1024 * 1024)
-            .read_to_string()
-            .map_err(|error| transport_failure("the reply body broke", error))?;
+        let body = read_body_utf8(response.into_body(), "the reply body broke")?;
         return anthropic_json_reply(&body, started);
     }
-    let mut blocks: BTreeMap<usize, AnthropicBlock> = BTreeMap::new();
-    let mut usage = AnthropicUsage::default();
-    let mut stop_reason: Option<String> = None;
-    let mut saw_message_delta = false;
+    let mut state = AnthropicStream::default();
     let mut data = String::new();
     for line in BufReader::new(response.into_body().into_reader()).lines() {
         let line = line.map_err(|error| transport_failure("the stream broke", error.into()))?;
@@ -365,121 +503,16 @@ pub(super) fn call_anthropic(
         }
         let event: Value = serde_json::from_str(&data)
             .map_err(|error| Failure::retry(format!("a stream event was not JSON: {error}")))?;
-        match event["type"].as_str() {
-            Some("message_start") => {
-                usage.update(&event["message"]["usage"]);
-            }
-            Some("content_block_start") => {
-                if let Some(index) = event["index"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                {
-                    blocks.insert(
-                        index,
-                        AnthropicBlock {
-                            value: event["content_block"].clone(),
-                            partial_json: String::new(),
-                            stopped: false,
-                            invalid_input: false,
-                        },
-                    );
-                }
-            }
-            Some("content_block_delta") => {
-                if let Some(index) = event["index"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    && let Some(block) = blocks.get_mut(&index)
-                {
-                    match event["delta"]["type"].as_str() {
-                        Some("text_delta") => {
-                            if let Some(text) = event["delta"]["text"].as_str() {
-                                append_string_field(&mut block.value, "text", text);
-                            }
-                        }
-                        Some("thinking_delta") => {
-                            if let Some(thinking) = event["delta"]["thinking"].as_str() {
-                                append_string_field(&mut block.value, "thinking", thinking);
-                            }
-                        }
-                        Some("signature_delta") => {
-                            if let Some(signature) = event["delta"]["signature"].as_str() {
-                                append_string_field(&mut block.value, "signature", signature);
-                            }
-                        }
-                        Some("input_json_delta") => {
-                            if let Some(partial) = event["delta"]["partial_json"].as_str() {
-                                block.partial_json.push_str(partial);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("content_block_stop") => {
-                if let Some(index) = event["index"]
-                    .as_u64()
-                    .and_then(|n| usize::try_from(n).ok())
-                    && let Some(block) = blocks.get_mut(&index)
-                {
-                    block.stopped = true;
-                    if block.value["type"] == "tool_use" {
-                        if !block.partial_json.is_empty() {
-                            match serde_json::from_str::<Value>(&block.partial_json) {
-                                Ok(parsed) if parsed.is_object() => {
-                                    block.value["input"] = parsed;
-                                }
-                                Ok(_) | Err(_) => {
-                                    block.invalid_input = true;
-                                }
-                            }
-                        } else if !block.value["input"].is_object() {
-                            block.invalid_input = true;
-                        }
-                    }
-                }
-            }
-            Some("message_delta") => {
-                saw_message_delta = true;
-                if let Some(reason) = event["delta"]["stop_reason"].as_str() {
-                    stop_reason = Some(reason.to_owned());
-                }
-                usage.update(&event["usage"]);
-            }
-            Some("message_stop") => {
-                if !saw_message_delta {
-                    return Err(Failure::retry_billed(
-                        "the model API sent message_stop without message_delta",
-                        usage.finish().ok(),
-                        started.elapsed().as_secs_f64(),
-                    ));
-                }
-                let ordered_blocks: Vec<AnthropicBlock> = blocks.into_values().collect();
-                return anthropic_finish_blocks(
-                    ordered_blocks,
-                    stop_reason.as_deref(),
-                    usage,
-                    started,
-                );
-            }
-            Some("error") => {
-                let kind = event["error"]["type"].as_str();
-                return Err(
-                    if kind.is_some_and(|kind| REJECTION_TYPES.contains(&kind)) {
-                        Failure::Rejected(data)
-                    } else if matches!(
-                        kind,
-                        Some("authentication_error" | "permission_error" | "not_found_error")
-                    ) {
-                        Failure::Fatal(format!("the model API reported {data}"))
-                    } else {
-                        Failure::retry(format!("the model API reported {data}"))
-                    },
-                );
-            }
-            _ => {}
+        if let Some(reply) = state.push_event(&data, event, started)? {
+            return Ok(reply);
         }
         data.clear();
+    }
+    if !data.is_empty()
+        && let Ok(event) = serde_json::from_str::<Value>(&data)
+        && let Some(reply) = state.push_event(&data, event, started)?
+    {
+        return Ok(reply);
     }
     Err(Failure::Connection(
         "the stream ended before message_stop".to_owned(),

@@ -592,3 +592,116 @@ fn inbox_claim_reconciles_crash_between_transcript_save_and_inbox_unlink() {
     );
     assert!(!uncommitted.session.join("state/inbox_claim.json").exists());
 }
+
+#[test]
+fn inbox_claim_rejects_path_traversal_and_preserves_outside_files() {
+    let victim_rel = "victim_rel.txt";
+    let victim_abs = "victim_abs.txt";
+    for (entry_name, sha256) in [
+        (format!("../{victim_rel}"), Value::Null),
+        (
+            format!("../{victim_rel}"),
+            json!("3c363836cf4e16666669a25da280a1865c2d2874b68c08370c324a030259f756"),
+        ),
+        (format!("../../work/{victim_rel}"), Value::Null),
+        ("sub/nested.md".to_owned(), Value::Null),
+        ("..".to_owned(), Value::Null),
+    ] {
+        let run = Run::start(vec![stream(&[message("Should not run.")])]);
+        std::fs::create_dir_all(run.session.join("inbox")).expect("create inbox");
+        std::fs::create_dir_all(run.session.join("state")).expect("create state");
+        let outside = run.session.join(victim_rel);
+        let work_outside = run.workdir.join(victim_rel);
+        std::fs::write(&outside, "precious").expect("write session outside file");
+        std::fs::write(&work_outside, "precious work").expect("write work outside file");
+        let transcript = json!({ "items": [user(TASK), user("claimed")] });
+        std::fs::write(run.session.join("transcript.json"), transcript.to_string())
+            .expect("write transcript");
+        let claim = json!({
+            "committed_items_len": 2,
+            "entries": [{ "name": entry_name, "sha256": sha256 }],
+        });
+        std::fs::write(
+            run.session.join("state/inbox_claim.json"),
+            claim.to_string(),
+        )
+        .expect("write malicious claim");
+        let out = run.run();
+        assert_eq!(out.status.code(), Some(1), "entry {entry_name:?} must fail");
+        assert!(outside.exists(), "outside file must not be deleted");
+        assert!(
+            work_outside.exists(),
+            "work outside file must not be deleted"
+        );
+        assert!(run.fake.requests().is_empty());
+    }
+
+    let abs_run = Run::start(vec![stream(&[message("Should not run.")])]);
+    std::fs::create_dir_all(abs_run.session.join("inbox")).expect("create inbox");
+    std::fs::create_dir_all(abs_run.session.join("state")).expect("create state");
+    let abs_victim = abs_run.root.join(victim_abs);
+    std::fs::write(&abs_victim, "precious abs").expect("write abs victim");
+    let transcript = json!({ "items": [user(TASK), user("claimed")] });
+    std::fs::write(
+        abs_run.session.join("transcript.json"),
+        transcript.to_string(),
+    )
+    .expect("write transcript");
+    let claim = json!({
+        "committed_items_len": 2,
+        "entries": [{ "name": abs_victim.to_string_lossy(), "sha256": Value::Null }],
+    });
+    std::fs::write(
+        abs_run.session.join("state/inbox_claim.json"),
+        claim.to_string(),
+    )
+    .expect("write abs claim");
+    let out = abs_run.run();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(abs_victim.exists(), "absolute victim must not be deleted");
+    assert!(abs_run.fake.requests().is_empty());
+
+    let sym_run = Run::start(vec![stream(&[message("Symlink preserved.")])]);
+    std::fs::create_dir_all(sym_run.session.join("inbox")).expect("create inbox");
+    std::fs::create_dir_all(sym_run.session.join("state")).expect("create state");
+    let sym_target = sym_run.root.join("sym_target.txt");
+    std::fs::write(&sym_target, "keep").expect("write target");
+    let sym_path = sym_run.session.join("inbox/link.md");
+    std::os::unix::fs::symlink(&sym_target, &sym_path).expect("create symlink");
+    let transcript = json!({ "items": [user(TASK), user("claimed")] });
+    std::fs::write(
+        sym_run.session.join("transcript.json"),
+        transcript.to_string(),
+    )
+    .expect("write transcript");
+    let claim = json!({
+        "committed_items_len": 2,
+        "entries": [{ "name": "link.md", "sha256": Value::Null }],
+    });
+    std::fs::write(
+        sym_run.session.join("state/inbox_claim.json"),
+        claim.to_string(),
+    )
+    .expect("write symlink claim");
+    sym_run.run_to_reply();
+    assert!(
+        std::fs::symlink_metadata(&sym_path).is_ok(),
+        "symlink inside inbox must not be unlinked when sha256 is null"
+    );
+    assert!(sym_target.exists());
+}
+
+#[test]
+fn bash_timeout_overflow_does_not_panic_or_leak_command() {
+    let run = Run::start(vec![
+        stream(&[call("c1", "printf 'huge-timeout-ok\\n'")]),
+        stream(&[message("Done.")]),
+    ]);
+    run.config_set("bash_timeout_seconds", json!(u64::MAX));
+    run.config_set("bash_timeout_seconds_max", json!(u64::MAX));
+    run.run_to_reply();
+    assert_eq!(run.result(), "Done.");
+    let inputs = run.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(output(&inputs[1][2]).starts_with("huge-timeout-ok\n[exit 0, "));
+}

@@ -591,3 +591,227 @@ fn two_overflows_in_one_session_keep_two_transcripts() {
         .collect();
     assert_eq!(overflows, ["transcripts/1.json", "transcripts/2.json"]);
 }
+
+#[test]
+fn usage_and_state_totals_saturate_without_panic_or_overflow_bypass() {
+    let run = Run::start(vec![
+        stream_using(&[call("c1", "printf 'turn1\\n'")], 100, 10),
+        stream_using(&[call("c2", "printf 'turn2\\n'")], u64::MAX - 5, 20),
+        stream_using(&[message("Done after huge usage.")], 50, 5),
+    ]);
+    run.config_set("context_window_tokens", json!(u64::MAX));
+    run.run_to_reply();
+    assert_eq!(run.result(), "Done after huge usage.");
+    assert_eq!(
+        run.events(),
+        ["model", "tool", "model", "tool", "overflow", "model", "end"]
+    );
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(run.session.join("state/state.json")).expect("read state"),
+    )
+    .expect("state json");
+    assert_eq!(state["input_tokens"], json!(u64::MAX));
+    assert_eq!(state["output_tokens"], json!(35));
+
+    let seeded = Run::start(vec![stream(&[message("Saturated state ok.")])]);
+    std::fs::create_dir_all(seeded.session.join("state")).expect("create state");
+    let initial_transcript = json!({ "items": [user(TASK)] });
+    std::fs::write(
+        seeded.session.join("transcript.json"),
+        initial_transcript.to_string(),
+    )
+    .expect("write transcript");
+    let initial_state = json!({
+        "provider": "openai-responses",
+        "session_id": "sid-max",
+        "turns": u64::MAX,
+        "input_tokens": u64::MAX - 10,
+        "cached_input_tokens": u64::MAX - 10,
+        "output_tokens": u64::MAX - 5,
+        "seconds": u64::MAX,
+        "phase": { "kind": "fresh" },
+    });
+    std::fs::write(
+        seeded.session.join("state/state.json"),
+        initial_state.to_string(),
+    )
+    .expect("write state");
+    seeded.run_to_reply();
+    assert_eq!(seeded.result(), "Saturated state ok.");
+    let after: Value = serde_json::from_slice(
+        &std::fs::read(seeded.session.join("state/state.json")).expect("read state"),
+    )
+    .expect("state json");
+    assert_eq!(after["turns"], json!(u64::MAX));
+    assert_eq!(after["input_tokens"], json!(u64::MAX));
+    assert_eq!(after["cached_input_tokens"], json!(u64::MAX));
+    assert_eq!(after["output_tokens"], json!(u64::MAX));
+    assert_eq!(after["seconds"], json!(u64::MAX));
+
+    let ant_overflow = start_anthropic(
+        vec![Answer::Json(json!({
+            "id": "msg_ov",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Overflowed cache buckets." }],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 0,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": u64::MAX,
+                    "ephemeral_1h_input_tokens": 1,
+                },
+                "cache_read_input_tokens": 0,
+                "output_tokens": 5,
+            },
+        }))],
+        json!({ "api_key": "sk-ant-api03-fixture" }),
+    );
+    let out = ant_overflow.run();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("overflowed input token counts"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn file_write_atomic_concurrent_threads_and_existing_pid_temp_do_not_race() {
+    let dir = std::env::temp_dir().join(format!(
+        "smenos-atomic-race-{}-{}",
+        std::process::id(),
+        DIRECTORIES.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let target = dir.join("target.json");
+    let legacy_tmp = dir.join(format!("target.json.tmp-{}", std::process::id()));
+    std::fs::write(&legacy_tmp, b"keep-me").expect("write legacy pid tmp");
+
+    agent::file_write_atomic(&target, b"initial").expect("initial atomic write");
+    assert!(
+        legacy_tmp.exists(),
+        "file_write_atomic must not unlink a pre-existing PID-only temp path"
+    );
+    assert_eq!(
+        std::fs::read(&legacy_tmp).expect("read legacy tmp"),
+        b"keep-me"
+    );
+    std::fs::remove_file(&legacy_tmp).expect("remove legacy tmp");
+    let mode = std::fs::metadata(&target)
+        .expect("target metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let payloads: Vec<Vec<u8>> = (*b"ABCD")
+        .into_iter()
+        .map(|byte| vec![byte; 32 * 1024])
+        .collect();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(payloads.len() + 1));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let reader_target = target.clone();
+    let reader_barrier = std::sync::Arc::clone(&barrier);
+    let reader_done = std::sync::Arc::clone(&done);
+    let reader_payloads = payloads.clone();
+    let reader = std::thread::spawn(move || {
+        reader_barrier.wait();
+        while !reader_done.load(Ordering::Acquire) {
+            let bytes = std::fs::read(&reader_target).expect("concurrent read of target");
+            assert!(
+                bytes == b"initial" || reader_payloads.iter().any(|p| p == &bytes),
+                "observed torn/partial atomic write of length {}",
+                bytes.len()
+            );
+            std::thread::yield_now();
+        }
+    });
+
+    let writers: Vec<_> = payloads
+        .iter()
+        .cloned()
+        .map(|payload| {
+            let path = target.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..40 {
+                    agent::file_write_atomic(&path, &payload)
+                        .expect("concurrent file_write_atomic must succeed");
+                }
+            })
+        })
+        .collect();
+
+    for writer in writers {
+        writer.join().expect("writer thread join");
+    }
+    done.store(true, Ordering::Release);
+    reader.join().expect("reader thread join");
+
+    let final_bytes = std::fs::read(&target).expect("read final target");
+    assert!(payloads.iter().any(|p| p == &final_bytes));
+    let remaining: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(remaining.len(), 1, "leftover temp files: {remaining:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_load_surfaces_non_not_found_state_and_transcript_errors() {
+    let run = Run::start(vec![stream(&[message("Should not run.")])]);
+    let state_dir = run.session.join("state");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 state");
+    let out = run.run();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("restore state dir mode");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot read") && stderr.contains("state.json"),
+        "expected read error on state.json, got: {stderr}"
+    );
+    assert!(
+        !run.session.join("transcript.json").exists(),
+        "Session::load must not create transcript.json when state.json fails to read"
+    );
+    assert!(run.fake.requests().is_empty());
+
+    let seeded_run = Run::start(vec![stream(&[message("Should not run.")])]);
+    let sentinel = r#"{"items":[{"type":"message","role":"user","content":[{"type":"input_text","text":"original-sentinel"}]}]}"#;
+    std::fs::write(seeded_run.session.join("transcript.json"), sentinel)
+        .expect("write sentinel transcript");
+    let seeded_state = seeded_run.session.join("state");
+    std::fs::create_dir_all(&seeded_state).expect("create state dir");
+    std::fs::set_permissions(&seeded_state, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000 state");
+    let out = seeded_run.run();
+    std::fs::set_permissions(&seeded_state, std::fs::Permissions::from_mode(0o700))
+        .expect("restore state dir mode");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(seeded_run.session.join("transcript.json"))
+            .expect("read sentinel transcript"),
+        sentinel,
+        "Session::load must not overwrite transcript.json when state.json fails to read"
+    );
+
+    let sym_transcript_run = Run::start(vec![stream(&[message("Should not run.")])]);
+    let target = sym_transcript_run.root.join("outside.json");
+    std::fs::write(&target, sentinel).expect("write outside transcript");
+    std::os::unix::fs::symlink(&target, sym_transcript_run.session.join("transcript.json"))
+        .expect("symlink transcript");
+    let out = sym_transcript_run.run();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("symlink"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(sym_transcript_run.fake.requests().is_empty());
+}
