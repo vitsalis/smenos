@@ -9,7 +9,6 @@ compile_error!(
     "linux O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK/O_PATH constants are only verified for these target_arch values"
 );
 
-use crate::config::PROXY_USAGE_DIRECTORY_NAME;
 use crate::judge::POLL_PAUSE;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -28,7 +27,7 @@ const AGENT_TMP_DIRECTORY_NAME: &str = "agent-tmp";
 const DEV_URANDOM: &str = "/dev/urandom";
 const UNTRUSTED_CLEANUP_PREFIX: &str = "cleanup-";
 const SAFE_CLEANUP_PREFIX: &str = ".cleanup-";
-pub const ATOMIC_WRITE_TEMP_PREFIX: &str = ".smenos-tmp-";
+const ATOMIC_WRITE_TEMP_PREFIX: &str = ".smenos-tmp-";
 const CLEANUP_RETRIES: usize = 4;
 const STREAM_JOURNAL_LINE_BYTES_MAX: usize = 4 * 1024 * 1024;
 const METADATA_FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
@@ -77,10 +76,6 @@ pub(crate) fn next_untrusted_cleanup_path(work_dir: &Path) -> PathBuf {
     )
 }
 
-pub(crate) fn is_untrusted_cleanup_name(name: &str) -> bool {
-    name.starts_with(UNTRUSTED_CLEANUP_PREFIX)
-}
-
 pub(crate) fn proc_fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
@@ -116,27 +111,21 @@ pub(crate) fn validate_filename(name: &str) -> Result<(), String> {
 }
 
 fn open_dir_path_nofollow_io(path: &Path) -> std::io::Result<(File, u32)> {
-    let not_dir = || {
-        std::io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("{} is not a directory", path.display()),
-        )
-    };
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         .open(path)
         .map_err(|err| {
             if err.raw_os_error() == Some(ELOOP) || err.kind() == ErrorKind::NotADirectory {
-                not_dir()
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a directory", path.display()),
+                )
             } else {
                 err
             }
         })?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_dir() {
-        return Err(not_dir());
-    }
     Ok((file, meta.permissions().mode() & PERMISSION_MASK))
 }
 
@@ -179,31 +168,22 @@ fn open_dir_nofollow_at(
     display_path: &Path,
     eloop_not_dir: bool,
 ) -> Result<Option<File>, String> {
-    let file = match OpenOptions::new()
+    match OpenOptions::new()
         .read(true)
         .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         .open(open_path)
     {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error)
             if eloop_not_dir
                 && (error.raw_os_error() == Some(ELOOP)
                     || error.kind() == ErrorKind::NotADirectory) =>
         {
-            return Err(format!("{} is not a directory", display_path.display()));
+            Err(format!("{} is not a directory", display_path.display()))
         }
-        Err(error) => return Err(format!("cannot open {}: {error}", display_path.display())),
-    };
-    if !file
-        .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}", display_path.display()))?
-        .file_type()
-        .is_dir()
-    {
-        return Err(format!("{} is not a directory", display_path.display()));
+        Err(error) => Err(format!("cannot open {}: {error}", display_path.display())),
     }
-    Ok(Some(file))
 }
 
 pub(crate) fn open_dir_in_dir_nofollow_opt(
@@ -265,13 +245,6 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> Result<(), String> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("cannot remove {}: {error}", path.display())),
     }
-}
-
-pub(crate) fn remove_proxy_usage_file(run: &Path, agent: u32) -> Result<(), String> {
-    remove_file_if_exists(
-        &run.join(PROXY_USAGE_DIRECTORY_NAME)
-            .join(format!("{agent}.json")),
-    )
 }
 
 pub(crate) fn read_dir_at(dir: &File, display_dir: &Path) -> Result<ReadDir, String> {
@@ -346,7 +319,12 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, String> {
     open_regular_path(path, true).map(|(file, _)| file)
 }
 
-fn read_file_bounded(file: File, len: u64, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_file_bounded(
+    file: File,
+    len: u64,
+    limit: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     if len > limit {
         return Err(format!(
             "{label} exceeds the {limit}-byte limit ({len} bytes)"
@@ -624,11 +602,11 @@ pub(crate) fn write_atomic_in_dir_nofollow(
     Ok(())
 }
 
-pub(crate) fn open_regular_in_dir_nofollow(
+pub(crate) fn open_regular_in_dir_nofollow_opt(
     dir: &File,
     display_dir: &Path,
     name: &str,
-) -> Result<(File, std::fs::Metadata), String> {
+) -> Result<Option<(File, std::fs::Metadata)>, String> {
     validate_filename(name)?;
     let label = format!("{name} in {}", display_dir.display());
     open_regular_nofollow_opts(
@@ -637,8 +615,20 @@ pub(crate) fn open_regular_in_dir_nofollow(
         &label,
         "is not a regular file",
         "is not a regular file",
-    )?
-    .ok_or_else(|| not_found_err("cannot open", &label))
+    )
+}
+
+pub(crate) fn open_regular_in_dir_nofollow(
+    dir: &File,
+    display_dir: &Path,
+    name: &str,
+) -> Result<(File, std::fs::Metadata), String> {
+    open_regular_in_dir_nofollow_opt(dir, display_dir, name)?.ok_or_else(|| {
+        not_found_err(
+            "cannot open",
+            &format!("{name} in {}", display_dir.display()),
+        )
+    })
 }
 
 pub(crate) fn open_append_regular_in_dir_nofollow(
@@ -796,7 +786,7 @@ fn remove_tree_nofollow(
                 }
             };
             if needs_quarantine {
-                if !quarantined_any && retries >= CLEANUP_RETRIES {
+                if retries >= CLEANUP_RETRIES {
                     return Err(format!(
                         "cannot finish cleaning {}: directory kept changing",
                         dir.display()
@@ -1013,7 +1003,8 @@ pub(crate) fn clear_agent_tmp_root(run: &Path) -> Result<(), String> {
 
 pub(crate) fn sweep_quarantined_children(parent_dir: &Path) -> Result<bool, String> {
     sweep_dir_entries(parent_dir, false, |name| {
-        name.to_str().is_some_and(is_untrusted_cleanup_name)
+        name.to_str()
+            .is_some_and(|text| text.starts_with(UNTRUSTED_CLEANUP_PREFIX))
     })
 }
 
@@ -1117,10 +1108,6 @@ pub(crate) fn symlink_metadata_nofollow(path: &Path) -> std::io::Result<std::fs:
 
 pub(crate) fn canonicalize_dir_or_file(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path)
-}
-
-pub(crate) fn read_link_nofollow(path: &Path) -> std::io::Result<PathBuf> {
-    std::fs::read_link(path)
 }
 
 pub(crate) fn proc_self_uid() -> Option<u32> {
@@ -1290,7 +1277,6 @@ pub fn copy_workspace_tree_nofollow(src: &Path, dst: &Path) -> Result<(), String
                     }
                     Err(e) => return Err(format!("cannot inspect {}: {e}", dst_display.display())),
                 }
-                let _ = open_dir_nofollow(&dst_display)?;
                 stack.push((src_display, dst_display));
             } else if kind.is_file() {
                 copy_regular_into_dir(&src_fd, &cur_src, &dst_fd, &cur_dst, &name)?;
@@ -1357,9 +1343,12 @@ fn scan_tree_impl(
     if !is_real_dir_nofollow(dir)? {
         return Err(not_found_err("cannot inspect", &dir.display().to_string()));
     }
-    let canonical_root = dir
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve {}: {error}", dir.display()))?;
+    let canonical_root = allow_internal_symlinks
+        .then(|| {
+            dir.canonicalize()
+                .map_err(|error| format!("cannot resolve {}: {error}", dir.display()))
+        })
+        .transpose()?;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let dir_fd = open_dir_nofollow(&cur)?;
@@ -1371,13 +1360,13 @@ fn scan_tree_impl(
             if kind.is_dir() {
                 stack.push(child_display);
             } else if kind.is_symlink() {
-                if !allow_internal_symlinks {
+                let Some(canonical_root) = canonical_root.as_ref() else {
                     return Err(format!(
                         "{} is a symlink; {} must contain only regular files and directories",
                         child_display.display(),
                         dir.display()
                     ));
-                }
+                };
                 let resolved = std::fs::canonicalize(&child_display).map_err(|error| {
                     format!(
                         "{} is a broken symlink ({error}); place files directly inside {} or remove the broken symlink",
@@ -1385,7 +1374,7 @@ fn scan_tree_impl(
                         dir.display()
                     )
                 })?;
-                if !resolved.starts_with(&canonical_root) {
+                if !resolved.starts_with(canonical_root) {
                     return Err(format!(
                         "{} is a symlink outside {} (resolves to {}); place files directly inside {}",
                         child_display.display(),

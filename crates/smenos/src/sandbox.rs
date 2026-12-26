@@ -3,12 +3,12 @@ use crate::config::{
     REFEREE_DIRECTORY_NAME, scrub_proxy_env,
 };
 use crate::fs_safe::{
-    canonicalize_dir_or_file, collect_tree_inodes, ensure_dir_exists, file_write_atomic,
-    is_executable_regular_file, is_non_dir_entry_nofollow, is_real_dir_nofollow, is_regular_file,
-    proc_self_uid, read_link_nofollow, read_urandom_hex, remove_dir_all_safe,
-    scan_tree_no_escaping_symlinks_or_forbidden_inodes, sorted_dir_children_safe,
-    symlink_metadata_nofollow,
+    collect_tree_inodes, ensure_dir_exists, file_write_atomic, is_executable_regular_file,
+    is_non_dir_entry_nofollow, is_real_dir_nofollow, is_regular_file, proc_self_uid,
+    read_urandom_hex, remove_dir_all_safe, scan_tree_no_escaping_symlinks_or_forbidden_inodes,
+    sorted_dir_children_safe, symlink_metadata_nofollow,
 };
+use crate::session_dir::paths_overlap;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -66,22 +66,7 @@ pub fn next_scope_unit_name(role: &str, seq: u64) -> String {
     )
 }
 
-fn qualify_scope_unit_name(unit: &str) -> String {
-    let tag = scope_random_tag();
-    let pid = std::process::id();
-    for role in ["judge", "agent", "referee"] {
-        let prefix = format!("smenos-{role}-{pid}-");
-        if let Some(rest) = unit.strip_prefix(&prefix) {
-            if rest.starts_with(&format!("{tag}-")) {
-                return unit.to_owned();
-            }
-            return format!("{prefix}{tag}-{rest}");
-        }
-    }
-    unit.to_owned()
-}
-
-pub fn path_in_bwrap_reserved_prefix(path: &Path) -> bool {
+fn path_in_bwrap_reserved_prefix(path: &Path) -> bool {
     path.starts_with(SANDBOX_TMP)
         || path.starts_with(PACKAGE_INSIDE)
         || path.starts_with(RESOLVE_DIRECTORY)
@@ -98,7 +83,7 @@ pub fn resolve_via_existing_ancestor(path: &Path) -> PathBuf {
     let mut suffix = Vec::new();
     let mut cursor = path;
     loop {
-        if let Ok(canonical) = canonicalize_dir_or_file(cursor) {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
             let mut resolved = canonical;
             for part in suffix.into_iter().rev() {
                 resolved.push(part);
@@ -132,7 +117,7 @@ fn path_has_overlay_metachar(path: &Path) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Access {
+enum Access {
     ReadOnly,
     ReadWrite,
 }
@@ -179,7 +164,7 @@ impl Bind {
         }
     }
 
-    pub fn package_read_only(package_directory: PathBuf) -> Self {
+    fn package_read_only(package_directory: PathBuf) -> Self {
         Self {
             source: BindSource::Host {
                 source: package_directory,
@@ -279,15 +264,6 @@ pub fn package_binds_for_agent(package: &Package) -> Result<Vec<Bind>, String> {
     }
 }
 
-fn masked_judge_hardlink_error(child: &Path, masked_path: &Path, entry_name: &str) -> String {
-    format!(
-        "{} is hardlinked to {}, which would expose {entry_name} inside the \"bwrap\" judge sandbox; replace the hardlink with a separate copy or remove {}",
-        child.display(),
-        masked_path.display(),
-        child.display()
-    )
-}
-
 pub fn package_binds_for_judge(package_directory: &Path) -> Result<Vec<Bind>, String> {
     assert!(
         package_directory.is_absolute(),
@@ -307,7 +283,7 @@ pub fn package_binds_for_judge(package_directory: &Path) -> Result<Vec<Bind>, St
             }
             Ok(metadata) if metadata.file_type().is_dir() => {
                 let canonical_dir = if check_internal_symlinks {
-                    Some(canonicalize_dir_or_file(&host_path).map_err(|error| {
+                    Some(std::fs::canonicalize(&host_path).map_err(|error| {
                         format!("cannot resolve {}: {error}", host_path.display())
                     })?)
                 } else {
@@ -326,7 +302,7 @@ pub fn package_binds_for_judge(package_directory: &Path) -> Result<Vec<Bind>, St
                         } else if kind.is_symlink() {
                             if let Some(canonical_ref_dir) = canonical_dir.as_ref() {
                                 let resolved =
-                                    canonicalize_dir_or_file(&child).map_err(|error| {
+                                    std::fs::canonicalize(&child).map_err(|error| {
                                         format!(
                                             "{} is a broken symlink ({error}); place files directly inside {} or remove the broken symlink",
                                             child.display(),
@@ -388,10 +364,11 @@ pub fn package_binds_for_judge(package_directory: &Path) -> Result<Vec<Bind>, St
                     && let Some((masked_path, masked_name)) =
                         masked_inodes.get(&(metadata.dev(), metadata.ino()))
                 {
-                    return Err(masked_judge_hardlink_error(
-                        &child,
-                        masked_path,
-                        masked_name,
+                    return Err(format!(
+                        "{} is hardlinked to {}, which would expose {masked_name} inside the \"bwrap\" judge sandbox; replace the hardlink with a separate copy or remove {}",
+                        child.display(),
+                        masked_path.display(),
+                        child.display()
                     ));
                 }
             }
@@ -543,16 +520,17 @@ impl ResourceLimit {
         key: &str,
         oom_policy: OomPolicy,
     ) -> Result<Option<Self>, String> {
-        if bytes.is_none() && cpus.is_none() {
-            return Ok(None);
-        }
+        assert!(
+            bytes.is_some() || cpus.is_some(),
+            "resource probe requires a memory or cpu limit"
+        );
         if let Some(b) = bytes
             && b == 0
         {
             return Err(format!("{key} is 0; give bytes above zero"));
         }
         if let Some(c) = cpus
-            && (!c.is_finite() || c < 0.01 || (c * 100.0).round() < 1.0)
+            && (!c.is_finite() || c < 0.01)
         {
             return Err(format!(
                 "{key} is {c}; give a finite number of at least 0.01"
@@ -584,7 +562,7 @@ impl ResourceLimit {
             arg_mode: SystemdArgMode::NoExpandFlag,
         };
         let run_probe = |cfg: &Self, prog: &Path, args: &[&str]| {
-            let mut cmd = cfg.command(prog);
+            let mut cmd = cfg.command_in_unit(prog, None);
             cmd.args(args);
             apply_systemd_user_env(&mut cmd, cfg.runtime_dir.as_deref());
             cmd.output()
@@ -625,11 +603,7 @@ impl ResourceLimit {
         Ok(Some(limit))
     }
 
-    pub fn command(&self, program: &Path) -> Command {
-        self.command_in_unit(program, None)
-    }
-
-    pub fn command_in_unit(&self, program: &Path, unit: Option<&str>) -> Command {
+    fn command_in_unit(&self, program: &Path, unit: Option<&str>) -> Command {
         let mut command = Command::new(&self.program);
         if let Some(directory) = &self.runtime_dir {
             command.env("XDG_RUNTIME_DIR", directory);
@@ -639,8 +613,7 @@ impl ResourceLimit {
             command.arg("--expand-environment=no");
         }
         if let Some(unit) = unit {
-            let qualified = qualify_scope_unit_name(unit);
-            command.arg(format!("--unit={qualified}"));
+            command.arg(format!("--unit={unit}"));
         }
         command.args(["-p", SCOPE_TASKS_MAX_PROPERTY]);
         if let Some(bytes) = self.bytes {
@@ -669,18 +642,10 @@ impl ResourceLimit {
     }
 
     pub fn kill_unit(&self, unit: &str) {
-        let qualified = qualify_scope_unit_name(unit);
         let mut command = Command::new(&self.systemctl);
         apply_systemd_user_env(&mut command, self.runtime_dir.as_deref());
         let Ok(mut child) = command
-            .args([
-                "--user",
-                "kill",
-                "--kill-whom=all",
-                "-s",
-                "KILL",
-                &qualified,
-            ])
+            .args(["--user", "kill", "--kill-whom=all", "-s", "KILL", unit])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -774,7 +739,7 @@ fn system_mounts() -> Result<Vec<SystemMount>, String> {
         let path = Path::new(link);
         match symlink_metadata_nofollow(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = read_link_nofollow(path)
+                let target = std::fs::read_link(path)
                     .map_err(|error| format!("cannot read the link {link}: {error}"))?;
                 mounts.push(SystemMount::Link {
                     target,
@@ -796,10 +761,7 @@ fn paths_overlap_either(
     right_raw: &Path,
     right_resolved: &Path,
 ) -> bool {
-    left_raw.starts_with(right_raw)
-        || right_raw.starts_with(left_raw)
-        || left_resolved.starts_with(right_resolved)
-        || right_resolved.starts_with(left_resolved)
+    paths_overlap(left_raw, right_raw) || paths_overlap(left_resolved, right_resolved)
 }
 
 type ResolvedSource<'a> = (&'a Path, PathBuf);
@@ -978,7 +940,7 @@ impl Bwrap {
         let system = system_mounts()?;
         let mut path: Vec<PathBuf> = Vec::new();
         for entry in path_variable.split(':').filter(|entry| !entry.is_empty()) {
-            let Ok(resolved) = canonicalize_dir_or_file(Path::new(entry)) else {
+            let Ok(resolved) = std::fs::canonicalize(Path::new(entry)) else {
                 continue;
             };
             let visible = system.iter().any(|mount| match mount {
@@ -1005,23 +967,18 @@ impl Bwrap {
     }
 
     pub fn overlaps_system(&self, path: &Path) -> bool {
-        let resolve = Path::new(RESOLVE_DIRECTORY);
-        path.starts_with(resolve)
-            || resolve.starts_with(path)
-            || BWRAP_MOUNT_RESERVED_PATHS.iter().any(|reserved| {
-                let reserved = Path::new(reserved);
-                path.starts_with(reserved) || reserved.starts_with(path)
-            })
+        paths_overlap(path, Path::new(RESOLVE_DIRECTORY))
+            || BWRAP_MOUNT_RESERVED_PATHS
+                .iter()
+                .any(|reserved| paths_overlap(path, Path::new(reserved)))
             || self.system.iter().any(|mount| match mount {
-                SystemMount::Directory(directory) => {
-                    path.starts_with(directory) || directory.starts_with(path)
-                }
-                SystemMount::Link { link, .. } => path.starts_with(link) || link.starts_with(path),
+                SystemMount::Directory(directory) => paths_overlap(path, directory),
+                SystemMount::Link { link, .. } => paths_overlap(path, link),
             })
     }
 
     pub fn is_system_or_tmp(&self, path: &Path) -> bool {
-        is_bwrap_reserved_path(path) || self.system_holds(path)
+        is_bwrap_reserved_path(path)
     }
 
     fn base_probe_command(&self) -> Command {
@@ -1266,7 +1223,6 @@ impl Bwrap {
             }
             match &bind.source {
                 BindSource::Host { source, access } => {
-                    assert!(source.is_absolute(), "a sandbox bind source is relative");
                     command
                         .arg(match access {
                             Access::ReadOnly => "--ro-bind",
@@ -1284,12 +1240,6 @@ impl Bwrap {
                     upper,
                     workdir,
                 } => {
-                    assert!(lower.is_absolute(), "a sandbox overlay lower is relative");
-                    assert!(upper.is_absolute(), "a sandbox overlay upper is relative");
-                    assert!(
-                        workdir.is_absolute(),
-                        "a sandbox overlay workdir is relative"
-                    );
                     command
                         .arg("--overlay-src")
                         .arg(lower)
@@ -1318,21 +1268,14 @@ impl Bwrap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs_safe::create_dir_all_regular;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn build_command_rejects_tmp_or_readonly_overlap_and_permits_session_overlay_upper() {
         let Ok(bwrap) = Bwrap::find() else {
             return;
         };
-        let base = Path::new("/var/tmp").join(format!(
-            "smenos-sandbox-unit-{}-{}",
-            std::process::id(),
-            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let base =
+            Path::new("/var/tmp").join(format!("smenos-sandbox-unit-{}", std::process::id()));
         let rw = base.join("session");
         let work_upper = rw.join("work");
         let lower = base.join("pkg-workspace");
@@ -1350,130 +1293,15 @@ mod tests {
             &sibling_tmp,
             &inside_ro,
         ] {
-            let _ = create_dir_all_regular(dir);
+            let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::os::unix::fs::symlink(&sibling_tmp, &symlink_tmp);
-
-        let err_tmp_inside = bwrap.command(
-            Confinement {
-                binds: vec![Bind::read_write(rw.clone())],
-                tmp: &inside_tmp,
-                workdir: &rw,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(
-            matches!(&err_tmp_inside, Err(msg) if msg.contains("overlaps writable bind source"))
-        );
-
-        let err_tmp_ancestor = bwrap.command(
-            Confinement {
-                binds: vec![Bind::read_write(rw.clone())],
-                tmp: &base,
-                workdir: &rw,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(
-            matches!(&err_tmp_ancestor, Err(msg) if msg.contains("overlaps writable bind source"))
-        );
-
-        let err_tmp_symlink = bwrap.command(
-            Confinement {
-                binds: vec![Bind::read_write(rw.clone())],
-                tmp: &symlink_tmp,
-                workdir: &rw,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(matches!(&err_tmp_symlink, Err(msg) if msg.contains("is not a directory")));
-
-        let err_ro_inside_rw = bwrap.command(
-            Confinement {
-                binds: vec![
-                    Bind::read_write(rw.clone()),
-                    Bind::read_only_mapped(inside_ro, PathBuf::from(BATON_INSIDE)),
-                ],
-                tmp: &sibling_tmp,
-                workdir: &rw,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(
-            matches!(&err_ro_inside_rw, Err(msg) if msg.contains("lies inside writable bind source"))
-        );
-
-        let err_ovl_workdir_inside_rw = bwrap.command(
-            Confinement {
-                binds: vec![
-                    Bind::overlay(
-                        lower.clone(),
-                        work_upper.clone(),
-                        rw.join("bad-ovl-work"),
-                        work_upper.clone(),
-                    ),
-                    Bind::read_write(rw.clone()),
-                ],
-                tmp: &sibling_tmp,
-                workdir: &work_upper,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(
-            matches!(&err_ovl_workdir_inside_rw, Err(msg) if msg.contains("overlaps writable bind source"))
-        );
-
-        let ok_overlay = bwrap.command(
-            Confinement {
-                binds: vec![
-                    Bind::overlay(lower, work_upper.clone(), ovl_workdir, work_upper.clone()),
-                    Bind::read_write(rw),
-                ],
-                tmp: &sibling_tmp,
-                workdir: &work_upper,
-                path_first: None,
-            },
-            &[],
-            None,
-            None,
-            Path::new("/bin/true"),
-            &[],
-        );
-        assert!(ok_overlay.is_ok());
-
-        let ro_inside_tmp = sibling_tmp.join("nested-ro");
-        let _ = create_dir_all_regular(&ro_inside_tmp);
-        for ro in [ro_inside_tmp, base.clone()] {
-            let err = bwrap.command(
+        let build = |binds: Vec<Bind>, tmp: &Path, workdir: &Path| {
+            bwrap.command(
                 Confinement {
-                    binds: vec![Bind::read_only_mapped(ro, PathBuf::from(BATON_INSIDE))],
-                    tmp: &sibling_tmp,
-                    workdir: &sibling_tmp,
+                    binds,
+                    tmp,
+                    workdir,
                     path_first: None,
                 },
                 &[],
@@ -1481,6 +1309,68 @@ mod tests {
                 None,
                 Path::new("/bin/true"),
                 &[],
+            )
+        };
+
+        let err_tmp_inside = build(vec![Bind::read_write(rw.clone())], &inside_tmp, &rw);
+        assert!(
+            matches!(&err_tmp_inside, Err(msg) if msg.contains("overlaps writable bind source"))
+        );
+
+        let err_tmp_ancestor = build(vec![Bind::read_write(rw.clone())], &base, &rw);
+        assert!(
+            matches!(&err_tmp_ancestor, Err(msg) if msg.contains("overlaps writable bind source"))
+        );
+
+        let err_tmp_symlink = build(vec![Bind::read_write(rw.clone())], &symlink_tmp, &rw);
+        assert!(matches!(&err_tmp_symlink, Err(msg) if msg.contains("is not a directory")));
+
+        let err_ro_inside_rw = build(
+            vec![
+                Bind::read_write(rw.clone()),
+                Bind::read_only_mapped(inside_ro, PathBuf::from(BATON_INSIDE)),
+            ],
+            &sibling_tmp,
+            &rw,
+        );
+        assert!(
+            matches!(&err_ro_inside_rw, Err(msg) if msg.contains("lies inside writable bind source"))
+        );
+
+        let err_ovl_workdir_inside_rw = build(
+            vec![
+                Bind::overlay(
+                    lower.clone(),
+                    work_upper.clone(),
+                    rw.join("bad-ovl-work"),
+                    work_upper.clone(),
+                ),
+                Bind::read_write(rw.clone()),
+            ],
+            &sibling_tmp,
+            &work_upper,
+        );
+        assert!(
+            matches!(&err_ovl_workdir_inside_rw, Err(msg) if msg.contains("overlaps writable bind source"))
+        );
+
+        let ok_overlay = build(
+            vec![
+                Bind::overlay(lower, work_upper.clone(), ovl_workdir, work_upper.clone()),
+                Bind::read_write(rw),
+            ],
+            &sibling_tmp,
+            &work_upper,
+        );
+        assert!(ok_overlay.is_ok());
+
+        let ro_inside_tmp = sibling_tmp.join("nested-ro");
+        let _ = std::fs::create_dir_all(&ro_inside_tmp);
+        for ro in [ro_inside_tmp, base.clone()] {
+            let err = build(
+                vec![Bind::read_only_mapped(ro, PathBuf::from(BATON_INSIDE))],
+                &sibling_tmp,
+                &sibling_tmp,
             );
             assert!(
                 matches!(&err, Err(msg) if msg.contains("overlaps read-only bind source")),

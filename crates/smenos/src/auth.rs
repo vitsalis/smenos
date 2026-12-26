@@ -5,10 +5,9 @@ use crate::fs_safe::{
     open_append_regular_in_dir_nofollow, open_dir_nofollow, path_exists_nofollow,
     read_confined_account_auth_bytes, remove_dir_all_safe,
 };
-use crate::proxy::validate_base_url;
 use agent::auth::{
     OPENAI_AUTH_BASE_DEFAULT, OPENAI_REFRESH_RESOURCE, classify_account_fields,
-    is_valid_bearer_token, lock_auth_file, parse_oauth_token_response,
+    is_valid_bearer_token, lock_auth_file, parse_oauth_token_response, validate_base_url,
 };
 use agent::{file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
@@ -17,7 +16,7 @@ use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -96,19 +95,6 @@ pub fn validate_and_canonicalize_account_auth(
     Ok(canonical)
 }
 
-fn normalize_clean_abs(path: &Path) -> PathBuf {
-    assert!(path.is_absolute(), "expected an absolute path");
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => unreachable!("clean absolute path has no '..'"),
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
-}
-
 fn env_utf8_nonempty(name: &str) -> Result<Option<String>, String> {
     match std::env::var(name) {
         Ok(raw) if raw.is_empty() => Ok(None),
@@ -124,17 +110,20 @@ pub fn home_dir() -> Result<PathBuf, String> {
     let raw = env_utf8_nonempty("HOME")?
         .ok_or_else(|| "HOME is not set; set HOME or SMENOS_CONFIG_DIR".to_owned())?;
     clean_absolute_path(Path::new(&raw), "HOME")?;
-    Ok(normalize_clean_abs(Path::new(&raw)))
+    Ok(Path::new(&raw).components().collect())
 }
 
 pub fn config_root() -> Result<PathBuf, String> {
     if let Some(raw) = env_utf8_nonempty("SMENOS_CONFIG_DIR")? {
         clean_absolute_path(Path::new(&raw), "SMENOS_CONFIG_DIR")?;
-        return Ok(normalize_clean_abs(Path::new(&raw)));
+        return Ok(Path::new(&raw).components().collect());
     }
     if let Some(raw) = env_utf8_nonempty("XDG_CONFIG_HOME")? {
         clean_absolute_path(Path::new(&raw), "XDG_CONFIG_HOME")?;
-        return Ok(normalize_clean_abs(Path::new(&raw)).join("smenos"));
+        return Ok(Path::new(&raw)
+            .components()
+            .collect::<PathBuf>()
+            .join("smenos"));
     }
     Ok(home_dir()?.join(".config").join("smenos"))
 }
@@ -155,13 +144,6 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .create(path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
     chmod_dir_exact_nofollow(path, PRIVATE_DIR_MODE)
-}
-
-fn parse_login_provider(raw: &str) -> Result<(Provider, &'static str), String> {
-    let provider = parse_provider_shorthand(raw).ok_or_else(|| {
-        format!("unknown provider {raw:?}; use openai, openai-responses, anthropic or openrouter")
-    })?;
-    Ok((provider, default_account_for_provider(provider)))
 }
 
 struct TtyEchoGuard(Option<File>);
@@ -193,15 +175,11 @@ fn read_api_key_interactive(provider: Provider, account: &str) -> Result<String,
         .write(true)
         .open("/dev/tty")
         .map_err(|error| format!("cannot open /dev/tty to read API key: {error}"))?;
-    let tty_stty_off = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
+    let tty_stty_off = tty_read
+        .try_clone()
         .map_err(|error| format!("cannot open /dev/tty for stty: {error}"))?;
-    let tty_stty_restore = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
+    let tty_stty_restore = tty_read
+        .try_clone()
         .map_err(|error| format!("cannot open /dev/tty for stty restore: {error}"))?;
     eprint!("API key for {} (account {account}): ", provider.as_str());
     let _ = std::io::stderr().flush();
@@ -605,7 +583,11 @@ fn save_account_payload(root: &Path, account: &str, payload: &Value) -> Result<(
 }
 
 pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
-    let (provider, default_account) = parse_login_provider(provider_raw)?;
+    let provider = parse_provider_shorthand(provider_raw).ok_or_else(|| {
+        format!(
+            "unknown provider {provider_raw:?}; use openai, openai-responses, anthropic or openrouter"
+        )
+    })?;
     let mut account: Option<String> = None;
     let mut chatgpt = false;
     let mut client_id: Option<String> = None;
@@ -670,8 +652,7 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
             "--client-id and --auth-base require --chatgpt; pass --chatgpt or omit them".to_owned(),
         );
     }
-    let account = account.unwrap_or_else(|| default_account.to_owned());
-    validate_account_name(&account)?;
+    let account = account.unwrap_or_else(|| default_account_for_provider(provider).to_owned());
     let resolved_oauth = if chatgpt {
         if provider != Provider::OpenAiResponses {
             return Err(format!(
@@ -683,8 +664,6 @@ pub fn login(provider_raw: &str, arguments: &[String]) -> Result<(), String> {
             return Err("--chatgpt requires --client-id <id>".to_owned());
         };
         let resolved_auth_base = auth_base.as_deref().unwrap_or(OPENAI_AUTH_BASE_DEFAULT);
-        validate_base_url(resolved_auth_base)
-            .map_err(|error| format!("--auth-base is not a valid URL: {error}"))?;
         Some((client_id, resolved_auth_base))
     } else {
         None
@@ -757,7 +736,7 @@ fn classify_account_file(auth_path: &Path, now: u64) -> (&'static str, &'static 
 }
 
 pub fn list() -> Result<(), String> {
-    let accounts_dir = config_root()?.join(ACCOUNTS_DIR_NAME);
+    let accounts_dir = accounts_root()?;
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
     match std::fs::read_dir(&accounts_dir) {
         Ok(entries) => {
@@ -782,12 +761,7 @@ pub fn list() -> Result<(), String> {
                 }
             }
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            eprintln!(
-                "smenos: no accounts configured; run `smenos auth login <openai|anthropic|openrouter>` to sign in"
-            );
-            return Ok(());
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(format!("cannot read {}: {error}", accounts_dir.display())),
     }
 
@@ -808,8 +782,7 @@ pub fn list() -> Result<(), String> {
 
 pub fn remove(account: &str) -> Result<(), String> {
     validate_account_name(account)?;
-    let root = config_root()?;
-    let target = root.join(ACCOUNTS_DIR_NAME).join(account);
+    let target = accounts_root()?.join(account);
     let meta = match std::fs::symlink_metadata(&target) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => {
