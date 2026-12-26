@@ -435,7 +435,7 @@ impl Judging {
             unreachable!("JudgeInput serializes to JSON");
         };
         stdin_payload.push(b'\n');
-        let mut child = spawn_judge(SpawnJudgeSpec {
+        let mut child = match spawn_judge(SpawnJudgeSpec {
             command: &judge.command,
             unit: &unit,
             sandbox: judge.sandbox,
@@ -450,7 +450,15 @@ impl Judging {
             home: &home,
             proxy_socket,
             judge_model: runtime.judge_model,
-        })?;
+        }) {
+            Ok(child) => child,
+            Err(error) => {
+                if let Some(proxy) = runtime.proxy {
+                    proxy.end_judge_slot_invocation(slot, invocation_id);
+                }
+                return Err(error);
+            }
+        };
         let deadline = Instant::now().checked_add(Duration::from_secs(judge.time_limit_seconds));
         let abort_spawned = |child: &mut Child| {
             if let Some(mem) = runtime.judge_memory {
@@ -458,6 +466,9 @@ impl Judging {
             }
             let _ = group_kill(child.id());
             let _ = child.wait();
+            if let Some(proxy) = runtime.proxy {
+                proxy.end_judge_slot_invocation(slot, invocation_id);
+            }
         };
         let stdin_thread = match child.stdin.take() {
             Some(mut stdin_pipe) => {
@@ -568,6 +579,9 @@ impl Judging {
             .child
             .wait()
             .map_err(|error| format!("cannot wait for the judge: {error}"));
+        if let Some(proxy) = runtime.proxy {
+            proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+        }
         if let Some(handle) = self.stdin_thread.take() {
             let _ = handle.join();
         }
@@ -595,6 +609,9 @@ impl Judging {
                     memory.kill_unit(&self.unit);
                 }
                 let _ = group_kill(self.child.id());
+                if let Some(proxy) = runtime.proxy {
+                    proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+                }
                 let (last_line, stderr) = self.join_pipes()?;
                 if status.success() {
                     match last_line {
@@ -636,9 +653,14 @@ impl Judging {
                     memory.kill_unit(&self.unit);
                 }
                 let _ = group_kill(self.child.id());
-                self.child
+                let wait_res = self
+                    .child
                     .wait()
-                    .map_err(|error| format!("cannot wait for the judge: {error}"))?;
+                    .map_err(|error| format!("cannot wait for the judge: {error}"));
+                if let Some(proxy) = runtime.proxy {
+                    proxy.end_judge_slot_invocation(self.slot, self.invocation_id);
+                }
+                wait_res?;
                 let _ = self.join_pipes();
                 Outcome::Settled(judge_fault(
                     FaultKind::JudgeTimeout,

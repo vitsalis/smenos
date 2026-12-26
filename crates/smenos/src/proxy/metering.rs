@@ -18,6 +18,7 @@ const OVERFLOW_SAMPLE_BYTES: usize = 64 * 1024;
 struct LedgerState {
     generation: u64,
     snapshot: ProxyUsageSnapshot,
+    persist_error: Option<String>,
 }
 
 pub(super) struct SlotUsageLedger {
@@ -85,6 +86,32 @@ fn persist_snapshot(path: &Path, snapshot: &ProxyUsageSnapshot) -> Result<(), St
     file_write_atomic(path, &bytes)
 }
 
+fn persist_locked(
+    usage_path: Option<&Path>,
+    persist_on_reset: bool,
+    state: &mut LedgerState,
+) -> Result<(), String> {
+    let Some(path) = usage_path else {
+        return Ok(());
+    };
+    let result = (|| {
+        if !persist_on_reset && let Some(parent) = path.parent() {
+            ensure_dir_exists(parent)?;
+        }
+        persist_snapshot(path, &state.snapshot)
+    })();
+    match result {
+        Ok(()) => {
+            state.persist_error = None;
+            Ok(())
+        }
+        Err(error) => {
+            state.persist_error = Some(error.clone());
+            Err(error)
+        }
+    }
+}
+
 pub(super) fn add_clamped_tokens(current: TokenCounts, delta: TokenCounts) -> TokenCounts {
     if let (Some(input), Some(cached), Some(cache_write), Some(output)) = (
         current.input_tokens.checked_add(delta.input_tokens),
@@ -147,6 +174,7 @@ impl SlotUsageLedger {
             state: Mutex::new(LedgerState {
                 generation: 0,
                 snapshot,
+                persist_error: None,
             }),
         })
     }
@@ -159,15 +187,47 @@ impl SlotUsageLedger {
         guard.snapshot.tokens
     }
 
+    pub(super) fn persisted_spent_dollars(
+        &self,
+        current_prices: &Prices,
+    ) -> Option<Result<f64, String>> {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.persist_error.is_some() {
+            return None;
+        }
+        Some(guard.snapshot.spent_dollars(current_prices))
+    }
+
     pub(super) fn spent_dollars(&self, current_prices: &Prices) -> Result<f64, String> {
-        let snapshot = {
+        let (snapshot, persist_error) = {
             let guard = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            guard.snapshot
+            (guard.snapshot, guard.persist_error.clone())
         };
+        if let Some(error) = persist_error {
+            return Err(format!("authoritative usage persistence failed: {error}"));
+        }
         snapshot.spent_dollars(current_prices)
+    }
+
+    pub(super) fn ensure_persisted(&self) -> Result<(), String> {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.persist_error.is_none() {
+            return Ok(());
+        }
+        persist_locked(
+            self.usage_path.as_deref(),
+            self.persist_on_reset,
+            &mut guard,
+        )
     }
 
     pub(super) fn authoritative_builtin(&self) -> bool {
@@ -187,25 +247,22 @@ impl SlotUsageLedger {
         generation: u64,
         delta_tokens: TokenCounts,
         call_peak_context: u64,
-    ) {
+    ) -> Result<(), String> {
         let mut guard = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         if guard.generation != generation {
-            return;
+            return Ok(());
         }
         guard.snapshot.tokens = add_clamped_tokens(guard.snapshot.tokens, delta_tokens);
         guard.snapshot.peak_context_tokens =
             guard.snapshot.peak_context_tokens.max(call_peak_context);
-        if let Some(path) = self.usage_path.as_deref() {
-            if !self.persist_on_reset
-                && let Some(parent) = path.parent()
-            {
-                let _ = ensure_dir_exists(parent);
-            }
-            let _ = persist_snapshot(path, &guard.snapshot);
-        }
+        persist_locked(
+            self.usage_path.as_deref(),
+            self.persist_on_reset,
+            &mut guard,
+        )
     }
 
     pub(super) fn record_priced_with_peak(
@@ -214,13 +271,13 @@ impl SlotUsageLedger {
         delta_tokens: TokenCounts,
         call_peak_context: u64,
         prices: &Prices,
-    ) {
+    ) -> Result<(), String> {
         let mut guard = match self.state.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         if guard.generation != generation {
-            return;
+            return Ok(());
         }
         let next_tokens = add_clamped_tokens(guard.snapshot.tokens, delta_tokens);
         let newly_priced = next_tokens.saturating_delta_from(guard.snapshot.priced_tokens);
@@ -234,14 +291,11 @@ impl SlotUsageLedger {
             guard.snapshot.settled_dollars = total;
             guard.snapshot.priced_tokens = next_tokens;
         }
-        if let Some(path) = self.usage_path.as_deref() {
-            if !self.persist_on_reset
-                && let Some(parent) = path.parent()
-            {
-                let _ = ensure_dir_exists(parent);
-            }
-            let _ = persist_snapshot(path, &guard.snapshot);
-        }
+        persist_locked(
+            self.usage_path.as_deref(),
+            self.persist_on_reset,
+            &mut guard,
+        )
     }
 
     pub(super) fn reset(&self) -> Result<(), String> {
@@ -252,15 +306,22 @@ impl SlotUsageLedger {
         guard.generation = guard.generation.wrapping_add(1);
         guard.snapshot = ProxyUsageSnapshot::default();
         if let Some(path) = self.usage_path.as_deref() {
-            if self.persist_on_reset {
-                if let Some(parent) = path.parent() {
-                    ensure_dir_exists(parent)?;
-                }
-                persist_snapshot(path, &guard.snapshot)?;
+            let result = if self.persist_on_reset {
+                (|| {
+                    if let Some(parent) = path.parent() {
+                        ensure_dir_exists(parent)?;
+                    }
+                    persist_snapshot(path, &guard.snapshot)
+                })()
             } else {
-                remove_file_if_exists(path)?;
+                remove_file_if_exists(path)
+            };
+            if let Err(error) = result {
+                guard.persist_error = Some(error.clone());
+                return Err(error);
             }
         }
+        guard.persist_error = None;
         Ok(())
     }
 }
@@ -1037,5 +1098,88 @@ mod tests {
                 output_tokens: 900,
             })
         );
+    }
+
+    #[test]
+    fn ledger_surfaces_and_latches_persistence_errors_until_recovery() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = crate::fs_safe::remove_dir_all_safe(&self.0);
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("smenos-ledger-persist-test-{}", std::process::id()));
+        let _ = crate::fs_safe::remove_dir_all_safe(&root);
+        let _cleanup = TempDir(root.clone());
+        let usage_dir = root.join("proxy-usage");
+        let prices = Prices {
+            input: 2.0,
+            cached_input: 0.2,
+            cache_write: None,
+            output: 6.0,
+        };
+        let delta = TokenCounts {
+            input_tokens: 1_000,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+            output_tokens: 500,
+        };
+
+        let Ok(agent_ledger) =
+            SlotUsageLedger::load(Some(&usage_dir), "1", true, true, TokenCounts::default())
+        else {
+            panic!("load agent ledger");
+        };
+        let Ok(judge_ledger) = SlotUsageLedger::load(
+            Some(&usage_dir),
+            "judge",
+            true,
+            false,
+            TokenCounts::default(),
+        ) else {
+            panic!("load judge ledger");
+        };
+        if let Err(err) = crate::fs_safe::remove_dir_all_safe(&usage_dir) {
+            panic!("remove usage dir: {err}");
+        }
+
+        assert!(agent_ledger.record_with_peak(0, delta, 1_500).is_err());
+        assert!(agent_ledger.ensure_persisted().is_err());
+
+        assert!(
+            judge_ledger
+                .record_priced_with_peak(0, delta, 1_500, &prices)
+                .is_err()
+        );
+        assert!(judge_ledger.ensure_persisted().is_err());
+        assert!(judge_ledger.spent_dollars(&prices).is_err());
+
+        if let Err(err) = ensure_dir_exists(&usage_dir) {
+            panic!("recreate usage dir: {err}");
+        }
+        assert!(agent_ledger.ensure_persisted().is_ok());
+        assert!(judge_ledger.ensure_persisted().is_ok());
+        assert!(judge_ledger.spent_dollars(&prices).is_ok());
+        let Ok(Some(reloaded)) = read_proxy_usage_snapshot(&usage_dir.join("1.json")) else {
+            panic!("read recovered agent snapshot");
+        };
+        assert_eq!(reloaded.tokens, delta);
+
+        let blocked_dir = root.join("blocked-usage");
+        let Ok(lazy_ledger) = SlotUsageLedger::load(
+            Some(&blocked_dir),
+            "2",
+            false,
+            false,
+            TokenCounts::default(),
+        ) else {
+            panic!("load non-immediate ledger");
+        };
+        if let Err(err) = file_write_atomic(&blocked_dir, b"not a directory") {
+            panic!("create blocker file: {err}");
+        }
+        assert!(lazy_ledger.record_with_peak(0, delta, 1_500).is_err());
+        assert!(lazy_ledger.ensure_persisted().is_err());
     }
 }
