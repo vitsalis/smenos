@@ -317,6 +317,17 @@ fn wait_for_reply(complete: &Path) -> Result<SpoolReply, String> {
 }
 
 pub fn submit(arguments: &[String]) -> Result<(), String> {
+    let mut saw_dd = false;
+    for arg in arguments {
+        if !saw_dd && arg == "--" {
+            saw_dd = true;
+            continue;
+        }
+        if !saw_dd && (arg == "-h" || arg == "--help") {
+            println!("usage: {SUBMIT_COMMAND} <file>...");
+            return Ok(());
+        }
+    }
     let (run, agent) = caller()?;
     let mut files: Vec<String> = Vec::new();
     let mut positional_only = false;
@@ -327,6 +338,11 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         }
         if !positional_only && arg.starts_with("--") {
             let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+            if matches!(flag, "--withdraw" | "--withdraws" | "--replaces") {
+                return Err(format!(
+                    "unknown flag {flag:?}: withdrawals are emitted by the package judge (`\"withdraws\": [<id>, ...]` in JudgeOutput) from your submitted files; follow the package brief and run `{SUBMIT_COMMAND} <file>...`"
+                ));
+            }
             return Err(format!(
                 "unknown flag {flag:?}; use `{SUBMIT_COMMAND} <file>...`"
             ));
@@ -522,6 +538,10 @@ pub fn format_leg_results(
 }
 
 pub fn results(arguments: &[String]) -> Result<(), String> {
+    if arguments.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("usage: {RESULTS_COMMAND}");
+        return Ok(());
+    }
     if let Some(extra) = arguments.first() {
         return Err(format!(
             "unexpected argument {extra:?}; use `{RESULTS_COMMAND}`"

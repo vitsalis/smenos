@@ -994,6 +994,8 @@ impl Config {
         &mut self,
         budget_dollars: Option<f64>,
         judge_budget_dollars: Option<f64>,
+        leg_dollars: Option<f64>,
+        stall_dollars: Option<f64>,
     ) {
         if let Some(budget) = budget_dollars {
             self.budget_dollars = budget;
@@ -1002,6 +1004,14 @@ impl Config {
         if let Some(judge_budget) = judge_budget_dollars {
             self.judge_budget_dollars = Some(judge_budget);
             self.raw.judge_budget_dollars = Some(judge_budget);
+        }
+        if let Some(leg) = leg_dollars {
+            self.leg_dollars = Some(leg);
+            self.raw.leg_dollars = Some(leg);
+        }
+        if let Some(stall) = stall_dollars {
+            self.stall_dollars = Some(stall);
+            self.raw.stall_dollars = Some(stall);
         }
     }
 

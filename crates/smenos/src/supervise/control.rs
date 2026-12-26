@@ -95,6 +95,10 @@ pub(super) enum ControlRequest {
         budget_dollars: Option<f64>,
         #[serde(default)]
         judge_budget_dollars: Option<f64>,
+        #[serde(default)]
+        leg_dollars: Option<f64>,
+        #[serde(default)]
+        stall_dollars: Option<f64>,
     },
     Replace {
         agent: u32,
@@ -333,7 +337,15 @@ impl Supervisor {
                 add_minutes,
                 budget_dollars,
                 judge_budget_dollars,
-            } => self.apply_extend(add_minutes, budget_dollars, judge_budget_dollars)?,
+                leg_dollars,
+                stall_dollars,
+            } => self.apply_extend(
+                add_minutes,
+                budget_dollars,
+                judge_budget_dollars,
+                leg_dollars,
+                stall_dollars,
+            )?,
             ControlRequest::Replace {
                 agent,
                 name,
@@ -751,6 +763,8 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
     let mut add_minutes: Option<f64> = None;
     let mut budget_dollars: Option<f64> = None;
     let mut judge_budget_dollars: Option<f64> = None;
+    let mut leg_dollars: Option<f64> = None;
+    let mut stall_dollars: Option<f64> = None;
     let mut index = 0;
     while index < arguments.len() {
         let arg = &arguments[index];
@@ -789,14 +803,33 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
                 }
                 judge_budget_dollars = Some(parse_positive_f64("--judge-budget-dollars", raw)?);
             }
+            "--leg-dollars" => {
+                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
+                if leg_dollars.is_some() {
+                    return Err("--leg-dollars was given more than once".to_owned());
+                }
+                leg_dollars = Some(parse_positive_f64("--leg-dollars", raw)?);
+            }
+            "--stall-dollars" => {
+                let raw = take_flag_value(flag, inline, arguments, &mut index)?;
+                if stall_dollars.is_some() {
+                    return Err("--stall-dollars was given more than once".to_owned());
+                }
+                stall_dollars = Some(parse_positive_f64("--stall-dollars", raw)?);
+            }
             _ => {
                 return Err(format!("unknown flag {flag:?}; use `{EXTEND_USAGE}`"));
             }
         }
     }
-    if add_minutes.is_none() && budget_dollars.is_none() && judge_budget_dollars.is_none() {
+    if add_minutes.is_none()
+        && budget_dollars.is_none()
+        && judge_budget_dollars.is_none()
+        && leg_dollars.is_none()
+        && stall_dollars.is_none()
+    {
         return Err(format!(
-            "give at least one of --add-minutes <minutes>, --budget-dollars <dollars> or --judge-budget-dollars <dollars>; use `{EXTEND_USAGE}`"
+            "give at least one of --add-minutes <minutes>, --budget-dollars <dollars>, --judge-budget-dollars <dollars>, --leg-dollars <dollars> or --stall-dollars <dollars>; use `{EXTEND_USAGE}`"
         ));
     }
     let run = canonicalize_run_arg(run)?;
@@ -804,6 +837,8 @@ pub fn extend(run: &Path, arguments: &[String]) -> Result<(), String> {
         add_minutes,
         budget_dollars,
         judge_budget_dollars,
+        leg_dollars,
+        stall_dollars,
     };
     match control_send(&run, &request)? {
         ControlReply::Ok {

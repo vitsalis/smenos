@@ -904,7 +904,7 @@ fn referee_system_prompt(objective: &Objective) -> String {
          Decide whether the current leg should CONTINUE or RESET to a clean workspace.\n\n\
          Gate 1 (Past Initial Setup & Probe): The agent has completed initial problem and code inspection and has tested at least one concrete hypothesis or candidate. If the agent is still in genuine initial setup, exploration, or running its first working probe, Gate 1 is NOT met: output decision \"CONTINUE\" with plateau_score below 50.\n\n\
          {gate2}\n\n\
-         Output RESET only when BOTH Gate 1 AND Gate 2 are clearly met.\n\
+         Output decision \"RESET\" (with plateau_score >= 80) only when BOTH Gate 1 AND Gate 2 are clearly met; any RESET with plateau_score below 80 is discarded as CONTINUE.\n\
          Respond with a single strict JSON object and nothing else:\n\
          {{\"decision\": \"CONTINUE\" or \"RESET\", \"plateau_score\": <integer 0..100>, \"diagnosis\": \"<concise 1-2 sentence behavioral diagnosis>\"}}"
     )

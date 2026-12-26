@@ -5,6 +5,7 @@ use super::{
     lifecycle::{inbox_deliver, inbox_put_to, stop_running_agent},
     reached_budget_cap, resolve_auth_file_identity, shares_credential,
 };
+use crate::auth::default_account_for_provider;
 use crate::config::{
     BatonMode, DEFAULT_CHECK_EVERY_TURNS, DEFAULT_MODEL_CALL_SECONDS_MAX, Prices,
     RELAY_PLATEAU_THRESHOLD, RELAY_REFEREE_REASONING_EFFORT, RefereeSpec, SandboxMode,
@@ -264,6 +265,49 @@ impl Supervisor {
             .find(|agent| agent.is_active())
             .map_or(1, |agent| agent.number);
         let native = self.setup.runner(slot_agent);
+        let credential = self
+            .agents
+            .get(slot_agent as usize - 1)
+            .and_then(|agent| agent.credential.clone())
+            .unwrap_or_else(|| CredentialIdentity {
+                provider: native.provider,
+                auth_file: resolve_auth_file_identity(native.auth_file),
+            });
+        let top_provider = self.setup.config.provider.unwrap_or_default();
+        let top_account = self
+            .setup
+            .config
+            .account
+            .as_deref()
+            .unwrap_or_else(|| default_account_for_provider(top_provider));
+        if let (Some(top_model), Some(top_prices)) =
+            (&self.setup.config.model, &self.setup.config.prices)
+            && native.provider == top_provider
+            && native.api_base == self.setup.config.api_base
+            && native.account == top_account
+        {
+            let trimmed = self.setup.config.reasoning_effort.trim();
+            let effort = if trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("low")
+                || trimmed.eq_ignore_ascii_case("medium")
+            {
+                self.setup.config.reasoning_effort.as_str()
+            } else {
+                RELAY_REFEREE_REASONING_EFFORT
+            };
+            let endpoint = ModelEndpoint {
+                provider: top_provider,
+                model: top_model.clone(),
+                reasoning_effort: effort.to_owned(),
+                api_base: self.setup.config.api_base.clone(),
+                auth_file: native.auth_file.to_path_buf(),
+                max_output_tokens: self.setup.config.max_output_tokens,
+                timeout: Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX),
+            };
+            let resolved_prices = top_prices.resolved_for_provider(top_provider);
+            return (endpoint, resolved_prices, credential);
+        }
         let trimmed = native.reasoning_effort.trim();
         let effort = if trimmed.eq_ignore_ascii_case("none")
             || trimmed.eq_ignore_ascii_case("off")
@@ -284,14 +328,6 @@ impl Supervisor {
             timeout: Duration::from_secs(DEFAULT_MODEL_CALL_SECONDS_MAX),
         };
         let prices = self.setup.config.prices_for_agent(slot_agent).clone();
-        let credential = self
-            .agents
-            .get(slot_agent as usize - 1)
-            .and_then(|agent| agent.credential.clone())
-            .unwrap_or_else(|| CredentialIdentity {
-                provider: native.provider,
-                auth_file: resolve_auth_file_identity(native.auth_file),
-            });
         (endpoint, prices, credential)
     }
 
@@ -376,6 +412,7 @@ impl Supervisor {
             && peak_ctx < window
         {
             self.agents[index].leg.warned_context_wrap_up = true;
+            self.cancel_in_flight_referee(index);
             if let Err(error) = inbox_deliver(
                 &mut self.agents[index],
                 INBOX_WRAP_UP_CONTEXT_KIND,
@@ -398,6 +435,7 @@ impl Supervisor {
                 && !reached_budget_cap(leg_spend, leg_cap)
             {
                 self.agents[index].leg.warned_budget_wrap_up = true;
+                self.cancel_in_flight_referee(index);
                 if let Err(error) = inbox_deliver(
                     &mut self.agents[index],
                     INBOX_WRAP_UP_BUDGET_KIND,
@@ -482,6 +520,8 @@ impl Supervisor {
     fn can_trigger_plateau_referee(&self, index: usize, check_every_turns: u64) -> bool {
         let agent = &self.agents[index];
         !agent.referee_disabled
+            && !agent.leg.warned_context_wrap_up
+            && !agent.leg.warned_budget_wrap_up
             && agent.leg.in_flight_referee.is_none()
             && agent
                 .journal
@@ -949,6 +989,8 @@ impl Supervisor {
                         )?;
                         let stale = self.agents[index].leg.current != inflight.leg
                             || !self.agents[index].is_active()
+                            || self.agents[index].leg.warned_context_wrap_up
+                            || self.agents[index].leg.warned_budget_wrap_up
                             || self.has_unsettled_submission(number, inflight.leg)
                             || self.agents[index].leg.submissions
                                 > inflight.leg_submissions_at_trigger;
