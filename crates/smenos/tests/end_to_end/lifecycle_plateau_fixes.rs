@@ -144,14 +144,26 @@ fn mid_leg_refusal_resets_repeatedly_from_structured_journal_while_early_or_spoo
     let mid_leg = Swarm::new(&[r#"
 leg_count=0
 if [ -f "$ROOT/refusal_legs" ]; then leg_count=$(cat "$ROOT/refusal_legs"); fi
-leg_count=$((leg_count + 1))
-echo "$leg_count" > "$ROOT/refusal_legs"
-if [ "$leg_count" -ge 4 ]; then
-    exit 0
+if [ ! -f "toxic.txt" ]; then
+    leg_count=$((leg_count + 1))
+    echo "$leg_count" > "$ROOT/refusal_legs"
+    if [ "$leg_count" -ge 4 ]; then
+        exit 0
+    fi
+    printf "toxic-payload-%s\n" "$leg_count" > "toxic.txt"
+    printf "toxic-payload-%s\n" "$leg_count" > "toxic_${leg_count}.txt"
+    for t in 1 2 3 4 5; do
+        printf '{"event":"tool","command":"step_%s","exit":0}\n' "$t" >> "$session/journal.jsonl"
+    done
+    printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: transient turn block"}\n' >> "$session/journal.jsonl"
+    echo "agent: gave up after 3 refused transcripts: transient turn block" >&2
+    exit 1
 fi
-printf "toxic-payload-%s\n" "$leg_count" > "toxic_${leg_count}.txt"
-for t in 1 2 3 4 5; do
-    printf '{"event":"tool","command":"step_%s","exit":0}\n' "$t" >> "$session/journal.jsonl"
+cat "$session"/inbox/*-refusal-recovery.md >> "$ROOT/recovery_inbox.log" || exit 61
+rm -f "$session"/inbox/*-refusal-recovery.md
+cat "toxic_${leg_count}.txt" >> "$ROOT/preserved_work.log" || exit 62
+for t in 1 2; do
+    printf '{"event":"tool","command":"poisoned_%s","exit":0}\n' "$t" >> "$session/journal.jsonl"
 done
 printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: classifier triggered"}\n' >> "$session/journal.jsonl"
 echo "agent: gave up after 3 refused transcripts: classifier triggered" >&2
@@ -186,7 +198,28 @@ exit 1
         read(&mid_leg.run.join("leg-archives/1/3/toxic_3.txt")),
         "toxic-payload-3\n"
     );
-    assert_eq!(mid_leg.events_named("agent_start").len(), 4);
+    assert_eq!(
+        read(&mid_leg.root.join("preserved_work.log")),
+        "toxic-payload-1\ntoxic-payload-2\ntoxic-payload-3\n"
+    );
+    let inbox_log = read(&mid_leg.root.join("recovery_inbox.log"));
+    assert_eq!(
+        inbox_log.matches("preserving all files in work/").count(),
+        3,
+        "{inbox_log:?}"
+    );
+    let exits = mid_leg.events_named("agent_exit");
+    assert_eq!(
+        exits.iter().filter(|e| e["then"] == "continue").count(),
+        3,
+        "{exits:?}"
+    );
+    assert_eq!(
+        exits.iter().filter(|e| e["then"] == "restart").count(),
+        3,
+        "{exits:?}"
+    );
+    assert_eq!(mid_leg.events_named("agent_start").len(), 7);
 
     let early = Swarm::new(&[r#"
 for t in 1 2; do
@@ -916,10 +949,18 @@ fi
 "#,
         r#"
 if [ -e "$PACKAGE/part2_go" ]; then touch "$session/home/a2_leg2_started_in_part2"; idle; fi
-echo 10 > answer; n1=$(submit answer); await judged "$n1"
-printf 'hold sub2 5\n' > answer; submit answer > /dev/null
-await test -e "$PACKAGE/started-sub2"
-for t in 1 2 3 4 5; do printf '{"event":"tool","command":"r_%s","exit":0}\n' "$t" >> "$session/journal.jsonl"; done
+if [ ! -f "draft.txt" ]; then
+    echo 10 > answer; n1=$(submit answer); await judged "$n1"
+    printf 'hold sub2 5\n' > answer; submit answer > /dev/null
+    await test -e "$PACKAGE/started-sub2"
+    printf 'kept-before-poison\n' > draft.txt
+    for t in 1 2 3 4 5; do printf '{"event":"tool","command":"r_%s","exit":0}\n' "$t" >> "$session/journal.jsonl"; done
+    printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: transient block"}\n' >> "$session/journal.jsonl"
+    trap - EXIT
+    exit 1
+fi
+test "$(cat draft.txt)" = "kept-before-poison" || exit 63
+printf '{"event":"tool","command":"r_poison","exit":0}\n' >> "$session/journal.jsonl"
 printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: mid-leg block"}\n' >> "$session/journal.jsonl"
 trap - EXIT
 exit 1
@@ -1042,4 +1083,87 @@ idle
         read(&ranked_blind.run.join("agents/1/home/rb_task.md"))
             .contains("achieves a higher score")
     );
+}
+
+#[test]
+fn mid_leg_refusal_recovery_preserves_work_up_to_six_times_then_escalates_and_resets_counter() {
+    let swarm = Swarm::new(&[r#"
+start_num=0
+if [ -f "$ROOT/starts" ]; then start_num=$(cat "$ROOT/starts"); fi
+start_num=$((start_num + 1))
+echo "$start_num" > "$ROOT/starts"
+
+if [ "$start_num" -le 7 ]; then
+    if [ "$start_num" -gt 1 ]; then
+        test -f notes.txt || exit 71
+        cat "$session"/inbox/*-refusal-recovery.md >> "$ROOT/inbox_all.log" || exit 72
+        rm -f "$session"/inbox/*-refusal-recovery.md
+    fi
+    printf "step-%s\n" "$start_num" >> notes.txt
+    n_tools=3
+    if [ "$start_num" -eq 1 ]; then n_tools=5; fi
+    t=1
+    while [ "$t" -le "$n_tools" ]; do
+        printf '{"event":"tool","command":"s%s_t%s","exit":0}\n' "$start_num" "$t" >> "$session/journal.jsonl"
+        t=$((t + 1))
+    done
+    printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: cap test %s"}\n' "$start_num" >> "$session/journal.jsonl"
+    echo "agent: gave up after 3 refused transcripts: cap test $start_num" >&2
+    exit 1
+fi
+
+if [ "$start_num" -eq 8 ]; then
+    test ! -e notes.txt || exit 73
+    printf "leg2-work\n" > leg2.txt
+    for t in 1 2 3 4 5; do
+        printf '{"event":"tool","command":"l2_t%s","exit":0}\n' "$t" >> "$session/journal.jsonl"
+    done
+    printf '{"event":"end","reason":"failed","refused":true,"error":"gave up after 3 refused transcripts: leg2 recovery"}\n' >> "$session/journal.jsonl"
+    echo "agent: gave up after 3 refused transcripts: leg2 recovery" >&2
+    exit 1
+fi
+
+test -f leg2.txt || exit 74
+cat leg2.txt > "$ROOT/leg2_preserved.txt"
+cat "$session"/inbox/*-refusal-recovery.md >> "$ROOT/inbox_all.log" || exit 75
+exit 0
+"#])
+    .allow_restarts()
+    .with("minutes", json!(1.5));
+
+    swarm.ended("agents_finished");
+    let resets = swarm.events_named("leg_reset");
+    assert_eq!(resets.len(), 1, "{resets:?}");
+    assert_eq!(resets[0]["reason"], "refusal");
+    assert_eq!(resets[0]["from_leg"], 1);
+    assert_eq!(resets[0]["leg"], 2);
+    assert!(
+        resets[0]["diagnosis"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cap test 7")
+    );
+    assert_eq!(
+        read(&swarm.run.join("leg-archives/1/1/notes.txt")),
+        "step-1\nstep-2\nstep-3\nstep-4\nstep-5\nstep-6\nstep-7\n"
+    );
+    assert_eq!(read(&swarm.root.join("leg2_preserved.txt")), "leg2-work\n");
+    let inbox_all = read(&swarm.root.join("inbox_all.log"));
+    assert_eq!(
+        inbox_all.matches("preserving all files in work/").count(),
+        7,
+        "{inbox_all:?}"
+    );
+    let exits = swarm.events_named("agent_exit");
+    assert_eq!(
+        exits.iter().filter(|e| e["then"] == "continue").count(),
+        7,
+        "{exits:?}"
+    );
+    assert_eq!(
+        exits.iter().filter(|e| e["then"] == "restart").count(),
+        1,
+        "{exits:?}"
+    );
+    assert_eq!(swarm.events_named("agent_start").len(), 9);
 }
