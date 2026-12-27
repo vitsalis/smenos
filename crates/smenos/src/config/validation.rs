@@ -1,6 +1,6 @@
 use super::{
     CONFIG_FILE_NAME, Config, ModelSpec, Package, Prices, RefereeSpec, SECONDS_PER_MINUTE,
-    SandboxMode,
+    SandboxMode, WRAP_UP_FRACTION,
 };
 use crate::auth::home_dir;
 use crate::fs_safe::read_regular_capped;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 const MONEY_EPSILON: f64 = 1e-9;
 const MIN_CPUS: f64 = 0.01;
+const MIN_LEG_FRACTION_MIN: f64 = 0.01;
 const PROC_MEMINFO_READ_MAX: u64 = 65_536;
 
 fn money_tolerance(left: f64, right: f64) -> f64 {
@@ -191,6 +192,15 @@ fn amount(value: f64, key: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("{key} is {value}; give a number above zero"))
+}
+
+fn min_leg_fraction_check(value: f64, key: &str) -> Result<(), String> {
+    if value.is_finite() && (MIN_LEG_FRACTION_MIN..=WRAP_UP_FRACTION).contains(&value) {
+        return Ok(());
+    }
+    Err(format!(
+        "{key} is {value}; give a finite fraction in [{MIN_LEG_FRACTION_MIN}, {WRAP_UP_FRACTION}]"
+    ))
 }
 
 fn non_empty(value: &str, key: &str, hint: &str) -> Result<(), String> {
@@ -401,6 +411,9 @@ impl Config {
         if let Some(leg) = self.leg_dollars {
             amount(leg, "leg_dollars")?;
         }
+        if let Some(floor) = self.min_leg_fraction {
+            min_leg_fraction_check(floor, "min_leg_fraction")?;
+        }
         if let Some(stall) = self.stall_dollars {
             amount(stall, "stall_dollars")?;
         }
@@ -435,6 +448,9 @@ impl Config {
             };
             if let Some(leg) = slot.leg_dollars {
                 amount(leg, &format!("leg_dollars of {label}"))?;
+            }
+            if let Some(floor) = slot.min_leg_fraction {
+                min_leg_fraction_check(floor, &format!("min_leg_fraction of {label}"))?;
             }
             non_empty(
                 &slot.model,

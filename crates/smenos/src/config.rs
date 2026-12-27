@@ -48,6 +48,8 @@ pub const RECORD_FILE_NAME: &str = "record.json";
 pub const FRONTIER_FILE_NAME: &str = "frontier.json";
 pub const CATALOG_FILE_NAME: &str = "catalog.json";
 pub const SELF_SETTLED_FILE_NAME: &str = "self_settled.json";
+pub const LEG_SUMMARY_FILE_NAME: &str = "LEG_SUMMARY.md";
+pub const PRIOR_LEGS_FILE_NAME: &str = "PRIOR_LEGS.md";
 pub const LEG_ARCHIVES_DIRECTORY_NAME: &str = "leg-archives";
 pub const LEG_BATON_DIRECTORY_NAME: &str = "leg-baton";
 pub const SUBMIT_COMMAND: &str = "submit";
@@ -270,6 +272,8 @@ pub(crate) struct RawAgentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) leg_dollars: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) min_leg_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provider: Option<Provider>,
@@ -297,6 +301,7 @@ impl RawAgentSpec {
             && self.role == other.role
             && self.baton == other.baton
             && self.leg_dollars == other.leg_dollars
+            && self.min_leg_fraction == other.min_leg_fraction
             && self.provider == other.provider
             && self.account == other.account
             && self.model == other.model
@@ -354,6 +359,7 @@ pub struct AgentSlot {
     pub role: Option<String>,
     pub baton: Option<BatonMode>,
     pub leg_dollars: Option<f64>,
+    pub min_leg_fraction: Option<f64>,
     pub brief: Option<PathBuf>,
     pub provider: Provider,
     pub configured_provider: Option<Provider>,
@@ -404,6 +410,8 @@ struct RawConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     leg_dollars: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_leg_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     stall_dollars: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baton: Option<BatonMode>,
@@ -448,6 +456,7 @@ pub struct Config {
     pub judge_budget_dollars: Option<f64>,
     pub referee_model: Option<ModelSpec>,
     pub leg_dollars: Option<f64>,
+    pub min_leg_fraction: Option<f64>,
     pub stall_dollars: Option<f64>,
     pub baton: Option<BatonMode>,
     pub referee: Option<RefereeSpec>,
@@ -783,6 +792,7 @@ impl Config {
                     role: None,
                     baton: None,
                     leg_dollars: None,
+                    min_leg_fraction: None,
                     brief: None,
                     provider: top_provider,
                     configured_provider: raw.provider,
@@ -887,6 +897,7 @@ impl Config {
                         role: spec.role,
                         baton: spec.baton,
                         leg_dollars: spec.leg_dollars,
+                        min_leg_fraction: spec.min_leg_fraction,
                         brief,
                         provider: spec_provider,
                         configured_provider,
@@ -935,6 +946,7 @@ impl Config {
             judge_budget_dollars: raw.judge_budget_dollars,
             referee_model,
             leg_dollars: raw.leg_dollars,
+            min_leg_fraction: raw.min_leg_fraction,
             stall_dollars: raw.stall_dollars,
             baton: raw.baton,
             referee: raw.referee,
@@ -1233,6 +1245,10 @@ impl Config {
 
     pub fn context_window_for_agent(&self, agent: u32) -> u64 {
         self.slot(agent).context_window_tokens
+    }
+
+    pub fn min_leg_fraction_for_agent(&self, agent: u32) -> Option<f64> {
+        self.slot(agent).min_leg_fraction.or(self.min_leg_fraction)
     }
 
     pub fn agent_config(

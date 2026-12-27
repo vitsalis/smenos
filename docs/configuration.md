@@ -46,6 +46,7 @@ Validate any package or run configuration before starting with
 | `judge_budget_dollars` | none | Host-metered cumulative judge LLM spend cap in USD (`> 0`), required whenever `judge_model` is set (and refused otherwise). Exceeding it ends the run with `judge_budget`. |
 | `referee_model` | none | Optional model string or object exposed to an executable `"bwrap"` `referee.command` via `$SMENOS_PROXY_SOCKET`, `$SMENOS_REFEREE_MODEL`, `$SMENOS_REFEREE_PROVIDER`, and optional `$SMENOS_REFEREE_MAX_OUTPUT_TOKENS` (charged to `budget_dollars`; concurrent in-flight worker and `"slot"` referee proxy calls follow soft-cap semantics where already-dispatched calls may finish before the cap trips). Refused when the effective referee is `"relay"` or `sandbox: "none"`. |
 | `leg_dollars` | none | Default per-leg worker spend cap in USD (`> 0`; overridable per `agents` entry). Reaching `85%` sends an inbox wrap-up warning; reaching `100%` resets the leg (`leg_budget`). Must satisfy `budget_dollars / agents >= leg_dollars` (`smenos check` warns below `1.5 * leg_dollars`). |
+| `min_leg_fraction` | none | Optional per-leg persistence floor in `[0.01, 0.85]` (overridable per `agents` entry). Below this fraction of `context_window_tokens` (and `leg_dollars` when set), an idle `exit 0` turn keeps `work/` intact and prompts the worker to continue on the same leg (falling back to wrap-up after `2` consecutive `0`-tool-call replies); across leg resets it carries slot-local `LEG_SUMMARY.md` (up to `32 KiB`, sending an inbox limit notice when exceeded) and writes slot-local `PRIOR_LEGS.md` into `work/`. |
 | `stall_dollars` | none | Optional run-level spend window in USD (`> 0`, at least `agents * max(leg_dollars)`). When `worker + referee` spend since the last baton advance reaches `stall_dollars` with no unsettled submissions, the run ends with `stalled`. |
 | `baton` | from `manifest.json` role | Optional run-wide baton visibility override: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`; `"blind"` is refused on `single-direction`). Overridable per `agents` entry. |
 | `referee` | from `manifest.json` | Optional run-level referee override: `"relay"` or `{"command": "...", "scope"?: "slot" \| "swarm", "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
@@ -95,9 +96,9 @@ per-leg dollar caps:
 
 Each entry in an `agents` array supports `name`, `role` (must match a role
 declared in `manifest.json`), `baton` (`"blind"`, `"observe"`, or `"seed"`),
-`leg_dollars`, `count` (defaults to `1`), `brief`, `provider`, `account`,
-`model`, `prices`, `reasoning_effort`, `api_base`, `max_output_tokens`, and
-`allow_host_network`.
+`leg_dollars`, `min_leg_fraction`, `count` (defaults to `1`), `brief`,
+`provider`, `account`, `model`, `prices`, `reasoning_effort`, `api_base`,
+`max_output_tokens`, and `allow_host_network`.
 
 ## Named Credential Accounts and Providers
 

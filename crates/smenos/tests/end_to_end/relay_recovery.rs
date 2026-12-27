@@ -806,15 +806,19 @@ fn cancelled_referee_spend_over_budget_stops_run_with_budget() {
             200,
             "text/event-stream",
             openai_sse_message_with_usage(
-                r#"{"decision":"CONTINUE","diagnosis":"spent over budget"}"#,
-                100_000,
-                10_000,
+                r#"{"decision":"CONTINUE","diagnosis":"spent partial budget"}"#,
+                80_000,
+                4_000,
             ),
         )
     });
 
     let swarm = Swarm::new(&[r#"
+if [ -e "$ROOT/agent-billed" ]; then idle; fi
 printf '{"event":"tool","at":1000,"command":"true","exit":0}\n{"event":"tool","at":1001,"command":"true","exit":0}\n' >> "$session/journal.jsonl"
+await test -e "$ROOT/release-agent-spend"
+printf '{"event":"model","at":1002,"input_tokens":30000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
+touch "$ROOT/agent-billed"
 idle
 "#])
     .with("sandbox", json!("none"))
@@ -891,6 +895,7 @@ signal.pause()
         "{}",
         String::from_utf8_lossy(&mod_out.stderr)
     );
+    std::fs::write(swarm.root.join("release-agent-spend"), "").expect("release agent spend");
 
     let output = finished(child);
     assert!(
@@ -903,7 +908,7 @@ signal.pause()
     assert_eq!(checks.len(), 1, "{checks:?}");
     assert_eq!(checks[0]["cancelled"], true);
     assert!(
-        checks[0]["referee_spend_dollars"].as_f64().unwrap_or(0.0) >= 0.25,
+        checks[0]["referee_spend_dollars"].as_f64().unwrap_or(0.0) >= 0.20,
         "{checks:?}"
     );
     assert_eq!(seen.lock().expect("lock seen").len(), 1);
