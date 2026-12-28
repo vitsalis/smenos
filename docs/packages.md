@@ -231,12 +231,15 @@ plateau referee script with `smenos init-package <dir> --referee plateau`.
      (`"completed"`) if the worker exits `0` again with `0` tool calls on that
      wrap-up turn (or after `2` consecutive `<= 2`-tool-call `exit 0` turns).
    - Recovers from mid-leg classifier refusals (structured `refused` session
-     exits after `>= 5` tool calls) via clean `"refusal"` leg reset while
-     failing fast on early (`< 5` tool calls) refusals.
+     exits after `>= 5` tool calls): when the start made `>= 3` tool calls and
+     fewer than `6` in-place recoveries have occurred on the leg, continues on
+     the same leg with `work/` preserved after the session's transcript reset;
+     otherwise escalates to a clean `"refusal"` leg reset, while failing fast
+     on early (`< 5` tool calls) refusals.
    - Stops the run (`stalled`) when `stall_dollars` elapses without baton
      movement or when all active slots quiesce (repeated `0`-tool-call exits
-     within a leg or `2` consecutive zero-submission `"completed"` legs with
-     `0` unsettled submissions).
+     within a leg, or `2` consecutive zero-submission `"completed"` legs with
+     `0` unsettled submissions on non-`"blind"` slots).
 2. **Executable command** (`{"command": "...", "scope"?: "slot" | "swarm",
    "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap",
    "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`):

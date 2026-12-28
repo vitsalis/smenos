@@ -1,20 +1,25 @@
 use super::{
-    INBOX_MODIFY_KIND, INBOX_WRAP_UP_BUDGET, INBOX_WRAP_UP_BUDGET_KIND, INBOX_WRAP_UP_CONTEXT,
-    INBOX_WRAP_UP_CONTEXT_KIND, LegResetReason, Life, Reason, Standing, Supervisor, WrapUp,
-    continue_wait_seconds,
+    INBOX_MODIFY_KIND, INBOX_REFUSAL_RECOVERY, INBOX_REFUSAL_RECOVERY_KIND, INBOX_WRAP_UP_BUDGET,
+    INBOX_WRAP_UP_BUDGET_KIND, INBOX_WRAP_UP_CONTEXT, INBOX_WRAP_UP_CONTEXT_KIND, LegResetReason,
+    Life, Reason, Standing, Supervisor, WrapUp, continue_wait_seconds,
     lifecycle::{backoff_wait_seconds, stop_running_agent},
 };
-use crate::config::{SandboxMode, WRAP_UP_FRACTION};
-use crate::events::RunEvent;
+use crate::config::{BatonMode, SandboxMode, WRAP_UP_FRACTION};
+use crate::events::{EXIT_CONTINUE, EXIT_RESTART, RunEvent};
 use crate::fs_safe::prepare_agent_overlay_workdir;
 use crate::session_dir::{
     SessionLegMarker, archive_leg_workspace, create_session_subdirs, inbox_put_to_session,
     write_session_leg,
 };
 use crate::spend::{AgentEpoch, TokenCounts, budget_cap_reached};
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 const ZERO_SUB_COMPLETED_QUIESCE_STREAK: u32 = 2;
+pub(super) const MIN_REFUSAL_RESET_TURNS: u64 = 5;
+const MIN_REFUSAL_RECOVERY_TURN_CALLS: u64 = 3;
+const MAX_REFUSAL_RECOVERIES_PER_LEG: u32 = 6;
 
 pub(super) fn normalize_notice(mut text: String) -> String {
     if !text.ends_with('\n') {
@@ -284,6 +289,89 @@ impl Supervisor {
         Ok(None)
     }
 
+    pub(super) fn handle_mid_leg_refusal_exit(
+        &mut self,
+        index: usize,
+        status: ExitStatus,
+        start_tool_calls: u64,
+        journal_end_error: Option<String>,
+        output_last_line: Option<String>,
+        event_output_last_line: Option<Option<String>>,
+    ) -> Result<Option<Reason>, String> {
+        assert!(
+            self.agents[index].journal.tool_calls >= MIN_REFUSAL_RESET_TURNS,
+            "mid-leg refusal exit requires at least MIN_REFUSAL_RESET_TURNS tool calls"
+        );
+        let number = self.agents[index].number;
+        let turn_tool_calls = self.agents[index]
+            .journal
+            .tool_calls
+            .saturating_sub(start_tool_calls);
+        self.agents[index].continue_streak = 0;
+        self.agents[index].unhealthy_streak = 0;
+        if turn_tool_calls >= MIN_REFUSAL_RECOVERY_TURN_CALLS
+            && self.agents[index].leg.refusal_recoveries < MAX_REFUSAL_RECOVERIES_PER_LEG
+        {
+            self.agents[index].leg.refusal_recoveries =
+                self.agents[index].leg.refusal_recoveries.saturating_add(1);
+            assert!(
+                self.agents[index].leg.refusal_recoveries <= MAX_REFUSAL_RECOVERIES_PER_LEG,
+                "refusal recoveries never exceed per-leg cap"
+            );
+            self.agents[index].leg.quiesced_idle = false;
+            match &mut self.agents[index].leg.wrap_up {
+                WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+                    self.agents[index].leg.wrap_up = WrapUp::Active;
+                }
+                WrapUp::CapWarned { low_tool_exits } => {
+                    *low_tool_exits = 0;
+                }
+                WrapUp::Active => {}
+            }
+            self.journal.event(&RunEvent::AgentExit {
+                agent: number,
+                reason: None,
+                exit: status.code(),
+                signal: status.signal(),
+                then: EXIT_CONTINUE.to_owned(),
+                window_restarts: None,
+                wait_seconds: None,
+                output_last_line: event_output_last_line,
+            })?;
+            let now = Instant::now();
+            self.spool_accept()?;
+            if self.budget_cap_reached()? || now >= self.deadline {
+                self.agents[index].life = Life::WaitingContinue { after: now };
+                return Ok(None);
+            }
+            if let Some(hard_reason) = self.hard_leg_cap_reason(index)? {
+                return self.begin_or_defer_cap_reset(index, hard_reason, None);
+            }
+            if self.put_inbox_or_fault(
+                index,
+                INBOX_REFUSAL_RECOVERY_KIND,
+                INBOX_REFUSAL_RECOVERY,
+            )? {
+                self.agent_start(index)?;
+            }
+            return Ok(None);
+        }
+        let diagnosis = journal_end_error
+            .or(output_last_line)
+            .unwrap_or_else(|| "gave up after refused transcripts".to_owned());
+        self.journal.event(&RunEvent::AgentExit {
+            agent: number,
+            reason: None,
+            exit: status.code(),
+            signal: status.signal(),
+            then: EXIT_RESTART.to_owned(),
+            window_restarts: None,
+            wait_seconds: None,
+            output_last_line: event_output_last_line,
+        })?;
+        self.begin_or_defer_cap_reset(index, LegResetReason::Refusal { diagnosis }, None)
+    }
+
     pub(super) fn leg_settled_valid_submissions(&self, agent: u32, leg: u64) -> u64 {
         self.results
             .iter()
@@ -384,7 +472,8 @@ impl Supervisor {
                 let streak = self.agents[index].zero_sub_completed_streak;
                 if streak > 0 && initial_modify_notice.is_none() {
                     self.agents[index].continue_streak = streak;
-                    let quiesced = streak >= ZERO_SUB_COMPLETED_QUIESCE_STREAK;
+                    let quiesced = self.slot_baton_mode(agent) != BatonMode::Blind
+                        && streak >= ZERO_SUB_COMPLETED_QUIESCE_STREAK;
                     self.agents[index].leg.quiesced_idle = quiesced;
                     if quiesced {
                         self.agents[index].life = Life::WaitingContinue {

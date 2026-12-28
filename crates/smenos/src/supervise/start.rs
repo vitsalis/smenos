@@ -366,6 +366,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                     last_referee_tool_calls,
                     last_referee_check_at,
                     referee_warn_count,
+                    refusal_recoveries: 0,
                     warned_context,
                     warned_budget,
                     wrap_up,

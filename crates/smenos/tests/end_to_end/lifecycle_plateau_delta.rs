@@ -178,6 +178,163 @@ exit 0
 }
 
 #[test]
+fn blind_slot_rotates_past_two_zero_sub_completed_legs_while_observe_quiesces_and_wakes_on_baton_move()
+ {
+    let blind_worker = r#"
+until [ -e "$ROOT/start_blind" ]; do :; done
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+if [ "$count" -eq 1 ]; then
+    legs=0
+    if [ -f "$ROOT/blind_legs" ]; then legs=$(cat "$ROOT/blind_legs"); fi
+    legs=$((legs + 1))
+    echo "$legs" > "$ROOT/blind_legs"
+    if [ "$legs" -ge 3 ]; then
+        touch "$ROOT/blind_reached_leg3"
+        until [ -e "$ROOT/allow_blind_submit" ]; do :; done
+        printf '{"status":"valid","key":"blind/leg3","feedback":"found on leg 3"}\n' > poc.json
+        n=$(submit poc.json)
+        await judged "$n"
+        touch "$ROOT/blind_submitted"
+        idle
+    fi
+    printf '{"event":"tool","command":"echo probe1","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"echo probe2","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"echo probe3","exit":0}\n' >> "$session/journal.jsonl"
+fi
+exit 0
+"#;
+    let observe_worker = r#"
+count=0
+if [ -f "$session/home/turns" ]; then count=$(cat "$session/home/turns"); fi
+count=$((count + 1))
+echo "$count" > "$session/home/turns"
+if [ "$count" -eq 1 ]; then
+    legs=0
+    if [ -f "$ROOT/obs_legs" ]; then legs=$(cat "$ROOT/obs_legs"); fi
+    legs=$((legs + 1))
+    echo "$legs" > "$ROOT/obs_legs"
+    if [ "$legs" -ge 3 ]; then
+        touch "$ROOT/obs_leg3_started"
+        idle
+    fi
+    printf '{"event":"tool","command":"ls /baton","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"cat /baton/catalog.json","exit":0}\n' >> "$session/journal.jsonl"
+    printf '{"event":"tool","command":"echo obs","exit":0}\n' >> "$session/journal.jsonl"
+fi
+exit 0
+"#;
+    let swarm = Swarm::new(&[blind_worker, observe_worker])
+        .manifest_json(json!({
+            "roles": {
+                "explorer": "blind",
+                "observer": "observe"
+            },
+            "objective": { "kind": "catalog" },
+            "judge": {
+                "sandbox": "none",
+                "command": "cat poc.json",
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES
+            }
+        }))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with(
+            "agents",
+            json!([
+                { "role": "explorer" },
+                { "role": "observer" }
+            ]),
+        );
+    let mut child = swarm.spawn();
+
+    wait_for("observe slot completes two zero-sub legs", || {
+        swarm
+            .events_named("leg_reset")
+            .iter()
+            .filter(|r| r["agent"] == 2 && r["reason"] == "completed")
+            .count()
+            == 2
+            && swarm
+                .events_named("agent_start")
+                .iter()
+                .any(|e| e["agent"] == 1)
+    });
+    assert!(!swarm.root.join("obs_leg3_started").exists());
+    assert_eq!(
+        swarm
+            .events_named("agent_start")
+            .iter()
+            .filter(|e| e["agent"] == 2)
+            .count(),
+        4
+    );
+
+    std::fs::write(swarm.root.join("start_blind"), "").expect("release blind slot");
+    wait_for("blind slot reaches leg 3 without quiescing", || {
+        assert!(
+            swarm.events_named("end").is_empty(),
+            "run ended prematurely before blind slot started leg 3: {:?}",
+            swarm.events()
+        );
+        swarm.root.join("blind_reached_leg3").exists()
+    });
+
+    assert_eq!(
+        swarm
+            .events_named("leg_reset")
+            .iter()
+            .filter(|r| r["agent"] == 1 && r["reason"] == "completed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        swarm
+            .events_named("agent_start")
+            .iter()
+            .filter(|e| e["agent"] == 1)
+            .count(),
+        5
+    );
+    assert!(
+        !swarm.root.join("obs_leg3_started").exists(),
+        "observe slot must remain quiesced until baton moves"
+    );
+    assert_eq!(
+        swarm
+            .events_named("agent_start")
+            .iter()
+            .filter(|e| e["agent"] == 2)
+            .count(),
+        4
+    );
+
+    std::fs::write(swarm.root.join("allow_blind_submit"), "").expect("allow blind submit");
+    wait_for(
+        "observe slot wakes on baton move after blind leg 3 submission",
+        || {
+            swarm.root.join("blind_submitted").exists()
+                && swarm.root.join("obs_leg3_started").exists()
+        },
+    );
+    assert_eq!(
+        swarm
+            .events_named("agent_start")
+            .iter()
+            .filter(|e| e["agent"] == 2)
+            .count(),
+        5
+    );
+
+    signal(&child, "TERM");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+}
+
+#[test]
 fn anthropic_allowlist_defaults_and_sonnet46_64k_output_and_unknown_fallback() {
     let (ant_port, _) = spawn_concurrent_mock_model_server(|_, _| {
         (

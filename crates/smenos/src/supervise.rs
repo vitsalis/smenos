@@ -49,11 +49,13 @@ const INBOX_WRAP_UP_EXIT_KIND: &str = "wrap-up";
 const INBOX_WRAP_UP_CONTEXT_KIND: &str = "wrap-up-context";
 const INBOX_WRAP_UP_BUDGET_KIND: &str = "wrap-up-budget";
 const INBOX_REFEREE_WARN_KIND: &str = "referee-warn";
+const INBOX_REFUSAL_RECOVERY_KIND: &str = "refusal-recovery";
 const INBOX_CONTINUE_IMMEDIATE: &str = "Continue.\n";
 const INBOX_CONTINUES: &str = "The run continues.\n";
 const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
 const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
+const INBOX_REFUSAL_RECOVERY: &str = "Your session transcript was reset to a clean slate while preserving all files in work/. Inspect work/ and continue directly with concrete technical definitions, verification, and code.\n";
 const INBOX_WRAP_UP_EXIT: &str = "If your current line of work is complete, call `submit` ONLY if you already have a candidate that passes all package validity checks; otherwise reply without tool calls on this turn to cleanly rotate to a fresh leg.\n";
 const INBOX_WRAP_UP_CONTINUE: &str =
     "Continue, or reply without a tool call to end this leg cleanly and rotate to a fresh leg.\n";
@@ -252,6 +254,7 @@ struct LegState {
     last_referee_tool_calls: u64,
     last_referee_check_at: Instant,
     referee_warn_count: u64,
+    refusal_recoveries: u32,
     warned_context: bool,
     warned_budget: bool,
     wrap_up: WrapUp,
@@ -272,6 +275,7 @@ impl LegState {
             last_referee_tool_calls: 0,
             last_referee_check_at: Instant::now(),
             referee_warn_count: 0,
+            refusal_recoveries: 0,
             warned_context: false,
             warned_budget: false,
             wrap_up: WrapUp::Active,

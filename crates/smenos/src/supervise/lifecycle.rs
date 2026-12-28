@@ -2,7 +2,7 @@ use super::{
     Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT, INBOX_CONTINUE_IMMEDIATE,
     INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, INBOX_WRAP_UP_CONTINUE, INBOX_WRAP_UP_EXIT,
     INBOX_WRAP_UP_EXIT_KIND, LegResetReason, LegState, Life, Phase, Reason, Running, Setup,
-    Supervisor, WrapUp, continue_wait_seconds, shares_credential,
+    Supervisor, WrapUp, continue_wait_seconds, leg_ops::MIN_REFUSAL_RESET_TURNS, shares_credential,
 };
 use crate::config::{
     AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONTINUE_MIN,
@@ -50,7 +50,6 @@ const AGENT_USAGE_LIMIT_STATUS: i32 = 3;
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const AGENT_JOURNAL_REJECTED_PER_START_MAX: usize = 8;
 pub(super) const LOW_TOOL_EXIT_MAX_CALLS: u64 = 2;
-const MIN_REFUSAL_RESET_TURNS: u64 = 5;
 
 static AGENT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -940,25 +939,13 @@ impl Supervisor {
             None
         };
         if refused_give_up && self.agents[index].journal.tool_calls >= MIN_REFUSAL_RESET_TURNS {
-            self.agents[index].continue_streak = 0;
-            self.agents[index].unhealthy_streak = 0;
-            let diagnosis = journal_end_error
-                .or_else(|| output_last_line.clone())
-                .unwrap_or_else(|| "gave up after refused transcripts".to_owned());
-            self.journal.event(&RunEvent::AgentExit {
-                agent: number,
-                reason: None,
-                exit: status.code(),
-                signal: status.signal(),
-                then: EXIT_RESTART.to_owned(),
-                window_restarts: None,
-                wait_seconds: None,
-                output_last_line: event_output_last_line,
-            })?;
-            return self.begin_or_defer_cap_reset(
+            return self.handle_mid_leg_refusal_exit(
                 index,
-                LegResetReason::Refusal { diagnosis },
-                None,
+                status,
+                running.start_tool_calls,
+                journal_end_error,
+                output_last_line,
+                event_output_last_line,
             );
         }
         let now = Instant::now();
