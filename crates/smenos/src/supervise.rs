@@ -21,7 +21,9 @@ use crate::judge::{JudgeRuntime, POLL_PAUSE};
 use crate::proxy::Proxy;
 use crate::results::Judged;
 use crate::sandbox::{Bwrap, ResourceLimit};
-use crate::session_dir::{BATON_STAGING_NAME, read_output_last_line, resolve_auth_file_identity};
+use crate::session_dir::{
+    BATON_STAGING_NAME, LegSummaryCarryover, read_output_last_line, resolve_auth_file_identity,
+};
 use crate::spend::{
     AgentJournal, AgentSpendState, TokenCounts, add_finite_dollars, budget_cap_reached,
     referee_ledger_spend_dollars,
@@ -50,12 +52,15 @@ const INBOX_WRAP_UP_CONTEXT_KIND: &str = "wrap-up-context";
 const INBOX_WRAP_UP_BUDGET_KIND: &str = "wrap-up-budget";
 const INBOX_REFEREE_WARN_KIND: &str = "referee-warn";
 const INBOX_REFUSAL_RECOVERY_KIND: &str = "refusal-recovery";
+const INBOX_PERSIST_CONTINUE_KIND: &str = "persist-continue";
+const INBOX_LEG_SUMMARY_LIMIT_KIND: &str = "leg-summary-limit";
 const INBOX_CONTINUE_IMMEDIATE: &str = "Continue.\n";
 const INBOX_CONTINUES: &str = "The run continues.\n";
 const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
 const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
 const INBOX_REFUSAL_RECOVERY: &str = "Your session transcript was reset to a clean slate while preserving all files in work/. Inspect work/ and continue directly with concrete technical definitions, verification, and code.\n";
+const INBOX_PERSIST_CONTINUE: &str = "This leg is below its minimum progress floor, and your files in work/ remain intact. Do not end your turn to rotate legs early: record any counterexample, failed reduction, or obstruction in LEG_SUMMARY.md, then either repair the missing step or test an orthogonal construction in work/.\n";
 const INBOX_WRAP_UP_EXIT: &str = "If your current line of work is complete, call `submit` ONLY if you already have a candidate that passes all package validity checks; otherwise reply without tool calls on this turn to cleanly rotate to a fresh leg.\n";
 const INBOX_WRAP_UP_CONTINUE: &str =
     "Continue, or reply without a tool call to end this leg cleanly and rotate to a fresh leg.\n";
@@ -234,6 +239,8 @@ impl Running {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WrapUp {
     Active,
+    PersistPending { zero_tool_exits: u32 },
+    PersistPrompted { zero_tool_exits: u32 },
     ExitPending { low_tool_exits: u32 },
     ExitPrompted { low_tool_exits: u32 },
     CapWarned { low_tool_exits: u32 },
@@ -262,6 +269,8 @@ struct LegState {
     in_flight_referee: Option<InFlightSlotReferee>,
     seeded_line: Option<String>,
     pending_initial_notice: Option<String>,
+    carried_leg_summary: Option<LegSummaryCarryover>,
+    allow_archive_carryover: bool,
 }
 
 impl LegState {
@@ -283,6 +292,8 @@ impl LegState {
             in_flight_referee: None,
             seeded_line: None,
             pending_initial_notice: None,
+            carried_leg_summary: None,
+            allow_archive_carryover: true,
         }
     }
 }

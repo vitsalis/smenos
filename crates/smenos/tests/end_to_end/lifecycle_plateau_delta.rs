@@ -687,3 +687,269 @@ fn cap_warned_persists_until_limit_raised_below_warning_threshold() {
     exited(&mut child2);
     swarm2.wait_end("interrupted");
 }
+
+#[test]
+fn min_leg_fraction_persists_early_exit_and_carries_isolated_leg_summary_and_prior_legs() {
+    for bad in [
+        json!(0.0),
+        json!(0.005),
+        json!(-0.2),
+        json!(0.86),
+        json!(1.5),
+    ] {
+        let bad_swarm = Swarm::new(&["exit 0"]).with("min_leg_fraction", bad.clone());
+        bad_swarm.config_write();
+        let out = bad_swarm.command("check").output().expect("check bad");
+        assert!(!out.status.success(), "expected failure for {bad}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("give a finite fraction in [0.01, 0.85]"),
+            "{bad}: {err}"
+        );
+    }
+
+    let calls1 = Arc::new(Mutex::new(0_usize));
+    let calls1_bg = Arc::clone(&calls1);
+    let calls2 = Arc::new(Mutex::new(0_usize));
+    let calls2_bg = Arc::clone(&calls2);
+    let persist_input = Arc::new(Mutex::new(String::new()));
+    let persist_input_bg = Arc::clone(&persist_input);
+    let (obs1_settled_tx, obs1_settled_rx) = mpsc::channel::<()>();
+    let obs1_settled_rx = Arc::new(Mutex::new(Some(obs1_settled_rx)));
+    let obs1_settled_rx_bg = Arc::clone(&obs1_settled_rx);
+    let (peer_done_tx, peer_done_rx) = mpsc::channel::<()>();
+    let peer_done_rx = Arc::new(Mutex::new(Some(peer_done_rx)));
+    let peer_done_rx_bg = Arc::clone(&peer_done_rx);
+    let (cand_settled_tx, cand_settled_rx) = mpsc::channel::<()>();
+    let cand_settled_rx = Arc::new(Mutex::new(Some(cand_settled_rx)));
+    let cand_settled_rx_bg = Arc::clone(&cand_settled_rx);
+    let (leg3_ready_tx, leg3_ready_rx) = mpsc::channel::<()>();
+    let leg3_ready_tx = Arc::new(Mutex::new(Some(leg3_ready_tx)));
+    let leg3_ready_tx_bg = Arc::clone(&leg3_ready_tx);
+    let (leg4_done_tx, leg4_done_rx) = mpsc::channel::<()>();
+    let leg4_done_tx = Arc::new(Mutex::new(Some(leg4_done_tx)));
+    let leg4_done_tx_bg = Arc::clone(&leg4_done_tx);
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let hold_rx = Arc::new(Mutex::new(hold_rx));
+    let hold_rx_bg = Arc::clone(&hold_rx);
+    let (obs_hold_tx, obs_hold_rx) = mpsc::channel::<()>();
+    let obs_hold_rx = Arc::new(Mutex::new(obs_hold_rx));
+    let obs_hold_rx_bg = Arc::clone(&obs_hold_rx);
+
+    let (port, _) = spawn_concurrent_mock_model_server(move |body, _| {
+        let raw_in = body["input"].to_string();
+        let is_observer = body["model"] == "observer-model";
+        if is_observer {
+            let mut g2 = calls2_bg.lock().expect("c2");
+            *g2 += 1;
+            let c2 = *g2;
+            drop(g2);
+            return match c2 {
+                1 => ok_bash(
+                    "obs_1",
+                    "printf '{\"status\":\"valid\",\"key\":\"peer/secret-key\",\"feedback\":\"peer_ok_secret\"}\\n' > poc.json && submit poc.json",
+                    5_000,
+                    100,
+                ),
+                2 => {
+                    if let Some(rx) = obs1_settled_rx_bg.lock().expect("o1rx").take() {
+                        let _ = rx.recv();
+                    }
+                    ok_bash(
+                        "obs_2",
+                        "printf '{\"status\":\"invalid\",\"code\":\"peer_secret_code\",\"feedback\":\"peer_bad_secret\"}\\n' > bad.json && submit bad.json",
+                        6_000,
+                        100,
+                    )
+                }
+                _ => {
+                    let _ = obs_hold_rx_bg.lock().expect("ohrx").recv();
+                    ok_msg("observer waiting", 7_000, 50)
+                }
+            };
+        }
+
+        let mut g1 = calls1_bg.lock().expect("c1");
+        *g1 += 1;
+        let c1 = *g1;
+        drop(g1);
+        match c1 {
+            1 => {
+                if let Some(rx) = peer_done_rx_bg.lock().expect("prx").take() {
+                    let _ = rx.recv();
+                }
+                ok_bash(
+                    "b_1",
+                    "echo 'alive' > proto.py && printf '# Leg 1 Summary\\nDegree-4 ideal failed on 47-gate Tseitin.\\n' > LEG_SUMMARY.md && printf '{\"status\":\"invalid\",\"code\":\"lemma_gap\",\"feedback\":\"degree-4 ideal missing 1 in J4\"}\\n' > cand.json && submit cand.json",
+                    25_000,
+                    500,
+                )
+            }
+            2 => {
+                if let Some(rx) = cand_settled_rx_bg.lock().expect("csrx").take() {
+                    let _ = rx.recv();
+                }
+                ok_msg(
+                    "Attempt 1 rejected with lemma gap; pausing below floor.",
+                    28_000,
+                    200,
+                )
+            }
+            3 => {
+                *persist_input_bg.lock().expect("pi") = raw_in;
+                ok_bash(
+                    "b_2",
+                    "test -f proto.py && printf 'Pivoted on same leg.\\n' >> LEG_SUMMARY.md && cp LEG_SUMMARY.md \"$SMENOS_SESSION/home/leg1_pivoted_summary.md\"",
+                    75_000,
+                    400,
+                )
+            }
+            4 => ok_msg("Reached 75% floor; ready to rotate.", 76_000, 100),
+            5 => ok_msg("Confirming clean leg rotation.", 77_000, 50),
+            6 => ok_bash(
+                "b_3",
+                "test ! -e proto.py && cp LEG_SUMMARY.md \"$SMENOS_SESSION/home/leg2_summary.md\" && cp PRIOR_LEGS.md \"$SMENOS_SESSION/home/leg2_prior.md\" && cp /baton/self_settled.json \"$SMENOS_SESSION/home/leg2_self_settled.json\" && ls -A /baton | sort > \"$SMENOS_SESSION/home/leg2_baton_ls\"",
+                15_000,
+                300,
+            ),
+            7 => ok_msg("Stuck below floor reply 1.", 18_000, 50),
+            8 => ok_msg("Stuck below floor reply 2.", 19_000, 50),
+            9 => ok_msg("Stuck below floor reply 3.", 20_000, 50),
+            10 => ok_msg("Confirming escape-hatch wrap-up rotation.", 21_000, 50),
+            11 => ok_bash(
+                "b_4",
+                "printf 'Replaced summary must not leak.\\n' > LEG_SUMMARY.md && touch \"$SMENOS_SESSION/home/leg3_wrote_summary\"",
+                12_000,
+                100,
+            ),
+            12 => {
+                if let Some(tx) = leg3_ready_tx_bg.lock().expect("l3tx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = hold_rx_bg.lock().expect("hrx1").recv();
+                ok_msg("leg 3 holding for replace", 13_000, 50)
+            }
+            13 => ok_bash(
+                "b_5",
+                "test ! -e LEG_SUMMARY.md && test -f PRIOR_LEGS.md && touch \"$SMENOS_SESSION/home/leg4_replace_clean\"",
+                10_000,
+                100,
+            ),
+            _ => {
+                if let Some(tx) = leg4_done_tx_bg.lock().expect("l4tx").take() {
+                    let _ = tx.send(());
+                }
+                let _ = hold_rx_bg.lock().expect("hrx2").recv();
+                ok_msg("leg 4 holding", 12_000, 50)
+            }
+        }
+    });
+
+    let swarm = configure_real_agent(Swarm::new(&["exit 1", "exit 1"]), port)
+        .manifest_json(json!({
+            "roles": {
+                "explorer": "blind",
+                "observer": "observe"
+            },
+            "objective": { "kind": "catalog" },
+            "judge": {
+                "sandbox": "none",
+                "command": "cat poc.json 2>/dev/null || cat bad.json 2>/dev/null || cat cand.json",
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES
+            }
+        }))
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with("context_window_tokens", json!(100_000))
+        .with("min_leg_fraction", json!(0.70))
+        .with(
+            "prices",
+            json!({ "input": 1.0, "cached_input": 0.1, "output": 1.0 }),
+        )
+        .with(
+            "agents",
+            json!([
+                { "role": "explorer", "model": "explorer-model" },
+                { "role": "observer", "model": "observer-model", "min_leg_fraction": 0.50 }
+            ]),
+        );
+    write_valid_openai_auth(&swarm);
+    let mut child = swarm.spawn();
+
+    wait_for("observer first submission settled", || {
+        !swarm.events_named("result").is_empty()
+    });
+    obs1_settled_tx
+        .send(())
+        .expect("release observer second submission");
+    wait_for("observer valid and invalid submissions settled", || {
+        swarm.events_named("result").len() >= 2
+    });
+    peer_done_tx.send(()).expect("release explorer turn 1");
+    wait_for("explorer leg 1 cand.json settled", || {
+        swarm.events_named("result").len() >= 3
+    });
+    cand_settled_tx
+        .send(())
+        .expect("release explorer turn 2 after cand.json settled");
+
+    leg3_ready_rx
+        .recv()
+        .expect("explorer verified leg 2 state and entered leg 3");
+
+    let seen_persist = persist_input.lock().expect("pi").clone();
+    assert!(
+        seen_persist.contains("LEG_SUMMARY.md")
+            && !seen_persist.contains("reply without tool calls on this turn to cleanly rotate"),
+        "below min_leg_fraction exit must send persistence prompt instead of wrap-up: {seen_persist}"
+    );
+
+    let resets: Vec<Value> = swarm
+        .events_named("leg_reset")
+        .into_iter()
+        .filter(|r| r["agent"] == 1)
+        .collect();
+    assert_eq!(resets.len(), 2, "{resets:?}");
+    assert_eq!(resets[0]["reason"], "completed");
+    assert_eq!(resets[1]["reason"], "completed");
+
+    let leg2_summary = read(&swarm.run.join("leg-archives/1/2/LEG_SUMMARY.md"));
+    assert!(
+        leg2_summary.contains("Degree-4 ideal failed")
+            && leg2_summary.contains("Pivoted on same leg."),
+        "{leg2_summary}"
+    );
+    let leg3_prior = read(&swarm.run.join("agents/1/work/PRIOR_LEGS.md"));
+    assert!(leg3_prior.contains("lemma_gap"), "{leg3_prior}");
+    assert!(
+        leg3_prior.contains("degree-4 ideal missing 1 in J4"),
+        "{leg3_prior}"
+    );
+    assert!(!leg3_prior.contains("peer/secret-key"), "{leg3_prior}");
+    assert!(!leg3_prior.contains("peer_secret_code"), "{leg3_prior}");
+    assert!(!leg3_prior.contains("peer_bad_secret"), "{leg3_prior}");
+    assert!(!leg3_prior.contains("peer_ok_secret"), "{leg3_prior}");
+
+    let rep_out = swarm
+        .command("replace")
+        .args(["1", "--message", "fresh slot start"])
+        .output()
+        .expect("replace agent 1");
+    assert!(
+        rep_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rep_out.stderr)
+    );
+    leg4_done_rx
+        .recv()
+        .expect("replaced leg 4 verified LEG_SUMMARY.md cleared");
+    assert!(swarm.run.join("agents/1/home/leg4_replace_clean").exists());
+
+    let _ = hold_tx.send(());
+    let _ = obs_hold_tx.send(());
+    signal(&child, "TERM");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+}

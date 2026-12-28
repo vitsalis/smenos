@@ -38,6 +38,7 @@ pub(super) struct Prior {
     pub(super) last_swarm_referee_tool_calls: Option<u64>,
     pub(super) swarm_referee_elapsed_secs: u64,
     pub(super) pending_waiting_caps: Vec<Option<(LegResetReason, Option<u64>)>>,
+    pub(super) allow_archive_carryover: Vec<bool>,
     pub(super) referee_spent: f64,
     pub(super) unledgered_prior_referee_spent: f64,
     pub(super) submissions: u64,
@@ -122,6 +123,7 @@ pub(super) fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior
     let mut last_swarm_referee_tool_calls: Option<u64> = None;
     let mut pending_waiting_caps: Vec<Option<(LegResetReason, Option<u64>)>> =
         vec![None; config.agents as usize];
+    let mut allow_archive_carryover = vec![true; config.agents as usize];
     for rec in &records {
         match &rec.event {
             RunEvent::Start {
@@ -196,6 +198,7 @@ pub(super) fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior
                     leg_referee_warn_counts[idx] = 0;
                     last_referee_tool_calls[idx] = None;
                     pending_waiting_caps[idx] = None;
+                    allow_archive_carryover[idx] = false;
                 }
             }
             RunEvent::LegReset {
@@ -239,6 +242,7 @@ pub(super) fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior
                     leg_referee_warn_counts[idx] = 0;
                     last_referee_tool_calls[idx] = None;
                     pending_waiting_caps[idx] = None;
+                    allow_archive_carryover[idx] = true;
                 }
             }
             RunEvent::AgentModified {
@@ -649,6 +653,7 @@ pub(super) fn prior(run: &Path, config: &Config, is_drain: bool) -> Result<Prior
         last_swarm_referee_tool_calls,
         swarm_referee_elapsed_secs,
         pending_waiting_caps,
+        allow_archive_carryover,
         referee_spent,
         unledgered_prior_referee_spent,
         submissions,

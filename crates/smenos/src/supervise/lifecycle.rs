@@ -1,15 +1,16 @@
 use super::{
     Agent, AgentLaunch, CredentialIdentity, DEFAULT_AGENT_PROMPT, INBOX_CONTINUE_IMMEDIATE,
-    INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, INBOX_WRAP_UP_CONTINUE, INBOX_WRAP_UP_EXIT,
-    INBOX_WRAP_UP_EXIT_KIND, LegResetReason, LegState, Life, Phase, Reason, Running, Setup,
-    Supervisor, WrapUp, continue_wait_seconds, leg_ops::MIN_REFUSAL_RESET_TURNS, shares_credential,
+    INBOX_CONTINUES, INBOX_CONTINUES_BACKOFF, INBOX_PERSIST_CONTINUE, INBOX_PERSIST_CONTINUE_KIND,
+    INBOX_WRAP_UP_CONTINUE, INBOX_WRAP_UP_EXIT, INBOX_WRAP_UP_EXIT_KIND, LegState, Life, Phase,
+    Reason, Running, Setup, Supervisor, WrapUp, continue_wait_seconds,
+    leg_ops::MIN_REFUSAL_RESET_TURNS, shares_credential,
 };
 use crate::config::{
     AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONTINUE_MIN,
-    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, Direction, FRONTIER_FILE_NAME, Objective,
-    PACKAGE_VARIABLE, Prices, RECORD_FILE_NAME, REJECTED_FILE_NAME, RESTART_WINDOW,
-    RESULTS_COMMAND, RUN_VARIABLE, SELF_SETTLED_FILE_NAME, SUBMIT_COMMAND, SandboxMode,
-    scrub_proxy_env,
+    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, Direction, FRONTIER_FILE_NAME,
+    LEG_SUMMARY_FILE_NAME, Objective, PACKAGE_VARIABLE, PRIOR_LEGS_FILE_NAME, Prices,
+    RECORD_FILE_NAME, REJECTED_FILE_NAME, RESTART_WINDOW, RESULTS_COMMAND, RUN_VARIABLE,
+    SELF_SETTLED_FILE_NAME, SUBMIT_COMMAND, SandboxMode, scrub_proxy_env,
 };
 use crate::events::{
     EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT,
@@ -146,7 +147,10 @@ pub(super) fn inbox_deliver(agent: &mut Agent, kind: &str, text: &str) -> Result
     agent.zero_sub_completed_streak = 0;
     agent.leg.quiesced_idle = false;
     match &mut agent.leg.wrap_up {
-        WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+        WrapUp::PersistPending { .. }
+        | WrapUp::PersistPrompted { .. }
+        | WrapUp::ExitPending { .. }
+        | WrapUp::ExitPrompted { .. } => {
             agent.leg.wrap_up = WrapUp::Active;
         }
         WrapUp::CapWarned { low_tool_exits } => {
@@ -253,10 +257,22 @@ impl Setup {
             "- The problem package is in {}.",
             self.package_seen().display()
         );
+        let min_leg_fraction = config.min_leg_fraction_for_agent(agent);
         let mut facts = vec![package_fact, work_fact, submit_fact, results_fact, end_fact];
+        if min_leg_fraction.is_some() {
+            facts.push(format!(
+                "- Record negative results, counterexamples, and dead-end obstructions in `{LEG_SUMMARY_FILE_NAME}` (up to 32 KiB) inside your working directory; when a leg rotates, `{LEG_SUMMARY_FILE_NAME}` is carried into the next leg of this slot alongside `{PRIOR_LEGS_FILE_NAME}` (your own prior-leg settled verdicts on this slot)."
+            ));
+        }
         facts.push(if DEFAULT_CONTINUE_MINUTES_MIN >= config.minutes {
             "- A reply without a tool call ends your work: no message tells you to continue."
                 .to_owned()
+        } else if let Some(floor) = min_leg_fraction {
+            let pct = (floor * 100.0).round() as u64;
+            format!(
+                "- A reply without a tool call pauses your turn: below {pct}% of this leg's context or budget cap your `work/` directory stays intact so you can keep iterating on the same leg; once at or above {pct}% it prompts wrap-up and rotates to a fresh leg, until the last {} min of the run.",
+                DEFAULT_CONTINUE_MINUTES_MIN
+            )
         } else {
             format!(
                 "- A reply without a tool call pauses your turn: after tool calls it prompts wrap-up and rotates to a fresh leg, and repeated idle replies pause this slot, until the last {} min of the run.",
@@ -872,6 +888,14 @@ impl Supervisor {
         let current_leg = self.agents[index].leg.current;
         let has_unsettled = self.has_unsettled_submission(number, current_leg);
         let (kind, text, promoted_wrap_up) = match self.agents[index].leg.wrap_up {
+            WrapUp::PersistPending { zero_tool_exits } if !has_unsettled => (
+                INBOX_PERSIST_CONTINUE_KIND,
+                INBOX_PERSIST_CONTINUE,
+                Some(WrapUp::PersistPrompted { zero_tool_exits }),
+            ),
+            WrapUp::PersistPrompted { .. } if !has_unsettled => {
+                (INBOX_PERSIST_CONTINUE_KIND, INBOX_PERSIST_CONTINUE, None)
+            }
             WrapUp::ExitPending { low_tool_exits } if !has_unsettled => (
                 INBOX_WRAP_UP_EXIT_KIND,
                 INBOX_WRAP_UP_EXIT,
@@ -1020,7 +1044,10 @@ impl Supervisor {
                 if has_unsettled {
                     self.agents[index].leg.quiesced_idle = false;
                     match &mut self.agents[index].leg.wrap_up {
-                        WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+                        WrapUp::PersistPending { .. }
+                        | WrapUp::PersistPrompted { .. }
+                        | WrapUp::ExitPending { .. }
+                        | WrapUp::ExitPrompted { .. } => {
                             self.agents[index].leg.wrap_up = WrapUp::Active;
                         }
                         WrapUp::CapWarned { low_tool_exits } => {
@@ -1029,54 +1056,13 @@ impl Supervisor {
                         WrapUp::Active => {}
                     }
                 } else if leg_tool_calls > 0 {
-                    self.agents[index].leg.quiesced_idle = false;
-                    let prev_wrap = self.agents[index].leg.wrap_up;
-                    let prev_streak = match prev_wrap {
-                        WrapUp::Active => 0,
-                        WrapUp::ExitPending { low_tool_exits }
-                        | WrapUp::ExitPrompted { low_tool_exits }
-                        | WrapUp::CapWarned { low_tool_exits } => low_tool_exits,
-                    };
-                    let next_streak = if turn_tool_calls <= LOW_TOOL_EXIT_MAX_CALLS {
-                        prev_streak.saturating_add(1)
-                    } else {
-                        0
-                    };
-                    let already_prompted = matches!(
-                        prev_wrap,
-                        WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
-                    );
-                    let should_rotate = (running.started_in_wrap_up && turn_tool_calls == 0)
-                        || (already_prompted && next_streak >= 2);
-                    if should_rotate {
-                        if let Some(reason) =
-                            self.begin_or_defer_cap_reset(index, LegResetReason::Completed, None)?
-                        {
-                            return Ok(Some(reason));
-                        }
-                        if self.is_quiesced_stalled() {
-                            return Ok(Some(Reason::Stalled(None)));
-                        }
-                        return Ok(None);
-                    }
-                    self.agents[index].leg.wrap_up = match prev_wrap {
-                        WrapUp::CapWarned { .. } => WrapUp::CapWarned {
-                            low_tool_exits: next_streak,
-                        },
-                        WrapUp::ExitPrompted { .. }
-                            if turn_tool_calls > LOW_TOOL_EXIT_MAX_CALLS =>
-                        {
-                            WrapUp::Active
-                        }
-                        WrapUp::ExitPrompted { .. } => WrapUp::ExitPrompted {
-                            low_tool_exits: next_streak,
-                        },
-                        WrapUp::Active | WrapUp::ExitPending { .. } => WrapUp::ExitPending {
-                            low_tool_exits: next_streak,
-                        },
-                    };
-                    if self.agents[index].leg.wrap_up.is_in_wrap_up() {
-                        self.cancel_in_flight_referee(index);
+                    let (rotated, maybe_reason) = self.handle_idle_turn_exit_on_leg(
+                        index,
+                        running.started_in_wrap_up,
+                        turn_tool_calls,
+                    )?;
+                    if rotated {
+                        return Ok(maybe_reason);
                     }
                 }
 

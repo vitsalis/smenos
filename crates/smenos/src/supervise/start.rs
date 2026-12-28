@@ -345,10 +345,15 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             && let Some(leg_cap) = slot_leg_cap
         {
             let leg_spend = spend_state.current_session_dollars(tokens, fallback_prices, number)?;
-            budget_cap_reached(leg_spend, WRAP_UP_FRACTION * leg_cap)
+            let threshold = WRAP_UP_FRACTION * leg_cap;
+            threshold > 0.0 && budget_cap_reached(leg_spend, threshold)
         } else {
             false
         };
+        let allow_archive_carryover = prior
+            .as_ref()
+            .and_then(|prior| prior.allow_archive_carryover.get(idx).copied())
+            .unwrap_or(true);
         let wrap_up = if warned_context || warned_budget {
             WrapUp::CapWarned { low_tool_exits: 0 }
         } else {
@@ -374,6 +379,8 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                     in_flight_referee: None,
                     seeded_line,
                     pending_initial_notice: None,
+                    carried_leg_summary: None,
+                    allow_archive_carryover,
                 },
                 prior_legs_tool_calls,
                 zero_sub_completed_streak: 0,
@@ -857,6 +864,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             for (index, fresh) in fresh_flags.into_iter().enumerate() {
                 if fresh {
                     supervisor.seed_leg_workspace(index)?;
+                    supervisor.write_leg_carryover_files(index)?;
                     supervisor.setup.session_refresh(
                         supervisor.agents[index].number,
                         supervisor.agents[index].leg.current,

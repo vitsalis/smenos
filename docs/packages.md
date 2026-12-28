@@ -230,6 +230,11 @@ plateau referee script with `smenos init-package <dir> --referee plateau`.
      delivers one wrap-up inbox prompt and rotates the leg cleanly
      (`"completed"`) if the worker exits `0` again with `0` tool calls on that
      wrap-up turn (or after `2` consecutive `<= 2`-tool-call `exit 0` turns).
+     When `config.json` sets `min_leg_fraction`, early `exit 0` turns below
+     that fraction of `context_window_tokens` (and `leg_dollars` when set) keep
+     `work/` intact and prompt same-leg continuation unless the worker replies
+     twice consecutively with `0` tool calls, while carrying slot-local
+     `LEG_SUMMARY.md` and `PRIOR_LEGS.md` into `work/` on leg `>= 2`.
    - Recovers from mid-leg classifier refusals (structured `refused` session
      exits after `>= 5` tool calls): when the start made `>= 3` tool calls and
      fewer than `6` in-place recoveries have occurred on the leg, continues on

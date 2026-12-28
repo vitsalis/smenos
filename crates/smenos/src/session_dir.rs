@@ -1,6 +1,10 @@
 mod archive;
 
-pub(crate) use archive::{archive_leg_workspace, list_work_inventory};
+pub(crate) use archive::{
+    LegSummaryCarryover, archive_leg_workspace, list_work_inventory,
+    read_archived_leg_summary_for_carryover, read_leg_summary_for_carryover,
+    write_work_carryover_file,
+};
 
 use crate::config::{
     AGENTS_DIRECTORY_NAME, BIN_DIRECTORY_NAME, BatonMode, CONFIG_FILE_NAME,

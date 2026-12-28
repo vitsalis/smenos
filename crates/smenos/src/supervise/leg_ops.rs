@@ -1,22 +1,31 @@
 use super::{
-    INBOX_MODIFY_KIND, INBOX_REFUSAL_RECOVERY, INBOX_REFUSAL_RECOVERY_KIND, INBOX_WRAP_UP_BUDGET,
-    INBOX_WRAP_UP_BUDGET_KIND, INBOX_WRAP_UP_CONTEXT, INBOX_WRAP_UP_CONTEXT_KIND, LegResetReason,
-    Life, Reason, Standing, Supervisor, WrapUp, continue_wait_seconds,
-    lifecycle::{backoff_wait_seconds, stop_running_agent},
+    INBOX_LEG_SUMMARY_LIMIT_KIND, INBOX_MODIFY_KIND, INBOX_REFUSAL_RECOVERY,
+    INBOX_REFUSAL_RECOVERY_KIND, INBOX_WRAP_UP_BUDGET, INBOX_WRAP_UP_BUDGET_KIND,
+    INBOX_WRAP_UP_CONTEXT, INBOX_WRAP_UP_CONTEXT_KIND, LegResetReason, Life, Reason, Standing,
+    Supervisor, WrapUp, continue_wait_seconds,
+    lifecycle::{LOW_TOOL_EXIT_MAX_CALLS, backoff_wait_seconds, stop_running_agent},
 };
-use crate::config::{BatonMode, SandboxMode, WRAP_UP_FRACTION};
+use crate::config::{
+    BatonMode, LEG_SUMMARY_FILE_NAME, PRIOR_LEGS_FILE_NAME, SandboxMode, WRAP_UP_FRACTION,
+};
 use crate::events::{EXIT_CONTINUE, EXIT_RESTART, RunEvent};
 use crate::fs_safe::prepare_agent_overlay_workdir;
+use crate::results::{self, Judged, Score};
 use crate::session_dir::{
-    SessionLegMarker, archive_leg_workspace, create_session_subdirs, inbox_put_to_session,
-    write_session_leg,
+    LegSummaryCarryover, SessionLegMarker, archive_leg_workspace, create_session_subdirs,
+    inbox_put_to_session, read_archived_leg_summary_for_carryover, read_leg_summary_for_carryover,
+    write_session_leg, write_work_carryover_file,
 };
 use crate::spend::{AgentEpoch, TokenCounts, budget_cap_reached};
+use std::cmp::Reverse;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 const ZERO_SUB_COMPLETED_QUIESCE_STREAK: u32 = 2;
+const PERSIST_ZERO_TOOL_ESCAPE_MAX: u32 = 2;
+const PRIOR_LEGS_ENTRIES_MAX: usize = 64;
+const PRIOR_LEGS_FEEDBACK_CHARS_MAX: usize = 512;
 pub(super) const MIN_REFUSAL_RESET_TURNS: u64 = 5;
 const MIN_REFUSAL_RECOVERY_TURN_CALLS: u64 = 3;
 const MAX_REFUSAL_RECOVERIES_PER_LEG: u32 = 6;
@@ -151,7 +160,8 @@ impl Supervisor {
                 .spend_state
                 .current_session_dollars(tokens, prices, number)?;
             let budget_threshold = WRAP_UP_FRACTION * leg_cap;
-            if budget_cap_reached(leg_spend, budget_threshold)
+            if budget_threshold > 0.0
+                && budget_cap_reached(leg_spend, budget_threshold)
                 && !budget_cap_reached(leg_spend, leg_cap)
             {
                 self.agents[index].leg.warned_budget = true;
@@ -181,7 +191,8 @@ impl Supervisor {
             let leg_spend = self.agents[index]
                 .spend_state
                 .current_session_dollars(tokens, prices, number)?;
-            budget_cap_reached(leg_spend, WRAP_UP_FRACTION * leg_cap)
+            let budget_threshold = WRAP_UP_FRACTION * leg_cap;
+            budget_threshold > 0.0 && budget_cap_reached(leg_spend, budget_threshold)
         } else {
             false
         };
@@ -320,7 +331,10 @@ impl Supervisor {
             );
             self.agents[index].leg.quiesced_idle = false;
             match &mut self.agents[index].leg.wrap_up {
-                WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+                WrapUp::PersistPending { .. }
+                | WrapUp::PersistPrompted { .. }
+                | WrapUp::ExitPending { .. }
+                | WrapUp::ExitPrompted { .. } => {
                     self.agents[index].leg.wrap_up = WrapUp::Active;
                 }
                 WrapUp::CapWarned { low_tool_exits } => {
@@ -394,6 +408,171 @@ impl Supervisor {
         }
     }
 
+    pub(super) fn leg_maturity_reached(&mut self, index: usize) -> Result<bool, String> {
+        let number = self.agents[index].number;
+        let Some(floor) = self.setup.config.min_leg_fraction_for_agent(number) else {
+            return Ok(true);
+        };
+        let window = self.setup.config.context_window_for_agent(number).max(1);
+        let peak_ctx = self.agents[index].journal.peak_context_tokens();
+        if (peak_ctx as f64) / (window as f64) >= floor {
+            return Ok(true);
+        }
+        if let Some(leg_cap) = self.slot_leg_dollars(number) {
+            let tokens = self.agents[index].journal.tokens();
+            let prices = self.setup.config.prices_for_agent(number);
+            let leg_spend = self.agents[index]
+                .spend_state
+                .current_session_dollars(tokens, prices, number)?;
+            let floor_cap = floor * leg_cap;
+            if floor_cap <= 0.0 || budget_cap_reached(leg_spend, floor_cap) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn handle_idle_turn_exit_on_leg(
+        &mut self,
+        index: usize,
+        started_in_wrap_up: bool,
+        turn_tool_calls: u64,
+    ) -> Result<(bool, Option<Reason>), String> {
+        self.agents[index].leg.quiesced_idle = false;
+        let prev_wrap = self.agents[index].leg.wrap_up;
+        let mature = self.leg_maturity_reached(index)?;
+        let in_exit_or_cap = matches!(
+            prev_wrap,
+            WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
+        );
+        if !mature && !in_exit_or_cap {
+            let prev_zero = match prev_wrap {
+                WrapUp::PersistPending { zero_tool_exits }
+                | WrapUp::PersistPrompted { zero_tool_exits } => zero_tool_exits,
+                WrapUp::Active => 0,
+                WrapUp::ExitPending { .. }
+                | WrapUp::ExitPrompted { .. }
+                | WrapUp::CapWarned { .. } => unreachable!("filtered by in_exit_or_cap"),
+            };
+            let next_zero =
+                if matches!(prev_wrap, WrapUp::PersistPrompted { .. }) && turn_tool_calls == 0 {
+                    prev_zero.saturating_add(1)
+                } else if turn_tool_calls == 0 {
+                    prev_zero
+                } else {
+                    0
+                };
+            if next_zero < PERSIST_ZERO_TOOL_ESCAPE_MAX {
+                self.agents[index].leg.wrap_up = WrapUp::PersistPending {
+                    zero_tool_exits: next_zero,
+                };
+                return Ok((false, None));
+            }
+        }
+        let prev_streak = match prev_wrap {
+            WrapUp::Active | WrapUp::PersistPending { .. } | WrapUp::PersistPrompted { .. } => 0,
+            WrapUp::ExitPending { low_tool_exits }
+            | WrapUp::ExitPrompted { low_tool_exits }
+            | WrapUp::CapWarned { low_tool_exits } => low_tool_exits,
+        };
+        let next_streak = if turn_tool_calls <= LOW_TOOL_EXIT_MAX_CALLS {
+            prev_streak.saturating_add(1)
+        } else {
+            0
+        };
+        let already_prompted = matches!(
+            prev_wrap,
+            WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
+        );
+        let should_rotate =
+            (started_in_wrap_up && turn_tool_calls == 0) || (already_prompted && next_streak >= 2);
+        if should_rotate {
+            if let Some(reason) =
+                self.begin_or_defer_cap_reset(index, LegResetReason::Completed, None)?
+            {
+                return Ok((true, Some(reason)));
+            }
+            if self.is_quiesced_stalled() {
+                return Ok((true, Some(Reason::Stalled(None))));
+            }
+            return Ok((true, None));
+        }
+        self.agents[index].leg.wrap_up = match prev_wrap {
+            WrapUp::CapWarned { .. } => WrapUp::CapWarned {
+                low_tool_exits: next_streak,
+            },
+            WrapUp::ExitPrompted { .. } if turn_tool_calls > LOW_TOOL_EXIT_MAX_CALLS => {
+                WrapUp::Active
+            }
+            WrapUp::ExitPrompted { .. } => WrapUp::ExitPrompted {
+                low_tool_exits: next_streak,
+            },
+            WrapUp::Active
+            | WrapUp::PersistPending { .. }
+            | WrapUp::PersistPrompted { .. }
+            | WrapUp::ExitPending { .. } => WrapUp::ExitPending {
+                low_tool_exits: next_streak,
+            },
+        };
+        if self.agents[index].leg.wrap_up.is_in_wrap_up() {
+            self.cancel_in_flight_referee(index);
+        }
+        Ok((false, None))
+    }
+
+    pub(super) fn write_leg_carryover_files(&mut self, index: usize) -> Result<(), String> {
+        let agent = self.agents[index].number;
+        let leg = self.agents[index].leg.current;
+        if leg < 2
+            || self
+                .setup
+                .config
+                .min_leg_fraction_for_agent(agent)
+                .is_none()
+        {
+            self.agents[index].leg.carried_leg_summary = None;
+            return Ok(());
+        }
+        let summary = self.agents[index]
+            .leg
+            .carried_leg_summary
+            .take()
+            .unwrap_or_else(|| {
+                if self.agents[index].leg.allow_archive_carryover {
+                    read_archived_leg_summary_for_carryover(&self.setup.run, agent, leg - 1)
+                } else {
+                    LegSummaryCarryover::Absent
+                }
+            });
+        match summary {
+            LegSummaryCarryover::Text(bytes) => {
+                write_work_carryover_file(&self.setup.run, agent, LEG_SUMMARY_FILE_NAME, &bytes)?;
+            }
+            LegSummaryCarryover::Oversize {
+                actual_bytes,
+                max_bytes,
+            } => {
+                let notice = format!(
+                    "Your prior leg's {LEG_SUMMARY_FILE_NAME} ({actual_bytes} bytes) exceeded the {max_bytes}-byte carryover limit and was not copied into work/ (it remains archived on the host in leg-archives/). Start a concise fresh {LEG_SUMMARY_FILE_NAME} under {max_bytes} bytes on this leg.\n"
+                );
+                inbox_put_to_session(
+                    &self.agents[index].session,
+                    INBOX_LEG_SUMMARY_LIMIT_KIND,
+                    &notice,
+                )?;
+            }
+            LegSummaryCarryover::Absent => {}
+        }
+        let prior_md = format_slot_prior_legs_markdown(&self.results, agent, leg);
+        write_work_carryover_file(
+            &self.setup.run,
+            agent,
+            PRIOR_LEGS_FILE_NAME,
+            prior_md.as_bytes(),
+        )?;
+        Ok(())
+    }
+
     pub(super) fn prepare_fresh_leg_session(
         &mut self,
         index: usize,
@@ -405,6 +584,7 @@ impl Supervisor {
             prepare_agent_overlay_workdir(&self.setup.overlay_root, agent)?;
         }
         self.seed_leg_workspace(index)?;
+        self.write_leg_carryover_files(index)?;
         self.setup
             .session_refresh(agent, leg, self.agents[index].leg.seeded_line.as_deref())?;
         if let Some(notice) = self.agents[index].leg.pending_initial_notice.as_deref() {
@@ -431,6 +611,11 @@ impl Supervisor {
         } else {
             self.agents[index].zero_sub_completed_streak = 0;
         }
+        let carried_summary = self
+            .setup
+            .config
+            .min_leg_fraction_for_agent(snapshot.agent)
+            .map(|_| read_leg_summary_for_carryover(&self.setup.run, snapshot.agent));
         archive_leg_workspace(&self.setup.run, snapshot.agent, snapshot.old_leg);
         let agent = snapshot.agent;
         let new_epoch = AgentEpoch {
@@ -465,6 +650,7 @@ impl Supervisor {
             tool_calls: Some(snapshot.tool_calls),
         })?;
         self.complete_live_leg_retirement(index, &snapshot, &new_epoch)?;
+        self.agents[index].leg.carried_leg_summary = carried_summary;
         self.agents[index].leg.pending_initial_notice = initial_modify_notice.map(str::to_owned);
 
         match self.prepare_fresh_leg_session(index, snapshot.new_leg) {
@@ -497,6 +683,63 @@ impl Supervisor {
             Err(error) => self.handle_agent_session_fault(index, error),
         }
     }
+}
+
+fn format_slot_prior_legs_markdown(results: &[Judged], agent: u32, current_leg: u64) -> String {
+    let mut own: Vec<Judged> = results::blind_visible_results(results, agent)
+        .into_iter()
+        .filter(|r| r.leg().is_some_and(|l| l < current_leg))
+        .collect();
+    own.sort_by_key(|r| Reverse((r.leg().unwrap_or(0), r.leg_number().unwrap_or(0), r.number)));
+    let mut out = String::from("# Prior Legs (Slot-Local)\n\n");
+    if own.is_empty() {
+        out.push_str("No submissions settled on earlier legs of this slot.\n");
+        return out;
+    }
+    let total = own.len();
+    if total > PRIOR_LEGS_ENTRIES_MAX {
+        own.truncate(PRIOR_LEGS_ENTRIES_MAX);
+        out.push_str(&format!(
+            "Showing the {PRIOR_LEGS_ENTRIES_MAX} most recent settled submissions (of {total}) from earlier legs of this slot.\n\n"
+        ));
+    }
+    for entry in own {
+        let leg = entry.leg().unwrap_or(0);
+        let leg_num = entry.leg_number().unwrap_or(0);
+        let label = entry.verdict.label();
+        let detail = match entry.score() {
+            Some(Score::Measure { measure }) => format!(" measure={measure}"),
+            Some(Score::Metrics { metrics }) => format!(" {}", results::format_metrics(metrics)),
+            Some(Score::Finding {
+                key,
+                score: Some(val),
+            }) => format!(" key={key} score={val}"),
+            Some(Score::Finding { key, score: None }) => format!(" key={key}"),
+            None => String::new(),
+        };
+        let collapsed: String = entry
+            .feedback()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let feedback = if collapsed.chars().count() > PRIOR_LEGS_FEEDBACK_CHARS_MAX {
+            let prefix: String = collapsed
+                .chars()
+                .take(PRIOR_LEGS_FEEDBACK_CHARS_MAX)
+                .collect();
+            format!("{prefix}...")
+        } else {
+            collapsed
+        };
+        if feedback.is_empty() {
+            out.push_str(&format!("- leg {leg} #{leg_num}: {label}{detail}\n"));
+        } else {
+            out.push_str(&format!(
+                "- leg {leg} #{leg_num}: {label}{detail} -- {feedback}\n"
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

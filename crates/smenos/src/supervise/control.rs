@@ -968,6 +968,11 @@ fn replace_offline(run: &Path, number: u32, _lock: File) -> Result<(), String> {
         None => (fallback_model.to_owned(), fallback_prices.clone()),
     };
     let trace_offset = begin_disk_leg_retirement(run, number, old_leg)?;
+    crate::fs_safe::remove_dir_all_safe(
+        &run.join(crate::config::LEG_ARCHIVES_DIRECTORY_NAME)
+            .join(number.to_string())
+            .join(old_leg.to_string()),
+    )?;
     let name = (number >= 1 && number <= config.agents)
         .then(|| config.slot_name(number).map(str::to_owned))
         .flatten();

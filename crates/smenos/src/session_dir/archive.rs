@@ -1,9 +1,9 @@
 use super::{OWNER_DIR_MODE, WORK_DIRECTORY_NAME, session_directory};
-use crate::config::{LEG_ARCHIVES_DIRECTORY_NAME, directory_create};
+use crate::config::{LEG_ARCHIVES_DIRECTORY_NAME, LEG_SUMMARY_FILE_NAME, directory_create};
 use crate::fs_safe::{
-    create_new_regular_in_dir_nofollow, is_atomic_write_temp_name, open_dir_nofollow,
-    open_regular_nofollow, proc_fd_child_path, read_dir_at, remove_dir_all_safe,
-    remove_file_if_exists, symlink_metadata_nofollow,
+    create_new_regular_in_dir_nofollow, ensure_not_directory_at, is_atomic_write_temp_name,
+    open_dir_nofollow, open_regular_nofollow, proc_fd_child_path, read_dir_at, remove_dir_all_safe,
+    remove_file_if_exists, symlink_metadata_nofollow, write_atomic_in_dir_nofollow,
 };
 use std::fs::{DirBuilder, File};
 use std::io::{Read, Write};
@@ -11,6 +11,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 const LEG_ARCHIVE_BYTES_MAX: u64 = 2 * 1024 * 1024;
+const LEG_SUMMARY_BYTES_MAX: u64 = 32 * 1024;
 const LEG_ARCHIVE_FILES_MAX: usize = 64;
 const LEG_ARCHIVE_SCAN_ENTRIES_MAX: usize = 4096;
 const LEG_ARCHIVE_DEPTH_MAX: usize = 8;
@@ -285,4 +286,84 @@ pub(crate) fn list_work_inventory(run: &Path, agent: u32) -> (Vec<(String, u64)>
         .map(|c| (c.rel_text, c.size))
         .collect();
     (listed, total, truncated)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LegSummaryCarryover {
+    Absent,
+    Text(Vec<u8>),
+    Oversize { actual_bytes: u64, max_bytes: u64 },
+}
+
+fn read_summary_from_dir(dir_path: &Path) -> LegSummaryCarryover {
+    let Ok(dir_fd) = open_dir_nofollow(dir_path) else {
+        return LegSummaryCarryover::Absent;
+    };
+    let Ok(file) = open_regular_nofollow(&proc_fd_child_path(&dir_fd, LEG_SUMMARY_FILE_NAME))
+    else {
+        return LegSummaryCarryover::Absent;
+    };
+    let Ok(meta) = file.metadata() else {
+        return LegSummaryCarryover::Absent;
+    };
+    if !meta.file_type().is_file() {
+        return LegSummaryCarryover::Absent;
+    }
+    if meta.len() > LEG_SUMMARY_BYTES_MAX {
+        return LegSummaryCarryover::Oversize {
+            actual_bytes: meta.len(),
+            max_bytes: LEG_SUMMARY_BYTES_MAX,
+        };
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(LEG_SUMMARY_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return LegSummaryCarryover::Absent;
+    }
+    if bytes.len() as u64 > LEG_SUMMARY_BYTES_MAX {
+        return LegSummaryCarryover::Oversize {
+            actual_bytes: bytes.len() as u64,
+            max_bytes: LEG_SUMMARY_BYTES_MAX,
+        };
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return LegSummaryCarryover::Absent;
+    };
+    if text.trim().is_empty() {
+        LegSummaryCarryover::Absent
+    } else {
+        LegSummaryCarryover::Text(bytes)
+    }
+}
+
+pub(crate) fn read_leg_summary_for_carryover(run: &Path, agent: u32) -> LegSummaryCarryover {
+    let work_dir = session_directory(run, agent).join(WORK_DIRECTORY_NAME);
+    read_summary_from_dir(&work_dir)
+}
+
+pub(crate) fn read_archived_leg_summary_for_carryover(
+    run: &Path,
+    agent: u32,
+    prev_leg: u64,
+) -> LegSummaryCarryover {
+    let archive_root = run
+        .join(LEG_ARCHIVES_DIRECTORY_NAME)
+        .join(agent.to_string())
+        .join(prev_leg.to_string());
+    read_summary_from_dir(&archive_root)
+}
+
+pub(crate) fn write_work_carryover_file(
+    run: &Path,
+    agent: u32,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let work_dir = session_directory(run, agent).join(WORK_DIRECTORY_NAME);
+    let work_fd = open_dir_nofollow(&work_dir)?;
+    ensure_not_directory_at(&work_fd, &work_dir, name)?;
+    write_atomic_in_dir_nofollow(&work_fd, &work_dir, name, bytes)
 }

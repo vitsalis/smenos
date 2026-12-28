@@ -626,6 +626,15 @@ impl Supervisor {
         })?;
         self.setup.config.write_to_run(&self.setup.run)?;
         self.complete_live_leg_retirement(index, &snapshot, &new_epoch)?;
+        crate::fs_safe::remove_dir_all_safe(
+            &self
+                .setup
+                .run
+                .join(crate::config::LEG_ARCHIVES_DIRECTORY_NAME)
+                .join(agent.to_string())
+                .join(snapshot.old_leg.to_string()),
+        )?;
+        self.agents[index].leg.allow_archive_carryover = false;
         self.agents[index].zero_sub_completed_streak = 0;
         self.agents[index].last_exit_failed = false;
         self.agents[index].last_failure_detail = None;
@@ -804,7 +813,10 @@ impl Supervisor {
             self.agents[index].leg.last_referee_check_at = Instant::now();
             self.agents[index].zero_sub_completed_streak = 0;
             match &mut self.agents[index].leg.wrap_up {
-                WrapUp::ExitPending { .. } | WrapUp::ExitPrompted { .. } => {
+                WrapUp::PersistPending { .. }
+                | WrapUp::PersistPrompted { .. }
+                | WrapUp::ExitPending { .. }
+                | WrapUp::ExitPrompted { .. } => {
                     self.agents[index].leg.wrap_up = WrapUp::Active;
                 }
                 WrapUp::CapWarned { low_tool_exits } => {
