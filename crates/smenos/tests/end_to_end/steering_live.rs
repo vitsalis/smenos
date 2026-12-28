@@ -87,8 +87,12 @@ idle
     );
     assert_eq!(read(&swarm.work(2, "a2_pid")), a2_pid_1);
     let msg1 = read(&swarm.work(1, "msg_1"));
-    assert!(msg1.contains("task.md"), "{msg1}");
-    assert!(msg1.contains("Steer without restart."), "{msg1}");
+    assert!(msg1.contains("Role A updated in place."), "{msg1}");
+    assert!(
+        msg1.contains("## Operator Message\n\nSteer without restart."),
+        "{msg1}"
+    );
+    assert!(!msg1.contains("$SMENOS_SESSION/task.md"), "{msg1}");
     let task1 = read(&swarm.work(1, "task_1"));
     assert!(task1.contains("Role A updated in place."), "{task1}");
     assert_eq!(swarm.events_named("agent_start").len(), 2);
@@ -827,10 +831,11 @@ idle
     wait_for("agent 1 observed modified notice", || {
         swarm.work(1, "saw_modified").exists()
     });
+    let mod_notice = read(&swarm.work(1, "modified_notice"));
     assert!(
-        read(&swarm.work(1, "modified_notice")).contains("$SMENOS_SESSION/task.md changed"),
-        "{}",
-        read(&swarm.work(1, "modified_notice"))
+        mod_notice.contains("Live attached explorer brief.")
+            && !mod_notice.contains("$SMENOS_SESSION/task.md"),
+        "{mod_notice}"
     );
     let task1_modified = read(&swarm.run.join("agents/1/task.md"));
     assert!(
@@ -876,15 +881,20 @@ idle
     );
     assert!(!task3_p2.contains("## Brief"), "{task3_p2}");
 
+    let part2_inbox_1 = read(&swarm.work(1, "inbox_part2_body"));
     assert!(
-        read(&swarm.work(1, "inbox_part2_body")).contains("$SMENOS_SESSION/task.md changed"),
-        "{}",
-        read(&swarm.work(1, "inbox_part2_body"))
+        part2_inbox_1.contains("The run continues.")
+            && part2_inbox_1.contains("Find the smallest number.")
+            && !part2_inbox_1.contains("## Brief")
+            && !part2_inbox_1.contains("$SMENOS_SESSION/task.md"),
+        "{part2_inbox_1}"
     );
+    let part2_inbox_2 = read(&swarm.work(2, "inbox_part2_body"));
     assert!(
-        read(&swarm.work(2, "inbox_part2_body")).contains("$SMENOS_SESSION/task.md changed"),
-        "{}",
-        read(&swarm.work(2, "inbox_part2_body"))
+        part2_inbox_2.contains("The run continues.")
+            && part2_inbox_2.contains("Prover brief for part 2.")
+            && !part2_inbox_2.contains("$SMENOS_SESSION/task.md"),
+        "{part2_inbox_2}"
     );
     assert_eq!(
         read(&swarm.work(3, "inbox_part2_body")),
@@ -897,4 +907,477 @@ idle
     swarm.continued("agents_finished");
     let task1_p4 = read(&swarm.run.join("agents/1/task.md"));
     assert!(!task1_p4.contains("## Brief"), "{task1_p4}");
+}
+
+fn user_texts(req: &Value) -> Vec<String> {
+    req["input"]
+        .as_array()
+        .expect("request input array")
+        .iter()
+        .filter_map(|item| {
+            (item["role"] == "user")
+                .then(|| item["content"][0]["text"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+#[test]
+fn live_modify_brief_delivers_inline_to_builtin_agent_and_persists_across_restart_leg_reset_and_continue()
+ {
+    let (port, seen) = spawn_mock_model_server(|body, call_idx| match call_idx {
+        0 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c1", "mkfifo gate1 && touch turn1_ready && read _ < gate1"),
+        ),
+        1 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c2", "mkfifo gate2 && touch turn2_ready && read _ < gate2"),
+        ),
+        2 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c3", "mkfifo gate3 && touch turn3_ready && read _ < gate3"),
+        ),
+        3 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c4", "mkfifo gate4 && touch turn4_ready && read _ < gate4"),
+        ),
+        4 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash_with_usage(
+                "c5",
+                "mkfifo gate5 && touch turn5_ready && read _ < gate5",
+                60_000,
+                10_000,
+            ),
+        ),
+        5 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c6", "mkfifo gate6 && touch leg2_ready && read _ < gate6"),
+        ),
+        6 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash("c7", "mkfifo gate7 && touch part2_ready && read _ < gate7"),
+        ),
+        _ => {
+            let summary = format!(
+                "seen_items={}",
+                body["input"].as_array().map_or(0, Vec::len)
+            );
+            (200, "text/event-stream", openai_sse_message(&summary))
+        }
+    });
+
+    let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with("leg_dollars", json!(5.0))
+        .with(
+            "prices",
+            json!({ "input": 100.0, "cached_input": 0.0, "output": 100.0 }),
+        );
+    write_valid_openai_auth(&base);
+
+    let brief_v1 = base.brief("wave8_v1.md", b"Original Wave-8 brief v1.\n");
+    let brief_v2 = base.brief("wave8_v2.md", b"Live inline brief v2.\n");
+    let brief_v3 = base.brief("wave8_v3.md", b"Restarted active-leg brief v3.\n");
+    let brief_v4 = base.brief(
+        "wave8_v4.md",
+        b"Persistent brief v4 across reset and continue.\n",
+    );
+    let swarm = base.with(
+        "agents",
+        json!([{ "name": "researcher", "count": 1, "brief": &brief_v1 }]),
+    );
+
+    let mut child = swarm.spawn();
+    wait_for("turn 1 ready", || {
+        swarm.work(1, "turn1_ready").exists() && swarm.run.join("control.sock").exists()
+    });
+    let req0_users = user_texts(&seen.lock().expect("lock seen")[0]);
+    assert_eq!(req0_users.len(), 1);
+    assert!(req0_users[0].contains("Original Wave-8 brief v1."));
+
+    let mod_live = swarm
+        .command("modify")
+        .args([
+            "1",
+            "--brief",
+            brief_v2.to_str().expect("brief_v2 str"),
+            "--message",
+            "Pivot immediately.",
+        ])
+        .output()
+        .expect("live modify --brief --message");
+    assert!(
+        mod_live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_live.stderr)
+    );
+    std::fs::write(swarm.work(1, "gate1"), "go\n").expect("release gate1");
+    wait_for("turn 2 ready after live modify", || {
+        swarm.work(1, "turn2_ready").exists() && seen.lock().expect("lock seen").len() >= 2
+    });
+    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    let req1_users = user_texts(&seen.lock().expect("lock seen")[1]);
+    let live_notice = req1_users.last().expect("live modify user message");
+    assert!(
+        live_notice.contains("Live inline brief v2."),
+        "live modify must inline new brief text: {live_notice}"
+    );
+    assert!(
+        live_notice.contains("## Operator Message\n\nPivot immediately."),
+        "live modify must delimit operator message: {live_notice}"
+    );
+    assert!(
+        !live_notice.contains("$SMENOS_SESSION/task.md"),
+        "live modify must not instruct worker to read $SMENOS_SESSION/task.md: {live_notice}"
+    );
+
+    let mod_restart = swarm
+        .command("modify")
+        .args([
+            "1",
+            "--brief",
+            brief_v3.to_str().expect("brief_v3 str"),
+            "--message",
+            "Restart pivot.",
+            "--restart",
+        ])
+        .output()
+        .expect("modify --brief --restart");
+    assert!(
+        mod_restart.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_restart.stderr)
+    );
+    wait_for("turn 3 ready after --restart", || {
+        swarm.work(1, "turn3_ready").exists() && seen.lock().expect("lock seen").len() >= 3
+    });
+    assert_eq!(swarm.events_named("agent_start").len(), 2);
+    assert!(swarm.events_named("leg_reset").is_empty());
+    let req2_users = user_texts(&seen.lock().expect("lock seen")[2]);
+    let restart_notice = req2_users.last().expect("restart modify user message");
+    assert!(
+        restart_notice.contains("Restarted active-leg brief v3."),
+        "restart modify on active leg must inline new brief text: {restart_notice}"
+    );
+    assert!(
+        restart_notice.contains("## Operator Message\n\nRestart pivot."),
+        "restart modify must delimit operator message: {restart_notice}"
+    );
+    assert!(
+        !restart_notice.contains("$SMENOS_SESSION/task.md"),
+        "restart modify must not reference $SMENOS_SESSION/task.md: {restart_notice}"
+    );
+
+    let mod_clear = swarm
+        .command("modify")
+        .args(["1", "--no-brief", "--message", "Back to baseline."])
+        .output()
+        .expect("modify --no-brief");
+    assert!(
+        mod_clear.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_clear.stderr)
+    );
+    std::fs::write(swarm.work(1, "gate3"), "go\n").expect("release gate3");
+    wait_for("turn 4 ready after --no-brief", || {
+        swarm.work(1, "turn4_ready").exists() && seen.lock().expect("lock seen").len() >= 4
+    });
+    let req3_users = user_texts(&seen.lock().expect("lock seen")[3]);
+    let clear_notice = req3_users.last().expect("no-brief user message");
+    assert!(
+        clear_notice.contains("cleared") && clear_notice.contains("Find the smallest number."),
+        "no-brief must deliver cleared/reverted task inline: {clear_notice}"
+    );
+    assert!(
+        !clear_notice.contains("## Brief")
+            && !clear_notice.contains("Restarted active-leg brief v3."),
+        "no-brief notice must omit cleared brief: {clear_notice}"
+    );
+    assert!(
+        clear_notice.contains("## Operator Message\n\nBack to baseline."),
+        "no-brief must delimit operator message: {clear_notice}"
+    );
+    assert!(
+        !clear_notice.contains("$SMENOS_SESSION/task.md"),
+        "no-brief must not reference $SMENOS_SESSION/task.md: {clear_notice}"
+    );
+
+    let mod_persist = swarm
+        .command("modify")
+        .args(["1", "--brief", brief_v4.to_str().expect("brief_v4 str")])
+        .output()
+        .expect("modify --brief v4");
+    assert!(
+        mod_persist.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_persist.stderr)
+    );
+    std::fs::write(swarm.work(1, "gate4"), "go\n").expect("release gate4");
+    wait_for("leg 2 started after leg_budget reset", || {
+        swarm.work(1, "leg2_ready").exists() && seen.lock().expect("lock seen").len() >= 6
+    });
+    let resets = swarm.events_named("leg_reset");
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0]["leg"], json!(2));
+    assert_eq!(resets[0]["reason"], json!("leg_budget"));
+
+    let req5_users = user_texts(&seen.lock().expect("lock seen")[5]);
+    assert_eq!(req5_users.len(), 1);
+    assert!(
+        req5_users[0].contains("Persistent brief v4 across reset and continue."),
+        "leg 2 fresh task must preserve modified brief v4: {}",
+        req5_users[0]
+    );
+
+    let stop_out = swarm.command("stop").output().expect("stop part 1");
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+
+    let persisted_cfg: Value =
+        serde_json::from_str(&read(&swarm.run.join("config.json"))).expect("persisted config.json");
+    assert!(
+        persisted_cfg["agents"][0]["brief"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("wave8_v4.md")),
+        "config.json must persist brief_v4 path: {persisted_cfg}"
+    );
+
+    let mut cont1 = swarm
+        .command("continue")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("continue part 2");
+    wait_for("part 2 ready with persisted brief v4", || {
+        swarm.work(1, "part2_ready").exists() && seen.lock().expect("lock seen").len() >= 7
+    });
+    let req6_users = user_texts(&seen.lock().expect("lock seen")[6]);
+    assert_eq!(
+        req6_users.last().expect("part 2 continue notice"),
+        "The run continues.\n"
+    );
+    assert!(
+        read(&swarm.run.join("agents/1/task.md"))
+            .contains("Persistent brief v4 across reset and continue.")
+    );
+
+    let stop2 = swarm.command("stop").output().expect("stop part 2");
+    assert!(
+        stop2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop2.stderr)
+    );
+    exited(&mut cont1);
+    wait_for("part 2 ended", || swarm.events_named("end").len() == 2);
+
+    std::fs::write(&brief_v4, "Updated brief v5 on continue.\n").expect("edit brief v4 to v5");
+    let mut cont2 = swarm
+        .command("continue")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("continue part 3 with edited brief");
+    wait_for("part 3 model call received edited brief inline", || {
+        seen.lock().expect("lock seen").len() >= 8
+    });
+    let req7_users = user_texts(&seen.lock().expect("lock seen")[7]);
+    let cont_notice = req7_users.last().expect("part 3 task-changed notice");
+    assert!(
+        cont_notice.contains("The run continues.")
+            && cont_notice.contains("Updated brief v5 on continue."),
+        "continue must inline updated task instructions: {cont_notice}"
+    );
+    assert!(
+        !cont_notice.contains("$SMENOS_SESSION/task.md"),
+        "continue must not reference $SMENOS_SESSION/task.md: {cont_notice}"
+    );
+
+    let _ = swarm.command("stop").output();
+    exited(&mut cont2);
+    wait_for("part 3 ended", || swarm.events_named("end").len() == 3);
+}
+
+#[test]
+fn live_modify_brief_in_waiting_cap_reset_and_oversized_notice_rejection() {
+    let (port, seen) = spawn_mock_model_server(|_, call_idx| match call_idx {
+        0 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash(
+                "cap1",
+                "echo 'hold cap1 10' > answer && submit answer > /dev/null && touch sub_sent",
+            ),
+        ),
+        1 => (
+            200,
+            "text/event-stream",
+            openai_sse_bash_with_usage(
+                "cap2",
+                "mkfifo cap_gate && touch cap_turn2 && read _ < cap_gate",
+                60_000,
+                10_000,
+            ),
+        ),
+        _ => (
+            200,
+            "text/event-stream",
+            openai_sse_bash(
+                "cap3",
+                "mkfifo leg2_gate && touch leg2_cap_ready && read _ < leg2_gate",
+            ),
+        ),
+    });
+
+    let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0))
+        .with("leg_dollars", json!(5.0))
+        .with(
+            "prices",
+            json!({ "input": 100.0, "cached_input": 0.0, "output": 100.0 }),
+        );
+    write_valid_openai_auth(&base);
+
+    let brief_initial = base.brief("cap_init.md", b"Initial cap brief.\n");
+    let brief_next = base.brief("cap_next.md", b"WaitingCapReset brief text.\n");
+    let swarm = base.with(
+        "agents",
+        json!([{ "name": "worker", "count": 1, "brief": &brief_initial }]),
+    );
+
+    let mut child = swarm.spawn();
+    wait_for("agent 1 entered WaitingCapReset", || {
+        swarm.package.join("started-cap1").exists()
+            && !swarm.events_named("agent_waiting_cap").is_empty()
+    });
+
+    let mod_cap = swarm
+        .command("modify")
+        .args([
+            "1",
+            "--brief",
+            brief_next.to_str().expect("brief_next str"),
+            "--message",
+            "Carry into leg 2.",
+            "--restart",
+        ])
+        .output()
+        .expect("modify --brief --message --restart during WaitingCapReset");
+    assert!(
+        mod_cap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_cap.stderr)
+    );
+    assert!(swarm.events_named("leg_reset").is_empty());
+
+    let mod_cap_msg = swarm
+        .command("modify")
+        .args(["1", "--message", "Second cap note."])
+        .output()
+        .expect("modify --message during WaitingCapReset");
+    assert!(
+        mod_cap_msg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_cap_msg.stderr)
+    );
+
+    std::fs::write(swarm.package.join("open-cap1"), "").expect("release judge cap1");
+    wait_for("leg 2 started after WaitingCapReset resolved", || {
+        swarm.work(1, "leg2_cap_ready").exists() && seen.lock().expect("lock seen").len() >= 3
+    });
+    let leg2_users = user_texts(&seen.lock().expect("lock seen")[2]);
+    assert_eq!(leg2_users.len(), 2, "{leg2_users:?}");
+    assert!(
+        leg2_users[0].contains("WaitingCapReset brief text."),
+        "leg 2 task must contain updated brief: {}",
+        leg2_users[0]
+    );
+    assert_eq!(leg2_users[1], "Carry into leg 2.\nSecond cap note.\n");
+
+    let stop_out = swarm.command("stop").output().expect("stop cap swarm");
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+
+    let oversize_swarm = Swarm::new(&["touch ready\nidle\n"]).with("minutes", json!(5.0));
+    let mut big_pkg_brief = String::from("Base package problem.\n");
+    big_pkg_brief.push_str(&"p".repeat(3_500_000));
+    big_pkg_brief.push('\n');
+    std::fs::write(oversize_swarm.package.join("brief.md"), &big_pkg_brief)
+        .expect("write 3.5MiB package brief");
+    let big_slot_brief = oversize_swarm.brief(
+        "big_slot.md",
+        format!("{}\n", "b".repeat(900_000)).as_bytes(),
+    );
+    let mut oversize_child = oversize_swarm.spawn();
+    wait_for("oversize swarm ready", || {
+        oversize_swarm.work(1, "ready").exists() && oversize_swarm.run.join("control.sock").exists()
+    });
+    let task_before = read(&oversize_swarm.run.join("agents/1/task.md"));
+    let cfg_before = read(&oversize_swarm.run.join("config.json"));
+    let edge_fill_len = (agent::SESSION_FILE_BYTES_MAX as usize)
+        .saturating_sub(task_before.len())
+        .saturating_sub(32);
+    assert!(
+        edge_fill_len > 0 && (edge_fill_len as u64) < 1_048_576,
+        "edge brief size {edge_fill_len} must be within live brief cap"
+    );
+    let edge_slot_brief = oversize_swarm.brief(
+        "edge_slot.md",
+        format!("{}\n", "e".repeat(edge_fill_len)).as_bytes(),
+    );
+
+    for brief_path in [&big_slot_brief, &edge_slot_brief] {
+        for extra_args in [&[][..], &["--restart"][..]] {
+            let mut args = vec!["1", "--brief", brief_path.to_str().expect("brief path str")];
+            args.extend_from_slice(extra_args);
+            let out = oversize_swarm
+                .command("modify")
+                .args(&args)
+                .output()
+                .expect("modify oversized combined task");
+            assert!(
+                !out.status.success(),
+                "expected oversized task notice rejection for {args:?}"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("4194304") || stderr.contains("session file limit"),
+                "expected typed session limit error, got: {stderr}"
+            );
+            assert_eq!(
+                read(&oversize_swarm.run.join("agents/1/task.md")),
+                task_before
+            );
+            assert_eq!(read(&oversize_swarm.run.join("config.json")), cfg_before);
+            assert!(inbox_names(&oversize_swarm, 1).is_empty());
+        }
+    }
+
+    signal(&oversize_child, "INT");
+    exited(&mut oversize_child);
+    oversize_swarm.wait_end("interrupted");
 }

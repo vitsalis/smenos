@@ -218,7 +218,11 @@ smenos --version | -V
   updates atomically to `<run>/config.json`.
 - **`smenos modify <run> <agent>`** and **`smenos replace <run> <agent>`**:
   Steer an individual slot in place (`agent_modified`) or retire and relaunch a
-  clean leg (`agent_replaced`).
+  clean leg (`agent_replaced`). Passing `--brief <file>` or `--no-brief`
+  persists the slot's brief update to `<run>/config.json` (for subsequent leg
+  resets and `smenos continue`) and delivers the updated task instructions
+  inline through the slot's inbox without requiring the worker to inspect
+  `$SMENOS_SESSION/task.md`.
 - **`smenos continue <run>`** and
   **`smenos drain <run> [--max-submissions <n>]`**: Resume a stopped run in
   place or settle remaining queued submissions without starting workers

@@ -503,6 +503,19 @@ pub fn file_write_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
     file_write_atomic_with_mode(path, contents, None)
 }
 
+pub(crate) fn probe_dir_writable_nofollow(dir: &File, display_dir: &Path) -> Result<(), String> {
+    let (tmp_path, file) = create_temp_file_nofollow(&proc_fd_path(dir), display_dir, None)?;
+    drop(file);
+    match std::fs::remove_file(&tmp_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot clean probe file in {}: {error}",
+            display_dir.display()
+        )),
+    }
+}
+
 pub(crate) fn write_atomic_in_dir_nofollow(
     dir: &File,
     display_dir: &Path,

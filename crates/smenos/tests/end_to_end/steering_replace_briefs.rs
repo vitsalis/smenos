@@ -326,10 +326,14 @@ idle
         swarm.work(1, "saw_modified").exists()
     });
     assert_eq!(read(&swarm.work(1, "sentinel")), "keep-session\n");
+    let cleared_notice = read(&swarm.work(1, "modified_notice"));
     assert!(
-        read(&swarm.work(1, "modified_notice")).contains("$SMENOS_SESSION/task.md changed"),
-        "{}",
-        read(&swarm.work(1, "modified_notice"))
+        cleared_notice.contains("cleared")
+            && cleared_notice.contains("Find the smallest number.")
+            && !cleared_notice.contains("## Brief")
+            && !cleared_notice.contains("Initial falsifier brief.")
+            && !cleared_notice.contains("$SMENOS_SESSION/task.md"),
+        "{cleared_notice}"
     );
     let task1_cleared = read(&swarm.run.join("agents/1/task.md"));
     assert!(!task1_cleared.contains("## Brief"), "{task1_cleared}");
@@ -964,4 +968,64 @@ idle
     assert_eq!(continued_cfg["model"], json!("claude-4"));
 
     stop_run(&swarm, cont_child);
+}
+
+#[test]
+fn live_replace_rejects_oversized_combined_task_before_retiring_leg_1() {
+    let swarm =
+        Swarm::new(&["echo \"$$\" > a1_pid\ntouch ready\nidle\n"]).with("minutes", json!(5.0));
+    let mut big_pkg_brief = String::from("Base package problem.\n");
+    big_pkg_brief.push_str(&"p".repeat(3_500_000));
+    big_pkg_brief.push('\n');
+    std::fs::write(swarm.package.join("brief.md"), &big_pkg_brief)
+        .expect("write 3.5MiB package brief");
+    let big_slot_brief = swarm.brief(
+        "oversize_replace.md",
+        format!("{}\n", "r".repeat(900_000)).as_bytes(),
+    );
+
+    let mut child = swarm.spawn();
+    wait_for("agent 1 ready on leg 1", || {
+        swarm.work(1, "ready").exists() && swarm.run.join("control.sock").exists()
+    });
+    let pid_before = read(&swarm.work(1, "a1_pid"));
+    let task_before = read(&swarm.run.join("agents/1/task.md"));
+    let cfg_before = read(&swarm.run.join("config.json"));
+
+    let rep_out = swarm
+        .command("replace")
+        .args([
+            "1",
+            "--brief",
+            big_slot_brief.to_str().expect("oversize brief str"),
+        ])
+        .output()
+        .expect("replace with oversized combined task");
+    assert!(
+        !rep_out.status.success(),
+        "expected live replace rejection on oversized combined task"
+    );
+    let stderr = String::from_utf8_lossy(&rep_out.stderr);
+    assert!(
+        stderr.contains("4194304") || stderr.contains("session file limit"),
+        "expected typed session file limit error, got: {stderr}"
+    );
+    assert!(
+        swarm.events_named("agent_replaced").is_empty(),
+        "rejected replace must not emit agent_replaced"
+    );
+    assert_eq!(read(&swarm.work(1, "a1_pid")), pid_before);
+    assert_eq!(read(&swarm.run.join("agents/1/task.md")), task_before);
+    assert_eq!(read(&swarm.run.join("config.json")), cfg_before);
+    assert!(
+        swarm
+            .status()
+            .contains("\n1\t-\tmodel-under-test\trunning\t1\t"),
+        "{}",
+        swarm.status()
+    );
+
+    signal(&child, "INT");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
 }

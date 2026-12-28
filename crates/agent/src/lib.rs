@@ -10,9 +10,9 @@ use serde::Deserialize;
 use serde_json::json;
 pub use session::{
     Config as SessionConfig, Credentials, EndReason, JournalEvent, JournalRecord, Provider,
-    RejectAction, TraceTurn, file_write_atomic, file_write_atomic_with_mode,
-    open_append_jsonl_nofollow, open_regular_nofollow_opts, read_file_bounded, unix_seconds,
-    user_message,
+    RejectAction, SESSION_FILE_BYTES_MAX, TraceTurn, file_write_atomic,
+    file_write_atomic_with_mode, open_append_jsonl_nofollow, open_regular_nofollow_opts,
+    read_file_bounded, unix_seconds, user_message,
 };
 #[cfg(target_os = "linux")]
 pub use session::{ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH};

@@ -737,3 +737,232 @@ fn replace_with_new_prices_ignores_old_extreme_prices_when_switching_to_anthropi
     finished(child);
     swarm.wait_end("interrupted");
 }
+
+#[test]
+fn modify_restart_rejects_unwritable_inbox_before_stopping_agent_and_unstarted_leg_skips_duplicate_inline_task()
+ {
+    let swarm =
+        Swarm::new(&["echo \"$$\" > a1_pid\ntouch ready\nidle\n"]).with("minutes", json!(5.0));
+    let brief_v1 = swarm.brief("ro_v1.md", b"Initial brief v1.\n");
+    let brief_v2 = swarm.brief("ro_v2.md", b"Updated brief v2.\n");
+    let swarm = swarm.with(
+        "agents",
+        json!([{ "name": "worker", "count": 1, "brief": &brief_v1 }]),
+    );
+
+    let mut child = swarm.spawn();
+    wait_for("agent 1 ready", || {
+        swarm.work(1, "ready").exists() && swarm.run.join("control.sock").exists()
+    });
+    let pid_before = read(&swarm.work(1, "a1_pid"));
+    let task_before = read(&swarm.run.join("agents/1/task.md"));
+    let cfg_before = read(&swarm.run.join("config.json"));
+    let inbox1 = swarm.run.join("agents/1/inbox");
+    std::fs::set_permissions(&inbox1, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod inbox 0500");
+
+    let mod_out = swarm
+        .command("modify")
+        .args([
+            "1",
+            "--brief",
+            brief_v2.to_str().expect("brief_v2 str"),
+            "--message",
+            "Should fail before stopping",
+            "--restart",
+        ])
+        .output()
+        .expect("modify --restart on unwritable inbox");
+    assert!(
+        !mod_out.status.success(),
+        "modify --restart must fail when inbox is unwritable"
+    );
+    assert!(
+        swarm.events_named("agent_modified").is_empty(),
+        "failed modify --restart must not emit agent_modified"
+    );
+    assert_eq!(swarm.events_named("agent_start").len(), 1);
+    assert_eq!(read(&swarm.work(1, "a1_pid")), pid_before);
+    assert_eq!(read(&swarm.run.join("agents/1/task.md")), task_before);
+    assert_eq!(read(&swarm.run.join("config.json")), cfg_before);
+
+    std::fs::set_permissions(&inbox1, std::fs::Permissions::from_mode(0o700))
+        .expect("restore inbox 0700");
+    signal(&child, "INT");
+    exited(&mut child);
+    swarm.wait_end("interrupted");
+
+    let (port, seen) = spawn_concurrent_mock_model_server(|body, _idx| {
+        let input = body["input"].as_array().expect("input array");
+        let first_text = input[0]["content"][0]["text"].as_str().unwrap_or("");
+        if first_text.contains("Fresh leg 3 with message.") {
+            return (
+                200,
+                "text/event-stream",
+                openai_sse_bash(
+                    "l3_a1",
+                    "mkfifo l3_g1 && touch leg3_a1_started && read _ < l3_g1",
+                ),
+            );
+        }
+        if first_text.contains("Fresh leg 3 brief only.") {
+            return (
+                200,
+                "text/event-stream",
+                openai_sse_bash(
+                    "l3_a2",
+                    "mkfifo l3_g2 && touch leg3_a2_started && read _ < l3_g2",
+                ),
+            );
+        }
+        if first_text.contains("Keep swarm alive.") {
+            return (
+                200,
+                "text/event-stream",
+                openai_sse_bash(
+                    "keep",
+                    "mkfifo keep_g && touch keeper_ready && read _ < keep_g",
+                ),
+            );
+        }
+        let has_tool = input
+            .iter()
+            .any(|item| item["type"] == "function_call_output");
+        if !has_tool {
+            (200, "text/event-stream", openai_sse_bash("work", "true"))
+        } else {
+            (
+                200,
+                "text/event-stream",
+                openai_sse_message("Done with empty leg."),
+            )
+        }
+    });
+
+    let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0));
+    write_valid_openai_auth(&base);
+
+    let b_rot = base.brief("rot.md", b"Rotate empty legs.\n");
+    let b_keep = base.brief("keep.md", b"Keep swarm alive.\n");
+    let b_leg3_msg = base.brief("leg3_msg.md", b"Fresh leg 3 with message.\n");
+    let b_leg3_only = base.brief("leg3_only.md", b"Fresh leg 3 brief only.\n");
+    let swarm2 = base.with(
+        "agents",
+        json!([
+            { "name": "rot1", "count": 1, "brief": &b_rot },
+            { "name": "rot2", "count": 1, "brief": &b_rot },
+            { "name": "keeper", "count": 1, "brief": &b_keep },
+        ]),
+    );
+
+    let mut child2 = swarm2.spawn();
+    wait_for("agents 1 and 2 quiesced on unstarted leg 3", || {
+        swarm2.work(3, "keeper_ready").exists()
+            && swarm2
+                .events_named("leg_reset")
+                .iter()
+                .filter(|ev| ev["agent"] == 1)
+                .count()
+                == 2
+            && swarm2
+                .events_named("leg_reset")
+                .iter()
+                .filter(|ev| ev["agent"] == 2)
+                .count()
+                == 2
+    });
+
+    let mod1 = swarm2
+        .command("modify")
+        .args([
+            "1",
+            "--brief",
+            b_leg3_msg.to_str().expect("b_leg3_msg str"),
+            "--message",
+            "Fresh leg 3 note.",
+        ])
+        .output()
+        .expect("modify unstarted leg 3 with brief and message");
+    assert!(
+        mod1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod1.stderr)
+    );
+
+    let mod2 = swarm2
+        .command("modify")
+        .args([
+            "2",
+            "--brief",
+            b_leg3_only.to_str().expect("b_leg3_only str"),
+        ])
+        .output()
+        .expect("modify unstarted leg 3 with brief only");
+    assert!(
+        mod2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod2.stderr)
+    );
+
+    wait_for(
+        "both unstarted leg 3 agents woke and started turn 0",
+        || swarm2.work(1, "leg3_a1_started").exists() && swarm2.work(2, "leg3_a2_started").exists(),
+    );
+
+    let recorded = seen.lock().expect("lock seen");
+    let extract_users = |req: &Value| -> Vec<String> {
+        req["input"]
+            .as_array()
+            .expect("input array")
+            .iter()
+            .filter_map(|item| {
+                (item["role"] == "user")
+                    .then(|| item["content"][0]["text"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect()
+    };
+    let a1_leg3_req = recorded
+        .iter()
+        .find(|req| {
+            extract_users(req)
+                .first()
+                .is_some_and(|t| t.contains("Fresh leg 3 with message."))
+        })
+        .expect("agent 1 leg 3 request");
+    let a1_users = extract_users(a1_leg3_req);
+    assert_eq!(
+        a1_users.len(),
+        2,
+        "unstarted leg 3 with --brief + --message must not duplicate task body: {a1_users:?}"
+    );
+    assert_eq!(a1_users[1], "Fresh leg 3 note.\n");
+
+    let a2_leg3_req = recorded
+        .iter()
+        .find(|req| {
+            extract_users(req)
+                .first()
+                .is_some_and(|t| t.contains("Fresh leg 3 brief only."))
+        })
+        .expect("agent 2 leg 3 request");
+    let a2_users = extract_users(a2_leg3_req);
+    assert_eq!(
+        a2_users.len(),
+        1,
+        "unstarted leg 3 with --brief alone must wake with task.md only and no duplicate inbox: {a2_users:?}"
+    );
+    drop(recorded);
+
+    let stop2 = swarm2.command("stop").output().expect("stop swarm2");
+    assert!(
+        stop2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop2.stderr)
+    );
+    exited(&mut child2);
+    swarm2.wait_end("interrupted");
+}

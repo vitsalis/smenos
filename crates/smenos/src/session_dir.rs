@@ -17,15 +17,15 @@ use crate::fs_safe::{
     CleanupMode, chmod_dir_nofollow, ensure_not_directory_at, ensure_owner_rwx_io,
     is_atomic_write_temp_name, is_real_dir_nofollow, next_untrusted_cleanup_path,
     open_append_regular_in_dir_nofollow, open_dir_in_dir_nofollow_opt, open_dir_nofollow,
-    open_regular_in_dir_nofollow, open_regular_in_dir_nofollow_opt, proc_fd_child_path,
-    read_dir_at, read_regular_at_capped, read_regular_nofollow, read_regular_nofollow_optional,
-    remove_agent_tmp_directory, remove_dir_all_safe, remove_file_if_exists, remove_untrusted_dir,
-    sweep_agent_tmp_quarantines, sweep_quarantined_children, visit_regular_lines_streaming,
-    write_atomic_in_dir_nofollow,
+    open_regular_in_dir_nofollow, open_regular_in_dir_nofollow_opt, probe_dir_writable_nofollow,
+    proc_fd_child_path, read_dir_at, read_regular_at_capped, read_regular_nofollow,
+    read_regular_nofollow_optional, remove_agent_tmp_directory, remove_dir_all_safe,
+    remove_file_if_exists, remove_untrusted_dir, sweep_agent_tmp_quarantines,
+    sweep_quarantined_children, visit_regular_lines_streaming, write_atomic_in_dir_nofollow,
 };
 use crate::proxy::Proxy;
 use crate::spool;
-use agent::{open_append_jsonl_nofollow, read_file_bounded};
+use agent::{SESSION_FILE_BYTES_MAX, open_append_jsonl_nofollow, read_file_bounded};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
@@ -56,7 +56,6 @@ const OUTPUT_TAIL_READ_BYTES_MAX: u64 = 65_536;
 const MARKER_READ_BYTES_MAX: u64 = 256;
 const SESSION_META_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
 pub(crate) const LIVE_BRIEF_BYTES_MAX: u64 = 1024 * 1024;
-const LIVE_TASK_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionLegMarker {
@@ -372,6 +371,45 @@ fn commit_session_files_with(
     Ok(())
 }
 
+pub(crate) fn validate_task_bytes(next_task: &str) -> Result<(), String> {
+    if next_task.len() as u64 > SESSION_FILE_BYTES_MAX {
+        return Err(format!(
+            "task instructions exceed the {SESSION_FILE_BYTES_MAX}-byte agent session file limit ({} bytes); shorten brief.md, role brief, or slot brief",
+            next_task.len()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_inbox_bytes(text: &str) -> Result<(), String> {
+    if text.len() as u64 > SESSION_FILE_BYTES_MAX {
+        return Err(format!(
+            "inbox message exceeds the {SESSION_FILE_BYTES_MAX}-byte agent session file limit ({} bytes); shorten --brief or --message",
+            text.len()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn session_task_differs(
+    run: &Path,
+    agent: u32,
+    next_task: &str,
+) -> Result<bool, String> {
+    validate_task_bytes(next_task)?;
+    let session = session_directory(run, agent);
+    let session_dir = open_dir_nofollow(&session)?;
+    ensure_not_directory_at(&session_dir, &session, TASK_FILE_NAME)?;
+    let read_limit = (next_task.len() as u64)
+        .saturating_add(1)
+        .max(SESSION_FILE_BYTES_MAX);
+    let previous_task = read_regular_at_capped(&session_dir, &session, TASK_FILE_NAME, read_limit)?;
+    Ok(match &previous_task {
+        Some(previous) => previous.as_slice() != next_task.as_bytes(),
+        None => true,
+    })
+}
+
 pub(crate) fn write_session_files(
     run: &Path,
     agent: u32,
@@ -379,6 +417,7 @@ pub(crate) fn write_session_files(
     prompt: &str,
     session_config: &agent::SessionConfig,
 ) -> Result<bool, String> {
+    validate_task_bytes(next_task)?;
     let session = session_directory(run, agent);
     let session_dir = open_dir_nofollow(&session)?;
     for name in [CONFIG_FILE_NAME, PROMPT_FILE_NAME, TASK_FILE_NAME] {
@@ -400,11 +439,11 @@ pub(crate) fn write_session_files(
         &session_dir,
         &session,
         PROMPT_FILE_NAME,
-        LIVE_TASK_READ_BYTES_MAX,
+        SESSION_FILE_BYTES_MAX,
     )?;
     let read_limit = (next_task.len() as u64)
         .saturating_add(1)
-        .max(LIVE_TASK_READ_BYTES_MAX);
+        .max(SESSION_FILE_BYTES_MAX);
     let previous_task = read_regular_at_capped(&session_dir, &session, TASK_FILE_NAME, read_limit)?;
     let changed = match &previous_task {
         Some(previous) => previous.as_slice() != next_task.as_bytes(),
@@ -493,7 +532,9 @@ fn open_and_prepare_session_dir(run: &Path, agent: u32) -> Result<(PathBuf, File
 }
 
 pub(crate) fn prepare_session_for_modify(run: &Path, agent: u32) -> Result<(), String> {
-    let _ = open_and_prepare_session_dir(run, agent)?;
+    let (session, session_dir) = open_and_prepare_session_dir(run, agent)?;
+    let inbox_dir = ensure_session_subdir_at(&session_dir, &session, INBOX_DIRECTORY_NAME)?;
+    probe_dir_writable_nofollow(&inbox_dir, &session.join(INBOX_DIRECTORY_NAME))?;
     Ok(())
 }
 
@@ -507,6 +548,7 @@ pub(crate) fn prepare_session_for_start(run: &Path, agent: u32) -> Result<(File,
 }
 
 pub(crate) fn inbox_put_to_session(session: &Path, kind: &str, text: &str) -> Result<(), String> {
+    validate_inbox_bytes(text)?;
     let session_dir = open_dir_nofollow(session)?;
     let inbox = session.join(INBOX_DIRECTORY_NAME);
     let inbox_dir = ensure_session_subdir_at(&session_dir, session, INBOX_DIRECTORY_NAME)?;
@@ -548,7 +590,7 @@ pub(crate) fn read_existing_seeded_line(
         &session_dir,
         session,
         TASK_FILE_NAME,
-        LIVE_TASK_READ_BYTES_MAX,
+        SESSION_FILE_BYTES_MAX,
     )?
     else {
         return Ok(None);
