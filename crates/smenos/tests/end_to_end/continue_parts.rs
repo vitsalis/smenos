@@ -94,7 +94,7 @@ if ls "$session"/inbox/*-continues.md >/dev/null 2>&1; then
 fi
 exit 1"#;
     let unchanged = "The run continues.\n";
-    let changed = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
+    let changed_header = "The run continues. Your task instructions changed. Follow these updated task instructions (superseding any earlier task instructions or brief) before your next step:\n\n";
 
     let swarm = Swarm::new(&[script, script, script]);
     let brief_one = swarm.brief("one.md", b"Try primes.\n");
@@ -127,21 +127,27 @@ exit 1"#;
 
     std::fs::write(&brief_one, "Try even numbers.\n").expect("update brief one");
     swarm.continued("agents_ended");
-    assert_eq!(read(&swarm.work(1, "continues-3")), changed);
-    assert_eq!(read(&swarm.work(2, "continues-3")), unchanged);
     let task_one = read(&swarm.run.join("agents/1/task.md"));
     assert!(
         task_one.ends_with("\n\n## Brief\n\nTry even numbers.\n"),
         "{task_one}"
     );
+    assert_eq!(
+        read(&swarm.work(1, "continues-3")),
+        format!("{changed_header}{task_one}")
+    );
+    assert_eq!(read(&swarm.work(2, "continues-3")), unchanged);
 
     std::fs::write(swarm.package.join("brief.md"), "Find the largest number.\n")
         .expect("update problem");
     swarm.continued("agents_ended");
     for agent in [1, 2] {
-        assert_eq!(read(&swarm.work(agent, "continues-4")), changed);
         let task = read(&swarm.run.join(format!("agents/{agent}/task.md")));
         assert!(task.starts_with("Find the largest number.\n"), "{task}");
+        assert_eq!(
+            read(&swarm.work(agent, "continues-4")),
+            format!("{changed_header}{task}")
+        );
     }
 
     let brief_three = swarm.brief("three.md", b"Try cubes.\n");
@@ -1073,4 +1079,215 @@ fn agent_memory_bytes_refuses_before_starting_when_user_systemd_is_unavailable()
     );
     assert!(!swarm.run.join("agents").exists());
     assert!(!swarm.run.join("journal.jsonl").exists());
+}
+
+#[test]
+fn continue_prevalidates_all_slots_before_writing_task_md_and_at_notice_boundary() {
+    let script = r#"
+echo start >> starts
+n=$(wc -l < starts)
+if ls "$session"/inbox/*-continues.md >/dev/null 2>&1; then
+  cat "$session"/inbox/*-continues.md > "continues-$n"
+  rm "$session"/inbox/*-continues.md
+fi
+exit 1"#;
+    let swarm = Swarm::new(&[script, script]);
+    let mut big_pkg_brief = String::from("Base package problem.\n");
+    big_pkg_brief.push_str(&"p".repeat(3_500_000));
+    big_pkg_brief.push('\n');
+    std::fs::write(swarm.package.join("brief.md"), &big_pkg_brief)
+        .expect("write 3.5MiB package brief");
+    let brief_one = swarm.brief("one.md", b"Brief 1 v1.\n");
+    let brief_two = swarm.brief("two.md", b"Brief 2 v1.\n");
+    let swarm = swarm.with(
+        "agents",
+        json!([
+            { "name": "scout", "brief": &brief_one },
+            { "name": "builder", "brief": &brief_two },
+        ]),
+    );
+    swarm.ended_failed("agents_ended");
+    let task1_v1 = read(&swarm.run.join("agents/1/task.md"));
+    let task2_v1 = read(&swarm.run.join("agents/2/task.md"));
+    assert!(task1_v1.contains("Brief 1 v1."));
+    assert!(task2_v1.contains("Brief 2 v1."));
+
+    std::fs::write(&brief_one, "Brief 1 updated v2.\n").expect("edit brief 1 to v2");
+    std::fs::write(&brief_two, format!("{}\n", "x".repeat(900_000))).expect("oversize brief 2");
+    let err_slot2 = swarm.refuses("continue", &[]);
+    assert!(
+        err_slot2.contains("4194304") || err_slot2.contains("session file limit"),
+        "expected oversized slot 2 rejection, got: {err_slot2}"
+    );
+    assert!(
+        read(&swarm.run.join("agents/1/task.md")) == task1_v1,
+        "failed continue must not overwrite agent 1 task.md before validating agent 2"
+    );
+    assert!(read(&swarm.run.join("agents/2/task.md")) == task2_v1);
+
+    std::fs::write(&brief_two, "Brief 2 v1.\n").expect("restore brief 2");
+    swarm.continued("agents_ended");
+    let a1_part2_inbox = read(&swarm.work(1, "continues-2"));
+    assert!(
+        a1_part2_inbox.contains("Brief 1 updated v2.")
+            && !a1_part2_inbox.contains("$SMENOS_SESSION/task.md"),
+        "retry continue must still deliver agent 1 updated brief inline: {a1_part2_inbox}"
+    );
+    assert_eq!(read(&swarm.work(2, "continues-2")), "The run continues.\n");
+
+    let task1_v2 = read(&swarm.run.join("agents/1/task.md"));
+    let base_without_brief_len = task1_v2
+        .find("\n## Brief\n\n")
+        .expect("task1 has brief section");
+    let edge_fill_len = (agent::SESSION_FILE_BYTES_MAX as usize)
+        .saturating_sub(base_without_brief_len)
+        .saturating_sub(32);
+    std::fs::write(&brief_one, format!("{}\n", "e".repeat(edge_fill_len)))
+        .expect("write boundary brief 1");
+    let err_edge = swarm.refuses("continue", &[]);
+    assert!(
+        err_edge.contains("4194304") || err_edge.contains("session file limit"),
+        "expected boundary inline notice rejection, got: {err_edge}"
+    );
+    assert!(
+        read(&swarm.run.join("agents/1/task.md")) == task1_v2,
+        "boundary notice failure must leave agent 1 task.md untouched on disk"
+    );
+
+    std::fs::write(&brief_one, "Brief 1 v3 after boundary.\n").expect("shorten brief 1 to v3");
+    swarm.continued("agents_ended");
+    let a1_part3_inbox = read(&swarm.work(1, "continues-3"));
+    assert!(
+        a1_part3_inbox.contains("Brief 1 v3 after boundary.")
+            && !a1_part3_inbox.contains("$SMENOS_SESSION/task.md"),
+        "retry after boundary rejection must deliver v3 inline: {a1_part3_inbox}"
+    );
+}
+
+#[test]
+fn continue_delivers_edited_brief_when_deferred_referee_reset_is_forgiven_live() {
+    let (port, seen) = spawn_mock_model_server(|body, call_idx| {
+        let input_str = body["input"].to_string();
+        if input_str.contains("Continue.") || input_str.contains("The run continues.") {
+            let cmd = "mkfifo p2_gate && touch resumed_ready && read _ < p2_gate";
+            return (200, "text/event-stream", openai_sse_bash("r_p2", cmd));
+        }
+        match call_idx {
+            0 => (
+                200,
+                "text/event-stream",
+                openai_sse_bash(
+                    "r1",
+                    "echo 'hold ref1 10' > answer && submit answer > /dev/null && touch sub1_sent",
+                ),
+            ),
+            _ => (
+                200,
+                "text/event-stream",
+                openai_sse_bash(
+                    "r2",
+                    "mkfifo hold_gate && touch hold_ready && read _ < hold_gate",
+                ),
+            ),
+        }
+    });
+
+    let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
+        .with("sandbox", json!("bwrap"))
+        .with("minutes", json!(5.0))
+        .with("budget_dollars", json!(50.0));
+    write_valid_openai_auth(&base);
+
+    let brief_path = base.brief("deferred_ref.md", b"Initial deferred referee brief.\n");
+    let swarm = base.with(
+        "agents",
+        json!([{ "name": "solo", "count": 1, "brief": &brief_path }]),
+    );
+    swarm.config_write();
+
+    let mut supervisor = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .env("SMENOS_CONFIG_DIR", swarm.root.join("smenos-config"))
+        .args(["supervise", "run"])
+        .arg(&swarm.run)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start supervisor");
+
+    wait_for("submission 1 in flight in judge and turn 2 paused", || {
+        swarm.package.join("started-ref1").exists()
+            && swarm.work(1, "sub1_sent").exists()
+            && swarm.work(1, "hold_ready").exists()
+    });
+    signal(&supervisor, "KILL");
+    exited(&mut supervisor);
+
+    let mut journal_text = read(&swarm.run.join("journal.jsonl"));
+    journal_text.push_str(
+        &json!({
+            "event": "agent_waiting_cap",
+            "at": 1_700_000_000_u64,
+            "agent": 1,
+            "leg": 1,
+            "reason": "referee",
+            "diagnosis": "stalled",
+            "valid_at_defer": 0,
+        })
+        .to_string(),
+    );
+    journal_text.push('\n');
+    std::fs::write(swarm.run.join("journal.jsonl"), journal_text)
+        .expect("append deferred referee agent_waiting_cap");
+
+    std::fs::write(&brief_path, "Edited brief for forgiven deferred referee.\n")
+        .expect("edit brief before continue");
+    std::fs::write(swarm.package.join("open-ref1"), "").expect("release judge ref1");
+
+    let mut cont = swarm
+        .command("continue")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("continue after deferred referee crash");
+
+    wait_for(
+        "forgiven leg 1 resumed after submission settled valid",
+        || swarm.work(1, "resumed_ready").exists(),
+    );
+    assert!(
+        swarm.events_named("leg_reset").is_empty(),
+        "forgiven referee reset must stay on leg 1"
+    );
+
+    let recorded = seen.lock().expect("lock seen");
+    let last_req = recorded.last().expect("part 2 request");
+    let req_users: Vec<String> = last_req["input"]
+        .as_array()
+        .expect("part 2 input array")
+        .iter()
+        .filter_map(|item| {
+            (item["role"] == "user")
+                .then(|| item["content"][0]["text"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    assert!(
+        req_users.iter().any(
+            |msg| msg.contains("Edited brief for forgiven deferred referee.")
+                && !msg.contains("$SMENOS_SESSION/task.md")
+        ),
+        "forgiven leg 1 must receive edited brief inline on continue: {req_users:?}"
+    );
+    drop(recorded);
+
+    let stop_out = swarm.command("stop").output().expect("stop part 2");
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    exited(&mut cont);
+    wait_for("part 2 ended", || swarm.events_named("end").len() == 2);
 }

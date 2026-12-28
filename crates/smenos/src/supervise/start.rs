@@ -1,9 +1,9 @@
 use super::{
-    Agent, AgentLaunch, INBOX_CONTINUES, INBOX_CONTINUES_TASK_CHANGED, INBOX_PART_KIND,
+    Agent, AgentLaunch, INBOX_CONTINUES, INBOX_CONTINUES_TASK_CHANGED_HEADER, INBOX_PART_KIND,
     JUDGE_BATON_DIRECTORY_NAME, LegResetReason, LegState, Life, Part, Phase, Reason,
     STARTING_RECORD_NUMBER, Setup, Standing, Supervisor, WrapUp, agent_credential,
     control::{ControlSocket, canonicalize_run_cli},
-    custom_agent_inside_package_error,
+    custom_agent_inside_package_error, format_task_changed_notice,
     leg_ops::should_forgive_deferred_referee_reset,
     lifecycle::inbox_deliver,
     prior::{LEGACY_REFEREE_WATERMARK_SENTINEL, prior},
@@ -30,7 +30,8 @@ use crate::session_dir::{
     link_bin_command, lock_run_exclusive, open_journal_append, open_journal_create_new,
     paths_overlap, read_existing_seeded_line, reset_agent_spool_directory,
     retire_session_directory, session_directory, session_matches_expected_leg,
-    sweep_agents_directory, sweep_inbox_atomic_temp_files, trace_file_len, write_session_leg,
+    session_task_differs, sweep_agents_directory, sweep_inbox_atomic_temp_files, trace_file_len,
+    validate_task_bytes, write_session_leg,
 };
 use crate::spend::{
     AgentEpoch, AgentJournal, add_finite_dollars, agent_spend_state, budget_cap_reached,
@@ -596,40 +597,65 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             || vec![None; agents.len()],
             |p| p.pending_waiting_caps.clone(),
         );
-    let mut task_changed_flags: Vec<bool> = vec![false; agents.len()];
+    let mut task_changed_notices: Vec<Option<String>> = vec![None; agents.len()];
     let mut notices: Vec<Option<String>> = Vec::new();
     if !is_drain {
+        let mut planned_changes: Vec<Option<String>> = Vec::with_capacity(agents.len());
+        for (agent, fresh, _) in &agents {
+            let next_task = setup.task(
+                agent.number,
+                agent.leg.current,
+                agent.leg.seeded_line.as_deref(),
+                setup.effective_brief(agent.number),
+            )?;
+            validate_task_bytes(&next_task)?;
+            let changed_notice = if *fresh || agent.leg.starts == 0 {
+                None
+            } else if session_task_differs(&setup.run, agent.number, &next_task)? {
+                Some(format_task_changed_notice(
+                    INBOX_CONTINUES_TASK_CHANGED_HEADER,
+                    &next_task,
+                    None,
+                )?)
+            } else {
+                None
+            };
+            planned_changes.push(changed_notice);
+        }
         notices.reserve(agents.len());
-        for (idx, (agent, fresh, _)) in agents.iter().enumerate() {
+        for (idx, ((agent, fresh, _), changed_notice)) in
+            agents.iter().zip(planned_changes).enumerate()
+        {
             let notice = if *fresh {
                 write_session_leg(&setup.run, agent.number, SessionLegMarker::Unseeded)?;
                 create_session_subdirs(&setup.run, agent.number)?;
-                setup.session_refresh(
+                let _ = setup.session_refresh(
                     agent.number,
                     agent.leg.current,
                     agent.leg.seeded_line.as_deref(),
                 )?;
                 None
             } else {
-                let changed = setup.session_refresh(
+                let _ = setup.session_refresh(
                     agent.number,
                     agent.leg.current,
                     agent.leg.seeded_line.as_deref(),
                 )?;
-                task_changed_flags[idx] = changed;
+                task_changed_notices[idx].clone_from(&changed_notice);
                 write_session_leg(
                     &setup.run,
                     agent.number,
                     SessionLegMarker::Leg(agent.leg.current),
                 )?;
-                if pending_waiting_caps
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .is_some()
+                if agent.leg.starts == 0
+                    || pending_waiting_caps
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .is_some()
                 {
                     None
-                } else if changed {
-                    Some(INBOX_CONTINUES_TASK_CHANGED.to_owned())
+                } else if let Some(notice) = changed_notice {
+                    Some(notice)
                 } else {
                     Some(INBOX_CONTINUES.to_owned())
                 }
@@ -865,7 +891,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                 if fresh {
                     supervisor.seed_leg_workspace(index)?;
                     supervisor.write_leg_carryover_files(index)?;
-                    supervisor.setup.session_refresh(
+                    let _ = supervisor.setup.session_refresh(
                         supervisor.agents[index].number,
                         supervisor.agents[index].leg.current,
                         supervisor.agents[index].leg.seeded_line.as_deref(),
@@ -894,30 +920,36 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                             supervisor.leg_settled_valid_submissions(number, current_leg),
                         );
                     if forgiven {
-                        let text = if task_changed_flags[index] {
-                            INBOX_CONTINUES_TASK_CHANGED
-                        } else {
-                            INBOX_CONTINUES
-                        };
+                        let text = task_changed_notices[index]
+                            .as_deref()
+                            .unwrap_or(INBOX_CONTINUES);
                         inbox_deliver(&mut supervisor.agents[index], INBOX_PART_KIND, text)?;
                         supervisor.sync_slot_leg_baton(index, true)?;
-                        supervisor.setup.session_refresh(
+                        let _ = supervisor.setup.session_refresh(
                             number,
                             current_leg,
                             supervisor.agents[index].leg.seeded_line.as_deref(),
                         )?;
                         supervisor.agent_start(index)?;
-                    } else if let Some(reason) = supervisor.begin_or_defer_cap_reset_with_valid(
-                        index,
-                        reset_reason,
-                        None,
-                        valid_at_defer,
-                    )? {
-                        return supervisor.finish(reason);
+                    } else {
+                        if matches!(reset_reason, LegResetReason::Referee { .. })
+                            && supervisor.has_unsettled_submission(number, current_leg)
+                            && let Some(text) = task_changed_notices[index].as_deref()
+                        {
+                            inbox_deliver(&mut supervisor.agents[index], INBOX_PART_KIND, text)?;
+                        }
+                        if let Some(reason) = supervisor.begin_or_defer_cap_reset_with_valid(
+                            index,
+                            reset_reason,
+                            None,
+                            valid_at_defer,
+                        )? {
+                            return supervisor.finish(reason);
+                        }
                     }
                 } else {
                     supervisor.sync_slot_leg_baton(index, true)?;
-                    supervisor.setup.session_refresh(
+                    let _ = supervisor.setup.session_refresh(
                         supervisor.agents[index].number,
                         supervisor.agents[index].leg.current,
                         supervisor.agents[index].leg.seeded_line.as_deref(),

@@ -585,8 +585,11 @@ impl Supervisor {
         }
         self.seed_leg_workspace(index)?;
         self.write_leg_carryover_files(index)?;
-        self.setup
-            .session_refresh(agent, leg, self.agents[index].leg.seeded_line.as_deref())?;
+        let _ = self.setup.session_refresh(
+            agent,
+            leg,
+            self.agents[index].leg.seeded_line.as_deref(),
+        )?;
         if let Some(notice) = self.agents[index].leg.pending_initial_notice.as_deref() {
             inbox_put_to_session(&self.agents[index].session, INBOX_MODIFY_KIND, notice)?;
         }

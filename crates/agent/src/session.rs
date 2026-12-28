@@ -24,7 +24,7 @@ const OUTPUT_FILE_NAME: &str = "state/output";
 const KEPT_OUTPUTS_DIRECTORY_NAME: &str = "outputs";
 const KEPT_TRANSCRIPTS_DIRECTORY_NAME: &str = "transcripts";
 const PRIVATE_MODE: u32 = 0o600;
-const SESSION_FILE_BYTES_MAX: u64 = 4 * 1024 * 1024;
+pub const SESSION_FILE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const TRANSCRIPT_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
 #[cfg(all(

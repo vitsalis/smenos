@@ -57,8 +57,10 @@ const INBOX_LEG_SUMMARY_LIMIT_KIND: &str = "leg-summary-limit";
 const INBOX_CONTINUE_IMMEDIATE: &str = "Continue.\n";
 const INBOX_CONTINUES: &str = "The run continues.\n";
 const INBOX_CONTINUES_BACKOFF: &str = "The run continues. Do not end your turn just to wait, poll, or reset context (ending a turn does not reset $SMENOS_SESSION/transcript.json); pick concrete work consistent with your role and work in work/.\n";
-const INBOX_CONTINUES_TASK_CHANGED: &str = "The run continues. Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
-const INBOX_MODIFIED_TASK_CHANGED: &str = "Your task instructions in $SMENOS_SESSION/task.md changed; read $SMENOS_SESSION/task.md before your next step.\n";
+const INBOX_CONTINUES_TASK_CHANGED_HEADER: &str = "The run continues. Your task instructions changed. Follow these updated task instructions (superseding any earlier task instructions or brief) before your next step:\n\n";
+const INBOX_MODIFIED_TASK_CHANGED_HEADER: &str = "Your task instructions changed. Follow these updated task instructions (superseding any earlier task instructions or brief) before your next step:\n\n";
+const INBOX_MODIFIED_BRIEF_CLEARED_HEADER: &str = "Your task instructions changed: your previous slot brief has been cleared. Follow these updated task instructions (superseding any earlier task instructions or brief) before your next step:\n\n";
+const INBOX_OPERATOR_MESSAGE_DELIMITER: &str = "\n---\n\n## Operator Message\n\n";
 const INBOX_REFUSAL_RECOVERY: &str = "Your session transcript was reset to a clean slate while preserving all files in work/. Inspect work/ and continue directly with concrete technical definitions, verification, and code.\n";
 const INBOX_PERSIST_CONTINUE: &str = "This leg is below its minimum progress floor, and your files in work/ remain intact. Do not end your turn to rotate legs early: record any counterexample, failed reduction, or obstruction in LEG_SUMMARY.md, then either repair the missing step or test an orthogonal construction in work/.\n";
 const INBOX_WRAP_UP_EXIT: &str = "If your current line of work is complete, call `submit` ONLY if you already have a candidate that passes all package validity checks; otherwise reply without tool calls on this turn to cleanly rotate to a fresh leg.\n";
@@ -70,6 +72,35 @@ const STARTING_RECORD_NUMBER: u64 = 0;
 const SECONDS_PER_MINUTE: u64 = 60;
 const JUDGE_BATON_DIRECTORY_NAME: &str = "judge-baton";
 const DEFAULT_AGENT_PROMPT: &str = include_str!("../../agent/prompt.md");
+
+pub(super) fn format_task_changed_notice(
+    header: &str,
+    task_text: &str,
+    operator_message: Option<&str>,
+) -> Result<String, String> {
+    let trimmed_task = task_text.trim_end_matches('\n');
+    let mut notice = String::with_capacity(
+        header.len()
+            + trimmed_task.len()
+            + 1
+            + operator_message.map_or(0, |msg| INBOX_OPERATOR_MESSAGE_DELIMITER.len() + msg.len()),
+    );
+    notice.push_str(header);
+    notice.push_str(trimmed_task);
+    notice.push('\n');
+    if let Some(message) = operator_message {
+        notice.push_str(INBOX_OPERATOR_MESSAGE_DELIMITER);
+        notice.push_str(message);
+    }
+    if notice.len() as u64 > agent::SESSION_FILE_BYTES_MAX {
+        return Err(format!(
+            "updated task notice exceeds the {}-byte agent session file limit ({} bytes); shorten brief.md, role brief, --brief, or --message",
+            agent::SESSION_FILE_BYTES_MAX,
+            notice.len()
+        ));
+    }
+    Ok(notice)
+}
 
 fn continue_wait_seconds() -> u64 {
     std::env::var(TEST_CONTINUE_WAIT_SECONDS_VARIABLE)

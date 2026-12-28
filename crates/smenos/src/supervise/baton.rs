@@ -359,6 +359,60 @@ impl Supervisor {
         Ok(())
     }
 
+    pub(super) fn preview_seeded_line(&self, agent: u32, new_leg: u64) -> Option<String> {
+        let Ok((_, baton_mode, _)) = self.setup.slot_role_baton_leg(agent) else {
+            return None;
+        };
+        if baton_mode != BatonMode::Seed {
+            return None;
+        }
+        match &self.setup.package.manifest.objective {
+            Objective::SingleDirection {
+                direction,
+                min_delta,
+            } => {
+                let best = results::record(&self.results, *direction, *min_delta)?;
+                if best.files.is_empty() {
+                    return None;
+                }
+                let Some(measure) = best.measure() else {
+                    unreachable!(
+                        "valid single-direction record {} has a measure",
+                        best.number
+                    );
+                };
+                Some(format!(
+                    "- Your working directory was seeded with the current record files (measure: {measure})."
+                ))
+            }
+            Objective::ParetoFrontier { .. } => {
+                let ordered = results::frontier_by_crowding(
+                    &self.results,
+                    &self.setup.package.manifest.objective,
+                );
+                if ordered.is_empty() {
+                    return None;
+                }
+                let pick = ((agent as usize - 1) + (new_leg as usize - 1)) % ordered.len();
+                let chosen = ordered[pick];
+                if chosen.files.is_empty() {
+                    return None;
+                }
+                let Some(metrics) = chosen.metrics() else {
+                    unreachable!("valid frontier result {} has metrics", chosen.number);
+                };
+                let formatted = results::format_metrics(metrics);
+                Some(format!(
+                    "- Your working directory was seeded with the files of frontier entry {} ({formatted}).",
+                    chosen.number
+                ))
+            }
+            Objective::Catalog { .. } => {
+                unreachable!("catalog objective rejects baton mode \"seed\"")
+            }
+        }
+    }
+
     pub(super) fn seed_leg_workspace(&mut self, index: usize) -> Result<(), String> {
         self.sync_slot_leg_baton(index, false)?;
         let agent = self.agents[index].number;

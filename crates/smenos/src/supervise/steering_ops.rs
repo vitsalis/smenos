@@ -1,10 +1,11 @@
 use super::{
-    CredentialIdentity, INBOX_MODIFIED_TASK_CHANGED, INBOX_MODIFY_KIND, Life, Phase,
-    SECONDS_PER_MINUTE, Supervisor, WrapUp,
+    CredentialIdentity, INBOX_MODIFIED_BRIEF_CLEARED_HEADER, INBOX_MODIFIED_TASK_CHANGED_HEADER,
+    INBOX_MODIFY_KIND, Life, Phase, SECONDS_PER_MINUTE, Supervisor, WrapUp,
     control::{
         BriefUpdate, ControlReply, LiveAgentUpdate, ResolvedAuthUpdate, ResolvedBriefUpdate,
         validate_add_minutes,
     },
+    format_task_changed_notice,
     leg_ops::{merge_notices, normalize_notice},
     lifecycle::{inbox_deliver, stop_running_agent},
 };
@@ -20,7 +21,7 @@ use crate::events::{EXIT_USAGE_LIMIT, RunEvent};
 use crate::fs_safe::has_control_char;
 use crate::session_dir::{
     LIVE_BRIEF_BYTES_MAX, prepare_session_for_modify, resolve_auth_file_identity,
-    validate_brief_file,
+    session_task_differs, validate_brief_file, validate_inbox_bytes, validate_task_bytes,
 };
 use crate::spend::{AgentEpoch, TokenCounts, budget_cap_reached};
 use std::time::{Duration, Instant};
@@ -584,6 +585,33 @@ impl Supervisor {
         let agent = update.agent;
         let message = update.message.take().map(normalize_notice);
         let index = agent as usize - 1;
+        let Some(new_leg) = self.agents[index].leg.current.checked_add(1) else {
+            return Ok(ControlReply::Error {
+                error: "agent leg counter reached maximum value".to_owned(),
+            });
+        };
+        let candidate_brief = match &brief_update {
+            Some(ResolvedBriefUpdate::Set { text, .. }) => Some(text.as_str()),
+            Some(ResolvedBriefUpdate::Clear) => None,
+            None => self.setup.effective_brief(agent),
+        };
+        let preview_seeded = self.preview_seeded_line(agent, new_leg);
+        let candidate_task =
+            match self
+                .setup
+                .task(agent, new_leg, preview_seeded.as_deref(), candidate_brief)
+            {
+                Ok(task) => task,
+                Err(error) => return Ok(ControlReply::Error { error }),
+            };
+        if let Err(error) = validate_task_bytes(&candidate_task) {
+            return Ok(ControlReply::Error { error });
+        }
+        if let Some(ref msg) = message
+            && let Err(error) = validate_inbox_bytes(msg)
+        {
+            return Ok(ControlReply::Error { error });
+        }
         let snapshot = match self.stop_and_drain_for_leg_retirement(index) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -757,42 +785,89 @@ impl Supervisor {
         let saved_brief_override = self.setup.brief_overrides.get(&agent).cloned();
         let saved_credential = self.agents[index].credential.clone();
         let current_leg = self.agents[index].leg.current;
-        let rollback = |sup: &mut Self| {
-            sup.setup.config = saved_config;
-            match saved_brief_override {
+        let rollback_state = |sup: &mut Self| {
+            sup.setup.config = saved_config.clone();
+            match &saved_brief_override {
                 Some(value) => {
-                    sup.setup.brief_overrides.insert(agent, value);
+                    sup.setup.brief_overrides.insert(agent, value.clone());
                 }
                 None => {
                     sup.setup.brief_overrides.remove(&agent);
                 }
             }
-            sup.agents[index].credential = saved_credential;
+            sup.agents[index].credential = saved_credential.clone();
+        };
+        let rollback = |sup: &mut Self| {
+            rollback_state(sup);
             sup.setup.restore_session_config(
                 agent,
                 current_leg,
                 sup.agents[index].leg.seeded_line.as_deref(),
             );
         };
+        let brief_cleared = matches!(brief_update, Some(ResolvedBriefUpdate::Clear));
+        let unstarted_leg = self.agents[index].leg.starts == 0;
+        let header = if brief_cleared {
+            INBOX_MODIFIED_BRIEF_CLEARED_HEADER
+        } else {
+            INBOX_MODIFIED_TASK_CHANGED_HEADER
+        };
         self.apply_slot_updates(update, brief_update, None);
-        let task_changed = match self.setup.session_refresh(
+        let next_task = match self.setup.task(
+            agent,
+            current_leg,
+            self.agents[index].leg.seeded_line.as_deref(),
+            self.setup.effective_brief(agent),
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                rollback_state(self);
+                return Ok(ControlReply::Error { error });
+            }
+        };
+        let pre_changed = match session_task_differs(&self.setup.run, agent, &next_task) {
+            Ok(changed) => changed,
+            Err(error) => {
+                rollback_state(self);
+                return Ok(ControlReply::Error { error });
+            }
+        };
+        let mut notice = if pre_changed && !unstarted_leg {
+            match format_task_changed_notice(header, &next_task, message.as_deref()) {
+                Ok(formatted) => formatted,
+                Err(error) => {
+                    rollback_state(self);
+                    return Ok(ControlReply::Error { error });
+                }
+            }
+        } else {
+            message.clone().unwrap_or_default()
+        };
+        if !notice.is_empty()
+            && let Err(error) = validate_inbox_bytes(&notice)
+        {
+            rollback_state(self);
+            return Ok(ControlReply::Error { error });
+        }
+        let (task_changed, refreshed_task) = match self.setup.session_refresh(
             agent,
             current_leg,
             self.agents[index].leg.seeded_line.as_deref(),
         ) {
-            Ok(changed) => changed,
+            Ok(result) => result,
             Err(error) => {
                 rollback(self);
                 return Ok(ControlReply::Error { error });
             }
         };
-
-        let mut notice = String::new();
-        if task_changed {
-            notice.push_str(INBOX_MODIFIED_TASK_CHANGED);
-        }
-        if let Some(ref message) = message {
-            notice.push_str(message);
+        if task_changed && !pre_changed && !unstarted_leg {
+            notice = match format_task_changed_notice(header, &refreshed_task, message.as_deref()) {
+                Ok(formatted) => formatted,
+                Err(error) => {
+                    rollback(self);
+                    return Ok(ControlReply::Error { error });
+                }
+            };
         }
 
         if !need_restart
@@ -812,6 +887,9 @@ impl Supervisor {
             self.agents[index].leg.last_referee_tool_calls = self.agents[index].journal.tool_calls;
             self.agents[index].leg.last_referee_check_at = Instant::now();
             self.agents[index].zero_sub_completed_streak = 0;
+            if !need_restart && let Life::WaitingContinue { after } = &mut self.agents[index].life {
+                *after = Instant::now();
+            }
             match &mut self.agents[index].leg.wrap_up {
                 WrapUp::PersistPending { .. }
                 | WrapUp::PersistPrompted { .. }

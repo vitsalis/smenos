@@ -228,11 +228,11 @@ impl Setup {
         agent: u32,
         current_leg: u64,
         seeded_line: Option<&str>,
+        brief: Option<&str>,
     ) -> Result<String, String> {
         let config = &self.config;
         let run = &self.run;
         let (role_name, baton_mode, _) = self.slot_role_baton_leg(agent)?;
-        let brief = self.effective_brief(agent);
         let submit_fact = format!(
             "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
         );
@@ -397,19 +397,20 @@ impl Setup {
         agent: u32,
         current_leg: u64,
         seeded_line: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, String), String> {
         let slot = self.config.slot(agent);
         let session_config = self
             .config
             .agent_config(slot, self.proxy_socket_for_session(agent));
-        let next_task = self.task(agent, current_leg, seeded_line)?;
-        write_session_files(
+        let next_task = self.task(agent, current_leg, seeded_line, self.effective_brief(agent))?;
+        let changed = write_session_files(
             &self.run,
             agent,
             &next_task,
             DEFAULT_AGENT_PROMPT,
             &session_config,
-        )
+        )?;
+        Ok((changed, next_task))
     }
 
     pub(super) fn restore_session_config(
@@ -423,7 +424,9 @@ impl Setup {
             .config
             .agent_config(slot, self.proxy_socket_for_session(agent));
         restore_session_files(&self.run, agent, DEFAULT_AGENT_PROMPT, &session_config);
-        if let Ok(task_text) = self.task(agent, current_leg, seeded_line) {
+        if let Ok(task_text) =
+            self.task(agent, current_leg, seeded_line, self.effective_brief(agent))
+        {
             let session = session_directory(&self.run, agent);
             if let Ok(session_dir) = open_dir_nofollow(&session) {
                 let _ = write_atomic_in_dir_nofollow(
