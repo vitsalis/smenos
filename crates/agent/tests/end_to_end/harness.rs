@@ -303,33 +303,37 @@ impl Run {
         .expect("state json")
     }
 
-    pub(crate) fn wait_for_started(&self) -> PathBuf {
+    pub(crate) fn wait_for_started(&self) -> String {
         let started = self.workdir.join("started");
         wait_for("the command to start", || {
             std::fs::read_to_string(&started).is_ok_and(|pid| pid.ends_with('\n'))
         });
-        let pid = std::fs::read_to_string(&started).expect("read the pid");
-        Path::new("/proc").join(pid.trim())
+        std::fs::read_to_string(&started)
+            .expect("read the pid")
+            .trim()
+            .to_owned()
     }
 
-    pub(crate) fn release(&self, process: &Path) {
+    pub(crate) fn release(&self, pid: &str) {
         std::fs::write(self.workdir.join("release"), "").expect("release the command");
-        wait_for("the command to end", || !process.exists());
+        wait_for("the command to end", || !crate::fake::pid_is_alive(pid));
     }
 
     pub(crate) fn kill_during_command(&self) {
         let mut child = self.agent().spawn().expect("start the agent");
-        let process = self.wait_for_started();
+        let pid = self.wait_for_started();
         child.kill().expect("kill the agent");
         child.wait().expect("wait for the agent");
-        self.release(&process);
+        self.release(&pid);
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn bwrap_agent(run: &Run) -> Command {
     bwrap_agent_with_ro_binds(run, &[])
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn bwrap_agent_with_ro_binds(run: &Run, ro_binds: &[(&Path, &Path)]) -> Command {
     let mut bwrap = Command::new("bwrap");
     bwrap.args(["--dev-bind", "/", "/"]);
@@ -355,6 +359,7 @@ pub(crate) fn bwrap_agent_with_ro_binds(run: &Run, ro_binds: &[(&Path, &Path)]) 
     bwrap
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn wait_for_exit(command: &mut Command, limit: Duration) -> Output {
     use std::io::Read;
     let mut child = command.spawn().expect("start the process");

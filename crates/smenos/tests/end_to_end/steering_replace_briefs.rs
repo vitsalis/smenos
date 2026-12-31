@@ -83,7 +83,7 @@ touch a2-ready
 idle
 "#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("context_window_tokens", json!(10_000_000))
     .with("model", json!("model-v1"))
     .with("minutes", json!(2.0))
@@ -236,7 +236,7 @@ fi
 idle
 "#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(2.0));
 
     let initial_brief = swarm.brief("initial.md", b"Initial falsifier brief.\n");
@@ -501,7 +501,7 @@ idle
 "#;
 
     let swarm = Swarm::new(&[&agent1_script, agent2_script])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(10.0))
         .with(
@@ -648,7 +648,7 @@ fn malformed_auth_base_in_auth_json_is_refused_by_run_and_marked_invalid_by_auth
     {
         let account = format!("bad-oauth-{index}");
         let swarm = Swarm::new(&["exit 1"])
-            .with("sandbox", json!("bwrap"))
+            .with("sandbox", json!(HOST_SANDBOX))
             .with("account", json!(account));
         swarm.add_account(
             &account,
@@ -744,7 +744,7 @@ idle
 "#;
 
     let swarm = Swarm::new(&[&agent1_script, agent2_script])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("provider", json!("openai-responses"))
         .with("account", json!("openai-main"))
         .with("model", json!("gpt-top"))
@@ -893,7 +893,7 @@ idle
 "#;
 
     let swarm = Swarm::new(&[agent_script, agent_script])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("provider", json!("openai-responses"))
         .with("model", json!("gpt-top"))
         .with("minutes", json!(5.0))

@@ -11,7 +11,7 @@ use crate::fs_safe::{
     read_optional_utf8_regular_nofollow, scan_tree_no_escaping_symlinks_or_forbidden_inodes,
     scan_tree_regular_only_no_forbidden_inodes, text_read_regular_nofollow,
 };
-use crate::judge::check_reserved_single_direction_filename;
+use crate::judge::{check_reserved_single_direction_filename, fold_filename_key};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -254,7 +254,7 @@ pub struct Requires {
 }
 
 fn default_judge_sandbox() -> SandboxMode {
-    SandboxMode::Bwrap
+    SandboxMode::default_for_host()
 }
 
 fn default_judge_concurrency() -> u32 {
@@ -324,6 +324,10 @@ impl Judge {
     pub fn needs_bwrap(&self) -> bool {
         self.sandbox == SandboxMode::Bwrap
     }
+
+    pub fn needs_seatbelt(&self) -> bool {
+        self.sandbox == SandboxMode::Seatbelt
+    }
 }
 
 impl<'de> Deserialize<'de> for Judge {
@@ -373,6 +377,23 @@ impl RefereeSpec {
                 ..
             }
         )
+    }
+
+    pub fn needs_seatbelt(&self) -> bool {
+        matches!(
+            self,
+            RefereeSpec::Command {
+                sandbox: SandboxMode::Seatbelt,
+                ..
+            }
+        )
+    }
+
+    pub fn check_host_supported(&self) -> Result<(), String> {
+        match self {
+            RefereeSpec::Relay => Ok(()),
+            RefereeSpec::Command { sandbox, .. } => sandbox.check_host_supported("referee.sandbox"),
+        }
     }
 }
 
@@ -593,7 +614,7 @@ impl<'de> Deserialize<'de> for RefereeSpec {
                     (secs, _) => secs,
                 };
                 let scope = scope.unwrap_or(RefereeScope::Slot);
-                let sandbox = sandbox.unwrap_or(SandboxMode::Bwrap);
+                let sandbox = sandbox.unwrap_or_else(SandboxMode::default_for_host);
                 let time_limit_seconds =
                     time_limit_seconds.unwrap_or(DEFAULT_REFEREE_TIME_LIMIT_SECONDS);
                 let memory_bytes = memory_bytes.unwrap_or(DEFAULT_REFEREE_MEMORY_BYTES);
@@ -688,6 +709,13 @@ pub struct Manifest {
     pub objective: Objective,
     pub judge: Judge,
     pub referee: RefereeSpec,
+}
+
+impl Manifest {
+    pub fn check_host_supported(&self) -> Result<(), String> {
+        self.judge.sandbox.check_host_supported("judge.sandbox")?;
+        self.referee.check_host_supported()
+    }
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
@@ -826,6 +854,15 @@ impl Package {
         let baseline = if is_real_dir_nofollow(&candidate_baseline)? {
             scan_tree_regular_only_no_forbidden_inodes(&candidate_baseline, &forbidden_inodes)?;
             let files = files_regular(&candidate_baseline)?;
+            let mut folded_baseline = std::collections::HashSet::with_capacity(files.len());
+            for name in &files {
+                if !folded_baseline.insert(fold_filename_key(name)) {
+                    return Err(format!(
+                        "{} contains multiple entries colliding in case on {name:?}; rename one",
+                        candidate_baseline.display()
+                    ));
+                }
+            }
             if matches!(manifest.objective, Objective::SingleDirection { .. }) {
                 for name in &files {
                     check_reserved_single_direction_filename(name, Some(&candidate_baseline))?;

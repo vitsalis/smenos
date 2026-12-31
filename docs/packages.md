@@ -11,11 +11,11 @@ figures. Scaffold a starter package with `smenos init-package <dir>` (passing
 
 ## Package Directory Layout
 
-Worker sandboxes use an explicit allowlist rather than mounting the package
-root: only `<package>/public/` is mounted read-only at `/package` (or an empty
-read-only `tmpfs` when `public/` is absent), and `<package>/workspace/` seeds
-each worker's writable `work/` directory via `bwrap --overlay` (or a safe
-regular-file copy fallback).
+Worker sandboxes use an explicit allowlist rather than exposing the package
+root: only `<package>/public/` is exposed read-only at `$PACKAGE` (`/package`
+on Linux `"bwrap"`, `<package>/public` or an empty `0555` directory on macOS
+`"seatbelt"`), and `<package>/workspace/` seeds each worker's writable `work/`
+directory via `bwrap --overlay` on Linux or a safe regular-file copy.
 
 | Entry | Required | Visibility under `"bwrap"` | Purpose |
 |---|---|---|---|
@@ -48,7 +48,6 @@ regular-file copy fallback).
   "judge": {
     "command": "python3 \"$PACKAGE/judge/judge.py\"",
     "concurrency": 2,
-    "sandbox": "bwrap",
     "time_limit_seconds": 120,
     "memory_bytes": 2147483648
   },
@@ -61,8 +60,8 @@ regular-file copy fallback).
 | `roles` | `{"worker": "seed"}` (`"observe"` on `catalog`) | Non-empty map of role names to default baton visibility: `"blind"`, `"observe"`, or `"seed"` (`"seed"` is refused on `catalog`; `"blind"` is refused on `single-direction`). Preserves declaration order for round-robin slot assignment. |
 | `requires` | none | Optional `{ "cpus"?, "memory_bytes"?, "context_tokens"? }` intrinsic minimums checked by `smenos check` and `smenos run`. |
 | `objective` | required | Tagged objective object: `single-direction`, `pareto-frontier`, or `catalog`. |
-| `judge` | required | `{ "command", "concurrency"?: 1..64, "sandbox"?: "bwrap", "time_limit_seconds", "memory_bytes" }` single executable specification. |
-| `referee` | `"relay"` | `"relay"` or `{"command": "...", "scope"?: "slot" \| "swarm", "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "bwrap", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
+| `judge` | required | `{ "command", "concurrency"?: 1..64, "sandbox"?: "os" \| "bwrap" \| "seatbelt" \| "none", "time_limit_seconds", "memory_bytes" }` single executable specification (`sandbox` defaults to `"os"`, resolving to `"bwrap"` on Linux and `"seatbelt"` on macOS). |
+| `referee` | `"relay"` | `"relay"` or `{"command": "...", "scope"?: "slot" \| "swarm", "every_seconds"?: 60, "check_every_turns"?: <n>, "sandbox"?: "os" \| "bwrap" \| "seatbelt" \| "none", "time_limit_seconds"?: 60, "memory_bytes"?: 536870912}`. |
 
 ## Baton Visibility Modes (`"blind"`, `"observe"`, `"seed"`)
 
@@ -107,7 +106,8 @@ feedback truncated to 2 KiB while full feedback stays in `<run>/results/`).
   strictly more than `min_delta` (`|score - held| > min_delta`).
 - Baton layout: `<run>/record/` holds the winning submission's files,
   `record.json` (`{"id": <u64>, "measure": <f64>}`), and `rejected.json`.
-  `record.json` and `rejected.json` are reserved file names in submissions.
+  `record.json` and `rejected.json` (matched case-insensitively) are reserved
+  file names in submissions.
 
 ### 2. `pareto-frontier` (`<run>/frontier/`)
 
@@ -186,13 +186,13 @@ null, "leg": null}`.)
 
 | Environment variable | When set | Value |
 |---|---|---|
-| `PACKAGE` | Always | `/package` package root under `"bwrap"` (`manifest.json`, `.git`, and `referee/` masked; note workers mount `<package>/public/` at `/package` instead), or canonical package path under `"none"`. |
-| `SMENOS_SUBMISSION` | Always | `/submission` read-only under `"bwrap"` (also current working directory; write temporary build artifacts to `/tmp`), or staged copy path under `"none"`. |
-| `SMENOS_BATON` | Always | `/baton` under `"bwrap"` (immutable point-in-time read-only snapshot of active `record/`, `frontier/`, or `catalog/`), or host baton directory under `"none"`. |
-| `SMENOS_PROXY_SOCKET` | When `config.json` sets `judge_model` | `/run/smenos-proxy.sock` (`"bwrap"`) or host Unix socket path (`"none"`), metered on the host against `judge_budget_dollars`. |
+| `PACKAGE` | Always | `/package` package root under `"bwrap"` or canonical package path under `"seatbelt"` (`manifest.json`, `.git`, and `referee/` masked/denied; workers instead receive `<package>/public/` at `$PACKAGE`), or canonical package path under `"none"`. |
+| `SMENOS_SUBMISSION` | Always | Read-only submission directory (`/submission` under `"bwrap"`, staged submission path under `"seatbelt"` or `"none"`, also current working directory; write temporary build artifacts to `$TMPDIR` or `/tmp`). |
+| `SMENOS_BATON` | Always | Immutable point-in-time read-only snapshot of active `record/`, `frontier/`, or `catalog/` (`/baton` under `"bwrap"`, `<run>/judge-baton/<id>` under `"seatbelt"`), or host baton directory under `"none"`. |
+| `SMENOS_PROXY_SOCKET` | When `config.json` sets `judge_model` | `/run/smenos-proxy.sock` (`"bwrap"`) or host Unix socket path (`"seatbelt"` / `"none"`), metered on the host against `judge_budget_dollars`. |
 | `SMENOS_JUDGE_MODEL` | When `config.json` sets `judge_model` | Configured judge model identifier (for example `"gpt-5.4"` or `"claude-opus-4-6"`), keeping package judges model-agnostic. |
 | `SMENOS_JUDGE_PROVIDER` | When `config.json` sets `judge_model` | Configured judge provider (`"openai-responses"`, `"anthropic"`, or `"openrouter"`), selecting `/responses`, `/messages`, or `/chat/completions`. |
-| `SMENOS_RUN` | `"sandbox": "none"` only | Host `<run>` directory path; never set under `"bwrap"`. |
+| `SMENOS_RUN` | `"sandbox": "none"` only | Host `<run>` directory path; never set under `"bwrap"` or `"seatbelt"`. |
 
 ### Judge Standard Output (`JudgeOutput`)
 
@@ -307,11 +307,11 @@ When `<submission-dir>` is omitted, `smenos test-judge` evaluates
 to `"valid"`, and `1` otherwise). When `<submission-dir>` is provided, pass
 `--baton <dir>` to test against an explicit baton snapshot (otherwise any
 `<package>/baseline/` is judged and staged first) and `--role <role>` to test a
-specific manifest role. When `--model` is supplied (requires `"bwrap"`, with
-optional `--api-base <url>`), `smenos` starts a temporary host-authenticated
-`$SMENOS_PROXY_SOCKET` listener (capped at `$5` safety budget) and exports
-`$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`. Dispatch on
-`$SMENOS_JUDGE_PROVIDER` over `http.client.HTTPConnection` + `socket.AF_UNIX`
+specific manifest role. When `--model` is supplied (requires `"bwrap"` or
+`"seatbelt"`, with optional `--api-base <url>`), `smenos` starts a temporary
+host-authenticated `$SMENOS_PROXY_SOCKET` listener (capped at `$5` safety
+budget) and exports `$SMENOS_JUDGE_MODEL` and `$SMENOS_JUDGE_PROVIDER`. Dispatch
+on `$SMENOS_JUDGE_PROVIDER` over `http.client.HTTPConnection` + `socket.AF_UNIX`
 and convert mid-stream chunked disconnects into `{"status": "retry"}`:
 
 ```python

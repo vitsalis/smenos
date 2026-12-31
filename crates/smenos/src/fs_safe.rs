@@ -1,12 +1,19 @@
+mod tree_scan;
+
+pub(crate) use tree_scan::scan_tree_regular_only_no_forbidden_inodes;
+pub use tree_scan::{collect_tree_inodes, scan_tree_no_escaping_symlinks_or_forbidden_inodes};
+
 use crate::judge::POLL_PAUSE;
+#[cfg(target_os = "linux")]
+use agent::O_PATH;
 use agent::{
-    ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH, file_write_atomic_with_mode,
+    ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, file_write_atomic_with_mode,
     open_regular_nofollow_opts, read_file_bounded,
 };
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, ReadDir};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -53,12 +60,63 @@ pub(crate) fn next_untrusted_cleanup_path(work_dir: &Path) -> PathBuf {
     )
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn proc_fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn proc_fd_path(file: &File) -> PathBuf {
+    let meta = file
+        .metadata()
+        .unwrap_or_else(|err| panic!("cannot stat open descriptor: {err}"));
+    PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn proc_fd_child_path(dir: &File, name: &str) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn proc_fd_child_path(dir: &File, name: &str) -> PathBuf {
+    let meta = dir
+        .metadata()
+        .unwrap_or_else(|err| panic!("cannot stat open directory descriptor: {err}"));
+    PathBuf::from(format!("/.vol/{}/{}/{name}", meta.dev(), meta.ino()))
+}
+
+pub(crate) fn probe_descriptor_fs(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = dir;
+        if Path::new("/proc/self/fd").is_dir() {
+            Ok(())
+        } else {
+            Err("/proc/self/fd is unavailable; mount procfs before running smenos".to_owned())
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir_fd = open_dir_nofollow(dir)?;
+        let expected = dir_fd
+            .metadata()
+            .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+        let vol = PathBuf::from(format!("/.vol/{}/{}", expected.dev(), expected.ino()));
+        let actual = std::fs::symlink_metadata(&vol).map_err(|e| {
+            format!(
+                "macOS volfs is unavailable for {} ({e}); place the directory on a local APFS volume",
+                dir.display()
+            )
+        })?;
+        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            return Err(format!(
+                "macOS volfs resolved {} to a mismatched inode; place the directory on a local APFS volume",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn has_control_char(value: &str) -> bool {
@@ -87,7 +145,8 @@ pub(crate) fn validate_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_dir_path_nofollow_io(path: &Path) -> std::io::Result<(File, u32)> {
+#[cfg(target_os = "linux")]
+fn open_dir_chmod_target_nofollow_io(path: &Path) -> std::io::Result<(File, PathBuf, u32)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -103,22 +162,33 @@ fn open_dir_path_nofollow_io(path: &Path) -> std::io::Result<(File, u32)> {
             }
         })?;
     let meta = file.metadata()?;
-    Ok((file, meta.permissions().mode() & PERMISSION_MASK))
+    let target = proc_fd_path(&file);
+    Ok((file, target, meta.permissions().mode() & PERMISSION_MASK))
+}
+
+#[cfg(target_os = "macos")]
+fn open_dir_chmod_target_nofollow_io(path: &Path) -> std::io::Result<((), PathBuf, u32)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{} is not a directory", path.display()),
+        ));
+    }
+    let target = PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()));
+    Ok(((), target, meta.permissions().mode() & PERMISSION_MASK))
 }
 
 pub(crate) fn ensure_owner_rwx_io(path: &Path) -> std::io::Result<()> {
-    let (file, mode) = open_dir_path_nofollow_io(path)?;
+    let (_guard, target, mode) = open_dir_chmod_target_nofollow_io(path)?;
     if mode & OWNER_RWX_MODE != OWNER_RWX_MODE {
-        std::fs::set_permissions(
-            proc_fd_path(&file),
-            Permissions::from_mode(mode | OWNER_RWX_MODE),
-        )?;
+        std::fs::set_permissions(target, Permissions::from_mode(mode | OWNER_RWX_MODE))?;
     }
     Ok(())
 }
 
 fn chmod_dir_mode(path: &Path, target_mode: u32, exact: bool) -> Result<(), String> {
-    let (file, mode) = open_dir_path_nofollow_io(path).map_err(|error| {
+    let (_guard, target, mode) = open_dir_chmod_target_nofollow_io(path).map_err(|error| {
         if exact && error.kind() == ErrorKind::InvalidInput {
             error.to_string()
         } else {
@@ -126,7 +196,7 @@ fn chmod_dir_mode(path: &Path, target_mode: u32, exact: bool) -> Result<(), Stri
         }
     })?;
     if (exact && mode != target_mode) || (!exact && mode & target_mode != target_mode) {
-        std::fs::set_permissions(proc_fd_path(&file), Permissions::from_mode(target_mode))
+        std::fs::set_permissions(target, Permissions::from_mode(target_mode))
             .map_err(|error| format!("cannot set permissions on {}: {error}", path.display()))?;
     }
     Ok(())
@@ -176,7 +246,7 @@ pub(crate) fn open_dir_in_dir_nofollow_opt(
     )
 }
 
-fn not_found_err(prefix: &str, label: &str) -> String {
+pub(crate) fn not_found_err(prefix: &str, label: &str) -> String {
     format!(
         "{prefix} {label}: {}",
         std::io::Error::from(ErrorKind::NotFound)
@@ -888,12 +958,24 @@ pub(crate) fn agent_tmp_directory(run: &Path, agent: u32) -> PathBuf {
     run.join(AGENT_TMP_DIRECTORY_NAME).join(agent.to_string())
 }
 
-pub(crate) fn prepare_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
+pub(crate) fn agent_tmp_leg_directory(run: &Path, agent: u32, leg: u64) -> PathBuf {
+    agent_tmp_directory(run, agent).join(leg.to_string())
+}
+
+pub(crate) fn prepare_agent_tmp_directory(
+    run: &Path,
+    agent: u32,
+    leg: Option<u64>,
+) -> Result<(), String> {
     let root = run.join(AGENT_TMP_DIRECTORY_NAME);
     prepare_owned_root_dir(&root, false)?;
     let slot = agent_tmp_directory(run, agent);
     remove_untrusted_dir(&root, &slot, CleanupMode::Stopped)?;
-    create_owned_dir_nofollow(&slot, false)
+    create_owned_dir_nofollow(&slot, false)?;
+    if let Some(leg_num) = leg {
+        create_owned_dir_nofollow(&agent_tmp_leg_directory(run, agent, leg_num), false)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_agent_tmp_directory(run: &Path, agent: u32) -> Result<(), String> {
@@ -1003,14 +1085,37 @@ fn open_confined_account_auth_file(
             &disp.to_string(),
         )
     })?;
+    #[cfg(target_os = "linux")]
     let auth_dir = std::fs::canonicalize(proc_fd_path(&dir_fd)).map_err(|e| {
         format!("cannot resolve login directory for account {account:?} ({disp}): {e}")
     })?;
+    #[cfg(target_os = "macos")]
+    let auth_dir = {
+        let fd_m = dir_fd.metadata().map_err(|e| {
+            format!("cannot inspect login directory for account {account:?} ({disp}): {e}")
+        })?;
+        let resolved = std::fs::canonicalize(parent).map_err(|e| {
+            format!("cannot resolve login directory for account {account:?} ({disp}): {e}")
+        })?;
+        let res_m = std::fs::symlink_metadata(&resolved).map_err(|e| {
+            format!("cannot inspect login directory for account {account:?} ({disp}): {e}")
+        })?;
+        if (fd_m.dev(), fd_m.ino()) != (res_m.dev(), res_m.ino()) {
+            return Err(format!(
+                "login directory for account {account:?} ({disp}) changed while opening; retry"
+            ));
+        }
+        resolved
+    };
     let child_fd = proc_fd_child_path(&dir_fd, name);
     let child_meta = std::fs::symlink_metadata(&child_fd)
         .map_err(|e| format!("cannot inspect login file for account {account:?} ({disp}): {e}"))?;
     let (target_dir, display_dir, target_name, canonical) = if child_meta.file_type().is_symlink() {
-        let target = std::fs::canonicalize(&child_fd).map_err(|e| {
+        #[cfg(target_os = "linux")]
+        let link_source = child_fd.clone();
+        #[cfg(target_os = "macos")]
+        let link_source = auth_dir.join(name);
+        let target = std::fs::canonicalize(&link_source).map_err(|e| {
             format!(
                 "account {account:?} login file {disp} is a broken symlink ({e}); sign in again"
             )
@@ -1072,6 +1177,7 @@ pub(crate) fn symlink_metadata_nofollow(path: &Path) -> std::io::Result<std::fs:
     std::fs::symlink_metadata(path)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn proc_self_uid() -> Option<u32> {
     std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
@@ -1135,7 +1241,10 @@ pub(crate) fn sorted_dir_children_safe(directory: &Path) -> Result<Vec<PathBuf>,
     Ok(children)
 }
 
-fn sorted_dir_entry_names(dir_fd: &File, display_dir: &Path) -> Result<Vec<String>, String> {
+pub(super) fn sorted_dir_entry_names(
+    dir_fd: &File,
+    display_dir: &Path,
+) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for entry in read_dir_at(dir_fd, display_dir)? {
         let entry =
@@ -1250,118 +1359,6 @@ pub fn prepare_agent_overlay_workdir(overlay_root: &Path, agent: u32) -> Result<
     let work = slot.join("work");
     create_owned_dir_nofollow(&slot, false)?;
     create_owned_dir_nofollow(&work, false)
-}
-
-pub fn collect_tree_inodes(dir: &Path) -> Result<HashSet<(u64, u64)>, String> {
-    let mut inodes = HashSet::new();
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => return Ok(inodes),
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(meta) => {
-            inodes.insert((meta.dev(), meta.ino()));
-            return Ok(inodes);
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(inodes),
-        Err(error) => return Err(format!("cannot inspect {}: {error}", dir.display())),
-    }
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let dir_fd = open_dir_nofollow(&cur)?;
-        let fd_base = proc_fd_path(&dir_fd);
-        for entry in read_dir_at(&dir_fd, &cur)? {
-            let name = entry
-                .map_err(|error| format!("cannot read {}: {error}", cur.display()))?
-                .file_name();
-            let meta = std::fs::symlink_metadata(fd_base.join(&name)).map_err(|error| {
-                format!("cannot inspect {}: {error}", cur.join(&name).display())
-            })?;
-            if meta.file_type().is_dir() {
-                stack.push(cur.join(&name));
-            } else if !meta.file_type().is_symlink() {
-                inodes.insert((meta.dev(), meta.ino()));
-            }
-        }
-    }
-    Ok(inodes)
-}
-
-fn scan_tree_impl(
-    dir: &Path,
-    forbidden_inodes: &HashSet<(u64, u64)>,
-    allow_internal_symlinks: bool,
-) -> Result<(), String> {
-    if !is_real_dir_nofollow(dir)? {
-        return Err(not_found_err("cannot inspect", &dir.display().to_string()));
-    }
-    let canonical_root = allow_internal_symlinks
-        .then(|| {
-            dir.canonicalize()
-                .map_err(|error| format!("cannot resolve {}: {error}", dir.display()))
-        })
-        .transpose()?;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let dir_fd = open_dir_nofollow(&cur)?;
-        for name in sorted_dir_entry_names(&dir_fd, &cur)? {
-            let child_display = cur.join(&name);
-            let meta = std::fs::symlink_metadata(proc_fd_child_path(&dir_fd, &name))
-                .map_err(|error| format!("cannot inspect {}: {error}", child_display.display()))?;
-            let kind = meta.file_type();
-            if kind.is_dir() {
-                stack.push(child_display);
-            } else if kind.is_symlink() {
-                let Some(canonical_root) = canonical_root.as_ref() else {
-                    return Err(format!(
-                        "{} is a symlink; {} must contain only regular files and directories",
-                        child_display.display(),
-                        dir.display()
-                    ));
-                };
-                let resolved = std::fs::canonicalize(&child_display).map_err(|error| {
-                    format!(
-                        "{} is a broken symlink ({error}); place files directly inside {} or remove the broken symlink",
-                        child_display.display(),
-                        dir.display()
-                    )
-                })?;
-                if !resolved.starts_with(canonical_root) {
-                    return Err(format!(
-                        "{} is a symlink outside {} (resolves to {}); place files directly inside {}",
-                        child_display.display(),
-                        dir.display(),
-                        resolved.display(),
-                        dir.display()
-                    ));
-                }
-            } else if !kind.is_file() {
-                return Err(format!(
-                    "{} is not a regular file or directory",
-                    child_display.display()
-                ));
-            } else if forbidden_inodes.contains(&(meta.dev(), meta.ino())) {
-                return Err(format!(
-                    "{} is hardlinked to a protected judge, referee, manifest, or .git file, which would expose it inside the \"bwrap\" agent sandbox; remove {} if the target holds private package data, or replace the hardlink with an independent public file containing no secrets",
-                    child_display.display(),
-                    child_display.display()
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn scan_tree_no_escaping_symlinks_or_forbidden_inodes(
-    dir: &Path,
-    forbidden_inodes: &HashSet<(u64, u64)>,
-) -> Result<(), String> {
-    scan_tree_impl(dir, forbidden_inodes, true)
-}
-
-pub(crate) fn scan_tree_regular_only_no_forbidden_inodes(
-    dir: &Path,
-    forbidden_inodes: &HashSet<(u64, u64)>,
-) -> Result<(), String> {
-    scan_tree_impl(dir, forbidden_inodes, false)
 }
 
 #[cfg(test)]

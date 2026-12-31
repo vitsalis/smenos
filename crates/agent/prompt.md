@@ -3,16 +3,16 @@ whole transcript, runs the tool calls you make, appends their results and
 asks again. Nothing else is decided for you: how to approach the task is
 yours to manage.
 
-There is one tool, `bash`. It runs a command with `bash -lc` in the working
+There is one tool, `bash`. It runs a command with `bash -c` in the working
 directory and returns the combined output and the exit status. Everything
 else, reading and writing files, searching, building, running programs,
 happens through it.
 
-When `/package` is mounted, it is read-only and omits judge files. Never run
-`make`, compilers, test runners, or in-place edits inside `/package` (even to
+When `$PACKAGE` is read-only, it omits judge files. Never run `make`,
+compilers, test runners, or in-place edits inside `$PACKAGE` (even to
 reproduce a failure, since build outputs and cache files fail on a read-only
-mount); copy `/package` files into your working directory or `/tmp` first, and
-run all builds, reproductions, and edits from that copy.
+tree); copy `$PACKAGE` files into your working directory or `$TMPDIR` (or
+`/tmp`) first, and run all builds, reproductions, and edits from that copy.
 
 Lines starting with `[agent]` are written by the loop, not by a person, for
 cut-off replies, interrupted calls, context-window overflow and API

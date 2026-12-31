@@ -353,10 +353,10 @@ _ = json.load(sys.stdin)
 leaked = []
 if os.environ.get("GH_TOKEN") or os.environ.get("SMENOS_RUN") or os.environ.get("SMENOS_BATON"):
     leaked.append("env")
-if pathlib.Path("/baton").exists():
+if os.path.exists("/baton"):
     leaked.append("/baton")
 for p in [{auth:?}, {cfg:?}]:
-    if pathlib.Path(p).exists():
+    if os.path.exists(p):
         leaked.append(p)
 msg = "LEAK:" + ",".join(leaked) if leaked else "CONFINED_OK"
 print(json.dumps({{"actions": [{{"kind": "warn_agent", "agent": 1, "message": msg}}]}}))
@@ -372,7 +372,7 @@ print(json.dumps({{"actions": [{{"kind": "warn_agent", "agent": 1, "message": ms
             "objective": { "kind": "catalog" },
             "judge": {
                 "command": "cat sub.json",
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 15,
                 "memory_bytes": 134_217_728
             },

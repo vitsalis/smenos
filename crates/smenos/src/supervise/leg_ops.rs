@@ -127,7 +127,10 @@ impl Supervisor {
     }
 
     pub(super) fn maybe_deliver_wrap_up_warnings(&mut self, index: usize) -> Result<bool, String> {
-        if !self.agents[index].has_session || !self.agents[index].is_active() {
+        if !self.agents[index].has_session
+            || !self.agents[index].is_active()
+            || matches!(self.agents[index].life, Life::WaitingCapReset { .. })
+        {
             return Ok(false);
         }
         let mut delivered = false;

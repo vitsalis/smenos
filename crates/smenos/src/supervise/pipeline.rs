@@ -1,5 +1,5 @@
 use super::{JUDGE_BATON_DIRECTORY_NAME, Reason, Standing, Supervisor};
-use crate::config::{BatonMode, Objective, SandboxMode, directory_create};
+use crate::config::{BatonMode, Objective, directory_create};
 use crate::events::{RunEvent, since_epoch};
 use crate::fs_safe::{copy_workspace_tree_nofollow, remove_dir_all_safe};
 use crate::judge::{JudgeInput, Judging, Judgment, MAX_JUDGE_ATTEMPTS, Outcome, settle_judgment};
@@ -522,7 +522,7 @@ impl Supervisor {
             let Some(slot) = self.next_free_judge_slot(concurrency) else {
                 unreachable!("judging.len() < concurrency guarantees a free slot");
             };
-            let use_snapshot = self.setup.package.manifest.judge.sandbox == SandboxMode::Bwrap;
+            let use_snapshot = self.setup.package.manifest.judge.sandbox.is_isolated();
             let snapshot_baton = self
                 .setup
                 .run

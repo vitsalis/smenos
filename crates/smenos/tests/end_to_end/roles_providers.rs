@@ -56,7 +56,7 @@ fn role_overrides_validation_refuses_invalid_values() {
 fn swarm_status_last_move_tracks_active_time_and_excludes_crash_gap_and_agent_replaced() {
     let frontier_run = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
     exit 1
     ;;
@@ -224,7 +224,7 @@ fn continue_refuses_changing_a_kept_agents_provider_until_replaced() {
 fn rapid_exit_zero_backs_off_exponentially_and_wakes_immediately_on_inbox() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
-count=$(wc -l < starts)
+count=$(($(wc -l < starts)))
 if [ "$count" -le 4 ]; then
     for t in 1 2 3; do printf '{"event":"tool","command":"noop_%s"}\n' "$t" >> "$session/journal.jsonl"; done
 fi
@@ -310,7 +310,7 @@ esac
     assert_eq!(read(&swarm.work(1, "continue_4")), "The run continues.\n");
 
     let finish_while_waiting = Swarm::new(&["exit 0"])
-        .with("minutes", json!(2.005))
+        .with("minutes", json!(2.05))
         .with_continue_wait(None);
     finish_while_waiting.ended("agents_finished");
     assert_eq!(
@@ -548,6 +548,7 @@ fn proxy_usage_non_regular_error_does_not_suggest_smenos_replace() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn agent_memory_bytes_only_cites_agent_memory_bytes_and_omit_remedy() {
     let swarm = Swarm::new(&["exit 1"]).with("agent_memory_bytes", json!(64 * 1024 * 1024));

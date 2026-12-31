@@ -70,17 +70,32 @@ fn spawn_chatgpt_login(config_dir: &Path, auth_base: &str) -> (Child, String, St
 fn proc_locks_has_flock_waiter(pid: u32, lock_ino: u64) -> bool {
     let pid_str = pid.to_string();
     let ino_str = lock_ino.to_string();
-    let Ok(contents) = std::fs::read_to_string("/proc/locks") else {
+    if let Ok(contents) = std::fs::read_to_string("/proc/locks") {
+        return contents.lines().any(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            parts.len() >= 7
+                && parts[1] == "->"
+                && parts[2] == "FLOCK"
+                && parts[5] == pid_str
+                && parts[6].rsplit(':').next() == Some(ino_str.as_str())
+        });
+    }
+    let has_open_inode = Command::new("/usr/sbin/lsof")
+        .args(["-a", "-p", &pid_str, "-F", "i"])
+        .output()
+        .is_ok_and(|out| {
+            let needle = format!("i{ino_str}");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line == needle)
+        });
+    if !has_open_inode {
         return false;
-    };
-    contents.lines().any(|line| {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        parts.len() >= 7
-            && parts[1] == "->"
-            && parts[2] == "FLOCK"
-            && parts[5] == pid_str
-            && parts[6].rsplit(':').next() == Some(ino_str.as_str())
-    })
+    }
+    Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", &pid_str])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim().starts_with('S'))
 }
 
 fn assert_waits_for_lock<L>(

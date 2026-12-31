@@ -154,11 +154,80 @@ pub fn default_context_window_tokens_for_model(provider: Provider, model: &str) 
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RawSandboxMode {
+    Os,
+    Bwrap,
+    Seatbelt,
+    None,
+}
+
+impl RawSandboxMode {
+    pub(crate) fn resolve(self) -> SandboxMode {
+        match self {
+            RawSandboxMode::Os => SandboxMode::default_for_host(),
+            RawSandboxMode::Bwrap => SandboxMode::Bwrap,
+            RawSandboxMode::Seatbelt => SandboxMode::Seatbelt,
+            RawSandboxMode::None => SandboxMode::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SandboxMode {
     Bwrap,
+    Seatbelt,
     None,
+}
+
+impl<'de> Deserialize<'de> for SandboxMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RawSandboxMode::deserialize(deserializer).map(RawSandboxMode::resolve)
+    }
+}
+
+impl SandboxMode {
+    pub fn default_for_host() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            SandboxMode::Bwrap
+        }
+        #[cfg(target_os = "macos")]
+        {
+            SandboxMode::Seatbelt
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxMode::Bwrap => "bwrap",
+            SandboxMode::Seatbelt => "seatbelt",
+            SandboxMode::None => "none",
+        }
+    }
+
+    pub fn is_isolated(self) -> bool {
+        matches!(self, SandboxMode::Bwrap | SandboxMode::Seatbelt)
+    }
+
+    pub fn check_host_supported(self, field: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if self == SandboxMode::Seatbelt {
+            return Err(format!(
+                "{field} is \"seatbelt\", which is only supported on macOS; omit {field} (or set it to \"os\" or \"bwrap\")"
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        if self == SandboxMode::Bwrap {
+            return Err(format!(
+                "{field} is \"bwrap\", which is only supported on Linux; omit {field} (or set it to \"os\" or \"seatbelt\"), or run inside a Linux Lima VM (`limactl clone base <name>`)"
+            ));
+        }
+        let _ = field;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -418,7 +487,7 @@ struct RawConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     referee: Option<RefereeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sandbox: Option<SandboxMode>,
+    sandbox: Option<RawSandboxMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allow_host_network: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,7 +806,9 @@ impl Config {
             .api_base
             .unwrap_or_else(|| top_provider.default_api_base().to_owned());
         let max_output_tokens = raw.max_output_tokens;
-        let sandbox = raw.sandbox.unwrap_or(SandboxMode::Bwrap);
+        let sandbox = raw
+            .sandbox
+            .map_or_else(SandboxMode::default_for_host, RawSandboxMode::resolve);
         let max_submission_bytes = raw
             .max_submission_bytes
             .unwrap_or(DEFAULT_MAX_SUBMISSION_BYTES);

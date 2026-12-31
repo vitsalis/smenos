@@ -218,7 +218,7 @@ exit 1
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "concurrency": 1,
             "command": "python3 \"$PACKAGE/judge/eval.py\"",
             "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -484,7 +484,7 @@ idle
             "command": "python3 -c 'import os, pathlib, signal, sys; p = pathlib.Path(os.environ[\"SMENOS_REFEREE_STATE\"]) / \"started\"; p.write_text(\"1\"); sys.stdin.read(); signal.pause()'",
             "scope": "slot",
             "check_every_turns": 8,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 60,
             "memory_bytes": 134_217_728
         }),

@@ -265,7 +265,7 @@ fn collect_build_artifacts(
             continue;
         }
         let ext = path.extension().and_then(|ext| ext.to_str());
-        if matches!(ext, Some("rlib" | "rmeta" | "so" | "a")) {
+        if matches!(ext, Some("rlib" | "rmeta" | "so" | "dylib" | "a")) {
             search_dirs.insert(dir.to_path_buf());
             let is_agent_rlib = ext == Some("rlib")
                 && path
@@ -279,10 +279,24 @@ fn collect_build_artifacts(
     }
 }
 
-fn pid_is_alive(pid: &str) -> bool {
-    !pid.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && Path::new("/proc").join(pid).exists()
+pub(crate) fn pid_is_alive(pid: &str) -> bool {
+    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 fn prune_stale_driver_artifacts(tmp_root: &Path, out_dir: &Path, keep_bin: &Path) {

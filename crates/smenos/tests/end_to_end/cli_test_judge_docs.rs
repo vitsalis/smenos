@@ -32,7 +32,7 @@ elif val == "probe-proxy":
     conn.request("GET", "/wrong-path")
     resp = conn.getresponse()
     body = resp.read().decode("utf-8", "replace")
-    ok = (sock == "/run/smenos-proxy.sock") and (resp.status in (403, 404, 405))
+    ok = bool(sock) and os.path.exists(sock) and (resp.status in (403, 404, 405))
     if ok:
         print(json.dumps({{"status": "valid", "score": float(resp.status), "feedback": f"proxy status={{resp.status}} body={{body}}"}}))
     else:
@@ -47,7 +47,7 @@ PY"#,
         &json!({
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "command": judge_cmd,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728,
@@ -169,7 +169,7 @@ PY"#,
     assert_eq!(none_proxy_out.status.code(), Some(1));
     let none_proxy_err = String::from_utf8_lossy(&none_proxy_out.stderr);
     assert!(
-        none_proxy_err.contains("bwrap") && !none_proxy_err.contains("auth login"),
+        none_proxy_err.contains(HOST_SANDBOX) && !none_proxy_err.contains("auth login"),
         "{none_proxy_err}"
     );
 
@@ -284,7 +284,7 @@ PY"#,
         .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "command": chunked_cmd,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728,
@@ -401,7 +401,7 @@ fn markdown_docs_config_and_manifest_blocks_parse_cleanly() {
                     }
                 }
                 let judge_sandbox = if obj.contains_key("judge_model") {
-                    "bwrap"
+                    HOST_SANDBOX
                 } else {
                     "none"
                 };
@@ -593,7 +593,7 @@ fn test_judge_model_enforces_account_auth_symlink_confinement() {
         json!({
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "command": r#"echo '{"status":"valid","score":1}'"#,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134217728,

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -640,7 +642,7 @@ def case_a02_live_operator_catalog_repair_and_zero_dollar_dedup(
                 "objective": {"kind": "catalog"},
                 "judge": {
                     "command": "python3 \"$PACKAGE/judge/judge.py\"",
-                    "sandbox": "bwrap",
+                    "sandbox": "os",
                     "concurrency": 2,
                     "time_limit_seconds": 30,
                     "memory_bytes": 536870912,
@@ -858,7 +860,7 @@ def case_a03_live_worker_sandbox_hygiene(
                 "objective": {"kind": "single-direction", "direction": "higher"},
                 "judge": {
                     "command": "python3 \"$PACKAGE/judge/judge.py\"",
-                    "sandbox": "bwrap",
+                    "sandbox": "os",
                     "concurrency": 1,
                     "time_limit_seconds": 30,
                     "memory_bytes": 536870912,

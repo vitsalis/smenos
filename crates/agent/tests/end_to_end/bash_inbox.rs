@@ -81,7 +81,7 @@ fn the_request_has_the_required_fields_and_no_forbidden_ones() {
         tools[0]["description"]
             .as_str()
             .expect("a description")
-            .contains("nohup")
+            .contains("> job.log 2>&1 &")
     );
     assert_eq!(
         tools[0]["parameters"]["properties"]["command"]["type"],
@@ -105,6 +105,7 @@ fn the_request_has_the_required_fields_and_no_forbidden_ones() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[track_caller]
 fn assert_killed_promptly(run: &Run, command: &mut Command, prefix: &str) -> Vec<Vec<Value>> {
     let output_result = wait_for_exit(command, Duration::from_secs(15));
@@ -129,6 +130,7 @@ fn assert_killed_promptly(run: &Run, command: &mut Command, prefix: &str) -> Vec
     inputs
 }
 
+#[cfg(target_os = "linux")]
 fn bwrap_agent_without_kill(run: &Run) -> Command {
     let mut masked = std::collections::BTreeSet::new();
     for candidate in [PathBuf::from("/bin/kill"), PathBuf::from("/usr/bin/kill")] {
@@ -151,6 +153,7 @@ fn bwrap_agent_without_kill(run: &Run) -> Command {
     bwrap_agent_with_ro_binds(run, &binds)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_command_is_killed_at_its_timeout_inside_bwrap_pid_namespace() {
     let run = Run::start(vec![
@@ -183,6 +186,7 @@ fn a_command_is_killed_at_its_timeout_inside_bwrap_pid_namespace() {
     assert!(output(&inputs[2][4]).starts_with("gone\n[exit 0, "));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_timed_out_command_survives_poisoned_env_and_setpgid_escape() {
     let escape = r#"exec python3 -c 'import os, time
@@ -700,4 +704,99 @@ fn bash_timeout_overflow_does_not_panic_or_leak_command() {
     let inputs = run.inputs();
     assert_eq!(inputs.len(), 2);
     assert!(output(&inputs[1][2]).starts_with("huge-timeout-ok\n[exit 0, "));
+}
+
+#[test]
+fn bash_runs_non_login_preserving_path_and_reaps_background_pgids_on_session_exit() {
+    let run = Run::start(vec![
+        stream(&[call(
+            "c1",
+            "custom_helper_bin > helper.out; nohup sh -c 'mkfifo bg.fifo; echo $$ > bg.pid; exec 3<>bg.fifo; read _ <&3' >/dev/null 2>&1 & until [ -s bg.pid ]; do :; done; cat bg.pid",
+        )]),
+        stream(&[call(
+            "c2",
+            "kill -0 \"$(cat bg.pid)\" && echo still-running",
+        )]),
+        stream(&[message("Done.")]),
+    ]);
+    let home = run.root.join("home");
+    for profile in [".bash_profile", ".profile"] {
+        std::fs::write(
+            home.join(profile),
+            "export PATH=/usr/bin:/bin\ntouch \"$HOME/login_sourced\"\n",
+        )
+        .expect("write login profile");
+    }
+    let custom_bin = run.root.join("custom-bin");
+    std::fs::create_dir_all(&custom_bin).expect("create custom bin");
+    let helper = custom_bin.join("custom_helper_bin");
+    std::fs::write(&helper, "#!/bin/sh\nprintf 'helper-ok\\n'\n").expect("write helper");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod helper");
+    let mut paths = vec![custom_bin];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    ));
+    let joined_path = std::env::join_paths(paths).expect("join PATH");
+    let mut cmd = run.agent();
+    cmd.env("PATH", joined_path);
+    let out = cmd.output().expect("run agent");
+    assert!(
+        out.status.success(),
+        "agent failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run.result(), "Done.");
+    assert!(
+        !home.join("login_sourced").exists(),
+        "bash tool must not source login profiles that overwrite PATH"
+    );
+    assert_eq!(
+        std::fs::read_to_string(run.workdir.join("helper.out")).expect("read helper.out"),
+        "helper-ok\n"
+    );
+    let inputs = run.inputs();
+    assert!(
+        output(&inputs[2][4]).starts_with("still-running\n[exit 0, "),
+        "detached job should stay alive across tool calls within a session run: {}",
+        output(&inputs[2][4])
+    );
+    let bg_pid = std::fs::read_to_string(run.workdir.join("bg.pid"))
+        .expect("read bg.pid")
+        .trim()
+        .to_owned();
+    wait_for(
+        "detached background pgid to be reaped on session exit",
+        || !crate::fake::pid_is_alive(&bg_pid),
+    );
+}
+
+#[test]
+fn bash_timeout_kills_stopped_process_group_without_hanging() {
+    let run = Run::start(vec![
+        stream(&[call_arguments(
+            "c_stop",
+            json!({ "command": "kill -STOP 0", "timeout_seconds": 1 }),
+        )]),
+        stream(&[message("Recovered after SIGSTOP timeout.")]),
+    ]);
+    let started = std::time::Instant::now();
+    let out = run.agent().output().expect("run agent with kill -STOP 0");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "kill -STOP 0 defeated bash tool timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        out.status.success(),
+        "agent failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run.result(), "Recovered after SIGSTOP timeout.");
+    let inputs = run.inputs();
+    let tool_out = output(&inputs[1][2]);
+    assert!(
+        tool_out.contains("[killed after "),
+        "expected killed-after marker after kill -STOP 0: {tool_out}"
+    );
 }

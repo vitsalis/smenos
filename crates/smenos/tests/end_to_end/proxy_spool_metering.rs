@@ -440,11 +440,12 @@ fn verify_anthropic_tampered_journal_budget_enforcement(sandbox_mode: &str) {
 
 #[test]
 fn host_proxy_meters_anthropic_openai_and_openrouter_despite_journal_tampering() {
-    verify_anthropic_tampered_journal_budget_enforcement(if bwrap_available() {
-        "bwrap"
+    let host_sb = if cfg!(target_os = "macos") || bwrap_available() {
+        HOST_SANDBOX
     } else {
         "none"
-    });
+    };
+    verify_anthropic_tampered_journal_budget_enforcement(host_sb);
 
     let ws_multi = psm_ws();
     let oa_tampered = ws_multi.root.join("oa_tampered");

@@ -128,7 +128,7 @@ exit 1"#]);
 fn a_restarted_agents_exit_carries_the_line_of_the_start_that_failed() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1) echo first >&2;;
 4) printf fourth >&2;;
 esac
@@ -281,6 +281,7 @@ fn a_second_supervisor_and_a_second_run_are_refused() {
     assert_eq!(swarm.events_named("start").len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn under_bwrap_an_agent_is_confined_and_what_it_started_ends_with_the_run() {
     let swarm = Swarm::new(&[
@@ -409,7 +410,7 @@ fn standard_output_is_appended_to_the_trace_and_standard_error_to_the_output() {
     let swarm = Swarm::new(&[
         r#"
 echo start >> starts
-start=$(wc -l < starts)
+start=$(($(wc -l < starts)))
 echo "{\"start\":$start}"
 echo "said $start" >&2
 [ "$start" -eq 1 ] && exit 0
@@ -472,7 +473,7 @@ exit 1"#])
 
 #[test]
 fn continue_session_probe_rejects_non_regular_or_non_object_session_files() {
-    let swarm = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let swarm = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     swarm.ended_failed("agents_ended");
     let native_cfg_path = swarm.run.join("agents/1/config.json");
     let saved_cfg = read(&native_cfg_path);
@@ -580,7 +581,7 @@ exit 5"#])
 fn restart_window_backoff_resets_after_healthy_work() {
     let reset = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1) exit 1 ;;
 2)
     printf '{"event":"tool","at":%s,"command":"true","exit":0,"killed":false,"seconds":0}\n' "$(date +%s)" >> "$session/journal.jsonl"
@@ -788,8 +789,8 @@ echo 'hold g1 10' > answer
 submit answer >/dev/null || exit 2
 await test -e "$PACKAGE/started-g1"
 chmod 0500 "$session/inbox"
-printf '{"event":"model","at":1000,"input_tokens":150000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
 touch "$ROOT/in-leg2"
+printf '{"event":"model","at":1000,"input_tokens":150000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
 idle
 "#])
     .allow_restarts()

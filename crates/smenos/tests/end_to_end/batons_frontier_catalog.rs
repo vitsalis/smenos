@@ -348,7 +348,9 @@ take_inbox result-1 verdict1
 exit 1"#,
         r#"
 await test -e one-judged
-ls "$SMENOS_RUN" > seen_iso
+ls "$SMENOS_RUN" > seen_iso 2>/dev/null || printf 'denied\n' > seen_iso
+test ! -r "$SMENOS_RUN/frontier" || exit 9
+test ! -r "$SMENOS_RUN/record" || exit 9
 printf '%s\n' '{"status":"valid","score":{"a":5,"b":20},"feedback":"own-good"}' > answer
 submit answer > /dev/null
 take_inbox result-1 verdict2
@@ -361,7 +363,7 @@ exit 1"#,
     .judge_metrics(json!({ "a": "lower", "b": "higher" }))
     .starting_record(r#"{"status":"valid","score":{"a":10,"b":10},"feedback":"base"}"#)
     .with("baton", json!("blind"))
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
     let child = isolated.spawn();
     wait_for("agent 1 submission to be judged", || {
         isolated.run.join("results/1/1.json").exists() && isolated.work(2, ".").exists()
@@ -370,7 +372,12 @@ exit 1"#,
     finished(child);
     assert_eq!(isolated.end()["reason"], "agents_ended");
     assert!(!isolated.run.join("record").exists());
-    assert_eq!(read(&isolated.work(2, "seen_iso")), "agents\nbin\nsubmit\n");
+    let expected_seen = if cfg!(target_os = "macos") {
+        "denied\n"
+    } else {
+        "agents\nbin\nsubmit\n"
+    };
+    assert_eq!(read(&isolated.work(2, "seen_iso")), expected_seen);
     assert_eq!(
         read(&isolated.work(1, "verdict1")),
         "Submission 1 is valid: a=1 b=100. Feedback: \"best\"\n"
@@ -404,16 +411,24 @@ exit 1"#,
     );
 
     let folder = Swarm::new(&[r#"
-ls "$SMENOS_RUN" > seen
+ls "$SMENOS_RUN" > seen 2>/dev/null || printf 'denied\n' > seen
 echo "$SMENOS_BATON" > seen_baton
 test -d "$SMENOS_BATON" || exit 2
+test ! -r "$SMENOS_RUN/record" || exit 3
 exit 1"#])
     .judge_metrics(json!({ "a": "lower" }))
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
     folder.ended_failed("agents_ended");
     assert!(!folder.run.join("record").exists());
-    assert_eq!(read(&folder.work(1, "seen")), "agents\nbin\nsubmit\n");
-    assert_eq!(read(&folder.work(1, "seen_baton")), "/baton\n");
+    assert_eq!(read(&folder.work(1, "seen")), expected_seen);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            read(&folder.work(1, "seen_baton")),
+            format!("{}\n", folder.run.join("leg-baton/1").display())
+        );
+    } else {
+        assert_eq!(read(&folder.work(1, "seen_baton")), "/baton\n");
+    }
 }
 
 #[test]
@@ -421,7 +436,7 @@ fn frontier_withdrawals_and_continue_restore_frontier_cleanly() {
     let swarm = Swarm::new(&[
         r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
     printf '%s\n' '{"status":"valid","score":{"a":2,"b":5},"feedback":"s1"}' > answer
     n=$(submit answer); await judged "$n"
@@ -445,7 +460,7 @@ esac
 exit 1"#,
         r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
     await test -e $ROOT/p1-submitted
     printf '%s\n' '{"status":"valid","score":{"a":10,"b":1},"feedback":"supersedes 2","withdraws":[2]}' > answer
@@ -810,7 +825,7 @@ exit 1"#,
     ])
     .judge_collection()
     .with("baton", json!("blind"))
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
     let child = swarm.spawn();
     wait_for("agent 1 result 1 judged", || {
         swarm.run.join("results/1/1.json").exists()

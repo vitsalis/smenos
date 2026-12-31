@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 const INITIAL_WAIT_POLL: Duration = Duration::from_millis(1);
 const MAX_WAIT_POLL: Duration = Duration::from_millis(10);
+#[cfg(target_os = "macos")]
+const GROUP_ANCHOR_HOLD: Duration = Duration::from_millis(600);
 const BIN_KILL: &str = "/bin/kill";
 const USR_BIN_KILL: &str = "/usr/bin/kill";
 const ANY_EXECUTE_BITS: u32 = 0o111;
@@ -17,6 +19,39 @@ pub struct Outcome {
     pub exit: Option<i32>,
     pub killed: bool,
     pub seconds: f64,
+    pub group: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_group_anchor() -> Result<std::process::Child, String> {
+    Command::new("/bin/cat")
+        .env_clear()
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start group anchor /bin/cat: {error}"))
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_group_anchor(mut anchor: std::process::Child) {
+    drop(anchor.stdin.take());
+    let _ = anchor.kill();
+    let _ = anchor.wait();
+}
+
+#[cfg(target_os = "macos")]
+fn release_group_anchor(anchor: std::process::Child, hold_remaining: Option<Duration>) {
+    match hold_remaining.filter(|rem| !rem.is_zero()) {
+        Some(rem) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(rem);
+                terminate_group_anchor(anchor);
+            });
+        }
+        None => terminate_group_anchor(anchor),
+    }
 }
 
 pub fn run(
@@ -35,20 +70,46 @@ pub fn run(
         .open(output_path)
         .map_err(output_error)?;
     sink.set_len(0).map_err(output_error)?;
-    let mut output = File::open(output_path).map_err(output_error)?;
+    let output = File::open(output_path).map_err(output_error)?;
     std::fs::remove_file(output_path).map_err(output_error)?;
     let started = Instant::now();
-    let mut child = Command::new("bash")
-        .arg("-lc")
+    #[cfg(target_os = "macos")]
+    let anchor = spawn_group_anchor()?;
+    #[cfg(target_os = "macos")]
+    let target_pgrp = i32::try_from(anchor.id())
+        .map_err(|_| format!("anchor pid {} exceeds i32::MAX", anchor.id()))?;
+    #[cfg(target_os = "linux")]
+    let target_pgrp = 0_i32;
+    let mut child_cmd = Command::new("bash");
+    child_cmd
+        .arg("-c")
         .arg(command)
         .current_dir(workdir)
         .env("SMENOS_SESSION", session)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(sink.try_clone().map_err(output_error)?)
-        .stderr(sink)
-        .spawn()
-        .map_err(|error| format!("cannot start bash in {}: {error}", workdir.display()))?;
+        .process_group(target_pgrp)
+        .stdin(Stdio::null());
+    let stdout_sink = match sink.try_clone() {
+        Ok(cloned) => cloned,
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            release_group_anchor(anchor, None);
+            return Err(output_error(err));
+        }
+    };
+    let mut child = match child_cmd.stdout(stdout_sink).stderr(sink).spawn() {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            release_group_anchor(anchor, None);
+            return Err(format!(
+                "cannot start bash in {}: {error}",
+                workdir.display()
+            ));
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let group = anchor.id();
+    #[cfg(target_os = "linux")]
     let group = child.id();
     let deadline = started.checked_add(timeout);
     let mut poll = INITIAL_WAIT_POLL;
@@ -62,12 +123,25 @@ pub fn run(
                         if now >= deadline {
                             let _ = child.kill();
                             let first_group_kill = kill_process_group(group);
+                            #[cfg(target_os = "macos")]
+                            release_group_anchor(anchor, None);
                             let status = child
                                 .wait()
                                 .map_err(|error| format!("cannot wait for bash: {error}"))?;
                             if first_group_kill.is_err() {
                                 kill_process_group(group)?;
                             }
+                            #[cfg(target_os = "macos")]
+                            return finish_outcome(
+                                output,
+                                output_bytes_max,
+                                kept_path,
+                                started,
+                                status,
+                                true,
+                                group,
+                            );
+                            #[cfg(target_os = "linux")]
                             break (status, true);
                         }
                         poll.min(deadline.saturating_duration_since(now))
@@ -77,9 +151,38 @@ pub fn run(
                 std::thread::sleep(sleep_for);
                 poll = (poll * 2).min(MAX_WAIT_POLL);
             }
-            Err(error) => return Err(format!("cannot wait for bash: {error}")),
+            Err(error) => {
+                #[cfg(target_os = "macos")]
+                release_group_anchor(anchor, None);
+                return Err(format!("cannot wait for bash: {error}"));
+            }
         }
     };
+    #[cfg(target_os = "macos")]
+    {
+        let rem = GROUP_ANCHOR_HOLD.checked_sub(started.elapsed());
+        release_group_anchor(anchor, rem);
+    }
+    finish_outcome(
+        output,
+        output_bytes_max,
+        kept_path,
+        started,
+        status,
+        killed,
+        group,
+    )
+}
+
+fn finish_outcome(
+    mut output: File,
+    output_bytes_max: u64,
+    kept_path: &Path,
+    started: Instant,
+    status: std::process::ExitStatus,
+    killed: bool,
+    group: u32,
+) -> Result<Outcome, String> {
     let seconds = started.elapsed().as_secs_f64();
     let mut text = output_read(&mut output, output_bytes_max, kept_path).map_err(|error| {
         format!(
@@ -102,6 +205,7 @@ pub fn run(
         exit: if killed { None } else { exit },
         killed,
         seconds,
+        group,
     })
 }
 

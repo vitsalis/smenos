@@ -55,38 +55,70 @@ def check():
         return any(name.endswith(arg) for name in os.listdir(inbox))
     if mode == "baton_measure":
         try:
-            with open("/baton/record.json", "r", encoding="utf-8") as fh:
+            bdir = os.environ.get("SMENOS_BATON", "/baton")
+            with open(os.path.join(bdir, "record.json"), "r", encoding="utf-8") as fh:
                 return float(json.load(fh)["measure"]) == float(arg)
         except Exception:
             return False
     raise ValueError(f"unknown wait mode: {mode}")
-watch_dir = "/baton" if mode == "baton_measure" else os.path.join(os.environ["SMENOS_SESSION"], "inbox")
+watch_dir = os.environ.get("SMENOS_BATON", "/baton") if mode == "baton_measure" else os.path.join(os.environ["SMENOS_SESSION"], "inbox")
 if not check():
-    libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    libc.inotify_init.argtypes = []
-    libc.inotify_init.restype = ctypes.c_int
-    libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
-    libc.inotify_add_watch.restype = ctypes.c_int
-    fd = libc.inotify_init()
-    if fd < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), "inotify_init")
-    try:
-        wd = libc.inotify_add_watch(fd, watch_dir.encode(), 0x3CE)
-        if wd < 0:
+    deadline = time.monotonic() + 60.0
+    if hasattr(select, "kqueue"):
+        kq = select.kqueue()
+        dir_fd = -1
+        try:
+            while not check():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
+                if dir_fd < 0 and os.path.isdir(watch_dir):
+                    dir_fd = os.open(watch_dir, os.O_RDONLY)
+                    ev = select.kevent(
+                        dir_fd,
+                        filter=select.KQ_FILTER_VNODE,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                        fflags=(
+                            select.KQ_NOTE_WRITE
+                            | select.KQ_NOTE_EXTEND
+                            | select.KQ_NOTE_RENAME
+                            | select.KQ_NOTE_ATTRIB
+                            | select.KQ_NOTE_DELETE
+                        ),
+                    )
+                    kq.control([ev], 0, 0)
+                    if check():
+                        break
+                kq.control([], 4, min(remaining, 0.05))
+        finally:
+            if dir_fd >= 0:
+                os.close(dir_fd)
+            kq.close()
+    else:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.inotify_init.argtypes = []
+        libc.inotify_init.restype = ctypes.c_int
+        libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        libc.inotify_add_watch.restype = ctypes.c_int
+        fd = libc.inotify_init()
+        if fd < 0:
             err = ctypes.get_errno()
-            raise OSError(err, os.strerror(err), watch_dir)
-        deadline = time.monotonic() + 60.0
-        while not check():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
-            os.read(fd, 4096)
-    finally:
-        os.close(fd)
+            raise OSError(err, os.strerror(err), "inotify_init")
+        try:
+            wd = libc.inotify_add_watch(fd, watch_dir.encode(), 0x3CE)
+            if wd < 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), watch_dir)
+            while not check():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    raise TimeoutError(f"timed out waiting for {mode} {arg!r}")
+                os.read(fd, 4096)
+        finally:
+            os.close(fd)
 PY
 }
 "#;
@@ -100,7 +132,9 @@ pub(crate) const PY_UNIX_HTTP_CONN: &str = r#"class UnixHTTPConnection(http.clie
         sock.connect(self._socket_path)
         self.sock = sock
 "#;
-pub(crate) const PY_UNIX_RAW: &str = r#"def unix_raw_bytes(payload, sock="/run/smenos-proxy.sock", timeout=5.0):
+pub(crate) const PY_UNIX_RAW: &str = r#"def unix_raw_bytes(payload, sock=None, timeout=5.0):
+    import os
+    sock = sock or os.environ.get("SMENOS_PROXY_SOCKET", "/run/smenos-proxy.sock")
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     s.connect(sock)
@@ -120,7 +154,7 @@ pub(crate) const PY_UNIX_RAW: &str = r#"def unix_raw_bytes(payload, sock="/run/s
     s.close()
     return b"".join(chunks)
 
-def unix_raw(payload, sock="/run/smenos-proxy.sock", timeout=5.0):
+def unix_raw(payload, sock=None, timeout=5.0):
     return unix_raw_bytes(payload, sock, timeout).decode("utf-8", "replace")
 "#;
 pub(crate) const MODEL_CALL: &str = r#"echo '{"event":"model","input_tokens":400000,"cached_input_tokens":200000,"output_tokens":100000}' >> "$session/journal.jsonl""#;
@@ -301,6 +335,28 @@ pub(crate) fn release_fifo_async(path: &Path) -> std::thread::JoinHandle<()> {
             let _ = file.write_all(b"go\n");
         }
     })
+}
+
+pub(crate) const HOST_SANDBOX: &str = if cfg!(target_os = "macos") {
+    "seatbelt"
+} else {
+    "bwrap"
+};
+
+pub(crate) fn pid_exists(pid_str: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid_str}")).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/bin/kill")
+            .args(["-0", pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    }
 }
 
 pub(crate) fn bwrap_available() -> bool {
@@ -671,7 +727,7 @@ impl Swarm {
     }
 
     pub(crate) fn with(mut self, key: &str, value: Value) -> Self {
-        if key == "sandbox" && value == "bwrap" {
+        if key == "sandbox" && (value == "bwrap" || value == "seatbelt" || value == "os") {
             std::fs::create_dir_all(self.package.join("public")).expect("create public dir");
         }
         self.config[key] = value;
@@ -1117,15 +1173,37 @@ pub(crate) fn withdrawn_metrics(
 }
 
 pub(crate) fn with_short_socket_path<T>(socket_path: &Path, f: impl FnOnce(&Path) -> T) -> T {
-    use std::os::fd::AsRawFd;
     let parent = socket_path.parent().expect("socket parent");
     let name = socket_path
         .file_name()
         .and_then(|value| value.to_str())
         .expect("socket filename");
     let dir = std::fs::File::open(parent).expect("open socket parent");
-    let fd_dir = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    #[cfg(target_os = "linux")]
+    let fd_dir = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+    };
+    #[cfg(target_os = "macos")]
+    let fd_dir = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = dir.metadata().expect("stat socket parent");
+        PathBuf::from(format!("/.vol/{}/{}", meta.dev(), meta.ino()))
+    };
     f(&fd_dir.join(name))
+}
+
+fn set_stream_timeouts_ok(stream: &UnixStream, dur: Duration) {
+    if let Err(err) = stream.set_read_timeout(Some(dur))
+        && !(cfg!(target_os = "macos") && err.raw_os_error() == Some(22))
+    {
+        panic!("set read timeout: {err}");
+    }
+    if let Err(err) = stream.set_write_timeout(Some(dur))
+        && !(cfg!(target_os = "macos") && err.raw_os_error() == Some(22))
+    {
+        panic!("set write timeout: {err}");
+    }
 }
 
 pub(crate) fn control_roundtrip(socket_path: &Path, payload: &[u8]) -> Value {
@@ -1133,12 +1211,7 @@ pub(crate) fn control_roundtrip(socket_path: &Path, payload: &[u8]) -> Value {
     let mut stream = with_short_socket_path(socket_path, |path| {
         UnixStream::connect(path).expect("connect to control.sock")
     });
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
+    set_stream_timeouts_ok(&stream, Duration::from_secs(5));
     stream.write_all(payload).expect("write payload");
     stream.flush().expect("flush payload");
     let mut line = String::new();
@@ -1153,9 +1226,7 @@ pub(crate) fn send_raw_unix_http(socket: &Path, request: &[u8]) -> (String, Stri
     let mut stream = with_short_socket_path(socket, |path| {
         UnixStream::connect(path).expect("connect proxy unix socket")
     });
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set read timeout");
+    set_stream_timeouts_ok(&stream, Duration::from_secs(10));
     let _ = stream.write_all(request);
     let _ = stream.shutdown(Shutdown::Write);
     let mut raw = Vec::new();

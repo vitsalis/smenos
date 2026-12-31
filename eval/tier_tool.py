@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -16,7 +18,11 @@ EVAL_DIR = Path(__file__).resolve().parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
-from env import read_unix_http_request, send_unix_chunked_json
+from env import (
+    read_unix_http_request,
+    send_unix_chunked_json,
+    temp_dir_ignoring_errors,
+)
 
 VALID_WORD_RE = re.compile(r"\bvalid(?:ity)?\b")
 
@@ -31,12 +37,8 @@ def _write_json(path: Path, data) -> None:
 
 @contextmanager
 def _scratch(prefix: str):
-    with tempfile.TemporaryDirectory(
-        dir="/var/tmp",
-        prefix=f"smenos-eval-{prefix}-",
-        ignore_cleanup_errors=True,
-    ) as tmp:
-        yield Path(tmp)
+    with temp_dir_ignoring_errors(f"smenos-eval-{prefix}-") as tmp:
+        yield tmp
 
 
 def _make_dummy_config_dir(root: Path) -> Path:
@@ -635,7 +637,7 @@ def case_t06_blind_catalog_cross_leg_self_settled_visibility(
                 "objective": {"kind": "catalog"},
                 "judge": {
                     "command": "python3 \"$PACKAGE/judge/judge.py\"",
-                    "sandbox": "bwrap",
+                    "sandbox": "os",
                     "concurrency": 2,
                     "time_limit_seconds": 30,
                     "memory_bytes": 268435456,
@@ -712,7 +714,7 @@ def case_t06_blind_catalog_cross_leg_self_settled_visibility(
                 return _openai_tool_reply("c4", "cat leg2_view.txt")
             return _openai_tool_reply(
                 "c3",
-                "(cat \"$SMENOS_SESSION/task.md\"; results; ls -la /baton 2>/dev/null; cat /baton/* 2>/dev/null) > leg2_view.txt && printf '{\"key\":\"own-leg2-bug\"}\\n' > finding.json && submit finding.json",
+                "(cat \"$SMENOS_SESSION/task.md\"; results; ls -la \"${SMENOS_BATON:-/baton}\" 2>/dev/null; cat \"${SMENOS_BATON:-/baton}\"/* 2>/dev/null) > leg2_view.txt && printf '{\"key\":\"own-leg2-bug\"}\\n' > finding.json && submit finding.json",
             )
 
         with _openai_mock(model_handler, on_shutdown=stop_ev.set) as base_url:
@@ -1051,6 +1053,10 @@ def case_t09_referee_proxy_pinning_and_stateful_reset(
                     stop_ev,
                     timeout=15.0,
                 )
+                if not ref_leg_resets():
+                    _wait_until(
+                        lambda: len(ref_leg_resets()) >= 1, stop_ev, timeout=5.0
+                    )
                 return _openai_tool_reply("call_7", "echo finish", input_tok=2_000_000)
             if "call_5" in call_ids:
                 return _openai_tool_reply("call_6", "echo step_6")
@@ -1108,7 +1114,7 @@ def case_t09_referee_proxy_pinning_and_stateful_reset(
                         "command": "python3 \"$PACKAGE/referee/plateau.py\"",
                         "scope": "slot",
                         "check_every_turns": 2,
-                        "sandbox": "bwrap",
+                        "sandbox": "os",
                         "time_limit_seconds": 60,
                         "memory_bytes": 536870912,
                     },
@@ -1298,7 +1304,7 @@ def case_t10_wrapup_no_panic_prompt_and_referee_suspension(
                         "command": "python3 \"$PACKAGE/referee/force_reset.py\"",
                         "scope": "slot",
                         "check_every_turns": 2,
-                        "sandbox": "bwrap",
+                        "sandbox": "os",
                         "time_limit_seconds": 30,
                         "memory_bytes": 536870912,
                     },

@@ -576,7 +576,7 @@ idle
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "concurrency": 2,
             "command": "python3 \"$PACKAGE/judge/eval.py\"",
             "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
@@ -1127,7 +1127,7 @@ fn scaffold_catalog_validation_init_checks_and_test_judge_parity() {
     wait_for(
         "scratch_dir removed and judge child killed after SIGTERM",
         || {
-            let proc_gone = !Path::new(&format!("/proc/{judge_pid}")).exists();
+            let proc_gone = !pid_exists(&judge_pid.to_string());
             !scratch_dir.exists() && proc_gone
         },
     );

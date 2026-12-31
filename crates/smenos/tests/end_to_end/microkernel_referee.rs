@@ -60,7 +60,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/slot_iso.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -162,7 +162,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/swarm_iso.py\"",
             "scope": "swarm",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -292,7 +292,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/proxy_ref.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -360,7 +360,7 @@ fn init_package_referee_plateau_scaffold_passes_check() {
         serde_json::from_str(&read(&pkg_dir.join("manifest.json"))).expect("manifest");
     assert_eq!(manifest["referee"]["scope"], json!("slot"));
     assert_eq!(manifest["referee"]["check_every_turns"], json!(25));
-    assert_eq!(manifest["referee"]["sandbox"], json!("bwrap"));
+    assert!(manifest["referee"].get("sandbox").is_none());
 
     let check_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
         .args(["check", pkg_dir.to_str().expect("utf8")])
@@ -416,7 +416,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/quota_ref.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -489,7 +489,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/quota_ref.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -585,7 +585,7 @@ idle
                 "scope": "slot",
                 "every_seconds": 1,
                 "check_every_turns": 2,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }),
@@ -648,7 +648,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/hold_swarm.py\"",
             "scope": "swarm",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -1025,7 +1025,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/stop_cases.py\"",
             "scope": "swarm",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -1145,7 +1145,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/env_check.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -1254,7 +1254,7 @@ idle
             "scope": "slot",
             "every_seconds": 30,
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -1328,7 +1328,7 @@ idle
             "scope": "swarm",
             "every_seconds": 3600,
             "check_every_turns": 4,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }),

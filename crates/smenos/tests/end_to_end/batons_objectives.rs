@@ -93,12 +93,12 @@ exit 1
         "objective": {"kind": "single-direction", "direction": "higher"},
         "judge": {
             "command": challenge_judge,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": DEFAULT_MEMORY_BYTES,
         },
     }))
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
     let falsifier_brief = swarm.brief("falsifier.md", falsifier_text.as_bytes());
     let swarm = swarm.with(
         "agents",
@@ -167,11 +167,11 @@ pkg = os.environ.get("PACKAGE")
 run_env = os.environ.get("SMENOS_RUN")
 writable = True
 try:
-    with open("/package/probe", "w") as f:
+    with open(os.path.join(pkg, "probe"), "w") as f:
         f.write("x")
 except OSError:
     writable = False
-ok = (pkg == "/package") and (run_env is None) and (not writable)
+ok = bool(pkg) and os.path.isdir(pkg) and (run_env is None) and (not writable)
 if ok:
     print(json.dumps({"status": "valid", "score": 1.0, "feedback": f"pkg={pkg} run={run_env} writable={writable}"}))
 else:

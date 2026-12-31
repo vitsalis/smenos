@@ -641,7 +641,7 @@ fn bwrap_preflight_respects_config_referee_override_and_rejects_system_package_f
         },
         "referee": {
             "command": "referee/run.sh",
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 67108864,
         },
@@ -898,4 +898,132 @@ exit 1
         (dollars_since_move - 1.0).abs() < 1e-6,
         "continue must preserve spend_at_last_move from revert to baseline #0 ($2.00 -> $1.00 delta), got {dollars_since_move}"
     );
+}
+
+#[test]
+fn record_baton_unicode_folded_reserved_names_and_case_or_nfd_winning_replacement() {
+    let judge_cmd = r#"python3 - <<'PY'
+import json, os, sys
+entries = sorted(f for f in os.listdir(".") if os.path.isfile(f))
+val = float(open(entries[0]).read().strip())
+if val < 0:
+    print(json.dumps({"status": "invalid", "feedback": "negative value"}))
+else:
+    print(json.dumps({"status": "valid", "score": val, "feedback": f"files={entries}"}))
+PY"#;
+
+    let agent_script = r#"
+python3 - <<'PY'
+import json, os, subprocess, time
+
+run = os.environ["SMENOS_RUN"]
+rec_name = "record.j\u017fon"
+rej_name = "rejected.j\u017fon"
+open(rec_name, "w").write("1\n")
+open(rej_name, "w").write("1\n")
+
+for bad in [rec_name, rej_name]:
+    res = subprocess.run(["submit", bad], capture_output=True, text=True)
+    assert res.returncode != 0, f"submit accepted {bad!r}: {res.stdout}"
+    assert "is reserved for" in res.stderr, f"unexpected stderr for {bad!r}: {res.stderr}"
+
+for idx, bad in enumerate([rec_name, rej_name]):
+    base = os.path.join(run, "submit", "1", f"tampered-fold-{idx}")
+    tmp = base + ".tmp"
+    os.makedirs(tmp, exist_ok=True)
+    open(os.path.join(tmp, "request.json"), "w").write(json.dumps({"files": [bad]}))
+    open(os.path.join(tmp, "att." + bad), "w").write("1\n")
+    os.rename(tmp, base)
+    reply_path = base + ".reply"
+    while not os.path.isfile(reply_path):
+        pass
+    reply = json.load(open(reply_path))
+    assert reply.get("status") == "error", f"tampered {bad!r} accepted: {reply}"
+    assert "is reserved for" in reply.get("error", ""), f"unexpected reply for {bad!r}: {reply}"
+PY
+
+echo -1 > bad_sub
+nbad=$(submit bad_sub)
+await judged "$nbad"
+
+echo 10 > Answer
+n1=$(submit Answer)
+await judged "$n1"
+
+rm -f Answer
+echo 5 > answer
+n2=$(submit answer)
+await judged "$n2"
+
+rm -f answer
+python3 - <<'PY'
+import subprocess
+nfc = "caf\u00e9"
+open(nfc, "w").write("4\n")
+out = subprocess.check_output(["submit", nfc], text=True).strip()
+open("n3_id", "w").write(out + "\n")
+PY
+await judged "$(cat n3_id)"
+
+python3 - <<'PY'
+import os, subprocess
+for f in list(os.listdir(".")):
+    if f.startswith("caf"):
+        os.remove(f)
+nfd = "cafe\u0301"
+open(nfd, "w").write("2\n")
+out = subprocess.check_output(["submit", nfd], text=True).strip()
+open("n4_id", "w").write(out + "\n")
+PY
+await judged "$(cat n4_id)"
+touch agent_done
+exit 1
+"#;
+
+    let swarm = Swarm::new(&[agent_script])
+        .with("sandbox", json!(HOST_SANDBOX))
+        .with("baton", json!("observe"))
+        .manifest_json(json!({
+            "objective": { "kind": "single-direction", "direction": "lower" },
+            "judge": {
+                "sandbox": HOST_SANDBOX,
+                "command": judge_cmd,
+                "time_limit_seconds": 30,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+        }));
+
+    swarm.ended("agents_ended");
+    assert!(
+        swarm.work(1, "agent_done").is_file(),
+        "agent failed early; stderr:\n{}",
+        read(&swarm.run.join("agents/1/output"))
+    );
+
+    let rec_dir = swarm.run.join("record");
+    let rec_meta = read_json(&rec_dir.join("record.json"));
+    assert_eq!(rec_meta["measure"], 2.0, "{rec_meta}");
+    let rej_meta: Value =
+        serde_json::from_str(&read(&rec_dir.join("rejected.json"))).expect("parse rejected.json");
+    let rej_arr = rej_meta.as_array().expect("rejected array");
+    assert_eq!(rej_arr.len(), 1, "{rej_meta}");
+
+    let non_meta_files: Vec<PathBuf> = std::fs::read_dir(&rec_dir)
+        .expect("read record dir")
+        .map(|e| e.expect("dir entry").path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            n != "record.json" && n != "rejected.json"
+        })
+        .collect();
+    assert_eq!(
+        non_meta_files.len(),
+        1,
+        "winning file must survive case and NFC->NFD replacement in record/: {non_meta_files:?}"
+    );
+    assert_eq!(read(&non_meta_files[0]), "2\n");
+
+    let r_case = swarm.result("1", 3);
+    assert_eq!(r_case["verdict"], "valid", "{r_case}");
+    assert_eq!(r_case["measure"], 5.0, "{r_case}");
 }

@@ -266,6 +266,7 @@ fn agent_works_through_proxy_socket_without_auth_file_for_streaming_and_bash() {
     assert!(!tool_out.contains("HTTPS_PROXY"), "{tool_out}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn agent_inside_bwrap_unshare_net_reaches_host_fake_only_via_proxy_socket() {
     use std::net::TcpListener;
@@ -1113,10 +1114,193 @@ fn corrupt_state_phase_last_accepted_len_past_accepted_is_rejected_cleanly() {
     std::fs::write(&state_path, state.to_string()).expect("write corrupt state");
     let output = run.run();
     assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(out_stderr(&output));
     assert!(
         stderr.contains("last_accepted_len"),
         "expected clear corrupt state error, got: {stderr}"
     );
     assert_eq!(run.fake.requests().len(), 1);
+}
+
+fn out_stderr(output: &Output) -> &[u8] {
+    &output.stderr
+}
+
+#[test]
+fn fast_closing_proxy_replies_complete_without_einval_retries() {
+    let mut scripted = Vec::new();
+    for idx in 1..=12 {
+        let item = if idx < 12 {
+            call(&format!("c{idx}"), ":")
+        } else {
+            message("Twelve fast closes ok.")
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({ "type": "response.output_item.done", "item": item }),
+            json!({ "type": "response.completed", "response": { "usage": usage() } })
+        );
+        scripted.push(ScriptedProxyResponse {
+            status: "200 OK".to_owned(),
+            headers: vec![("Content-Type".to_owned(), "text/event-stream".to_owned())],
+            body,
+        });
+    }
+    let run = Run::start(vec![]);
+    std::fs::remove_file(run.root.join("auth.json")).expect("remove local auth file");
+    let proxy = TestUnixProxy::start_scripted(scripted);
+    run.use_proxy_socket(json!(proxy.socket));
+    run.config_set("retries", json!(0));
+    run.run_to_reply();
+    assert_eq!(run.result(), "Twelve fast closes ok.");
+    assert_eq!(proxy.requests().len(), 12);
+    assert!(!run.events().contains(&"retry".to_owned()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agent_inside_seatbelt_reaches_host_fake_only_via_proxy_socket() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    let forbidden_listener = TcpListener::bind("127.0.0.1:0").expect("bind forbidden");
+    let forbidden_port = forbidden_listener
+        .local_addr()
+        .expect("forbidden addr")
+        .port();
+    let forbidden_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&forbidden_hits);
+    std::thread::spawn(move || {
+        for incoming in forbidden_listener.incoming() {
+            if incoming.is_err() {
+                break;
+            }
+            hits.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let probe_cmd = format!(
+        r#"python3 -c 'import socket, sys
+blocked = 0
+for h, p in [("127.0.0.1", {forbidden_port}), ("1.1.1.1", 443)]:
+    s = socket.socket()
+    s.settimeout(1.0)
+    try:
+        s.connect((h, p))
+    except OSError:
+        blocked += 1
+    else:
+        print(f"connected:{{h}}:{{p}}")
+        sys.exit(1)
+    finally:
+        s.close()
+assert blocked == 2
+print("direct-blocked")'"#
+    );
+    let run = Run::start(vec![
+        stream(&[call("c1", &probe_cmd)]),
+        stream(&[message("Isolated macos success.")]),
+    ]);
+    std::fs::remove_file(run.root.join("auth.json")).expect("remove local auth file");
+    let proxy = TestUnixProxy::start(&run.fake.base, "seatbelt-host-token");
+    let proxy_sock = proxy.socket.canonicalize().expect("canonical proxy sock");
+    let agent_bin = agent_binary().canonicalize().expect("canonical agent bin");
+    let root_canon = run.root.canonicalize().expect("canonical root");
+    let session_canon = run.session.canonicalize().expect("canonical session");
+    let workdir_canon = run.workdir.canonicalize().expect("canonical workdir");
+    let home_canon = root_canon.join("home");
+    let tmp_canon = root_canon.join("tmp");
+    std::fs::create_dir_all(&tmp_canon).expect("create tmp");
+    run.use_proxy_socket(json!(proxy_sock));
+    run.config_set("workdir", json!(workdir_canon));
+
+    let mut ancestors = std::collections::BTreeSet::new();
+    for path in [
+        &root_canon,
+        &agent_bin,
+        &proxy_sock,
+        Path::new("/Library/Developer"),
+        Path::new("/opt/homebrew"),
+        Path::new("/nix"),
+    ] {
+        if let Ok(mut cur) = path.canonicalize() {
+            while let Some(parent) = cur.parent() {
+                ancestors.insert(parent.to_path_buf());
+                if parent == Path::new("/") {
+                    break;
+                }
+                cur = parent.to_path_buf();
+            }
+        }
+    }
+    let anc_rules: String = ancestors
+        .iter()
+        .map(|p| format!("(literal \"{}\")", p.display()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let profile = format!(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow process-info* (target self))\n\
+         (allow sysctl-read (sysctl-name-prefix \"hw.\") (sysctl-name-prefix \"kern.os\") (sysctl-name \"kern.hostname\") (sysctl-name \"kern.maxfilesperproc\") (sysctl-name \"kern.argmax\") (sysctl-name \"vm.pagesize\"))\n\
+         (allow file-read-metadata {anc_rules} (literal \"{}\"))\n\
+         (allow file-read* (literal \"/\") (literal \"/etc\") (literal \"/var\") (literal \"/tmp\") (literal \"/run\") (subpath \"/System\") (subpath \"/usr\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/Library/Developer\") (subpath \"/Library/Apple\") (subpath \"/opt/homebrew\") (subpath \"/nix\") (subpath \"/private/etc/ssl\") (subpath \"/private/var/db/timezone\") (subpath \"/private/var/select\") (literal \"/private/etc/localtime\") (literal \"/private/etc/passwd\") (literal \"/private/etc/group\") (literal \"/private/etc/hosts\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/dtracehelper\") (literal \"{}\") (subpath \"{}\"))\n\
+         (allow file-write* (subpath \"{}\") (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))\n\
+         (deny file-write-flags file-write-acl)\n\
+         (allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",
+        proxy_sock.display(),
+        agent_bin.display(),
+        root_canon.display(),
+        root_canon.display(),
+        proxy_sock.display(),
+    );
+
+    let mut canon_paths = Vec::new();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        if let Ok(real) = dir.canonicalize()
+            && !canon_paths.contains(&real)
+        {
+            canon_paths.push(real);
+        }
+    }
+    let joined_path = std::env::join_paths(canon_paths).expect("join canonical PATH");
+    let output = Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg(&profile)
+        .arg(&agent_bin)
+        .arg(&session_canon)
+        .current_dir(&workdir_canon)
+        .env_clear()
+        .env("PATH", joined_path)
+        .env("HOME", &home_canon)
+        .env("TMPDIR", &tmp_canon)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run seatbelt agent");
+    assert!(
+        output.status.success(),
+        "seatbelt agent failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(run.result(), "Isolated macos success.");
+    assert_eq!(forbidden_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(proxy.requests().len(), 2);
+    assert_eq!(
+        run.fake.requests()[0].header("authorization"),
+        "Bearer seatbelt-host-token"
+    );
+    let tool_out = run
+        .transcript()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .map(super::output)
+        .expect("tool output")
+        .to_owned();
+    assert!(
+        tool_out.starts_with("direct-blocked\n[exit 0, "),
+        "{tool_out}"
+    );
 }

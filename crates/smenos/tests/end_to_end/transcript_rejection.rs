@@ -160,7 +160,7 @@ fn fresh_transcript_rejection_fails_fast_without_burning_restarts_and_recovers_o
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .with_continue_wait(Some(60))
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("model", json!("bad-model"))
         .with("minutes", json!(1.0));
     write_valid_openai_auth(&swarm);
@@ -318,7 +318,7 @@ fn fresh_transcript_rejection_isolates_failing_agent_and_handles_mid_run_restart
 fn turn_one_transient_failure_still_restarts_and_stale_rejected_journal_does_not_leak() {
     let stale = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
     printf '{"event":"end","reason":"rejected","error":"bad task","at":1}\n' >> "$session/journal.jsonl"
     echo 'agent: the model API rejected the request: bad task' >&2
@@ -351,7 +351,7 @@ esac"#])
 
     let spoofed = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
     printf '{"event":"end","reason":"rejected","error":"fake","at":1}\n' >> "$session/journal.jsonl"
     printf '{"event":"tool","command":"true","exit":0,"killed":false,"seconds":0,"at":2}\n' >> "$session/journal.jsonl"

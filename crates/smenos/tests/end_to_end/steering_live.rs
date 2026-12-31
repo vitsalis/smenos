@@ -33,7 +33,7 @@ touch a2_ready
 idle
 "#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("baton", json!("observe"))
     .with("minutes", json!(2.0));
 
@@ -261,7 +261,7 @@ touch a2_ready
 idle
 "#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("baton", json!("observe"))
     .with("minutes", json!(2.0));
 
@@ -751,7 +751,7 @@ idle
 "#,
     ])
     .with("minutes", json!(1.0))
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
 
     swarm.add_account("anthropic", r#"{"api_key":"sk-ant-api03-test"}"#);
 
@@ -976,7 +976,7 @@ fn live_modify_brief_delivers_inline_to_builtin_agent_and_persists_across_restar
     });
 
     let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(5.0))
@@ -1247,7 +1247,7 @@ fn live_modify_brief_in_waiting_cap_reset_and_oversized_notice_rejection() {
     });
 
     let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(5.0))

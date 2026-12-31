@@ -8,14 +8,15 @@ pub use bash::kill_process_group;
 use model::{Failure, RetryKind, Target, ToolArguments, ToolCall};
 use serde::Deserialize;
 use serde_json::json;
+#[cfg(target_os = "linux")]
+pub use session::O_PATH;
 pub use session::{
     Config as SessionConfig, Credentials, EndReason, JournalEvent, JournalRecord, Provider,
     RejectAction, SESSION_FILE_BYTES_MAX, TraceTurn, file_write_atomic,
     file_write_atomic_with_mode, open_append_jsonl_nofollow, open_regular_nofollow_opts,
     read_file_bounded, unix_seconds, user_message,
 };
-#[cfg(target_os = "linux")]
-pub use session::{ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_PATH};
+pub use session::{ELOOP, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 use session::{Session, Stop, tool_output_message};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -49,9 +50,28 @@ pub fn collapse_single_line(text: &str) -> String {
         .join(" ")
 }
 
+struct SpawnedGroups(Vec<u32>);
+
+impl SpawnedGroups {
+    fn record(&mut self, group: u32) {
+        if group > 1 && !self.0.contains(&group) {
+            self.0.push(group);
+        }
+    }
+}
+
+impl Drop for SpawnedGroups {
+    fn drop(&mut self) {
+        for &group in &self.0 {
+            let _ = kill_process_group(group);
+        }
+    }
+}
+
 fn execute_session(directory: &Path) -> Result<(), Stop> {
     let mut session = Session::open(directory)?;
-    let outcome = run(&mut session);
+    let mut groups = SpawnedGroups(Vec::new());
+    let outcome = run(&mut session, &mut groups);
     let end_event = match &outcome {
         Ok(()) => JournalEvent::End {
             reason: EndReason::Reply,
@@ -134,7 +154,7 @@ pub fn run_session_cli(directory: &Path) -> ExitCode {
     }
 }
 
-fn run(session: &mut Session) -> Result<(), Stop> {
+fn run(session: &mut Session, groups: &mut SpawnedGroups) -> Result<(), Stop> {
     let mut http_config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
@@ -156,7 +176,7 @@ fn run(session: &mut Session) -> Result<(), Stop> {
         let tool_calls = model::tool_calls(session.config.provider, &reply.items);
         let calls = tool_calls.len();
         for (index, call) in tool_calls.iter().enumerate() {
-            let output = tool_call(session, call, index + 1)?;
+            let output = tool_call(session, groups, call, index + 1)?;
             let message = tool_output_message(session.config.provider, &call.id, &output);
             session.append(vec![message])?;
         }
@@ -288,7 +308,12 @@ fn model_call(
     }
 }
 
-fn tool_call(session: &mut Session, call: &ToolCall, index: usize) -> Result<String, Stop> {
+fn tool_call(
+    session: &mut Session,
+    groups: &mut SpawnedGroups,
+    call: &ToolCall,
+    index: usize,
+) -> Result<String, Stop> {
     if call.name != "bash" {
         return Ok(format!(
             "[agent] there is no tool \"{}\"; the only tool is bash",
@@ -330,6 +355,9 @@ fn tool_call(session: &mut Session, call: &ToolCall, index: usize) -> Result<Str
         &session.kept_output_path(index),
     )
     .map_err(Stop::Failed)?;
+    if !outcome.killed {
+        groups.record(outcome.group);
+    }
     session.journal(JournalEvent::Tool {
         command: arguments.command,
         exit: outcome.exit,

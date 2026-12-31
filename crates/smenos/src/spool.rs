@@ -8,8 +8,12 @@ use crate::fs_safe::{
     read_dir_at, read_staged_regular_at, remove_dir_all_safe, remove_file_if_exists,
     remove_untrusted_dir, validate_filename,
 };
-use crate::judge::{POLL_PAUSE, check_reserved_single_direction_filename};
+use crate::judge::{POLL_PAUSE, check_reserved_single_direction_filename, fold_filename_key};
 use crate::results::{self, Judged, Score, author_directory, files_directory};
+use crate::session_dir::{
+    classify_existing_target_inode, create_reserved_record_sentinels,
+    remove_reserved_record_sentinels,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -76,6 +80,7 @@ pub enum StageError {
 
 pub struct StagedPublishDir {
     temp: Option<PathBuf>,
+    sentinels: Option<[(u64, u64); 2]>,
     names: Vec<String>,
     bytes_copied: u64,
 }
@@ -89,7 +94,11 @@ impl Drop for StagedPublishDir {
 }
 
 impl StagedPublishDir {
-    pub(crate) fn create(work_dir: &Path, agent: u32) -> Result<Self, String> {
+    pub(crate) fn create(
+        work_dir: &Path,
+        agent: u32,
+        forbid_record_json: bool,
+    ) -> Result<Self, String> {
         ensure_owner_rwx_io(work_dir)
             .map_err(|error| format!("cannot prepare {}: {error}", work_dir.display()))?;
         let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -97,8 +106,20 @@ impl StagedPublishDir {
         remove_dir_all_safe(&temp)?;
         std::fs::create_dir(&temp)
             .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+        let sentinels = if forbid_record_json {
+            match create_reserved_record_sentinels(&temp) {
+                Ok(ids) => Some(ids),
+                Err(error) => {
+                    let _ = remove_dir_all_safe(&temp);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             temp: Some(temp),
+            sentinels,
             names: Vec::new(),
             bytes_copied: 0,
         })
@@ -123,10 +144,22 @@ impl StagedPublishDir {
             .create_new(true)
             .open(&target)
             .map_err(|error| {
-                StageError::Fatal(format!(
-                    "cannot create submission file {name:?} at {}: {error}",
-                    target.display()
-                ))
+                if error.kind() == ErrorKind::AlreadyExists {
+                    if let Some(label) = classify_existing_target_inode(&target, self.sentinels) {
+                        StageError::Rejected(format!(
+                            "file name {name:?} is reserved for {label} metadata on single-direction packages; rename that file"
+                        ))
+                    } else {
+                        StageError::Rejected(format!(
+                            "submission file {name:?} collides with another file in the submission; rename one"
+                        ))
+                    }
+                } else {
+                    StageError::Fatal(format!(
+                        "cannot create submission file {name:?} at {}: {error}",
+                        target.display()
+                    ))
+                }
             })?;
         let mut buf = [0_u8; 8192];
         loop {
@@ -179,6 +212,9 @@ impl StagedPublishDir {
         let Some(temp) = self.temp.as_ref() else {
             unreachable!("staged publish dir has not been published yet");
         };
+        if self.sentinels.is_some() {
+            remove_reserved_record_sentinels(temp)?;
+        }
         directory_create(&author_directory(run, Some(agent)))?;
         let dest = files_directory(run, Some(agent), number);
         remove_dir_all_safe(&dest)?;
@@ -230,13 +266,21 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn copy_client_file(source: &Path, target: &Path) -> Result<(), String> {
+fn copy_client_file(source: &Path, target: &Path, name: &str) -> Result<(), String> {
     let mut src = open_regular_nofollow(source)?;
     let mut dst = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)
-        .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+        .map_err(|error| {
+            if error.kind() == ErrorKind::AlreadyExists {
+                format!(
+                    "file name {name:?} collides in case or Unicode normalization with another submitted file; rename one so names stay distinct"
+                )
+            } else {
+                format!("cannot create {}: {error}", target.display())
+            }
+        })?;
     std::io::copy(&mut src, &mut dst)
         .map(|_| ())
         .map_err(|error| format!("cannot copy {}: {error}", source.display()))
@@ -319,7 +363,7 @@ fn send_request<T: Serialize>(
     }
     for (source, name) in attachments {
         let target = temporary.join(format!("{ATTACHMENT_PREFIX}{name}"));
-        if let Err(error) = copy_client_file(source, &target) {
+        if let Err(error) = copy_client_file(source, &target, name) {
             let _ = std::fs::remove_dir_all(&temporary);
             return Err(error);
         }
@@ -370,6 +414,7 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         ));
     }
     let mut names = HashSet::new();
+    let mut folded_names = HashSet::new();
     let mut ordered_names = Vec::with_capacity(files.len());
     for file in &files {
         let path = Path::new(file);
@@ -387,6 +432,11 @@ pub fn submit(arguments: &[String]) -> Result<(), String> {
         if !names.insert(name) {
             return Err(format!(
                 "two files are named {name}; the judge gets the files by name in one directory, so rename one"
+            ));
+        }
+        if !folded_names.insert(fold_filename_key(name)) {
+            return Err(format!(
+                "file name {name:?} collides in case with another submitted file; rename one so names stay distinct on case-insensitive filesystems"
             ));
         }
         ordered_names.push(name.to_owned());
@@ -519,12 +569,29 @@ pub fn scan(run: &Path, agents: u32) -> Result<Vec<Spooled>, String> {
         let unreadable = |error| format!("cannot read {}: {error}", directory.display());
         match ensure_owner_rwx_io(&directory) {
             Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => continue 'agents,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::NotFound
+                        | ErrorKind::InvalidInput
+                        | ErrorKind::NotADirectory
+                ) =>
+            {
+                continue 'agents;
+            }
             Err(error) => return Err(unreadable(error)),
         }
         let entries = match std::fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => continue 'agents,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::NotFound | ErrorKind::NotADirectory
+                ) =>
+            {
+                continue 'agents;
+            }
             Err(error) => return Err(unreadable(error)),
         };
         for entry in entries {
@@ -607,6 +674,7 @@ fn check_attachments_and_stage(
     );
     let mut expected_sorted = Vec::with_capacity(expected.len());
     let mut expected_set = HashSet::new();
+    let mut folded_set = HashSet::new();
     for name in expected {
         validate_filename(name).map_err(StageError::Rejected)?;
         if forbid_record_json {
@@ -617,12 +685,17 @@ fn check_attachments_and_stage(
                 "file name {name:?} is listed more than once"
             )));
         }
+        if !folded_set.insert(fold_filename_key(name)) {
+            return Err(StageError::Rejected(format!(
+                "file name {name:?} collides in case with another submitted file; rename one"
+            )));
+        }
         expected_sorted.push(name.clone());
     }
     expected_sorted.sort();
     let entries = read_dir_at(dir, display_dir).map_err(StageError::Rejected)?;
     let mut staged_publish =
-        StagedPublishDir::create(work_dir, agent).map_err(StageError::Fatal)?;
+        StagedPublishDir::create(work_dir, agent, forbid_record_json).map_err(StageError::Fatal)?;
     let mut seen_names = HashSet::with_capacity(expected_sorted.len());
     for entry in entries {
         let entry = entry.map_err(|error| {
