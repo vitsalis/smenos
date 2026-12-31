@@ -1,6 +1,4 @@
-#[cfg(target_os = "linux")]
-use crate::session::O_NONBLOCK;
-use crate::session::{Provider, file_write_atomic, unix_seconds};
+use crate::session::{O_NONBLOCK, Provider, file_write_atomic, unix_seconds};
 use serde_json::{Map, Value, json};
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -428,7 +426,6 @@ fn read_auth_object(
     };
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
     opts.custom_flags(O_NONBLOCK);
     let file = opts.open(path).map_err(read_err)?;
     let meta = file.metadata().map_err(read_err)?;

@@ -1,7 +1,7 @@
 use super::{
     BATON_STAGE_NAME, JUDGE_BWRAP_RESERVED_PATHS, JudgeInput, JudgeRuntime, Judging, Judgment,
     Outcome, SUBMISSION_STAGE_NAME, check_reserved_single_direction_filename,
-    evaluate_baseline_synchronously, prepare_empty_baton_dir, settle_judgment,
+    evaluate_baseline_synchronously, fold_filename_key, prepare_empty_baton_dir, settle_judgment,
 };
 use crate::auth::{
     default_account_for_provider, resolve_account_auth_file, validate_account_name,
@@ -16,14 +16,16 @@ use crate::config::{
 };
 use crate::fs_safe::{
     copy_workspace_tree_nofollow, file_write_atomic, is_real_dir_nofollow, open_dir_nofollow,
-    path_exists_nofollow, remove_dir_all_safe, validate_filename,
+    path_exists_nofollow, probe_descriptor_fs, remove_dir_all_safe, validate_filename,
 };
 use crate::proxy::Proxy;
 use crate::results::{Judged, Score};
 use crate::sandbox::{
-    Bwrap, OomPolicy, ResourceLimit, is_bwrap_reserved_path, package_binds_for_judge,
-    resolve_via_existing_ancestor,
+    Bwrap, OomPolicy, ResourceLimit, Seatbelt, is_bwrap_reserved_path, judge_denied_package_paths,
+    package_binds_for_judge, resolve_via_existing_ancestor,
 };
+use crate::scaffold::check_macos_nested_judge_sandbox;
+use crate::session_dir::paths_overlap;
 use crate::spend::TokenCounts;
 use crate::status::{
     collapse_single_line, format_measure, format_metrics_display, format_sub_cent_dollars,
@@ -138,27 +140,45 @@ fn parse_test_judge_model_spec(raw: &str) -> Result<ModelSpec, String> {
     })
 }
 
-fn is_forbidden_bwrap_scratch(path: &Path, package_dir: &Path, bwrap: &Bwrap) -> bool {
-    is_bwrap_reserved_path(path)
-        || bwrap.overlaps_system(path)
-        || path.starts_with(package_dir)
-        || JUDGE_BWRAP_RESERVED_PATHS.iter().any(|reserved| {
-            let reserved = Path::new(reserved);
-            path.starts_with(reserved) || reserved.starts_with(path)
-        })
+fn is_forbidden_scratch(
+    path: &Path,
+    package_dir: &Path,
+    bwrap: Option<&Bwrap>,
+    seatbelt: Option<&Seatbelt>,
+) -> bool {
+    if paths_overlap(path, package_dir) {
+        return true;
+    }
+    if let Some(bwrap) = bwrap
+        && (is_bwrap_reserved_path(path)
+            || bwrap.overlaps_system(path)
+            || JUDGE_BWRAP_RESERVED_PATHS.iter().any(|reserved| {
+                let reserved = Path::new(reserved);
+                paths_overlap(path, reserved)
+            }))
+    {
+        return true;
+    }
+    if let Some(seatbelt) = seatbelt
+        && (seatbelt.overlaps_system(path)
+            || paths_overlap(path, Path::new("/tmp"))
+            || paths_overlap(path, Path::new("/private/tmp")))
+    {
+        return true;
+    }
+    false
 }
 
 fn try_create_scratch_under(
     base: &Path,
     package_dir: &Path,
     bwrap: Option<&Bwrap>,
+    seatbelt: Option<&Seatbelt>,
     create_base: bool,
 ) -> Option<ScratchGuard> {
-    if let Some(bwrap) = bwrap {
-        let resolved_base = resolve_via_existing_ancestor(base);
-        if is_forbidden_bwrap_scratch(&resolved_base, package_dir, bwrap) {
-            return None;
-        }
+    let resolved_base = resolve_via_existing_ancestor(base);
+    if is_forbidden_scratch(&resolved_base, package_dir, bwrap, seatbelt) {
+        return None;
     }
     if create_base {
         let parent = base.parent()?;
@@ -171,9 +191,7 @@ fn try_create_scratch_under(
         return None;
     }
     let canonical_base = base.canonicalize().ok()?;
-    if let Some(bwrap) = bwrap
-        && is_forbidden_bwrap_scratch(&canonical_base, package_dir, bwrap)
-    {
+    if is_forbidden_scratch(&canonical_base, package_dir, bwrap, seatbelt) {
         return None;
     }
     let pid = std::process::id();
@@ -186,9 +204,7 @@ fn try_create_scratch_under(
         {
             Ok(()) => {
                 let resolved = resolve_via_existing_ancestor(&candidate);
-                if let Some(bwrap) = bwrap
-                    && is_forbidden_bwrap_scratch(&resolved, package_dir, bwrap)
-                {
+                if is_forbidden_scratch(&resolved, package_dir, bwrap, seatbelt) {
                     let _ = remove_dir_all_safe(&candidate);
                     return None;
                 }
@@ -205,9 +221,12 @@ fn create_test_judge_scratch_from(
     candidates: &[(PathBuf, bool)],
     package_dir: &Path,
     bwrap: Option<&Bwrap>,
+    seatbelt: Option<&Seatbelt>,
 ) -> Result<ScratchGuard, String> {
     for (base, create_base) in candidates {
-        if let Some(guard) = try_create_scratch_under(base, package_dir, bwrap, *create_base) {
+        if let Some(guard) =
+            try_create_scratch_under(base, package_dir, bwrap, seatbelt, *create_base)
+        {
             return Ok(guard);
         }
     }
@@ -227,6 +246,7 @@ fn create_test_judge_scratch_from(
 fn create_test_judge_scratch(
     package_dir: &Path,
     bwrap: Option<&Bwrap>,
+    seatbelt: Option<&Seatbelt>,
 ) -> Result<ScratchGuard, String> {
     let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
@@ -251,7 +271,7 @@ fn create_test_judge_scratch(
     if bwrap.is_none() {
         candidates.push((std::env::temp_dir(), false));
     }
-    create_test_judge_scratch_from(&candidates, package_dir, bwrap)
+    create_test_judge_scratch_from(&candidates, package_dir, bwrap, seatbelt)
 }
 
 #[derive(Serialize)]
@@ -279,8 +299,15 @@ fn check_submission_filenames(
     files: &[String],
     objective: &Objective,
 ) -> Result<(), String> {
+    let mut folded = std::collections::HashSet::with_capacity(files.len());
     for name in files {
         validate_filename(name)?;
+        if !folded.insert(fold_filename_key(name)) {
+            return Err(format!(
+                "{} contains multiple entries colliding in case on {name:?}; rename one",
+                dir.display()
+            ));
+        }
         if matches!(objective, Objective::SingleDirection { .. }) {
             check_reserved_single_direction_filename(name, Some(dir))?;
         }
@@ -678,8 +705,18 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     }
 
     let package = Package::read(&package_path)?;
+    probe_descriptor_fs(&package.directory)?;
+    package
+        .manifest
+        .judge
+        .sandbox
+        .check_host_supported("judge.sandbox")?;
+    check_macos_nested_judge_sandbox(&package)?;
     if package.manifest.judge.needs_bwrap() {
         let _ = package_binds_for_judge(&package.directory)?;
+    }
+    if package.manifest.judge.needs_seatbelt() {
+        let _ = judge_denied_package_paths(&package.directory)?;
     }
 
     let (user_submission_dir, testing_package_baseline) = match submission_raw {
@@ -710,11 +747,11 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     if api_base_raw.is_some() && model_raw.is_none() {
         return Err("--api-base requires --model <provider>:<model>[:<account>]".to_owned());
     }
-    if model_raw.is_some() && package.manifest.judge.sandbox != SandboxMode::Bwrap {
-        return Err(
-            "--model requires judge sandbox \"bwrap\" in manifest.json; set sandbox to \"bwrap\" or omit --model"
-                .to_owned(),
-        );
+    if model_raw.is_some() && !package.manifest.judge.sandbox.is_isolated() {
+        let host_sb = SandboxMode::default_for_host().as_str();
+        return Err(format!(
+            "--model requires judge sandbox {host_sb:?} in manifest.json; set sandbox to {host_sb:?} or omit --model"
+        ));
     }
     let resolved_role = match &role_raw {
         Some(requested) => {
@@ -776,13 +813,26 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
             package.directory.display()
         ));
     }
+    let seatbelt = if package.manifest.judge.needs_seatbelt() {
+        Some(Seatbelt::probe()?)
+    } else {
+        None
+    };
+    if let Some(seatbelt) = &seatbelt
+        && seatbelt.overlaps_system(&package.directory)
+    {
+        return Err(format!(
+            "package {} overlaps a system or toolchain directory that seatbelt exposes read-only, which would expose judge files at their host path; move the package directory outside system directories, or set sandbox to \"none\"",
+            package.directory.display()
+        ));
+    }
     let judge_memory = ResourceLimit::new(
         Some(package.manifest.judge.memory_bytes),
         None,
         OomPolicy::Kill,
     )?;
 
-    let scratch = create_test_judge_scratch(&package.directory, bwrap.as_ref())?;
+    let scratch = create_test_judge_scratch(&package.directory, bwrap.as_ref(), seatbelt.as_ref())?;
     let staged_submission = scratch.path.join(SUBMISSION_STAGE_NAME);
     directory_create(&staged_submission)?;
     files_copy(&user_submission_dir, &files, &staged_submission)?;
@@ -803,6 +853,7 @@ pub fn test_judge_cli(package_raw: &str, arguments: &[String]) -> Result<bool, S
     };
     let runtime = JudgeRuntime {
         bwrap: bwrap.as_ref(),
+        seatbelt: seatbelt.as_ref(),
         proxy: proxy.as_ref(),
         judge_model: judge_model_spec.as_ref(),
         judge_prices: None,
@@ -908,7 +959,7 @@ mod tests {
         let pkg = PathBuf::from("/nonexistent/pkg");
         let candidates = [(missing, false)];
 
-        let none_err = match create_test_judge_scratch_from(&candidates, &pkg, None) {
+        let none_err = match create_test_judge_scratch_from(&candidates, &pkg, None, None) {
             Ok(_) => panic!("expected scratch error with nonexistent candidates"),
             Err(err) => err,
         };
@@ -922,10 +973,11 @@ mod tests {
         );
 
         if let Ok(bwrap) = Bwrap::find() {
-            let bwrap_err = match create_test_judge_scratch_from(&candidates, &pkg, Some(&bwrap)) {
-                Ok(_) => panic!("expected bwrap scratch error with nonexistent candidates"),
-                Err(err) => err,
-            };
+            let bwrap_err =
+                match create_test_judge_scratch_from(&candidates, &pkg, Some(&bwrap), None) {
+                    Ok(_) => panic!("expected bwrap scratch error with nonexistent candidates"),
+                    Err(err) => err,
+                };
             assert!(
                 bwrap_err.contains("bwrap") && bwrap_err.contains("outside /tmp"),
                 "sandbox=bwrap scratch error must cite bwrap and outside /tmp: {bwrap_err}"

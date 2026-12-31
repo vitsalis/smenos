@@ -1,7 +1,8 @@
 use super::{
-    Agent, AgentLaunch, INBOX_CONTINUES, INBOX_CONTINUES_TASK_CHANGED_HEADER, INBOX_PART_KIND,
-    JUDGE_BATON_DIRECTORY_NAME, LegResetReason, LegState, Life, Part, Phase, Reason,
-    STARTING_RECORD_NUMBER, Setup, Standing, Supervisor, WrapUp, agent_credential,
+    Agent, AgentLaunch, EMPTY_PUBLIC_DIRECTORY_NAME, INBOX_CONTINUES,
+    INBOX_CONTINUES_TASK_CHANGED_HEADER, INBOX_PART_KIND, JUDGE_BATON_DIRECTORY_NAME,
+    LegResetReason, LegState, Life, Part, Phase, Reason, STARTING_RECORD_NUMBER, Setup, Standing,
+    Supervisor, WrapUp, agent_credential,
     control::{ControlSocket, canonicalize_run_cli},
     custom_agent_inside_package_error, format_task_changed_notice,
     leg_ops::should_forgive_deferred_referee_reset,
@@ -17,14 +18,21 @@ use crate::config::{
     files_copy, relative_package_hint,
 };
 use crate::events::{JournalRecord, RunEvent, since_epoch};
-use crate::fs_safe::{prepare_agent_overlay_workdir, remove_dir_all_safe};
+use crate::fs_safe::{
+    chmod_dir_exact_nofollow, prepare_agent_overlay_workdir, prepare_agent_tmp_directory,
+    probe_descriptor_fs, remove_dir_all_safe,
+};
 use crate::judge::{Judgment, evaluate_baseline_synchronously, prepare_empty_baton_dir};
 use crate::proxy::Proxy;
 use crate::results::{self, Verdict, author_directory, files_directory};
 use crate::sandbox::{
-    Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, is_bwrap_reserved_path,
-    package_binds_for_agent, path_has_overlay_metachar,
+    Bwrap, OomPolicy, PACKAGE_INSIDE, ResourceLimit, Seatbelt, is_bwrap_reserved_path,
+    is_seatbelt_reserved_path, judge_denied_package_paths, package_binds_for_agent,
+    path_has_overlay_metachar, referee_allowed_package_dirs, validate_agent_public_package,
 };
+use crate::scaffold::check_macos_nested_judge_sandbox;
+#[cfg(target_os = "macos")]
+use crate::session_dir::write_macos_nohup_shim;
 use crate::session_dir::{
     AGENT_OVERLAY_DIRECTORY_NAME, SessionLegMarker, TRACES_DIRECTORY_NAME, create_session_subdirs,
     link_bin_command, lock_run_exclusive, open_journal_append, open_journal_create_new,
@@ -59,6 +67,8 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
     };
     let mut config = Config::read(&run)?;
     let package = Package::read_for_run(&config.package, config.package_raw(), &run)?;
+    probe_descriptor_fs(&run)?;
+    probe_descriptor_fs(&package.directory)?;
     if paths_overlap(&run, &package.directory) {
         let hint = relative_package_hint(config.package_raw(), &run);
         return Err(format!(
@@ -75,6 +85,16 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         Part::First => None,
         Part::Next | Part::Drain { .. } => Some(prior(&run, &config, is_drain)?),
     };
+    if is_drain {
+        package
+            .manifest
+            .judge
+            .sandbox
+            .check_host_supported("judge.sandbox")?;
+    } else {
+        config.check_host_supported(&package)?;
+    }
+    check_macos_nested_judge_sandbox(&package)?;
     let part_number = match &prior {
         None => 1,
         Some(prior) => {
@@ -133,6 +153,39 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
             return Err(custom_agent_inside_package_error(program, PACKAGE_INSIDE));
         }
         let _ = package_binds_for_agent(&package)?;
+    }
+    let needs_agent_seatbelt = !is_drain && config.sandbox == SandboxMode::Seatbelt;
+    let needs_referee_seatbelt = !is_drain && effective_referee.needs_seatbelt();
+    let seatbelt = if needs_agent_seatbelt
+        || package.manifest.judge.needs_seatbelt()
+        || needs_referee_seatbelt
+    {
+        Some(Seatbelt::probe()?)
+    } else {
+        None
+    };
+    if let Some(seatbelt) = &seatbelt {
+        if is_seatbelt_reserved_path(&run) {
+            return Err(format!(
+                "{} is inside a system directory reserved by seatbelt; move the run directory, or set sandbox to \"none\"",
+                run.display()
+            ));
+        }
+        if seatbelt.overlaps_system(&package.directory) {
+            return Err(format!(
+                "package {} overlaps a system or toolchain directory that seatbelt exposes read-only, which would expose judge files at their host path; move the package directory outside system directories, or set sandbox to \"none\"",
+                package.directory.display()
+            ));
+        }
+    }
+    if needs_agent_seatbelt {
+        let _ = validate_agent_public_package(&package)?;
+    }
+    if package.manifest.judge.needs_seatbelt() {
+        let _ = judge_denied_package_paths(&package.directory)?;
+    }
+    if needs_referee_seatbelt {
+        let _ = referee_allowed_package_dirs(&package.directory)?;
     }
     let accounts_dir = accounts_root().ok();
     if !is_drain {
@@ -458,6 +511,14 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         for name in [SUBMIT_COMMAND, RESULTS_COMMAND] {
             link_bin_command(&run, &executable, name)?;
         }
+        #[cfg(target_os = "macos")]
+        write_macos_nohup_shim(&run)?;
+        if config.sandbox == SandboxMode::Seatbelt && package.public_dir.is_none() {
+            let empty_pub = run.join(EMPTY_PUBLIC_DIRECTORY_NAME);
+            remove_dir_all_safe(&empty_pub)?;
+            directory_create(&empty_pub)?;
+            chmod_dir_exact_nofollow(&empty_pub, 0o555)?;
+        }
     }
     let overlay_root = run.join(AGENT_OVERLAY_DIRECTORY_NAME);
     let use_workspace_overlay = if let (false, SandboxMode::Bwrap, Some(bwrap_inst), Some(ws)) = (
@@ -476,8 +537,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         false
     };
     let authoritative_builtin = matches!(launch, Some(AgentLaunch::BuiltIn));
-    let start_agent_proxies =
-        !is_drain && (config.sandbox == SandboxMode::Bwrap || authoritative_builtin);
+    let start_agent_proxies = !is_drain && (config.sandbox.is_isolated() || authoritative_builtin);
     let judge_proxy_spec = match (&config.judge_model, config.judge_budget_dollars) {
         (Some(spec), Some(jbudget)) => Some((
             spec,
@@ -505,13 +565,13 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         (
             RefereeSpec::Command {
                 scope,
-                sandbox: SandboxMode::Bwrap,
+                sandbox,
                 time_limit_seconds,
                 ..
             },
             Some(spec),
             false,
-        ) => {
+        ) if sandbox.is_isolated() => {
             let slot_count = match scope {
                 RefereeScope::Swarm => 1,
                 RefereeScope::Slot => config.agents as usize,
@@ -555,6 +615,7 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
         brief_overrides: BTreeMap::new(),
         accounts_dir,
         bwrap,
+        seatbelt,
         proxy,
         memory,
         judge_memory,
@@ -660,6 +721,11 @@ pub fn run(run_raw: &str, part: Part) -> Result<(), String> {
                     Some(INBOX_CONTINUES.to_owned())
                 }
             };
+            if setup.config.sandbox.is_isolated() {
+                let tmp_leg =
+                    (setup.config.sandbox == SandboxMode::Seatbelt).then_some(agent.leg.current);
+                prepare_agent_tmp_directory(&setup.run, agent.number, tmp_leg)?;
+            }
             if setup.use_workspace_overlay {
                 prepare_agent_overlay_workdir(&setup.overlay_root, agent.number)?;
             }

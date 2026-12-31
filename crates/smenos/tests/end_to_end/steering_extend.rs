@@ -339,7 +339,7 @@ except OSError as e:
 ' > connect_result 2>&1
 touch done
 idle"#])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(1.0));
 
     let child = swarm.spawn();
@@ -840,7 +840,7 @@ fn modify_restart_rejects_unwritable_inbox_before_stopping_agent_and_unstarted_l
     });
 
     let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0));
     write_valid_openai_auth(&base);

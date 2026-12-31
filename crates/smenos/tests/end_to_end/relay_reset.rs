@@ -78,7 +78,7 @@ touch a2_withdrew_marker
 idle
 "#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .judge_concurrency(2)
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
@@ -264,7 +264,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                     "text/event-stream",
                     openai_sse_bash_with_usage(
                         "l1_c9",
-                        "touch turn3_running && mkfifo /tmp/hold_l1 && exec 3<>/tmp/hold_l1 && read _ <&3",
+                        "touch turn3_running && mkfifo \"${TMPDIR:-/tmp}/hold_l1\" && exec 3<>\"${TMPDIR:-/tmp}/hold_l1\" && read _ <&3",
                         70_000,
                         5_000,
                     ),
@@ -306,7 +306,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "l2_c2",
-                    "touch ../home/leg2_ready && mkfifo /tmp/hold_l2 && exec 3<>/tmp/hold_l2 && read _ <&3",
+                    "touch ../home/leg2_ready && mkfifo \"${TMPDIR:-/tmp}/hold_l2\" && exec 3<>\"${TMPDIR:-/tmp}/hold_l2\" && read _ <&3",
                     50_000,
                     10_000,
                 ),
@@ -317,7 +317,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
     let relay_judge = r#"n=$(cat answer); case "$n" in hold\ *) set -f; set -- $n; touch "$PACKAGE/started-$2"; [ -d "$PACKAGE/public" ] && touch "$PACKAGE/public/started-$2"; until [ -e "$PACKAGE/open-$2" ]; do sleep 0.02; done; echo "{\"status\":\"valid\",\"score\":$3,\"feedback\":\"baseline $99.99 note\"}";; *) echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"clean\"}";; esac"#;
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(1.0))
         .with("budget_dollars", json!(50.0))
         .with(
@@ -342,7 +342,7 @@ fn single_direction_relay_defers_while_unsettled_resets_via_referee_and_seeds_re
                 "command": "python3 \"$PACKAGE/referee/relay_slot.py\"",
                 "scope": "slot",
                 "check_every_turns": 8,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }),
@@ -582,7 +582,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
     });
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("leg_dollars", json!(10.0))
         .with(
@@ -600,7 +600,7 @@ fn catalog_referee_reset_wipes_work_clean_while_preserving_readonly_catalog() {
                 "command": "python3 \"$PACKAGE/referee/cat_slot.py\"",
                 "scope": "slot",
                 "check_every_turns": 2,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }),
@@ -748,7 +748,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .starting_record("10\n")
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("baton", json!("observe"))
         .with("minutes", json!(5.0))
         .with("context_window_tokens", json!(10_000))
@@ -760,7 +760,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 "command": "python3 -c 'import json, sys; _ = sys.stdin.read(); print(json.dumps({\"actions\": []}))'",
                 "scope": "slot",
                 "check_every_turns": 8,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }),
@@ -928,7 +928,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
     );
 
     let multi = multi
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(1.0))
         .with("provider", json!("openrouter"))
         .with("model", json!("or-model"))
@@ -971,7 +971,7 @@ fn relay_context_window_cap_below_threshold_continue_and_referee_usage_limit_qui
                 "command": "python3 \"$PACKAGE/referee/quota_slot.py\"",
                 "scope": "slot",
                 "check_every_turns": 8,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }),

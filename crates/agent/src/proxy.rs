@@ -120,6 +120,14 @@ impl fmt::Debug for UnixTransport {
     }
 }
 
+fn ignore_macos_peer_closed_timeout(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        #[cfg(target_os = "macos")]
+        Err(ref error) if error.raw_os_error() == Some(22) => Ok(()),
+        other => other,
+    }
+}
+
 fn update_socket_timeout(
     timeout: NextTimeout,
     previous: &mut Option<UreqDuration>,
@@ -128,7 +136,7 @@ fn update_socket_timeout(
 ) -> io::Result<()> {
     let next = timeout.not_zero();
     if next != *previous {
-        setter(stream, next.map(|duration| *duration))?;
+        ignore_macos_peer_closed_timeout(setter(stream, next.map(|duration| *duration)))?;
         *previous = next;
     }
     Ok(())
@@ -190,7 +198,9 @@ impl Transport for UnixTransport {
                     if remaining.is_zero() {
                         return Err(ureq::Error::Timeout(timeout.reason));
                     }
-                    self.stream.0.set_read_timeout(Some(remaining))?;
+                    ignore_macos_peer_closed_timeout(
+                        self.stream.0.set_read_timeout(Some(remaining)),
+                    )?;
                     self.timeout_read = Some(remaining.into());
                 }
                 Err(error) if is_timeout_error(&error) => {
@@ -217,5 +227,32 @@ impl Transport for UnixTransport {
             return false;
         }
         open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_closed_unix_stream_timeout_update_preserves_unread_bytes() {
+        let (mut writer, reader) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(err) => panic!("unix stream pair: {err}"),
+        };
+        if let Err(err) = writer.write_all(b"buffered-reply") {
+            panic!("write buffered bytes: {err}");
+        }
+        drop(writer);
+        if let Err(err) =
+            ignore_macos_peer_closed_timeout(reader.set_read_timeout(Some(Duration::from_secs(1))))
+        {
+            panic!("set_read_timeout after peer close failed: {err}");
+        }
+        let mut buf = Vec::new();
+        if let Err(err) = reader.take(64).read_to_end(&mut buf) {
+            panic!("read buffered bytes after peer close: {err}");
+        }
+        assert_eq!(buf, b"buffered-reply");
     }
 }

@@ -30,7 +30,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -51,7 +51,10 @@ const STATE_DIRECTORY_NAME: &str = "state";
 const NATIVE_STATE_FILE_NAME: &str = "state.json";
 const OWNER_DIR_MODE: u32 = 0o700;
 const CONTROL_SOCKET_MODE: u32 = 0o600;
+#[cfg(target_os = "linux")]
 const UNIX_SUN_PATH_LIMIT: usize = 107;
+#[cfg(target_os = "macos")]
+const UNIX_SUN_PATH_LIMIT: usize = 104;
 const OUTPUT_TAIL_READ_BYTES_MAX: u64 = 65_536;
 const MARKER_READ_BYTES_MAX: u64 = 256;
 const SESSION_META_READ_BYTES_MAX: u64 = 4 * 1024 * 1024;
@@ -845,6 +848,92 @@ pub(crate) fn link_bin_command(run: &Path, executable: &Path, name: &str) -> Res
         .map_err(|error| format!("cannot link {}: {error}", path.display()))
 }
 
+#[cfg(target_os = "macos")]
+const NOHUP_BIN_NAME: &str = "nohup";
+#[cfg(target_os = "macos")]
+const NOHUP_SHIM_SCRIPT: &[u8] = b"#!/bin/sh\nif [ \"${1-}\" = \"--\" ]; then\n    shift\nfi\nif [ \"$#\" -lt 1 ]; then\n    echo \"usage: nohup utility [arguments]\" >&2\n    exit 127\nfi\ntrap '' HUP\nif [ -t 1 ]; then\n    out=nohup.out\n    [ -w . ] || out=\"${HOME-.}/nohup.out\"\n    exec >>\"$out\" || exit 127\nfi\nif [ -t 2 ]; then\n    exec 2>&1 || exit 127\nfi\nexec \"$@\"\n";
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_macos_nohup_shim(run: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let bin_dir = run.join(BIN_DIRECTORY_NAME);
+    let target = bin_dir.join(NOHUP_BIN_NAME);
+    let temp = bin_dir.join(".nohup.tmp");
+    let _ = std::fs::remove_file(&temp);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| format!("cannot create {}: {error}", temp.display()))?;
+    file.write_all(NOHUP_SHIM_SCRIPT)
+        .and_then(|()| std::fs::set_permissions(&temp, Permissions::from_mode(0o755)))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            format!("cannot write {}: {error}", temp.display())
+        })?;
+    drop(file);
+    std::fs::rename(&temp, &target).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        format!("cannot install {}: {error}", target.display())
+    })
+}
+
+fn file_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
+}
+
+pub(crate) fn dir_entry_matches_reserved_inode(dir: &Path, name: &str) -> Option<&'static str> {
+    let entry_id = file_dev_ino(&dir.join(name))?;
+    if file_dev_ino(&dir.join(RECORD_FILE_NAME)) == Some(entry_id) {
+        Some("record")
+    } else if file_dev_ino(&dir.join(REJECTED_FILE_NAME)) == Some(entry_id) {
+        Some("rejected")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn create_reserved_record_sentinels(dir: &Path) -> Result<[(u64, u64); 2], String> {
+    let create_one = |file_name: &str| -> Result<(u64, u64), String> {
+        let path = dir.join(file_name);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+        Ok((meta.dev(), meta.ino()))
+    };
+    Ok([
+        create_one(RECORD_FILE_NAME)?,
+        create_one(REJECTED_FILE_NAME)?,
+    ])
+}
+
+pub(crate) fn classify_existing_target_inode(
+    target: &Path,
+    sentinels: Option<[(u64, u64); 2]>,
+) -> Option<&'static str> {
+    let [rec_id, rej_id] = sentinels?;
+    let id = file_dev_ino(target)?;
+    if id == rec_id {
+        Some("record")
+    } else if id == rej_id {
+        Some("rejected")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn remove_reserved_record_sentinels(dir: &Path) -> Result<(), String> {
+    remove_file_if_exists(&dir.join(RECORD_FILE_NAME))?;
+    remove_file_if_exists(&dir.join(REJECTED_FILE_NAME))
+}
+
 fn control_socket_access_path(run_dir: &File, full_path: &Path) -> PathBuf {
     if full_path.as_os_str().as_encoded_bytes().len() < UNIX_SUN_PATH_LIMIT {
         full_path.to_path_buf()
@@ -951,17 +1040,42 @@ pub(crate) fn sync_record_baton_fs(
     let staging = run.join(BATON_STAGING_NAME);
     remove_dir_all_safe(&staging)?;
     let failed = |error| format!("cannot update {}: {error}", record_dir.display());
+    let rejected_id = file_dev_ino(&record_dir.join(REJECTED_FILE_NAME));
     let Some((kept_dir, best_files, meta_bytes)) = best else {
         for entry in std::fs::read_dir(&record_dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
-            if entry.file_name() != REJECTED_FILE_NAME {
-                remove_dir_all_safe(&entry.path())?;
+            let path = entry.path();
+            let is_rejected = entry.file_name() == REJECTED_FILE_NAME
+                || (rejected_id.is_some() && file_dev_ino(&path) == rejected_id);
+            if !is_rejected {
+                remove_dir_all_safe(&path)?;
             }
         }
         return Ok(());
     };
     files_copy(kept_dir, best_files, &staging)?;
     std::fs::write(staging.join(RECORD_FILE_NAME), meta_bytes).map_err(failed)?;
+    let record_id = file_dev_ino(&record_dir.join(RECORD_FILE_NAME));
+    let target_ids: HashSet<(u64, u64)> = best_files
+        .iter()
+        .filter_map(|name| file_dev_ino(&record_dir.join(name)))
+        .collect();
+    for entry in std::fs::read_dir(&record_dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let entry_id = file_dev_ino(&path);
+        let is_reserved = file_name == RECORD_FILE_NAME
+            || file_name == REJECTED_FILE_NAME
+            || (record_id.is_some() && entry_id == record_id)
+            || (rejected_id.is_some() && entry_id == rejected_id);
+        let collides_with_changed_spelling = !is_reserved
+            && !best_files.iter().any(|name| file_name == name.as_str())
+            && entry_id.is_some_and(|id| target_ids.contains(&id));
+        if collides_with_changed_spelling {
+            remove_dir_all_safe(&path)?;
+        }
+    }
     for name in best_files {
         std::fs::rename(staging.join(name), record_dir.join(name)).map_err(failed)?;
     }
@@ -970,14 +1084,19 @@ pub(crate) fn sync_record_baton_fs(
         record_dir.join(RECORD_FILE_NAME),
     )
     .map_err(failed)?;
+    let updated_record_id = file_dev_ino(&record_dir.join(RECORD_FILE_NAME));
+    let updated_rejected_id = file_dev_ino(&record_dir.join(REJECTED_FILE_NAME));
     for entry in std::fs::read_dir(&record_dir).map_err(failed)? {
         let entry = entry.map_err(failed)?;
+        let path = entry.path();
         let file_name = entry.file_name();
-        if file_name != RECORD_FILE_NAME
-            && file_name != REJECTED_FILE_NAME
-            && !best_files.iter().any(|name| file_name == name.as_str())
-        {
-            remove_dir_all_safe(&entry.path())?;
+        let entry_id = file_dev_ino(&path);
+        let is_reserved = file_name == RECORD_FILE_NAME
+            || file_name == REJECTED_FILE_NAME
+            || (updated_record_id.is_some() && entry_id == updated_record_id)
+            || (updated_rejected_id.is_some() && entry_id == updated_rejected_id);
+        if !is_reserved && !best_files.iter().any(|name| file_name == name.as_str()) {
+            remove_dir_all_safe(&path)?;
         }
     }
     remove_dir_all_safe(&staging)
@@ -1144,8 +1263,8 @@ mod tests {
             "restore session 700",
         );
         assert!(
-            !modify_err.contains("/proc/self/fd/"),
-            "must not leak /proc/self/fd path: {modify_err}"
+            !modify_err.contains("/proc/self/fd/") && !modify_err.contains("/.vol/"),
+            "must not leak descriptor path: {modify_err}"
         );
         assert!(
             modify_err.contains("Permission denied") || modify_err.contains("cannot create"),
@@ -1168,8 +1287,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            !tail_err.contains("/proc/self/fd/"),
-            "open_output_tail_handle must not leak /proc/self/fd: {tail_err}"
+            !tail_err.contains("/proc/self/fd/") && !tail_err.contains("/.vol/"),
+            "open_output_tail_handle must not leak descriptor path: {tail_err}"
         );
         assert!(tail_err.contains("not a regular file"), "{tail_err}");
 
@@ -1186,8 +1305,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            !start_err.contains("/proc/self/fd/"),
-            "prepare_session_for_start must not leak /proc/self/fd: {start_err}"
+            !start_err.contains("/proc/self/fd/") && !start_err.contains("/.vol/"),
+            "prepare_session_for_start must not leak descriptor path: {start_err}"
         );
         assert!(start_err.contains("not a regular file"), "{start_err}");
 
@@ -1210,8 +1329,8 @@ mod tests {
             Err(error) => error,
         };
         assert!(
-            !dangling_err.contains("/proc/self/fd/"),
-            "dangling symlink must not leak /proc/self/fd: {dangling_err}"
+            !dangling_err.contains("/proc/self/fd/") && !dangling_err.contains("/.vol/"),
+            "dangling symlink must not leak descriptor path: {dangling_err}"
         );
         assert!(
             dangling_err.contains("not a regular file"),

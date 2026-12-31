@@ -535,7 +535,7 @@ fn cap_warned_persists_until_limit_raised_below_warning_threshold() {
         }
     });
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(50.0))
@@ -634,7 +634,7 @@ fn cap_warned_persists_until_limit_raised_below_warning_threshold() {
         }
     });
     let swarm2 = configure_real_agent(Swarm::new(&["exit 1"]), port2)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(1.0))
@@ -808,7 +808,7 @@ fn min_leg_fraction_persists_early_exit_and_carries_isolated_leg_summary_and_pri
             5 => ok_msg("Confirming clean leg rotation.", 77_000, 50),
             6 => ok_bash(
                 "b_3",
-                "test ! -e proto.py && cp LEG_SUMMARY.md \"$SMENOS_SESSION/home/leg2_summary.md\" && cp PRIOR_LEGS.md \"$SMENOS_SESSION/home/leg2_prior.md\" && cp /baton/self_settled.json \"$SMENOS_SESSION/home/leg2_self_settled.json\" && ls -A /baton | sort > \"$SMENOS_SESSION/home/leg2_baton_ls\"",
+                "test ! -e proto.py && cp LEG_SUMMARY.md \"$SMENOS_SESSION/home/leg2_summary.md\" && cp PRIOR_LEGS.md \"$SMENOS_SESSION/home/leg2_prior.md\" && cp \"$SMENOS_BATON/self_settled.json\" \"$SMENOS_SESSION/home/leg2_self_settled.json\" && ls -A \"$SMENOS_BATON\" | sort > \"$SMENOS_SESSION/home/leg2_baton_ls\"",
                 15_000,
                 300,
             ),
@@ -859,7 +859,7 @@ fn min_leg_fraction_persists_early_exit_and_carries_isolated_leg_summary_and_pri
                 "memory_bytes": DEFAULT_MEMORY_BYTES
             }
         }))
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("context_window_tokens", json!(100_000))

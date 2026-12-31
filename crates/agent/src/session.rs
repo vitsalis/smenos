@@ -27,6 +27,9 @@ const PRIVATE_MODE: u32 = 0o600;
 pub const SESSION_FILE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const TRANSCRIPT_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("smenos supports only linux and macos targets");
+
 #[cfg(all(
     target_os = "linux",
     not(any(
@@ -65,6 +68,17 @@ pub const O_CLOEXEC: i32 = 0o2_000_000;
 pub const O_PATH: i32 = 0o10_000_000;
 #[cfg(target_os = "linux")]
 pub const ELOOP: i32 = 40;
+
+#[cfg(target_os = "macos")]
+pub const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "macos")]
+pub const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "macos")]
+pub const O_DIRECTORY: i32 = 0x10_0000;
+#[cfg(target_os = "macos")]
+pub const O_CLOEXEC: i32 = 0x0100_0000;
+#[cfg(target_os = "macos")]
+pub const ELOOP: i32 = 62;
 const ROLLBACK_OUTPUT_STUB: &str = "[agent] the model API rejected the request after this command; its output was omitted from the transcript. Files are untouched; inspect selectively or take a different step.";
 const NEUTRAL_RESET_NOTE: &str =
     "[agent] The transcript was started again from the task. Files are untouched.";
@@ -447,7 +461,6 @@ pub fn file_write_atomic_with_mode(
         if let Some(bits) = mode {
             opts.mode(bits);
         }
-        #[cfg(target_os = "linux")]
         opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
@@ -526,12 +539,10 @@ pub fn open_regular_nofollow_opts(
     eloop_detail: &str,
     non_file_detail: &str,
 ) -> Result<Option<(File, std::fs::Metadata)>, String> {
-    #[cfg(target_os = "linux")]
     opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     let file = match opts.open(open_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        #[cfg(target_os = "linux")]
         Err(error) if error.raw_os_error() == Some(ELOOP) => {
             return Err(format!("{label} {eloop_detail}"));
         }
@@ -605,7 +616,6 @@ fn transcript_parse(bytes: &[u8]) -> Result<Vec<Value>, String> {
 pub fn open_append_jsonl_nofollow(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).append(true);
-    #[cfg(target_os = "linux")]
     opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     let mut journal = opts.open(path)?;
     let meta = journal.metadata()?;

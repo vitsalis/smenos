@@ -254,7 +254,11 @@ fn check_cli_validates_packages_and_runs_and_enforces_cross_schema_rejections() 
         "requires-cpus",
         &pkg_init,
         json!({ "agent_cpus": 0.5 }),
-        "below package requires.cpus",
+        if cfg!(target_os = "macos") {
+            "agent_cpus is not supported on native macOS"
+        } else {
+            "below package requires.cpus"
+        },
     );
     reject_with(
         "requires-memory",
@@ -303,24 +307,24 @@ print(json.dumps({
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
                 "command": "python3 \"$PACKAGE/judge/eval.py\"",
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "concurrency": 1,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }
         }),
     );
-    write_run_config(&ws, json!({ "leg_dollars": 1.0, "sandbox": "bwrap" }));
+    write_run_config(&ws, json!({ "leg_dollars": 1.0, "sandbox": HOST_SANDBOX }));
 
     let agent_body = r#"
-rec_id=$(python3 -c 'import json; print(json.load(open("/baton/record.json"))["id"])')
+rec_id=$(python3 -c 'import json, os; print(json.load(open(os.path.join(os.environ["SMENOS_BATON"], "record.json")))["id"])')
 if [ "$rec_id" = "0" ]; then
-    test "$(cat /package/ref.txt)" = "PUBLIC_REF_7" || exit 31
-    test ! -e /package/manifest.json || exit 32
-    test ! -e /package/judge || exit 33
-    test ! -e /package/referee || exit 34
-    test ! -e /package/workspace || exit 35
-    test ! -e /package/baseline || exit 36
+    test "$(cat "$PACKAGE/ref.txt")" = "PUBLIC_REF_7" || exit 31
+    test ! -e "$PACKAGE/manifest.json" || exit 32
+    test ! -e "$PACKAGE/judge" || exit 33
+    test ! -e "$PACKAGE/referee" || exit 34
+    test ! -e "$PACKAGE/workspace" || exit 35
+    test ! -e "$PACKAGE/baseline" || exit 36
     test "$(cat helper.sh)" = "echo HELPER_OK" || exit 37
     test "$(cat answer)" = "10" || exit 38
     echo CORRUPTED > helper.sh
@@ -480,20 +484,20 @@ fn blind_role_vs_observe_role_isolation_and_rejected_json_filtering() {
             },
             "judge": {
                 "command": "cat \"$SMENOS_SUBMISSION/verdict.json\"",
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "concurrency": 1,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
             }
         }),
     );
-    write_run_config(&ws, json!({ "agents": 2, "sandbox": "bwrap" }));
+    write_run_config(&ws, json!({ "agents": 2, "sandbox": HOST_SANDBOX }));
 
     let blind_agent = r#"
 test -z "${SMENOS_BATON:-}" || exit 51
-test ! -e /baton || exit 52
+test ! -r "$SMENOS_RUN/frontier" || exit 52
 test ! -e verdict.json || exit 53
-! grep -q "/baton" "$session/task.md" || exit 54
+! grep -q "SMENOS_BATON" "$session/task.md" || exit 54
 grep -q "Work independently." "$session/task.md" || exit 55
 
 sub_json verdict.json '{"status":"invalid","code":"blind_code","feedback":"SECRET_BLIND_REJECT_99"}'
@@ -505,15 +509,15 @@ exit 1
 "#;
 
     let observe_agent = r#"
-test "${SMENOS_BATON:-}" = "/baton" || exit 61
-test -f /baton/frontier.json || exit 62
+test -n "${SMENOS_BATON:-}" || exit 61
+test -f "$SMENOS_BATON/frontier.json" || exit 62
 grep -q "Inspect baton state." "$session/task.md" || exit 63
 
 sub_json verdict.json '{"status":"invalid","code":"obs_code","feedback":"PUBLIC_OBS_REJECT_11"}'
 sub_json verdict.json '{"status":"valid","score":{"m":50.0},"feedback":"obs_50"}'
 results > obs_results_after_2.txt
-until python3 -c 'import json; d=json.load(open("/baton/frontier.json")); raise SystemExit(0 if any(e["metrics"]["m"] == 600.0 for e in d) else 1)' 2>/dev/null; do :; done
-cp /baton/rejected.json obs_seen_rejected.json
+until python3 -c 'import json, os; d=json.load(open(os.path.join(os.environ["SMENOS_BATON"], "frontier.json"))); raise SystemExit(0 if any(e["metrics"]["m"] == 600.0 for e in d) else 1)' 2>/dev/null; do :; done
+cp "$SMENOS_BATON/rejected.json" obs_seen_rejected.json
 exit 1
 "#;
 
@@ -664,7 +668,7 @@ fn host_metered_judge_model_and_judge_budget_dollars_stops_run_with_judge_budget
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
                 "command": "python3 \"$PACKAGE/judge/llm_judge.py\"",
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "concurrency": 1,
                 "time_limit_seconds": 30,
                 "memory_bytes": 134_217_728
@@ -674,7 +678,7 @@ fn host_metered_judge_model_and_judge_budget_dollars_stops_run_with_judge_budget
     write_run_config(
         &ws,
         json!({
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "judge_model": {
                 "provider": "openai-responses",
                 "model": "gpt-5-judge",

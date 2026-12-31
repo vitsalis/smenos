@@ -369,7 +369,7 @@ echo "$n" > good_sub
 await judged "$n"
 exit 1
 "#])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(0.25));
 
     let victim_dir = swarm.root.join("victim_dir");
@@ -427,12 +427,23 @@ python3 - "$SMENOS_RUN/submit/1" "$secret" "$PWD/victim.txt" <<'PY' || exit 2
 import ctypes, json, os, platform, sys, threading, time
 
 spool, secret, victim = sys.argv[1], sys.argv[2], sys.argv[3]
-libc = ctypes.CDLL(None, use_errno=True)
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib" if sys.platform == "darwin" else None, use_errno=True)
+if sys.platform == "darwin":
+    libc.renameatx_np.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    libc.renameatx_np.restype = ctypes.c_int
 RENAME_EXCHANGE = 2
 arch = platform.machine()
 sys_renameat2 = {"x86_64": 316, "aarch64": 276}.get(arch)
 
 def renameat2_exchange(dirfd_a, name_a, dirfd_b, name_b):
+    if sys.platform == "darwin":
+        return libc.renameatx_np(dirfd_a, name_a, dirfd_b, name_b, RENAME_EXCHANGE)
     if hasattr(libc, "renameat2"):
         return libc.renameat2(dirfd_a, name_a, dirfd_b, name_b, RENAME_EXCHANGE)
     assert sys_renameat2 is not None, f"unsupported arch {arch}"
@@ -650,7 +661,7 @@ echo "$good" > good_sub
 await judged "$good"
 exit 1
 "#])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("baton", json!("observe"))
     .with("minutes", json!(0.5));
 
@@ -760,7 +771,7 @@ exit 1
 
 #[test]
 fn spool_multi_file_submissions_stream_with_constant_fds_and_reject_trailing_slash() {
-    let count_judge = r#"n=$(ls -1 | wc -l); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"count=$n\"}""#;
+    let count_judge = r#"n=$(($(ls -1 | wc -l))); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"count=$n\"}""#;
 
     let folder_swarm = Swarm::new(&[r#"
 python3 - "$SMENOS_RUN/submit/1" <<'PY'
@@ -820,7 +831,7 @@ exit 1
             "memory_bytes": DEFAULT_MEMORY_BYTES,
         },
     }))
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("max_submission_files", json!(1500))
     .with("minutes", json!(0.5));
 

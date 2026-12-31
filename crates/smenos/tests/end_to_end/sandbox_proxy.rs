@@ -35,28 +35,37 @@ def try_direct(host, port):
 
 def test_local_loopback():
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
-    port = srv.getsockname()[1]
-    cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    cli.connect(("127.0.0.1", port))
-    acc, _ = srv.accept()
-    cli.sendall(b"ping")
-    got = acc.recv(16)
-    acc.close()
-    cli.close()
-    srv.close()
-    return got.decode()
+    try:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cli.connect(("127.0.0.1", port))
+        acc, _ = srv.accept()
+        cli.sendall(b"ping")
+        got = acc.recv(16)
+        acc.close()
+        cli.close()
+        srv.close()
+        return got.decode()
+    except OSError as e:
+        srv.close()
+        return f"err:{{e.errno}}"
 
 {py_unix_raw}
 
 mount_dir = ""
-with open("/proc/self/mountinfo") as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) >= 5 and parts[4] == "/run/smenos-proxy.sock":
-            mount_dir = os.path.basename(os.path.dirname(parts[3]))
-            break
+if os.path.exists("/proc/self/mountinfo"):
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 5 and parts[4] == "/run/smenos-proxy.sock":
+                mount_dir = os.path.basename(os.path.dirname(parts[3]))
+                break
+else:
+    sock_env = os.environ.get("SMENOS_PROXY_SOCKET", "")
+    if sock_env:
+        mount_dir = os.path.basename(os.path.dirname(sock_env))
 
 auth_visible = os.path.exists("$ROOT/smenos-config/accounts/openai/auth.json")
 
@@ -140,7 +149,7 @@ exit 1
         })
         .to_string(),
     );
-    let swarm = swarm.with("sandbox", json!("bwrap")).with(
+    let swarm = swarm.with("sandbox", json!(HOST_SANDBOX)).with(
         "api_base",
         json!(format!("http://127.0.0.1:{}/v1", allowed.port)),
     );
@@ -148,7 +157,16 @@ exit 1
 
     let cfg: Value =
         serde_json::from_str(&read(&swarm.run.join("agents/1/config.json"))).expect("agent config");
-    assert_eq!(cfg["proxy_socket"], "/run/smenos-proxy.sock");
+    if cfg!(target_os = "macos") {
+        let sock_str = cfg["proxy_socket"].as_str().expect("proxy_socket str");
+        assert!(sock_str.ends_with(".sock"), "{sock_str}");
+        assert!(
+            !Path::new(sock_str).exists(),
+            "proxy socket was not cleaned up"
+        );
+    } else {
+        assert_eq!(cfg["proxy_socket"], "/run/smenos-proxy.sock");
+    }
     assert_eq!(cfg.get("auth_file"), None);
     assert_eq!(cfg.get("auth_base"), None);
 
@@ -175,7 +193,17 @@ exit 1
             .starts_with("err:"),
         "{report}"
     );
-    assert_eq!(report["local_loopback"], "ping");
+    if cfg!(target_os = "macos") {
+        assert!(
+            report["local_loopback"]
+                .as_str()
+                .expect("str")
+                .starts_with("err:"),
+            "{report}"
+        );
+    } else {
+        assert_eq!(report["local_loopback"], "ping");
+    }
     assert_eq!(report["auth_visible"], false);
     assert_eq!(report["env_http_proxy"], "");
     assert_eq!(report["env_https_proxy"], "");
@@ -250,7 +278,8 @@ exit 1
         "expected smenos-proxy-* host dir, got {mount_dir:?}"
     );
     assert!(
-        !Path::new("/tmp").join(mount_dir).exists(),
+        !Path::new("/tmp").join(mount_dir).exists()
+            && !Path::new("/private/tmp").join(mount_dir).exists(),
         "proxy socket directory /tmp/{mount_dir} was not cleaned up"
     );
 }
@@ -311,7 +340,7 @@ exit 1
     let brief3 = swarm.brief("brief-openrouter.md", b"OpenRouter role.\n");
 
     let swarm = swarm
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", openai_api.port)),
@@ -397,7 +426,7 @@ fn under_bwrap_proxy_hardening_headers_chunking_concurrency_redirects_and_auth_e
     let agent1_script = format!(
         r#"
 python3 - <<'PY'
-import json, socket, time
+import json, os, socket, time
 
 {py_unix_raw}
 
@@ -439,7 +468,7 @@ holders = []
 for _ in range(64):
     h = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     h.settimeout(5.0)
-    h.connect("/run/smenos-proxy.sock")
+    h.connect(os.environ.get("SMENOS_PROXY_SOCKET", "/run/smenos-proxy.sock"))
     h.sendall(b"POST /responses")
     holders.append(h)
 
@@ -539,7 +568,7 @@ exit 1
     let brief3 = swarm.brief("brief3.md", b"Role 3.\n");
 
     let swarm = swarm
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", http_server.port)),
@@ -640,11 +669,9 @@ fn native_allow_host_network_config_validation() {
     let top_with_none = Swarm::new(&["exit 1"])
         .with("sandbox", json!("none"))
         .with("allow_host_network", json!(true));
+    let expected_req = format!("allow_host_network: true requires sandbox {HOST_SANDBOX:?}");
     let error = top_with_none.refused();
-    assert!(
-        error.contains("allow_host_network: true requires sandbox \"bwrap\""),
-        "{error}"
-    );
+    assert!(error.contains(&expected_req), "{error}");
     assert!(!top_with_none.run.join("journal.jsonl").exists());
 
     let role_with_none = Swarm::new(&["exit 1"]).with("sandbox", json!("none"));
@@ -660,7 +687,7 @@ fn native_allow_host_network_config_validation() {
     );
     let error = role_with_none.refused();
     assert!(
-        error.contains("agent \"scout\": allow_host_network: true requires sandbox \"bwrap\""),
+        error.contains(&format!("agent \"scout\": {expected_req}")),
         "{error}"
     );
 
@@ -798,7 +825,7 @@ report = {{
     "sees_control_sock": os.path.exists(os.path.join(run, "control.sock")),
     "sees_other_agent": os.path.exists(os.path.join(run, "agents", other)),
     "root_write": check_write_ro("/forged-root-file"),
-    "package_write": check_write_ro("/package/forged"),
+    "package_write": check_write_ro(os.path.join(os.environ["PACKAGE"], "forged")),
     "sees_test_pid": os.path.exists("/proc/{test_pid}"),
 }}
 with open("report.json", "w") as f:
@@ -857,12 +884,12 @@ PY"#
             "objective": { "kind": "single-direction", "direction": "higher" },
             "judge": {
                 "command": judge_cmd,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 30,
                 "memory_bytes": DEFAULT_MEMORY_BYTES,
             },
         }))
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("allow_host_network", json!(true))
         .with(
             "api_base",
@@ -891,7 +918,16 @@ PY"#
             &swarm_a.run.join(format!("agents/{agent}/config.json")),
         ))
         .expect("agent config");
-        assert_eq!(cfg["proxy_socket"], "/run/smenos-proxy.sock");
+        if cfg!(target_os = "macos") {
+            assert!(
+                cfg["proxy_socket"]
+                    .as_str()
+                    .expect("proxy_socket")
+                    .ends_with(".sock")
+            );
+        } else {
+            assert_eq!(cfg["proxy_socket"], "/run/smenos-proxy.sock");
+        }
         assert_eq!(cfg.get("auth_file"), None);
         assert_eq!(cfg.get("auth_base"), None);
         assert_eq!(cfg.get("allow_host_network"), None);
@@ -933,7 +969,7 @@ PY"#
     let brief_b1 = swarm_b.brief("optin.md", b"Role opting into host network.\n");
     let brief_b2 = swarm_b.brief("default.md", b"Role with default isolated network.\n");
     let swarm_b = swarm_b
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with(
             "api_base",
             json!(format!("http://127.0.0.1:{}/v1", api_server.port)),
@@ -960,6 +996,7 @@ PY"#
     let _ = assert_net_report(&swarm_b, 2, false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn real_agent_under_bwrap_allow_host_network_opens_no_tcp_listener_and_uses_unix_proxy() {
     let loopback_port = spawn_loopback_banner_server();
@@ -1166,7 +1203,7 @@ PY"#,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "judge": {
                 "command": judge_cmd,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 1,
                 "memory_bytes": 134_217_728,
             },
@@ -1345,7 +1382,7 @@ PY"#,
             "objective": { "kind": "single-direction", "direction": "lower" },
             "judge": {
                 "command": judge_cmd,
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "concurrency": 1,
                 "time_limit_seconds": 15,
                 "memory_bytes": 134_217_728,

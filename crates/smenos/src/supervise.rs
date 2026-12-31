@@ -7,6 +7,7 @@ mod prior;
 mod referee_ops;
 mod start;
 mod steering_ops;
+mod task_prompt;
 
 use crate::config::{
     BatonMode, Config, DEFAULT_CONTINUE_WAIT_SECONDS, LEG_BATON_DIRECTORY_NAME, Objective, Package,
@@ -20,7 +21,7 @@ use crate::fs_safe::{clear_agent_tmp_root, remove_dir_all_safe};
 use crate::judge::{JudgeRuntime, POLL_PAUSE};
 use crate::proxy::Proxy;
 use crate::results::Judged;
-use crate::sandbox::{Bwrap, ResourceLimit};
+use crate::sandbox::{Bwrap, ResourceLimit, Seatbelt};
 use crate::session_dir::{
     BATON_STAGING_NAME, LegSummaryCarryover, read_output_last_line, resolve_auth_file_identity,
 };
@@ -71,6 +72,7 @@ const INBOX_WRAP_UP_BUDGET: &str = "Wrap-up warning: this leg has reached 85% of
 const STARTING_RECORD_NUMBER: u64 = 0;
 const SECONDS_PER_MINUTE: u64 = 60;
 const JUDGE_BATON_DIRECTORY_NAME: &str = "judge-baton";
+const EMPTY_PUBLIC_DIRECTORY_NAME: &str = "empty-public";
 const DEFAULT_AGENT_PROMPT: &str = include_str!("../../agent/prompt.md");
 
 pub(super) fn format_task_changed_notice(
@@ -381,6 +383,7 @@ struct Setup {
     brief_overrides: BTreeMap<u32, Option<String>>,
     accounts_dir: Option<PathBuf>,
     bwrap: Option<Bwrap>,
+    seatbelt: Option<Seatbelt>,
     proxy: Option<Proxy>,
     memory: Option<ResourceLimit>,
     judge_memory: Option<ResourceLimit>,
@@ -429,6 +432,7 @@ impl Setup {
     fn judge_runtime(&self) -> JudgeRuntime<'_> {
         JudgeRuntime {
             bwrap: self.bwrap.as_ref(),
+            seatbelt: self.seatbelt.as_ref(),
             proxy: self.proxy.as_ref(),
             judge_model: self.config.judge_model.as_ref(),
             judge_prices: self.config.judge_model.as_ref().map(|spec| &spec.prices),
@@ -755,6 +759,7 @@ impl Supervisor {
         remove_dir_all_safe(&self.setup.run.join(BATON_STAGING_NAME))?;
         remove_dir_all_safe(&self.setup.run.join(JUDGE_BATON_DIRECTORY_NAME))?;
         remove_dir_all_safe(&self.setup.run.join(REFEREE_DIRECTORY_NAME))?;
+        remove_dir_all_safe(&self.setup.run.join(EMPTY_PUBLIC_DIRECTORY_NAME))?;
         self.setup.proxy = None;
         if let Some(spec) = &self.setup.config.referee_model {
             let ledger_dollars = referee_ledger_spend_dollars(&self.setup.run, Some(&spec.prices))?;

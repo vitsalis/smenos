@@ -1,8 +1,13 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import sys
+import tempfile
 
 WT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,6 +144,21 @@ def read_unix_http_request(
             break
         rest += chunk
     return path, rest
+
+
+@contextmanager
+def temp_dir_ignoring_errors(prefix: str, base_dir: str = "/var/tmp"):
+    if sys.version_info >= (3, 10):
+        with tempfile.TemporaryDirectory(
+            dir=base_dir, prefix=prefix, ignore_cleanup_errors=True
+        ) as tmp:
+            yield Path(tmp)
+    else:
+        tmp = tempfile.mkdtemp(dir=base_dir, prefix=prefix)
+        try:
+            yield Path(tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def send_unix_chunked_json(conn: socket.socket, payload: dict) -> None:

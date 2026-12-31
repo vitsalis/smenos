@@ -708,11 +708,13 @@ fn control_send_raw(
         Ok(None) => return Err(ControlSendError::Inactive),
         Err(error) => return Err(ControlSendError::Failed(error)),
     };
-    stream
-        .set_write_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
-        .map_err(|error| {
-            ControlSendError::Failed(format!("cannot set control write timeout: {error}"))
-        })?;
+    if let Err(error) = stream.set_write_timeout(Some(CONTROL_CLIENT_IO_TIMEOUT))
+        && !(cfg!(target_os = "macos") && error.raw_os_error() == Some(22))
+    {
+        return Err(ControlSendError::Failed(format!(
+            "cannot set control write timeout: {error}"
+        )));
+    }
     let Ok(mut payload) = serde_json::to_string(request) else {
         unreachable!("control request serializes");
     };

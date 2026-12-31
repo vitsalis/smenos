@@ -9,7 +9,11 @@ if [ -e "$PACKAGE/part2-continue" ]; then
     cat "$session"/inbox/*-continues.md > "$session/home/part2_inbox"
     exit 1
 elif [ -e "$PACKAGE/after-replace" ]; then
-    ls "$SMENOS_RUN" | sort > "$session/home/leg2_seen_run"
+    if ls "$SMENOS_RUN" > "$session/home/leg2_seen_raw" 2>/dev/null; then
+        sort "$session/home/leg2_seen_raw" > "$session/home/leg2_seen_run"
+    else
+        printf 'denied\n' > "$session/home/leg2_seen_run"
+    fi
     cat "$SMENOS_BATON/answer" > "$session/home/leg2_baton_answer"
     ls -A | sort > "$session/home/leg2_work_files"
     if [ -f answer ]; then
@@ -20,7 +24,11 @@ elif [ -e "$PACKAGE/after-replace" ]; then
     touch "$session/home/leg2_ready"
     idle
 else
-    ls "$SMENOS_RUN" | sort > "$session/home/leg1_seen_run"
+    if ls "$SMENOS_RUN" > "$session/home/leg1_seen_raw" 2>/dev/null; then
+        sort "$session/home/leg1_seen_raw" > "$session/home/leg1_seen_run"
+    else
+        printf 'denied\n' > "$session/home/leg1_seen_run"
+    fi
     cat "$SMENOS_BATON/answer" > "$session/home/leg1_baton_answer"
     ls -A | sort > "$session/home/leg1_work_files"
     if [ -f answer ]; then
@@ -35,7 +43,7 @@ else
 fi
 "#])
     .starting_record("50\n")
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(2.0))
     .with("leg_dollars", json!(10.0));
 
@@ -89,7 +97,12 @@ fi
     exited(&mut child);
     swarm.wait_end("interrupted");
 
-    assert_eq!(leg1_seen_run, "agents\nbin\nsubmit\n");
+    let expected_seen_run = if cfg!(target_os = "macos") {
+        "denied\n"
+    } else {
+        "agents\nbin\nsubmit\n"
+    };
+    assert_eq!(leg1_seen_run, expected_seen_run);
     assert_eq!(leg1_baton_answer, "50\n");
     assert_eq!(leg1_work_files, "answer\n");
     assert_eq!(leg1_seeded_answer.as_deref(), Some("50\n"));
@@ -103,7 +116,7 @@ fi
     assert_eq!(host_record_after_leg1, json!({ "id": 1, "measure": 20.0 }));
     assert_eq!(read(&swarm.run.join("record/answer")), "20\n");
 
-    assert_eq!(leg2_seen_run, "agents\nbin\nsubmit\n");
+    assert_eq!(leg2_seen_run, expected_seen_run);
     assert_eq!(leg2_baton_answer, "20\n");
     assert_eq!(leg2_work_files, "answer\n");
     assert_eq!(leg2_seeded_answer.as_deref(), Some("20\n"));
@@ -179,7 +192,7 @@ fn relay_idle_resumed_turn_defers_while_unsettled_and_preserves_zero_tool_backof
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .with_continue_wait(Some(1))
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(50.0));
@@ -844,7 +857,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/spend_hold.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }),
@@ -1029,7 +1042,7 @@ idle
             "command": "python3 \"$PACKAGE/referee/err_then_ok.py\"",
             "scope": "slot",
             "check_every_turns": 2,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }),

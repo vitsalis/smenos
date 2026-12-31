@@ -6,13 +6,15 @@ use crate::config::{
 };
 use crate::fs_safe::{is_real_dir_nofollow, open_regular_nofollow, remove_dir_all_safe};
 use crate::judge::{
-    BwrapScriptSpec, PipedChild, PipedChildSpec, TMP_DIRECTORY_NAME, spawn_bwrap_shell_script,
+    BwrapScriptSpec, PIPE_DRAIN_BACKSTOP, PipeDrain, PipedChild, PipedChildSpec,
+    SeatbeltScriptSpec, TMP_DIRECTORY_NAME, spawn_bwrap_shell_script, spawn_seatbelt_shell_script,
     status_description,
 };
 use crate::proxy::PROXY_SOCKET_INSIDE;
 use crate::sandbox::{
-    BATON_INSIDE, Bind, Bwrap, PACKAGE_INSIDE, REFEREE_STATE_INSIDE, ResourceLimit,
-    next_scope_unit_name, package_binds_for_referee, spawn_host_shell_command,
+    BATON_INSIDE, Bind, Bwrap, PACKAGE_INSIDE, REFEREE_STATE_INSIDE, ResourceLimit, Seatbelt,
+    SeatbeltSpec, next_scope_unit_name, package_binds_for_referee, referee_allowed_package_dirs,
+    spawn_host_shell_command,
 };
 use crate::session_dir::HOME_DIRECTORY_NAME;
 use agent::TraceTurn;
@@ -129,6 +131,7 @@ pub struct CustomRefereeStartSpec<'a> {
     pub command: &'a str,
     pub sandbox: SandboxMode,
     pub bwrap: Option<&'a Bwrap>,
+    pub seatbelt: Option<&'a Seatbelt>,
     pub package_directory: &'a Path,
     pub run_directory: &'a Path,
     pub baton_directory: Option<&'a Path>,
@@ -485,6 +488,57 @@ impl CustomRefereeRun {
                     label: "custom referee",
                 })?
             }
+            SandboxMode::Seatbelt => {
+                let Some(seatbelt) = spec.seatbelt else {
+                    unreachable!("seatbelt was probed for sandboxed custom referee");
+                };
+                let mut ro_roots = referee_allowed_package_dirs(spec.package_directory)?;
+                let mut env: Vec<(&str, &OsStr)> = vec![
+                    (PACKAGE_VARIABLE, spec.package_directory.as_os_str()),
+                    (REFEREE_STATE_VARIABLE, spec.state_directory.as_os_str()),
+                ];
+                if let Some(baton_dir) = spec.baton_directory {
+                    ro_roots.push(baton_dir.to_path_buf());
+                    env.push((BATON_VARIABLE, baton_dir.as_os_str()));
+                }
+                let max_out_str: Option<String>;
+                let mut proxy_sock = None;
+                if let (Some(sock), Some((model_name, provider, max_output_tokens))) =
+                    (spec.proxy_socket, spec.referee_model)
+                {
+                    proxy_sock = Some(sock);
+                    env.push((PROXY_SOCKET_VARIABLE, sock.as_os_str()));
+                    env.push((REFEREE_MODEL_VARIABLE, OsStr::new(model_name)));
+                    env.push((REFEREE_PROVIDER_VARIABLE, OsStr::new(provider.as_str())));
+                    max_out_str = max_output_tokens.map(|val| val.to_string());
+                    if let Some(val_str) = max_out_str.as_deref() {
+                        env.push((REFEREE_MAX_OUTPUT_TOKENS_VARIABLE, OsStr::new(val_str)));
+                    }
+                }
+                spawn_seatbelt_shell_script(SeatbeltScriptSpec {
+                    seatbelt,
+                    script_path: scratch.join(REFEREE_SCRIPT_NAME),
+                    command: spec.command,
+                    seatbelt_spec: SeatbeltSpec {
+                        read_only_roots: ro_roots,
+                        read_only_files: vec![spec.package_directory.to_path_buf()],
+                        metadata_only_dirs: Vec::new(),
+                        denied_subpaths: Vec::new(),
+                        read_write_roots: vec![spec.state_directory.to_path_buf(), home.clone()],
+                        proxy_socket: proxy_sock,
+                        allow_host_network: false,
+                        allow_posix_sem: true,
+                        home: &home,
+                        tmp: &tmp,
+                        workdir: spec.package_directory,
+                        path_first: None,
+                    },
+                    env: &env,
+                    memory: spec.resource,
+                    unit: &unit,
+                    label: "custom referee",
+                })?
+            }
             SandboxMode::None => {
                 let mut env: Vec<(&str, &OsStr)> = vec![
                     ("HOME", home.as_os_str()),
@@ -511,6 +565,7 @@ impl CustomRefereeRun {
             unit,
             scratch,
             memory: spec.resource.cloned(),
+            reap_scope_on_exit: spec.sandbox == SandboxMode::Seatbelt,
             stdin_payload: payload,
             label: "custom referee",
             stderr_max_bytes: CUSTOM_REFEREE_STDERR_BYTES_MAX,
@@ -536,20 +591,31 @@ impl CustomRefereeRun {
         match waited {
             Some(status) => {
                 self.process.kill_unit();
-                let (stdout_res, stderr) = self.process.join_pipes("custom referee");
+                let drain = self.process.join_pipes("custom referee");
                 self.process.clean_scratch()?;
-                if !status.success() {
-                    let how = status_description(status);
-                    let detail = if stderr.is_empty() {
-                        format!("custom referee {how}")
-                    } else {
-                        format!("custom referee {how}: {stderr}")
-                    };
-                    return Ok(Some(CustomRefereeOutcome::Failed(detail)));
-                }
-                match stdout_res.and_then(|bytes| parse_custom_referee_output(&bytes)) {
-                    Ok(output) => Ok(Some(CustomRefereeOutcome::Completed(output))),
-                    Err(err) => Ok(Some(CustomRefereeOutcome::Failed(err))),
+                match drain {
+                    PipeDrain::TimedOut { which } => {
+                        Ok(Some(CustomRefereeOutcome::Failed(format!(
+                            "custom referee {} while a detached background process held {which} open past {} s",
+                            status_description(status),
+                            PIPE_DRAIN_BACKSTOP.as_secs()
+                        ))))
+                    }
+                    PipeDrain::Ready { stdout, stderr } => {
+                        if !status.success() {
+                            let how = status_description(status);
+                            let detail = if stderr.is_empty() {
+                                format!("custom referee {how}")
+                            } else {
+                                format!("custom referee {how}: {stderr}")
+                            };
+                            return Ok(Some(CustomRefereeOutcome::Failed(detail)));
+                        }
+                        match stdout.and_then(|bytes| parse_custom_referee_output(&bytes)) {
+                            Ok(output) => Ok(Some(CustomRefereeOutcome::Completed(output))),
+                            Err(err) => Ok(Some(CustomRefereeOutcome::Failed(err))),
+                        }
+                    }
                 }
             }
             None if self.deadline.is_none_or(|limit| Instant::now() < limit) => Ok(None),
@@ -609,6 +675,7 @@ mod tests {
             command: r#"printf '{"actions":[]}\n'"#,
             sandbox: SandboxMode::None,
             bwrap: None,
+            seatbelt: None,
             package_directory: &pkg,
             run_directory: &run_dir,
             baton_directory: Some(&baton),
@@ -643,6 +710,7 @@ mod tests {
             command: r#"until [ -e "$PACKAGE/release" ]; do :; done"#,
             sandbox: SandboxMode::None,
             bwrap: None,
+            seatbelt: None,
             package_directory: &pkg,
             run_directory: &run_dir,
             baton_directory: Some(&baton),
@@ -692,7 +760,7 @@ mod tests {
             }
         }
         let input = sample_referee_input();
-        let cmd = r#"sh -c 'printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; until [ -e "$2" ]; do :; done; printf "survived\n" > "$3"' _ "$PACKAGE/grandchild.pid" "$PACKAGE/release" "$PACKAGE/after.txt" </dev/null >/dev/null 2>&1 &
+        let cmd = r#"sh -c 'printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; until [ -e "$2" ]; do :; done; printf "survived\n" > "$3.tmp" && mv "$3.tmp" "$3"' _ "$PACKAGE/grandchild.pid" "$PACKAGE/release" "$PACKAGE/after.txt" </dev/null >/dev/null 2>&1 &
 until [ -e "$PACKAGE/grandchild.pid" ]; do :; done
 printf '{"actions":[]}\n'
 "#;
@@ -700,6 +768,7 @@ printf '{"actions":[]}\n'
             command: cmd,
             sandbox: SandboxMode::None,
             bwrap: None,
+            seatbelt: None,
             package_directory: &pkg,
             run_directory: &run_dir,
             baton_directory: Some(&baton),
@@ -728,13 +797,12 @@ printf '{"actions":[]}\n'
             Ok(bytes) => bytes,
             Err(err) => panic!("read grandchild.pid: {err}"),
         };
-        let gpid = String::from_utf8_lossy(&gpid_bytes).trim().to_owned();
+        assert!(!String::from_utf8_lossy(&gpid_bytes).trim().is_empty());
         if let Err(err) = file_write_atomic(&pkg.join("release"), b"go\n") {
             panic!("write release marker: {err}");
         }
-        let proc_dir = PathBuf::from(format!("/proc/{gpid}"));
         let deadline = Instant::now() + Duration::from_secs(5);
-        while proc_dir.exists() && Instant::now() < deadline {
+        while !pkg.join("after.txt").exists() && Instant::now() < deadline {
             std::thread::yield_now();
         }
         let after = read_regular_nofollow(&pkg.join("after.txt"), 64).ok();

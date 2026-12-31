@@ -4,7 +4,7 @@ use super::*;
 fn a_continued_run_keeps_its_results_its_record_and_its_sessions() {
     let swarm = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1) echo 5 > answer; submit answer > /dev/null; await judged 1; exit 1;;
 2) cat "$session"/inbox/*-continues.md > continued
    cp "$session/config.json" "$session/prompt.md" .
@@ -87,7 +87,7 @@ esac"#])
 fn a_continued_run_notifies_kept_sessions_when_task_md_changes() {
     let script = r#"
 echo start >> starts
-n=$(wc -l < starts)
+n=$(($(wc -l < starts)))
 if ls "$session"/inbox/*-continues.md >/dev/null 2>&1; then
   cat "$session"/inbox/*-continues.md > "continues-$n"
   rm "$session"/inbox/*-continues.md
@@ -395,6 +395,12 @@ exit 1"#]);
     });
     signal(&supervisor, "KILL");
     exited(&mut supervisor);
+    if let Ok(pid_raw) = std::fs::read_to_string(swarm.work(1, "agent_pid")) {
+        let pid_str = pid_raw.trim();
+        if !pid_str.is_empty() {
+            let _ = Command::new("/bin/kill").args(["-KILL", pid_str]).status();
+        }
+    }
     let killed = Command::new("kill")
         .args(["-s", "KILL", read(&swarm.root.join("pid")).trim()])
         .status()
@@ -444,8 +450,12 @@ fn a_continued_run_may_have_more_agents_but_not_fewer_nor_another_sandbox() {
         ),
         (
             "sandbox",
-            json!("bwrap"),
-            "sandbox is \"bwrap\" but the run started with \"none\"",
+            json!(HOST_SANDBOX),
+            if cfg!(target_os = "macos") {
+                "sandbox is \"seatbelt\" but the run started with \"none\""
+            } else {
+                "sandbox is \"bwrap\" but the run started with \"none\""
+            },
         ),
     ] {
         let before = swarm.config[key].clone();
@@ -918,6 +928,7 @@ exit 1"#])
     assert_eq!(swarm.result("1", 1), valid(1, json!(1), 3.0));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn agent_memory_bytes_kills_an_oversized_child_while_the_agent_and_supervisor_survive() {
     let limit = 64 * 1024 * 1024_u64;
@@ -945,6 +956,7 @@ exit 1"#])
     assert!(!config.contains("agent_memory_bytes"), "{config}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn under_bwrap_agent_memory_bytes_enforces_the_limit_without_leaking_host_env() {
     let limit = 64 * 1024 * 1024_u64;
@@ -1021,6 +1033,7 @@ exit 1"#])
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn agent_memory_bytes_finds_the_user_bus_without_xdg_runtime_dir() {
     let limit = 64 * 1024 * 1024_u64;
@@ -1059,6 +1072,7 @@ exit 1"#])
     assert!(!env_raw.contains("DBUS_SESSION_BUS_ADDRESS"), "{env_raw}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn agent_memory_bytes_refuses_before_starting_when_user_systemd_is_unavailable() {
     let swarm = Swarm::new(&["exit 1"]).with("agent_memory_bytes", json!(64 * 1024 * 1024));
@@ -1085,7 +1099,7 @@ fn agent_memory_bytes_refuses_before_starting_when_user_systemd_is_unavailable()
 fn continue_prevalidates_all_slots_before_writing_task_md_and_at_notice_boundary() {
     let script = r#"
 echo start >> starts
-n=$(wc -l < starts)
+n=$(($(wc -l < starts)))
 if ls "$session"/inbox/*-continues.md >/dev/null 2>&1; then
   cat "$session"/inbox/*-continues.md > "continues-$n"
   rm "$session"/inbox/*-continues.md
@@ -1186,14 +1200,14 @@ fn continue_delivers_edited_brief_when_deferred_referee_reset_is_forgiven_live()
                 "text/event-stream",
                 openai_sse_bash(
                     "r2",
-                    "mkfifo hold_gate && touch hold_ready && read _ < hold_gate",
+                    "mkfifo hold_gate && echo $PPID > agent_pid && touch hold_ready && read _ < hold_gate",
                 ),
             ),
         }
     });
 
     let base = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0));
     write_valid_openai_auth(&base);
@@ -1222,6 +1236,12 @@ fn continue_delivers_edited_brief_when_deferred_referee_reset_is_forgiven_live()
     });
     signal(&supervisor, "KILL");
     exited(&mut supervisor);
+    if let Ok(pid_raw) = std::fs::read_to_string(swarm.work(1, "agent_pid")) {
+        let pid_str = pid_raw.trim();
+        if !pid_str.is_empty() {
+            let _ = Command::new("/bin/kill").args(["-KILL", pid_str]).status();
+        }
+    }
 
     let mut journal_text = read(&swarm.run.join("journal.jsonl"));
     journal_text.push_str(

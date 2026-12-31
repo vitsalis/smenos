@@ -268,7 +268,7 @@ fn parse_retry_after_seconds(response: &ureq::http::Response<ureq::Body>) -> Opt
 
 fn bash_description(config: &Config) -> String {
     format!(
-        "Runs `bash -lc <command>` in the working directory with stdin closed and returns stdout and stderr together, ending with `[exit N, S s]`. Output over {} bytes is cut in the middle; the whole output is then kept in a file the result names. After timeout_seconds (default {}, maximum {}) the command and everything it started are killed and the result ends with `[killed after S s]`. To keep a long job running after the call returns, detach it: `nohup <command> > job.log 2>&1 &`, and read job.log in later calls.",
+        "Runs `bash -c <command>` in the working directory with stdin closed and returns stdout and stderr together, ending with `[exit N, S s]`. Output over {} bytes is cut in the middle; the whole output is then kept in a file the result names. After timeout_seconds (default {}, maximum {}) the command and everything it started are killed and the result ends with `[killed after S s]`. To keep a long job running after the call returns, detach it: `<command> > job.log 2>&1 &`, and read job.log in later calls.",
         config.bash_output_bytes_max, config.bash_timeout_seconds, config.bash_timeout_seconds_max
     )
 }

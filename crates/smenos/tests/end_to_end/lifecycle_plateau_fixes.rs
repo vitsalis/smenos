@@ -47,7 +47,7 @@ fn clean_exit_zero_wrap_up_rotates_leg_and_archives_workspace_under_two_mib_cap(
     });
 
     let swarm = configure_real_agent(Swarm::new(&["exit 1"]), port)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(1.0))
@@ -114,7 +114,7 @@ fn clean_exit_zero_wrap_up_rotates_leg_and_archives_workspace_under_two_mib_cap(
         }
     });
     let swarm2 = configure_real_agent(Swarm::new(&["exit 1"]), port2)
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0))
         .with("leg_dollars", json!(50.0))
@@ -268,11 +268,11 @@ echo "$count" > "$session/home/starts"
 
 if [ ! -e "$PACKAGE/seed-rotated" ]; then
     if [ "$count" -eq 1 ]; then
-        cp /baton/record.json "$session/home/l1_initial_baton.json"
+        cp "$SMENOS_BATON/record.json" "$session/home/l1_initial_baton.json"
         await test -e "$PACKAGE/peer-improved"
-        cp /baton/record.json "$session/home/l1_mid_baton.json"
-        test ! -e "$SMENOS_RUN/record/record.json" || exit 77
-        cp /baton/answer "$session/home/l1_mid_answer"
+        cp "$SMENOS_BATON/record.json" "$session/home/l1_mid_baton.json"
+        test ! -r "$SMENOS_RUN/record/record.json" || exit 77
+        cp "$SMENOS_BATON/answer" "$session/home/l1_mid_answer"
         printf '{"event":"tool","command":"probe","exit":0}\n' >> "$session/journal.jsonl"
         exit 0
     fi
@@ -282,7 +282,7 @@ if [ ! -e "$PACKAGE/seed-rotated" ]; then
     await test -e "$PACKAGE/allow-seed-rotate"
     exit 0
 else
-    cp /baton/record.json "$session/home/l2_baton.json"
+    cp "$SMENOS_BATON/record.json" "$session/home/l2_baton.json"
     cp answer "$session/home/l2_seeded_answer"
     touch "$session/home/seed-leg2-checked"
     idle
@@ -292,7 +292,7 @@ fi
 echo 10 > answer
 n=$(submit answer)
 await judged "$n"
-cp /baton/record.json "$session/home/obs_live_baton.json"
+cp "$SMENOS_BATON/record.json" "$session/home/obs_live_baton.json"
 touch "$session/home/peer-done"
 idle
 "#,
@@ -311,7 +311,7 @@ idle
             "memory_bytes": 67108864
         }
     }))
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(5.0))
     .with(
         "agents",
@@ -405,10 +405,15 @@ if [ ! -e "$PACKAGE/cat-leg2" ]; then
     await test -e "$PACKAGE/allow-cat-rotate"
     exit 0
 else
-    test "${SMENOS_BATON:-}" = "/baton" || exit 83
-    ls -A /baton | sort > "$session/home/l2_baton_ls"
-    ls "$SMENOS_RUN" | sort > "$session/home/l2_run_ls"
-    cp /baton/self_settled.json "$session/home/l2_self_settled.json"
+    test -n "${SMENOS_BATON:-}" && test -d "$SMENOS_BATON" || exit 83
+    ls -A "$SMENOS_BATON" | sort > "$session/home/l2_baton_ls"
+    if ls "$SMENOS_RUN" > "$session/home/l2_run_raw" 2>/dev/null; then
+        sort "$session/home/l2_run_raw" > "$session/home/l2_run_ls"
+    else
+        printf 'denied\n' > "$session/home/l2_run_ls"
+    fi
+    test ! -r "$SMENOS_RUN/catalog" || exit 84
+    cp "$SMENOS_BATON/self_settled.json" "$session/home/l2_self_settled.json"
     cp "$session/task.md" "$session/home/l2_task.md"
     touch "$session/home/cat-leg2-verified"
     idle
@@ -438,7 +443,7 @@ idle
             "memory_bytes": 67108864
         }
     }))
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(5.0))
     .with(
         "agents",
@@ -481,7 +486,11 @@ idle
     );
     assert_eq!(
         read(&blind_cat.run.join("agents/1/home/l2_run_ls")),
-        "agents\nbin\nsubmit\n"
+        if cfg!(target_os = "macos") {
+            "denied\n"
+        } else {
+            "agents\nbin\nsubmit\n"
+        }
     );
     let self_settled_raw = read(&blind_cat.run.join("agents/1/home/l2_self_settled.json"));
     assert!(!self_settled_raw.contains("peer/secret-finding"));
@@ -651,7 +660,7 @@ fn single_dir_slot_ref_manifest(check_every_turns: u64, cmd: &str) -> Value {
             "command": cmd,
             "scope": "slot",
             "check_every_turns": check_every_turns,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728
         }
@@ -797,7 +806,7 @@ exit 0
                 "text/event-stream",
                 openai_sse_bash_with_usage(
                     "s_hold",
-                    "test -f notes.txt && touch ../home/survived_steering_reply && mkfifo /tmp/hold_b9 && read -r _ < /tmp/hold_b9",
+                    "test -f notes.txt && touch ../home/survived_steering_reply && mkfifo \"$TMPDIR/hold_b9\" 2>/dev/null || mkfifo /tmp/hold_b9; read -r _ < \"${TMPDIR:-/tmp}/hold_b9\"",
                     160,
                     20,
                 ),
@@ -806,7 +815,7 @@ exit 0
     });
     let steered = configure_real_agent(Swarm::new(&["exit 1"]), port)
         .with_continue_wait(Some(30))
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("minutes", json!(5.0))
         .with("budget_dollars", json!(50.0));
     write_valid_openai_auth(&steered);
@@ -938,11 +947,11 @@ fn continue_preserves_frozen_seed_baton_and_deferred_waiting_cap_and_ranked_blin
     let part_swarm = Swarm::new(&[
         r#"
 if [ ! -e "$PACKAGE/part2_go" ]; then
-    cp /baton/record.json "$session/home/p1_seed_baton.json"
+    cp "$SMENOS_BATON/record.json" "$session/home/p1_seed_baton.json"
     touch "$session/home/a1_p1_ready"
     idle
 else
-    cp /baton/record.json "$session/home/p2_seed_baton.json"
+    cp "$SMENOS_BATON/record.json" "$session/home/p2_seed_baton.json"
     touch "$session/home/a1_p2_checked"
     idle
 fi
@@ -972,7 +981,7 @@ exit 1
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": { "sandbox": "none", "command": JUDGE, "time_limit_seconds": 30, "memory_bytes": 67108864 }
     }))
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(5.0))
     .with("budget_dollars", json!(50.0))
     .with("agents", json!([{ "role": "seeder" }, { "role": "observer" }]));
@@ -1047,7 +1056,7 @@ if [ ! -e "$PACKAGE/rb_leg2" ]; then
     await test -e "$PACKAGE/rb_allow_rotate"
     exit 0
 fi
-cp /baton/self_settled.json "$session/home/rb_self_settled.json"
+cp "$SMENOS_BATON/self_settled.json" "$session/home/rb_self_settled.json"
 cp "$session/task.md" "$session/home/rb_task.md"
 touch "$session/home/rb_done"
 idle
@@ -1057,7 +1066,7 @@ idle
         "objective": { "kind": "catalog", "rank": { "direction": "higher", "min_delta": 0.5 } },
         "judge": { "sandbox": "none", "command": "cat poc.json", "time_limit_seconds": 30, "memory_bytes": 67108864 }
     }))
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("minutes", json!(5.0));
     let mut rb_child = ranked_blind.spawn();
     wait_for("ranked blind ready to rotate", || {

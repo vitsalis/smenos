@@ -4,7 +4,7 @@ use super::*;
 fn per_epoch_pricing_and_model_attribution_across_continue_and_replace() {
     let continue_swarm = Swarm::new(&[r#"
 echo start >> starts
-case "$(wc -l < starts)" in
+case "$(($(wc -l < starts)))" in
 1)
   printf '{"event":"model","input_tokens":1000000,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
   exit 1
@@ -170,7 +170,7 @@ fn part_snapshots_epoch_spend_adversarial_hardening() {
     let wrap_budget = Swarm::new(&[r#"
 printf '{"event":"model","input_tokens":18446744073709551615,"cached_input_tokens":0,"output_tokens":0}\n{"event":"model","input_tokens":1,"cached_input_tokens":0,"output_tokens":0}\n' >> "$session/journal.jsonl"
 idle"#])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .with("budget_dollars", json!(10.0));
     wrap_budget.ended("budget");
     let wrap_rejected = wrap_budget.events_named("agent_journal_rejected");

@@ -6,24 +6,23 @@ use super::{
     leg_ops::MIN_REFUSAL_RESET_TURNS, shares_credential,
 };
 use crate::config::{
-    AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CATALOG_FILE_NAME, CONTINUE_MIN,
-    DEFAULT_CONTINUE_MINUTES_MIN, DEFAULT_RESTARTS_MAX, Direction, FRONTIER_FILE_NAME,
-    LEG_SUMMARY_FILE_NAME, Objective, PACKAGE_VARIABLE, PRIOR_LEGS_FILE_NAME, Prices,
-    RECORD_FILE_NAME, REJECTED_FILE_NAME, RESTART_WINDOW, RESULTS_COMMAND, RUN_VARIABLE,
-    SELF_SETTLED_FILE_NAME, SUBMIT_COMMAND, SandboxMode, scrub_proxy_env,
+    AGENT_VARIABLE, BATON_VARIABLE, BIN_DIRECTORY_NAME, BatonMode, CONTINUE_MIN,
+    DEFAULT_RESTARTS_MAX, PACKAGE_VARIABLE, PROXY_SOCKET_VARIABLE, Prices, RESTART_WINDOW,
+    RUN_VARIABLE, SandboxMode, scrub_proxy_env,
 };
 use crate::events::{
     EXIT_CONTINUE, EXIT_ENDED, EXIT_FINISHED, EXIT_REJECTED, EXIT_RESTART, EXIT_USAGE_LIMIT,
     RunEvent, SESSION_FAULT_REASON, since_epoch,
 };
 use crate::fs_safe::{
-    agent_tmp_directory, open_dir_nofollow, prepare_agent_overlay_workdir,
+    agent_tmp_directory, agent_tmp_leg_directory, open_dir_nofollow, prepare_agent_overlay_workdir,
     prepare_agent_tmp_directory, write_atomic_in_dir_nofollow,
 };
 use crate::proxy::PROXY_SOCKET_INSIDE;
 use crate::sandbox::{
-    BATON_INSIDE, Bind, Confinement, PACKAGE_INSIDE, ResourceLimit, SANDBOX_TMP, host_command,
-    next_scope_unit_name, package_binds_for_agent,
+    BATON_INSIDE, Bind, Confinement, ResourceLimit, SeatbeltSpec, host_command, kill_tracked_scope,
+    next_scope_unit_name, package_binds_for_agent, register_spawned_scope,
+    untrack_scope_without_kill, validate_agent_public_package,
 };
 use crate::session_dir::{
     HOME_DIRECTORY_NAME, TASK_FILE_NAME, WORK_DIRECTORY_NAME, begin_disk_leg_retirement,
@@ -36,7 +35,6 @@ use crate::spool;
 use agent::kill_process_group as group_kill;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::num::NonZeroUsize;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -48,7 +46,6 @@ const CONTINUE_BACKOFF_MAX_SHIFT: u32 = 5;
 const AGENT_REPLIED_STATUS: i32 = 0;
 const AGENT_FAILED_STATUS: i32 = 1;
 const AGENT_USAGE_LIMIT_STATUS: i32 = 3;
-const BYTES_PER_MIB: u64 = 1024 * 1024;
 const AGENT_JOURNAL_REJECTED_PER_START_MAX: usize = 8;
 pub(super) const LOW_TOOL_EXIT_MAX_CALLS: u64 = 2;
 
@@ -172,9 +169,7 @@ pub(super) fn stop_running_agent(
     number: u32,
     mut running: Running,
 ) -> Result<(), String> {
-    if let (Some(memory), Some(unit)) = (memory, running.unit.as_deref()) {
-        memory.kill_unit(unit);
-    }
+    kill_tracked_scope(running.unit.as_deref(), memory);
     let _ = running.child.kill();
     let group_result = group_kill(running.child.id());
     let wait_result = running
@@ -199,196 +194,12 @@ pub(super) struct RetiredLegSnapshot {
 }
 
 impl Setup {
-    fn package_seen(&self) -> &Path {
-        match self.config.sandbox {
-            SandboxMode::Bwrap => Path::new(PACKAGE_INSIDE),
-            SandboxMode::None => self
-                .package
-                .public_dir
-                .as_deref()
-                .unwrap_or(&self.package.directory),
-        }
-    }
-
-    fn baton_seen(&self) -> PathBuf {
-        match self.config.sandbox {
-            SandboxMode::Bwrap => PathBuf::from(BATON_INSIDE),
-            SandboxMode::None => self.baton_directory(),
-        }
-    }
-
-    pub(super) fn has_blind_self_settled(&self, baton_mode: BatonMode, current_leg: u64) -> bool {
-        baton_mode == BatonMode::Blind
-            && matches!(self.package.manifest.objective, Objective::Catalog { .. })
-            && current_leg >= 2
-    }
-
-    pub(super) fn task(
-        &self,
-        agent: u32,
-        current_leg: u64,
-        seeded_line: Option<&str>,
-        brief: Option<&str>,
-    ) -> Result<String, String> {
-        let config = &self.config;
-        let run = &self.run;
-        let (role_name, baton_mode, _) = self.slot_role_baton_leg(agent)?;
-        let submit_fact = format!(
-            "- `{SUBMIT_COMMAND} <file>...` sends files to the judge as one submission, prints its number and returns at once (if you already have an unstarted queued submission, it is automatically retracted and replaced); the verdict arrives in your inbox and is listed by `{RESULTS_COMMAND}`."
-        );
-        let results_fact = format!(
-            "- `{RESULTS_COMMAND}` lists your settled submissions from this leg, newest first."
-        );
-        let end_fact = format!(
-            "- Every agent is stopped when the run ends. Every submission whose files `{SUBMIT_COMMAND}` has copied by then and that was not retracted is still judged."
-        );
-        let work = session_directory(run, agent).join(WORK_DIRECTORY_NAME);
-        let work_fact = match config.sandbox {
-            SandboxMode::Bwrap => format!(
-                "- Commands start in {}. Keep your files there or in {SANDBOX_TMP}.",
-                work.display()
-            ),
-            SandboxMode::None => format!(
-                "- Commands start in {}. Keep your files there.",
-                work.display()
-            ),
-        };
-        let package_fact = format!(
-            "- The problem package is in {}.",
-            self.package_seen().display()
-        );
-        let min_leg_fraction = config.min_leg_fraction_for_agent(agent);
-        let mut facts = vec![package_fact, work_fact, submit_fact, results_fact, end_fact];
-        if min_leg_fraction.is_some() {
-            facts.push(format!(
-                "- Record negative results, counterexamples, and dead-end obstructions in `{LEG_SUMMARY_FILE_NAME}` (up to 32 KiB) inside your working directory; when a leg rotates, `{LEG_SUMMARY_FILE_NAME}` is carried into the next leg of this slot alongside `{PRIOR_LEGS_FILE_NAME}` (your own prior-leg settled verdicts on this slot)."
-            ));
-        }
-        facts.push(if DEFAULT_CONTINUE_MINUTES_MIN >= config.minutes {
-            "- A reply without a tool call ends your work: no message tells you to continue."
-                .to_owned()
-        } else if let Some(floor) = min_leg_fraction {
-            let pct = (floor * 100.0).round() as u64;
-            format!(
-                "- A reply without a tool call pauses your turn: below {pct}% of this leg's context or budget cap your `work/` directory stays intact so you can keep iterating on the same leg; once at or above {pct}% it prompts wrap-up and rotates to a fresh leg, until the last {} min of the run.",
-                DEFAULT_CONTINUE_MINUTES_MIN
-            )
-        } else {
-            format!(
-                "- A reply without a tool call pauses your turn: after tool calls it prompts wrap-up and rotates to a fresh leg, and repeated idle replies pause this slot, until the last {} min of the run.",
-                DEFAULT_CONTINUE_MINUTES_MIN
-            )
-        });
-        if config.sandbox == SandboxMode::Bwrap {
-            facts.push(
-                "- A job you leave running in the background is stopped when you reply without a tool call."
-                    .to_owned(),
-            );
-        }
-        facts.push(
-            "- Do not wait for anything: no sleeping, no polling for a judgment or for a file to appear. Work on something else and look again when you need it."
-                .to_owned(),
-        );
-        if baton_mode != BatonMode::Blind {
-            let baton_path = self.baton_seen();
-            let baton_label =
-                if baton_mode == BatonMode::Seed && config.sandbox == SandboxMode::Bwrap {
-                    "The leg-start snapshot of the"
-                } else {
-                    "The current"
-                };
-            let baton_fact = match &self.package.manifest.objective {
-                Objective::SingleDirection { .. } => format!(
-                    "- {baton_label} record metadata ({RECORD_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and winning files are read-only in {} (${BATON_VARIABLE}).",
-                    baton_path.display()
-                ),
-                Objective::ParetoFrontier { .. } => format!(
-                    "- {baton_label} non-dominated frontier metadata ({FRONTIER_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}).",
-                    baton_path.display()
-                ),
-                Objective::Catalog { .. } => format!(
-                    "- {baton_label} catalog of accepted findings ({CATALOG_FILE_NAME}), rejection log ({REJECTED_FILE_NAME}), and entry directories (<id>/) are read-only in {} (${BATON_VARIABLE}). Check key entries in {CATALOG_FILE_NAME} and {{id, code, feedback}} entries in {REJECTED_FILE_NAME} first to avoid duplicate work; inspect an entry directory only when challenging or extending it.",
-                    baton_path.display()
-                ),
-            };
-            facts.push(baton_fact);
-            if baton_mode == BatonMode::Seed
-                && let Some(seeded) = seeded_line
-            {
-                facts.push(seeded.to_owned());
-            }
-        } else {
-            assert!(
-                seeded_line.is_none(),
-                "blind slots never carry seeded baton hints"
-            );
-            if self.has_blind_self_settled(baton_mode, current_leg) {
-                let self_baton_path = match config.sandbox {
-                    SandboxMode::Bwrap => PathBuf::from(BATON_INSIDE),
-                    SandboxMode::None => self.leg_baton_directory(agent),
-                };
-                let hint = match &self.package.manifest.objective {
-                    Objective::Catalog { rank: Some(spec) } => {
-                        let dir_word = match spec.direction {
-                            Direction::Higher => "higher",
-                            Direction::Lower => "lower",
-                        };
-                        format!(
-                            "- Your own accepted findings and best scores from earlier legs of this slot ({SELF_SETTLED_FILE_NAME}) are read-only in {} (${BATON_VARIABLE}); avoid resubmitting a key unless your new candidate achieves a {dir_word} score.",
-                            self_baton_path.display()
-                        )
-                    }
-                    _ => format!(
-                        "- Your own accepted finding keys from earlier legs of this slot ({SELF_SETTLED_FILE_NAME}) are read-only in {} (${BATON_VARIABLE}); avoid resubmitting keys you already settled.",
-                        self_baton_path.display()
-                    ),
-                };
-                facts.push(hint);
-            }
-        }
-        let host_cpus = std::thread::available_parallelism()
-            .map(NonZeroUsize::get)
-            .unwrap_or(1);
-        match config.agent_cpus {
-            Some(cpus) => {
-                facts.push(format!(
-                    "- Each agent is allocated {cpus} CPU(s) (machine has {host_cpus} CPUs)."
-                ));
-            }
-            None => {
-                facts.push(format!("- The machine has {host_cpus} CPUs."));
-            }
-        }
-        if let Some(bytes) = config.agent_memory_bytes {
-            let limit = if bytes >= BYTES_PER_MIB {
-                format!("{} MiB of memory ({bytes} bytes)", bytes / BYTES_PER_MIB)
-            } else {
-                format!("{bytes} bytes of memory")
-            };
-            facts.push(format!(
-                "- Each agent is limited to {limit}; a process that exceeds it is killed."
-            ));
-        }
-        let mut task = self.package.brief.trim_end().to_owned();
-        if let Some(role_brief) = self.package.role_briefs.get(role_name) {
-            let trimmed_role = role_brief.trim();
-            if !trimmed_role.is_empty() {
-                task.push_str(&format!("\n\n## Role: {role_name}\n\n{trimmed_role}"));
-            }
-        }
-        task.push_str(&format!("\n\n## Facts\n\n{}\n", facts.join("\n")));
-        if let Some(brief) = brief {
-            task.push_str("\n## Brief\n\n");
-            task.push_str(brief.trim());
-            task.push('\n');
-        }
-        Ok(task)
-    }
-
     fn proxy_socket_for_session(&self, agent: u32) -> Option<&Path> {
         match self.config.sandbox {
             SandboxMode::Bwrap => Some(Path::new(PROXY_SOCKET_INSIDE)),
-            SandboxMode::None => self.proxy.as_ref().and_then(|p| p.agent_socket(agent)),
+            SandboxMode::Seatbelt | SandboxMode::None => {
+                self.proxy.as_ref().and_then(|p| p.agent_socket(agent))
+            }
         }
     }
 
@@ -592,14 +403,85 @@ impl Setup {
                     )?
                 }
             }
+            SandboxMode::Seatbelt => {
+                let Some(seatbelt) = &self.seatbelt else {
+                    unreachable!("seatbelt was probed for sandboxed agents");
+                };
+                let Some(proxy) = &self.proxy else {
+                    unreachable!("seatbelt agent runs with a host proxy");
+                };
+                let _ = validate_agent_public_package(&self.package)?;
+                let home = session.join(HOME_DIRECTORY_NAME);
+                let tmp = agent_tmp_leg_directory(run, agent, current_leg);
+                let proxy_sock = proxy.socket_for_agent(agent);
+                let mut ro_roots = vec![bin.clone(), package.clone()];
+                let mut ro_files = vec![self.executable.clone()];
+                if !built_in && program != self.executable.as_path() {
+                    ro_files.push(program.to_path_buf());
+                }
+                let mut env: Vec<(&str, &OsStr)> = vec![
+                    (RUN_VARIABLE, run.as_os_str()),
+                    (PACKAGE_VARIABLE, package.as_os_str()),
+                    (AGENT_VARIABLE, OsStr::new(&agent_value)),
+                    (PROXY_SOCKET_VARIABLE, proxy_sock.as_os_str()),
+                ];
+                match baton_mode {
+                    BatonMode::Observe => {
+                        ro_roots.push(host_baton_dir.clone());
+                        env.push((BATON_VARIABLE, host_baton_dir.as_os_str()));
+                    }
+                    BatonMode::Seed => {
+                        ro_roots.push(slot_baton_dir.clone());
+                        env.push((BATON_VARIABLE, slot_baton_dir.as_os_str()));
+                    }
+                    BatonMode::Blind => {
+                        if has_blind_self_settled {
+                            ro_roots.push(slot_baton_dir.clone());
+                            env.push((BATON_VARIABLE, slot_baton_dir.as_os_str()));
+                        }
+                    }
+                }
+                let built_in_args = [OsStr::new("agent"), OsStr::new("run"), session.as_os_str()];
+                let custom_args = [OsStr::new("run"), session.as_os_str()];
+                let arguments: &[&OsStr] = if built_in {
+                    &built_in_args
+                } else {
+                    &custom_args
+                };
+                seatbelt.command(
+                    SeatbeltSpec {
+                        read_only_roots: ro_roots,
+                        read_only_files: ro_files,
+                        metadata_only_dirs: Vec::new(),
+                        denied_subpaths: Vec::new(),
+                        read_write_roots: vec![
+                            session.clone(),
+                            work.clone(),
+                            spool::directory(run, agent),
+                        ],
+                        proxy_socket: Some(proxy_sock),
+                        allow_host_network: slot.allow_host_network,
+                        allow_posix_sem: baton_mode != BatonMode::Blind,
+                        home: &home,
+                        tmp: &tmp,
+                        workdir: &work,
+                        path_first: Some(&bin),
+                    },
+                    &env,
+                    program,
+                    arguments,
+                )?
+            }
         };
         let (trace, output) = open_agent_command_io(run, agent)?;
         command
             .current_dir(&work)
-            .process_group(0)
             .stdin(Stdio::null())
             .stdout(trace)
             .stderr(output);
+        if self.config.sandbox != SandboxMode::Seatbelt {
+            command.process_group(0);
+        }
         Ok(command)
     }
 }
@@ -807,14 +689,21 @@ impl Supervisor {
         } else {
             self.agents[index].journal.clear_last_end();
         }
-        if self.setup.config.sandbox == SandboxMode::Bwrap {
-            prepare_agent_tmp_directory(&self.setup.run, number)?;
-            if self.setup.use_workspace_overlay {
+        let current_leg = self.agents[index].leg.current;
+        if self.setup.config.sandbox.is_isolated() {
+            let tmp_leg =
+                (self.setup.config.sandbox == SandboxMode::Seatbelt).then_some(current_leg);
+            prepare_agent_tmp_directory(&self.setup.run, number, tmp_leg)?;
+            if self.setup.config.sandbox == SandboxMode::Bwrap && self.setup.use_workspace_overlay {
                 prepare_agent_overlay_workdir(&self.setup.overlay_root, number)?;
             }
         }
-        let unit = self.setup.memory.as_ref().map(|_| next_agent_unit_name());
-        let current_leg = self.agents[index].leg.current;
+        let track_macos_scope = cfg!(target_os = "macos");
+        let unit = if self.setup.memory.is_some() || track_macos_scope {
+            Some(next_agent_unit_name())
+        } else {
+            None
+        };
         let started_in_wrap_up = matches!(
             self.agents[index].leg.wrap_up,
             WrapUp::ExitPrompted { .. } | WrapUp::CapWarned { .. }
@@ -826,11 +715,17 @@ impl Supervisor {
             unreachable!("validated run has agent launch");
         };
         let child = match command.spawn() {
-            Ok(child) => child,
+            Ok(child) => {
+                register_spawned_scope(
+                    unit.as_deref(),
+                    child.id(),
+                    self.setup.memory.as_ref(),
+                    track_macos_scope,
+                );
+                child
+            }
             Err(error) => {
-                if let (Some(memory), Some(unit_name)) = (&self.setup.memory, unit.as_deref()) {
-                    memory.kill_unit(unit_name);
-                }
+                kill_tracked_scope(unit.as_deref(), self.setup.memory.as_ref());
                 return Err(format!(
                     "cannot start agent {number} with {}: {error}",
                     launch_program.display()
@@ -931,6 +826,11 @@ impl Supervisor {
         else {
             unreachable!("only a running agent exits");
         };
+        if self.setup.config.sandbox == SandboxMode::Seatbelt {
+            kill_tracked_scope(running.unit.as_deref(), self.setup.memory.as_ref());
+        } else {
+            untrack_scope_without_kill(running.unit.as_deref());
+        }
         self.agent_journal_read(index)?;
         let number = self.agents[index].number;
         let fresh_rejected = status.code() == Some(AGENT_FAILED_STATUS)

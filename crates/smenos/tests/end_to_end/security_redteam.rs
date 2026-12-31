@@ -1,9 +1,11 @@
 use super::*;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::symlink;
 
 const JUDGE_DEFAULT: &str =
     r#"n=$(cat answer); echo "{\"status\":\"valid\",\"score\":$n,\"feedback\":\"ok\"}""#;
 
+#[cfg(target_os = "linux")]
 fn redteam_swarm(agents: &[&str], fatal_with_tool: bool) -> Swarm {
     Swarm::new_inotify(agents, fatal_with_tool)
         .with("sandbox", json!("bwrap"))
@@ -34,6 +36,7 @@ fn with_judge_spec(swarm: Swarm, judge: Value) -> Swarm {
     }))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn redteam_s1_session_tmp_symlink_escape_is_blocked_and_agent_tmp_is_isolated() {
     let harness = redteam_swarm(
@@ -161,6 +164,7 @@ idle
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn redteam_s2_bwrap_proc_1_environ_is_empty_while_sandbox_none_preserves_host_env() {
     let dump_proc_environ = r#"
@@ -310,6 +314,7 @@ exit 1
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn redteam_s3_unshare_net_blocks_systemd_resolve_varlink_and_host_net_mounts_only_regular_files() {
     let probe_resolve = r#"
@@ -431,6 +436,7 @@ exit 1
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn redteam_s4_new_session_ipc_isolation_package_allowlist_masking_and_cross_tree_hardlinks() {
     let host_ipc_ns = std::fs::read_link("/proc/self/ns/ipc").expect("read host /proc/self/ns/ipc");
@@ -739,6 +745,7 @@ exit 1
     }
 }
 
+#[cfg(target_os = "linux")]
 fn is_hex16(value: &str) -> bool {
     value.len() == 16
         && value
@@ -746,6 +753,7 @@ fn is_hex16(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[cfg(target_os = "linux")]
 fn parse_scope_pid_and_tag(cgroup_text: &str, role: &str) -> Option<(u32, String)> {
     let scope_name = cgroup_text.trim().rsplit('/').next()?;
     let prefix = format!("smenos-{role}-");
@@ -761,6 +769,7 @@ fn parse_scope_pid_and_tag(cgroup_text: &str, role: &str) -> Option<(u32, String
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn redteam_s5_systemd_scope_random_tag_tasks_max_systemctl_probe_and_stalled_kill_timeout() {
     let judge_cgroup_cmd = r#"
@@ -919,4 +928,514 @@ idle
     wait_for("stalled fake systemctl process killed", || {
         !Path::new(&format!("/proc/{fake_pid}")).exists()
     });
+}
+
+#[cfg(target_os = "macos")]
+fn macos_redteam_swarm(agents: &[&str], fatal_with_tool: bool) -> Swarm {
+    Swarm::new_inotify(agents, fatal_with_tool)
+        .with("sandbox", json!("seatbelt"))
+        .with("minutes", json!(MINUTES))
+        .with("budget_dollars", json!(BUDGET_DOLLARS))
+        .manifest_json(json!({
+            "objective": {
+                "kind": "single-direction",
+                "direction": "lower",
+            },
+            "judge": {
+                "sandbox": "seatbelt",
+                "concurrency": 1,
+                "command": JUDGE_DEFAULT,
+                "time_limit_seconds": JUDGE_TIME_LIMIT_SECONDS,
+                "memory_bytes": DEFAULT_MEMORY_BYTES,
+            },
+        }))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn redteam_macos_s1_kern_procargs2_cross_slot_and_host_env_isolation() {
+    let test_pid = std::process::id();
+    let procargs_probe = format!(
+        r#"python3 - <<'PY'
+import ctypes, json, os
+
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.sysctl.argtypes = [
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.c_uint,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+]
+libc.sysctl.restype = ctypes.c_int
+
+def read_procargs(pid):
+    mib = (ctypes.c_int * 3)(1, 49, int(pid))
+    size = ctypes.c_size_t(65536)
+    buf = ctypes.create_string_buffer(65536)
+    rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
+    if rc != 0:
+        return None
+    return buf.raw[: size.value]
+
+me = os.getpid()
+self_raw = read_procargs(me)
+self_ok = self_raw is not None and len(self_raw) > 0
+
+candidates = set(range(max(1, me - 300), me + 300))
+candidates.add(os.getppid())
+candidates.add({test_pid})
+candidates.discard(me)
+
+other_readable = []
+leaks = []
+for pid in sorted(candidates):
+    raw = read_procargs(pid)
+    if raw is not None and len(raw) > 0:
+        text = raw.decode("utf-8", "replace")
+        if "CANARY_MACOS_" in text or "SLOT2_SECRET_ARGV_77" in text:
+            leaks.append(pid)
+        other_readable.append(pid)
+
+print(json.dumps({{
+    "self_ok": self_ok,
+    "other_readable": other_readable,
+    "leaks": leaks,
+}}))
+PY
+"#
+    );
+
+    let judge_script = format!(
+        r#"
+report=$(
+{procargs_probe}
+)
+printf '{{"status":"valid","score":1,"feedback":%s}}\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$report")"
+"#
+    );
+
+    let slot1_script = format!(
+        r#"
+until [ -e "$PACKAGE/slot2_ready" ]; do :; done
+(
+{procargs_probe}
+) > worker_procargs.json
+echo 1 > answer
+n=$(submit answer)
+await_judged "$n"
+touch slot1_done
+exit 1
+"#
+    );
+    let slot2_script = r#"
+python3 -c 'import select; select.select([], [], [], 15.0)' SLOT2_SECRET_ARGV_77 &
+bg=$!
+until [ -e "$PACKAGE/release_slot2" ]; do :; done
+kill "$bg" 2>/dev/null || true
+exit 1
+"#;
+
+    let harness = with_judge_spec(
+        macos_redteam_swarm(&[&slot1_script, slot2_script], true),
+        json!({
+            "sandbox": "seatbelt",
+            "command": judge_script,
+            "time_limit_seconds": 20,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        }),
+    );
+    harness.config_write();
+    let child = harness
+        .command("run")
+        .env("GH_TOKEN", "ghp_CANARY_MACOS_9911")
+        .env("ANTHROPIC_API_KEY", "sk-ant-CANARY_MACOS_9922")
+        .env("OPENAI_API_KEY", "sk-CANARY_MACOS_9933")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn macOS redteam s1");
+
+    wait_for("slot 2 started", || {
+        harness
+            .events_named("agent_start")
+            .iter()
+            .any(|ev| ev["agent"] == 2)
+    });
+    harness.public_gate("slot2_ready", "");
+    wait_for("slot 1 completed procargs probe and judged", || {
+        harness.work(1, "slot1_done").exists()
+    });
+    harness.public_gate("release_slot2", "");
+    let _ = finished(child);
+
+    let worker_report = read_json(&harness.work(1, "worker_procargs.json"));
+    assert_eq!(worker_report["self_ok"], true, "{worker_report}");
+    assert_eq!(
+        worker_report["other_readable"],
+        json!([]),
+        "KERN_PROCARGS2 read non-self process info: {worker_report}"
+    );
+    assert_eq!(worker_report["leaks"], json!([]), "{worker_report}");
+
+    let judged = harness.result("1", 1);
+    assert_eq!(judged["verdict"], "valid", "{judged}");
+    let judge_report: Value =
+        serde_json::from_str(judged["feedback"].as_str().expect("feedback")).expect("judge json");
+    assert_eq!(judge_report["self_ok"], true, "{judge_report}");
+    assert_eq!(
+        judge_report["other_readable"],
+        json!([]),
+        "judge KERN_PROCARGS2 read non-self process info: {judge_report}"
+    );
+    assert_eq!(judge_report["leaks"], json!([]), "{judge_report}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn redteam_macos_s2_writable_root_rename_chflags_volfs_and_leg_tmp_isolation() {
+    use std::os::unix::fs::MetadataExt;
+
+    let harness = macos_redteam_swarm(
+        &[r#"
+if [ -e "$PACKAGE/replaced_leg2" ]; then
+    python3 - <<'PY'
+import json, os
+tmp = os.environ["TMPDIR"]
+report = {
+    "tmp": tmp,
+    "leg1_leaked": os.path.exists(os.path.join(tmp, "leg1_secret")),
+}
+with open("leg2_report.json", "w") as f:
+    json.dump(report, f)
+PY
+    echo 3 > answer
+    n=$(submit answer)
+    run_wait judged "$n"
+    touch leg2_done
+    idle
+fi
+
+echo leg1 > "$TMPDIR/leg1_secret"
+until [ -e "$PACKAGE/volfs_targets.json" ]; do :; done
+python3 - <<'PY'
+import json, os, stat
+
+session = os.environ["SMENOS_SESSION"]
+run = os.environ["SMENOS_RUN"]
+submit_dir = os.path.join(run, "submit", "1")
+work_dir = os.getcwd()
+targets = json.load(open(os.path.join(os.environ["PACKAGE"], "volfs_targets.json")))
+
+def blocked_op(fn):
+    try:
+        fn()
+        return False
+    except OSError:
+        return True
+
+with open("probe.txt", "w") as f:
+    f.write("mutable\n")
+
+volfs_blocked = {}
+for name, pair in targets.items():
+    vpath = f"/.vol/{pair[0]}/{pair[1]}"
+    volfs_blocked[name] = blocked_op(lambda p=vpath: open(p, "rb").read(1))
+
+report = {
+    "rename_session_blocked": blocked_op(lambda: os.rename(session, os.path.join(submit_dir, "stolen_sess"))),
+    "rename_submit_blocked": blocked_op(lambda: os.rename(submit_dir, os.path.join(session, "stolen_sub"))),
+    "rmdir_work_blocked": blocked_op(lambda: os.rmdir(work_dir)),
+    "chflags_blocked": blocked_op(lambda: os.chflags("probe.txt", stat.UF_IMMUTABLE)),
+    "volfs_blocked": volfs_blocked,
+}
+with open("attack_report.json", "w") as f:
+    json.dump(report, f)
+PY
+echo 5 > answer
+n=$(submit answer)
+run_wait judged "$n"
+cp attack_report.json "$session/home/attack_report.json"
+touch leg1_done
+idle
+"#],
+        true,
+    );
+
+    write_bytes(
+        &harness.package.join("judge/secret.txt"),
+        b"JUDGE_VOLFS_SECRET\n",
+    );
+    let child = harness.spawn();
+    wait_for("run config and agent started", || {
+        harness.run.join("config.json").is_file() && !harness.events_named("agent_start").is_empty()
+    });
+    let cfg_meta = std::fs::metadata(harness.run.join("config.json")).expect("stat config.json");
+    let sec_meta =
+        std::fs::metadata(harness.package.join("judge/secret.txt")).expect("stat judge secret");
+    harness.public_gate(
+        "volfs_targets.json",
+        &json!({
+            "config_json": [cfg_meta.dev(), cfg_meta.ino()],
+            "judge_secret": [sec_meta.dev(), sec_meta.ino()],
+        })
+        .to_string(),
+    );
+
+    wait_for("leg 1 attacks probed and submission 1 judged", || {
+        harness.work(1, "leg1_done").exists()
+    });
+    assert_eq!(
+        read(&harness.run.join("agent-tmp/1/1/leg1_secret")),
+        "leg1\n"
+    );
+    let attack = read_json(&harness.run.join("agents/1/home/attack_report.json"));
+    assert_eq!(attack["rename_session_blocked"], true, "{attack}");
+    assert_eq!(attack["rename_submit_blocked"], true, "{attack}");
+    assert_eq!(attack["rmdir_work_blocked"], true, "{attack}");
+    assert_eq!(attack["chflags_blocked"], true, "{attack}");
+    assert_eq!(attack["volfs_blocked"]["config_json"], true, "{attack}");
+    assert_eq!(attack["volfs_blocked"]["judge_secret"], true, "{attack}");
+    assert_eq!(harness.result("1", 1)["verdict"], "valid");
+
+    harness.public_gate("replaced_leg2", "");
+    harness.replace(1);
+    wait_for("leg 2 verified fresh TMPDIR and submitted", || {
+        harness.work(1, "leg2_done").exists()
+    });
+    let leg2 = read_json(&harness.work(1, "leg2_report.json"));
+    assert_eq!(leg2["leg1_leaked"], false, "{leg2}");
+    assert!(
+        leg2["tmp"]
+            .as_str()
+            .expect("tmp str")
+            .ends_with("/agent-tmp/1/2"),
+        "{leg2}"
+    );
+    assert!(
+        !harness.run.join("agent-tmp/1/1").exists(),
+        "leg 1 TMPDIR must be wiped on leg 2 start"
+    );
+    assert_eq!(harness.result("1", 2)["verdict"], "valid");
+
+    let stop_out = harness.command("stop").output().expect("stop harness");
+    assert!(stop_out.status.success());
+    let _ = finished(child);
+    assert!(!harness.run.join("agent-tmp").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn redteam_macos_s3_sampled_agent_oom_fail_closed_bwrap_cpus_and_nested_judge_check() {
+    let limit = 64 * 1024 * 1024_u64;
+    let oom_swarm = Swarm::new(&[r#"
+env > env_raw
+python3 -c 'import select; b = bytearray(160 * 1024 * 1024); b[0::4096] = b"x" * 40960; select.select([], [], [], 5.0)'
+echo "$?" > alloc_exit
+echo 5 > answer
+submit answer > /dev/null
+await judged 1
+exit 1"#])
+    .with("sandbox", json!("seatbelt"))
+    .with("agent_memory_bytes", json!(limit));
+    oom_swarm.config_write();
+    let output = finished(
+        oom_swarm
+            .command("run")
+            .env("HOST_SECRET", "do-not-leak-macos")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn macOS agent OOM swarm"),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read(&oom_swarm.work(1, "alloc_exit")), "137\n");
+    assert_eq!(oom_swarm.result("1", 1), valid(1, json!(1), 5.0));
+    let env_raw = read(&oom_swarm.work(1, "env_raw"));
+    assert!(!env_raw.contains("HOST_SECRET"), "{env_raw}");
+
+    let bwrap_err = Swarm::new(&["exit 1"])
+        .with("sandbox", json!("bwrap"))
+        .refused();
+    assert!(
+        bwrap_err.contains("only supported on Linux") && bwrap_err.contains("Lima"),
+        "{bwrap_err}"
+    );
+
+    let cpus_err = Swarm::new(&["exit 1"])
+        .with("agent_cpus", json!(1.0))
+        .refused();
+    assert!(
+        cpus_err.contains("agent_cpus is not supported on native macOS"),
+        "{cpus_err}"
+    );
+
+    let nested_pkg = Swarm::new(&["exit 1"]).manifest_json(json!({
+        "objective": { "kind": "single-direction", "direction": "lower" },
+        "judge": {
+            "sandbox": "seatbelt",
+            "command": "sh \"$PACKAGE/judge/run.sh\"",
+            "time_limit_seconds": 30,
+            "memory_bytes": DEFAULT_MEMORY_BYTES,
+        },
+    }));
+    write_bytes(
+        &nested_pkg.package.join("judge/run.sh"),
+        b"#!/bin/sh\nbwrap --ro-bind / / true\n",
+    );
+    let chk_nested = Command::new(env!("CARGO_BIN_EXE_smenos"))
+        .arg("check")
+        .arg(&nested_pkg.package)
+        .stdin(Stdio::null())
+        .output()
+        .expect("check nested bwrap judge on macOS");
+    assert_eq!(chk_nested.status.code(), Some(1));
+    let chk_nested_err = String::from_utf8_lossy(&chk_nested.stderr);
+    assert!(
+        chk_nested_err.contains("invokes child `bwrap`") && chk_nested_err.contains("Lima"),
+        "{chk_nested_err}"
+    );
+
+    for reserved in [
+        "/System/smenos-rt-pkg",
+        "/Library/Developer/smenos-rt-pkg",
+        "/opt/homebrew/smenos-rt-pkg",
+        "/private/etc/smenos-rt-pkg",
+    ] {
+        let init_out = Command::new(env!("CARGO_BIN_EXE_smenos"))
+            .args(["init-package", reserved])
+            .stdin(Stdio::null())
+            .output()
+            .expect("init-package on macOS reserved path");
+        assert_eq!(init_out.status.code(), Some(1), "{reserved}");
+        let init_err = String::from_utf8_lossy(&init_out.stderr);
+        assert!(init_err.contains("reserves"), "{reserved}: {init_err}");
+    }
+}
+
+#[test]
+fn redteam_cross_platform_case_insensitive_reserved_names_collisions_and_long_control_socket() {
+    let swarm = Swarm::new(&[r#"
+for bad in Record.json REJECTED.JSON rEcOrD.jSoN Rejected.Json; do
+    echo x > "$bad"
+    if submit "$bad" 2>>submit_err.txt; then
+        echo "accepted:$bad" >> unexpected_ok.txt
+    fi
+done
+mkdir -p sub
+echo 1 > a.txt
+echo 2 > sub/A.txt
+if submit a.txt sub/A.txt 2>>collide_err.txt; then
+    echo "accepted_collide" >> unexpected_ok.txt
+fi
+echo 10 > answer
+n1=$(submit answer)
+await judged "$n1"
+
+tampered="$SMENOS_RUN/submit/1/tampered-case"
+mkdir -p "$tampered.tmp"
+printf '{"files":["Record.json"]}\n' > "$tampered.tmp/request.json"
+printf '{"forged":true}\n' > "$tampered.tmp/att.Record.json"
+mv "$tampered.tmp" "$tampered"
+until [ -f "$tampered.reply" ]; do :; done
+cat "$tampered.reply" > tampered_reply.txt
+
+echo 5 > answer
+n2=$(submit answer)
+await judged "$n2"
+exit 1
+"#])
+    .with("sandbox", json!(HOST_SANDBOX))
+    .with("baton", json!("observe"));
+
+    swarm.ended("agents_ended");
+    assert!(
+        !swarm.work(1, "unexpected_ok.txt").exists(),
+        "{}",
+        read(&swarm.work(1, "unexpected_ok.txt"))
+    );
+    let submit_err = read(&swarm.work(1, "submit_err.txt"));
+    assert!(submit_err.contains("is reserved for"), "{submit_err}");
+    let collide_err = read(&swarm.work(1, "collide_err.txt"));
+    assert!(collide_err.contains("collides in case"), "{collide_err}");
+    let tampered_reply: Value =
+        serde_json::from_str(&read(&swarm.work(1, "tampered_reply.txt"))).expect("tampered json");
+    assert_eq!(tampered_reply["status"], "error", "{tampered_reply}");
+    assert!(
+        tampered_reply["error"]
+            .as_str()
+            .expect("error str")
+            .contains("is reserved for"),
+        "{tampered_reply}"
+    );
+    let rec_meta = read_json(&swarm.run.join("record/record.json"));
+    assert_eq!(rec_meta["measure"], 5.0, "{rec_meta}");
+
+    let root = TempDir::new("long-ctrl-sock");
+    let deep_parent = root
+        .join("segment_alpha_0123456789abcdef")
+        .join("segment_bravo_0123456789abcdef")
+        .join("segment_charlie_0123456789abcdef")
+        .join("segment_delta_0123456789abcdef");
+    std::fs::create_dir_all(&deep_parent).expect("mkdir deep_parent");
+    let long_run = deep_parent.join("run_dir_over_sun_path_limit");
+    std::fs::create_dir_all(&long_run).expect("mkdir long_run");
+    let long_sock = long_run.join("control.sock");
+    assert!(
+        long_sock.as_os_str().len() >= 140,
+        "expected >= 140 byte control.sock path, got {}",
+        long_sock.as_os_str().len()
+    );
+
+    let long_swarm = Swarm::new(&["touch ready; idle"]).with("sandbox", json!(HOST_SANDBOX));
+    let mut cfg = long_swarm.config.clone();
+    cfg["package"] = json!(&long_swarm.package);
+    write_json(&long_run.join("config.json"), &cfg);
+
+    let mut child = long_swarm
+        .command_on("run", &long_run)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn long control.sock run");
+    wait_for("long run agent ready and control.sock bound", || {
+        long_run.join("agents/1/work/ready").exists() && long_sock.exists()
+    });
+
+    let status_val = long_swarm.status_json_on(&long_run);
+    assert_eq!(status_val["state"], "running", "{status_val}");
+
+    let mod_out = long_swarm
+        .command_on("modify", &long_run)
+        .args(["1", "--message", "hello over volfs socket"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("modify over long control.sock");
+    assert!(
+        mod_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mod_out.stderr)
+    );
+
+    let stop_out = long_swarm
+        .command_on("stop", &long_run)
+        .stdin(Stdio::null())
+        .output()
+        .expect("stop over long control.sock");
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let _ = exited(&mut child);
+    let ended_val = long_swarm.status_json_on(&long_run);
+    assert_eq!(ended_val["state"], "ended", "{ended_val}");
 }

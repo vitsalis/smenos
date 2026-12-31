@@ -2,7 +2,7 @@ use super::{Life, STARTING_RECORD_NUMBER, Standing, Supervisor};
 use crate::config::{
     BatonMode, CATALOG_DIRECTORY_NAME, CATALOG_FILE_NAME, Direction, FRONTIER_DIRECTORY_NAME,
     FRONTIER_FILE_NAME, Objective, RECORD_FILE_NAME, REJECTED_FILE_NAME, SELF_SETTLED_FILE_NAME,
-    SandboxMode, directory_create, files_copy,
+    directory_create, files_copy,
 };
 use crate::events::{RunEvent, since_epoch};
 use crate::fs_safe::{copy_workspace_tree_nofollow, file_write_atomic, remove_dir_all_safe};
@@ -47,10 +47,10 @@ fn sync_record_baton(run: &Path, best: Option<&Judged>) -> Result<(), String> {
         return sync_record_baton_fs(run, None);
     };
     assert!(
-        !best
-            .files
-            .iter()
-            .any(|name| name == RECORD_FILE_NAME || name == REJECTED_FILE_NAME),
+        !best.files.iter().any(|name| {
+            name.eq_ignore_ascii_case(RECORD_FILE_NAME)
+                || name.eq_ignore_ascii_case(REJECTED_FILE_NAME)
+        }),
         "single-direction winning files cannot collide with {RECORD_FILE_NAME} or {REJECTED_FILE_NAME}"
     );
     let Some(measure) = best.measure() else {
@@ -311,12 +311,12 @@ impl Supervisor {
         let (_, baton_mode, _) = self.setup.slot_role_baton_leg(agent)?;
         let slot_dir = self.setup.leg_baton_directory(agent);
         match (
-            self.setup.config.sandbox,
+            self.setup.config.sandbox.is_isolated(),
             baton_mode,
             &self.setup.package.manifest.objective,
             current_leg,
         ) {
-            (SandboxMode::Bwrap, BatonMode::Seed, _, _) => {
+            (true, BatonMode::Seed, _, _) => {
                 if preserve_existing_seed && slot_dir.is_dir() {
                     return Ok(());
                 }

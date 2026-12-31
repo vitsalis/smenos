@@ -473,7 +473,7 @@ fn builtin_agent_subcommand_scaffolding_progressive_defaults_relative_paths_and_
             String::from_utf8_lossy(&out.stderr)
         );
         let manifest_val = read_json(&root.join(sub).join("manifest.json"));
-        assert_eq!(manifest_val["judge"]["sandbox"], "bwrap");
+        assert!(manifest_val["judge"].get("sandbox").is_none());
         assert_eq!(manifest_val["judge"]["time_limit_seconds"], 30);
         assert_eq!(manifest_val["judge"]["memory_bytes"], 536_870_912_u64);
         assert_eq!(manifest_val["objective"]["kind"], expected_kind);
@@ -681,7 +681,7 @@ fn config_account_conflicts_missing_login_mixed_oauth_tilde_paths_and_role_switc
     );
 
     let mixed_swarm = Swarm::new(&["exit 1"])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("api_base", json!("http://127.0.0.1:9/v1"));
     mixed_swarm.add_account(
         "openai",
@@ -808,7 +808,7 @@ PY"#,
     let agent1_script =
         format!("{probe_py}\ncp proxy_reply.json answer\nsubmit answer >/dev/null\nidle");
     let swarm = Swarm::new(&[&agent1_script])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")))
         .manifest_json(json!({
             "objective": { "kind": "single-direction", "direction": "lower" },
@@ -1155,15 +1155,19 @@ fn cli_usage_non_utf8_args_double_dash_equals_and_test_judge_signal_reporting() 
     std::fs::create_dir_all(&kill_sub).expect("mkdir kill_sub");
     std::fs::write(kill_pkg.join("brief.md"), "Brief.\n").expect("write brief");
     std::fs::write(kill_sub.join("answer"), "1\n").expect("write answer");
-    let kill_cmd = r#"python3 -c 'import os, pathlib, signal
+    let kill_cmd = r#"python3 -c 'import os, signal, subprocess
 pid = os.getpid()
 for _ in range(16):
-    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
-    ppid = int(stat.rsplit(")", 1)[1].split()[1])
+    line = subprocess.check_output(["/bin/ps", "-o", "ppid=,args=", "-p", str(pid)], text=True).strip()
+    if not line:
+        break
+    parts = line.split(None, 1)
+    ppid = int(parts[0])
     if ppid <= 1:
         break
-    cmd = pathlib.Path(f"/proc/{ppid}/cmdline").read_bytes()
-    if b"supervise\x00test-judge" in cmd:
+    cmdline = subprocess.check_output(["/bin/ps", "-o", "args=", "-p", str(ppid)], text=True)
+    needle = "super" + "vise test-" + "judge"
+    if needle in " ".join(cmdline.split()):
         os.kill(ppid, signal.SIGKILL)
         break
     pid = ppid'"#;
@@ -1211,7 +1215,7 @@ fn check_run_uses_effective_referee_and_checks_system_overlap_for_bwrap_judge() 
             },
             "referee": {
                 "command": "echo '{\"action\":\"continue\"}'",
-                "sandbox": "bwrap",
+                "sandbox": HOST_SANDBOX,
                 "time_limit_seconds": 15,
                 "memory_bytes": 67_108_864
             }

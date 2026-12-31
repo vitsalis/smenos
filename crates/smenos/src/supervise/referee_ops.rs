@@ -478,7 +478,7 @@ impl Supervisor {
         let mut credential = None;
         let mut proxy_socket = None;
         let mut referee_model_env = None;
-        if sandbox == SandboxMode::Bwrap
+        if sandbox.is_isolated()
             && let Some(spec) = self.setup.config.referee_model.clone()
         {
             self.refresh_referee_proxy_budget()?;
@@ -508,6 +508,7 @@ impl Supervisor {
             command,
             sandbox,
             bwrap: self.setup.bwrap.as_ref(),
+            seatbelt: self.setup.seatbelt.as_ref(),
             package_directory: &self.setup.package.directory,
             run_directory: &self.setup.run,
             baton_directory: baton_dir.as_deref(),
@@ -571,7 +572,7 @@ impl Supervisor {
         let mut credential = None;
         let mut proxy_socket = None;
         let mut referee_model_env = None;
-        if sandbox == SandboxMode::Bwrap
+        if sandbox.is_isolated()
             && let Some(spec) = self.setup.config.referee_model.clone()
         {
             self.refresh_referee_proxy_budget()?;
@@ -601,6 +602,7 @@ impl Supervisor {
             command,
             sandbox,
             bwrap: self.setup.bwrap.as_ref(),
+            seatbelt: self.setup.seatbelt.as_ref(),
             package_directory: &self.setup.package.directory,
             run_directory: &self.setup.run,
             baton_directory: Some(&baton_dir),

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 from collections import Counter
 import json
@@ -6,13 +8,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tomllib
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from check_policy import default_root
+import toml_compat as tomllib
 
 
 def collect_lock_metrics(lock_path: Path) -> tuple[int, dict[str, int]]:

@@ -27,7 +27,7 @@ echo 'b 5' > answer
 submit answer > sub2 || exit 2
 idle"#,
     ])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .judge_concurrency(1)
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
@@ -234,12 +234,12 @@ echo start >> starts
 echo 4 > answer
 submit answer > /dev/null || exit 2
 idle"#])
-    .with("sandbox", json!("bwrap"))
+    .with("sandbox", json!(HOST_SANDBOX))
     .manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
             "command": proxy_judge_cmd,
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "time_limit_seconds": 30,
             "memory_bytes": 134_217_728,
         },

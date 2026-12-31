@@ -3,6 +3,7 @@ use super::{
     SandboxMode, WRAP_UP_FRACTION,
 };
 use crate::auth::home_dir;
+#[cfg(target_os = "linux")]
 use crate::fs_safe::read_regular_capped;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -11,12 +12,14 @@ use std::time::{Duration, Instant};
 const MONEY_EPSILON: f64 = 1e-9;
 const MIN_CPUS: f64 = 0.01;
 const MIN_LEG_FRACTION_MIN: f64 = 0.01;
+#[cfg(target_os = "linux")]
 const PROC_MEMINFO_READ_MAX: u64 = 65_536;
 
 fn money_tolerance(left: f64, right: f64) -> f64 {
     MONEY_EPSILON.max(left.abs().max(right.abs()) * (16.0 * f64::EPSILON))
 }
 
+#[cfg(target_os = "linux")]
 fn host_physical_memory_bytes() -> Option<u64> {
     let bytes = read_regular_capped(Path::new("/proc/meminfo"), PROC_MEMINFO_READ_MAX).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
@@ -33,6 +36,11 @@ fn host_physical_memory_bytes() -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+fn host_physical_memory_bytes() -> Option<u64> {
+    crate::sandbox::macos_physical_memory_bytes()
 }
 
 fn absolute(path: &Path, key: &str) -> Result<(), String> {
@@ -386,10 +394,10 @@ impl Config {
             return Err("context_window_tokens is 0; give tokens above zero".to_owned());
         }
         if self.allow_host_network == Some(true) && self.sandbox == SandboxMode::None {
-            return Err(
-                "allow_host_network: true requires sandbox \"bwrap\" (sandbox \"none\" already has no network isolation); set sandbox to \"bwrap\" or remove allow_host_network"
-                    .to_owned(),
-            );
+            let host_sb = SandboxMode::default_for_host().as_str();
+            return Err(format!(
+                "allow_host_network: true requires sandbox {host_sb:?} (sandbox \"none\" already has no network isolation); set sandbox to {host_sb:?} or remove allow_host_network"
+            ));
         }
         if let Some(model) = &self.model {
             non_empty(model, "model", "give a non-empty model name")?;
@@ -475,8 +483,9 @@ impl Config {
                 ));
             }
             if slot.allow_host_network && self.sandbox == SandboxMode::None {
+                let host_sb = SandboxMode::default_for_host().as_str();
                 return Err(format!(
-                    "{label}: allow_host_network: true requires sandbox \"bwrap\" (sandbox \"none\" already has no network isolation); set sandbox to \"bwrap\" or omit allow_host_network"
+                    "{label}: allow_host_network: true requires sandbox {host_sb:?} (sandbox \"none\" already has no network isolation); set sandbox to {host_sb:?} or omit allow_host_network"
                 ));
             }
             prices_check(&slot.prices, Some(&label))?;
@@ -495,6 +504,23 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    pub fn check_host_supported(&self, package: &Package) -> Result<(), String> {
+        self.sandbox.check_host_supported("sandbox")?;
+        #[cfg(target_os = "macos")]
+        if self.agent_cpus.is_some() {
+            return Err(
+                "agent_cpus is not supported on native macOS (macOS has no unprivileged CPU quota); omit agent_cpus or run inside a Linux Lima VM (`limactl clone base <name>`)"
+                    .to_owned(),
+            );
+        }
+        package
+            .manifest
+            .judge
+            .sandbox
+            .check_host_supported("judge.sandbox")?;
+        self.effective_referee(package).check_host_supported()
     }
 
     pub fn validate_against_package(&self, package: &Package) -> Result<Vec<String>, String> {
@@ -663,28 +689,25 @@ impl Config {
         }
         if self.sandbox == SandboxMode::None {
             warnings.push(
-                "sandbox is \"none\"; worker agents run without namespace isolation".to_owned(),
+                "sandbox is \"none\"; worker agents run without sandbox isolation".to_owned(),
             );
         }
         if package.manifest.judge.sandbox == SandboxMode::None {
             warnings.push(
-                "judge.sandbox is \"none\"; judge commands run without namespace isolation"
+                "judge.sandbox is \"none\"; judge commands run without sandbox isolation"
                     .to_owned(),
             );
         }
         if self.referee_model.is_some()
             && !matches!(
                 self.effective_referee(package),
-                RefereeSpec::Command {
-                    sandbox: SandboxMode::Bwrap,
-                    ..
-                }
+                RefereeSpec::Command { sandbox, .. } if sandbox.is_isolated()
             )
         {
-            return Err(
-                "referee_model requires an executable {\"command\": ...} referee with sandbox \"bwrap\""
-                    .to_owned(),
-            );
+            let host_sb = SandboxMode::default_for_host().as_str();
+            return Err(format!(
+                "referee_model requires an executable {{\"command\": ...}} referee with sandbox {host_sb:?}"
+            ));
         }
         if matches!(
             self.effective_referee(package),
@@ -694,7 +717,7 @@ impl Config {
             }
         ) {
             warnings.push(
-                "referee.sandbox is \"none\"; custom referee commands run without namespace isolation"
+                "referee.sandbox is \"none\"; custom referee commands run without sandbox isolation"
                     .to_owned(),
             );
         }

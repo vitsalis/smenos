@@ -7,9 +7,10 @@ fn under_bwrap_agent_cannot_read_package_judge_files_while_bwrap_judge_stages_st
 touch inspected_initial
 await test -e "$PACKAGE/dynamic-public.txt"
 python3 - <<'PY'
-import json, pathlib, subprocess
+import json, os, pathlib, subprocess
 
-pkg = pathlib.Path("/package")
+pkg = pathlib.Path(os.environ["PACKAGE"])
+host_pkg = pathlib.Path("$ROOT/package")
 asset = (pkg / "assets" / "reference.txt").read_text()
 ref_link = (pkg / "docs" / "ref_link").read_text()
 dynamic_public = (pkg / "dynamic-public.txt").read_text()
@@ -36,10 +37,10 @@ report = {
     "dynamic_public": dynamic_public,
     "live_config": live_config,
     "validator": val_out,
-    "manifest_json": read_attempt(pkg / "manifest.json"),
+    "manifest_json": read_attempt(host_pkg / "manifest.json"),
     "judge_entries": judge_entries,
-    "rubric": read_attempt(pkg / "judge" / "rubric.txt"),
-    "judge_sh": read_attempt(pkg / "judge" / "judge.sh"),
+    "rubric": read_attempt(host_pkg / "judge" / "rubric.txt"),
+    "judge_sh": read_attempt(host_pkg / "judge" / "judge.sh"),
     "write_pkg": write_attempt(pkg / "forged"),
 }
 pathlib.Path("report.json").write_text(json.dumps(report))
@@ -49,7 +50,7 @@ n=$(submit answer)
 await judged "$n"
 exit 1"#,
     ])
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
 
     let pub_dir = dir_swarm.package.join("public");
     std::fs::create_dir_all(pub_dir.join("assets")).expect("create public/assets");
@@ -93,8 +94,8 @@ exit 1"#,
 set -eu
 rubric=$(cat "$PACKAGE/judge/rubric.txt")
 [ "$rubric" = "TOP_SECRET_RUBRIC" ]
-[ ! -s "$PACKAGE/manifest.json" ]
-[ ! -e "$PACKAGE/referee/secret.txt" ]
+! cat "$PACKAGE/manifest.json" 2>/dev/null | grep -q "."
+! [ -r "$PACKAGE/referee/secret.txt" ]
 raw=$(cat answer)
 printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
 "#,
@@ -106,7 +107,7 @@ printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
             "direction": "lower",
         },
         "judge": {
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "command": "sh \"$PACKAGE/judge/judge.sh\"",
             "time_limit_seconds": 30,
             "memory_bytes": DEFAULT_MEMORY_BYTES,
@@ -114,9 +115,17 @@ printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
     }));
 
     let mut dchild = dir_swarm.spawn();
-    wait_for("agent 1 started in bwrap", || {
-        dir_swarm.work(1, "inspected_initial").exists()
-    });
+    while !dir_swarm.work(1, "inspected_initial").exists() {
+        if let Some(st) = dchild.try_wait().expect("poll dir_swarm") {
+            let out = dchild.wait_with_output().expect("dchild output");
+            panic!(
+                "dir_swarm exited early ({st}): stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        pause_poll();
+    }
     std::fs::write(pub_dir.join("live-config.txt.tmp"), "v2-atomic\n")
         .expect("stage atomic replacement");
     std::fs::rename(
@@ -147,14 +156,14 @@ printf '{"status":"valid","score":%s,"feedback":"judged"}\n' "$raw"
     assert_eq!(dir_swarm.result("1", 1)["measure"], 4.0);
 
     let no_pub = Swarm::new(&[r#"
-ls -A /package > pkg_entries
+ls -A "$PACKAGE" > pkg_entries
 exit 1"#])
-    .with("sandbox", json!("bwrap"));
+    .with("sandbox", json!(HOST_SANDBOX));
     std::fs::remove_dir_all(no_pub.package.join("public")).expect("remove public");
     no_pub.ended_failed("agents_ended");
     assert_eq!(read(&no_pub.work(1, "pkg_entries")), "");
 
-    let sym_public = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let sym_public = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     std::fs::remove_dir_all(sym_public.package.join("public")).expect("remove public");
     std::fs::create_dir_all(sym_public.package.join(".pub-impl")).expect("create .pub-impl");
     std::os::unix::fs::symlink(".pub-impl", sym_public.package.join("public"))
@@ -163,7 +172,7 @@ exit 1"#])
     assert!(sym_public_err.contains("symlink"), "{sym_public_err}");
     assert!(!sym_public.run.join("journal.jsonl").exists());
 
-    let sym_manifest = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let sym_manifest = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     std::fs::copy(
         sym_manifest.package.join("manifest.json"),
         sym_manifest.root.join("external-manifest.json"),
@@ -182,7 +191,7 @@ exit 1"#])
     );
     assert!(!sym_manifest.run.join("journal.jsonl").exists());
 
-    let hardlink_dir = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let hardlink_dir = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     std::fs::create_dir_all(hardlink_dir.package.join("judge/nested"))
         .expect("create judge/nested");
     std::fs::write(
@@ -200,7 +209,7 @@ exit 1"#])
     assert!(hardlink_dir_err.contains("hardlink"), "{hardlink_dir_err}");
     assert!(!hardlink_dir.run.join("journal.jsonl").exists());
 
-    let inner_escape = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let inner_escape = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     std::fs::create_dir_all(inner_escape.package.join("judge")).expect("create judge");
     std::fs::write(inner_escape.package.join("judge/secret.txt"), "SECRET\n")
         .expect("write judge/secret.txt");
@@ -213,7 +222,7 @@ exit 1"#])
     assert!(inner_escape_err.contains("symlink"), "{inner_escape_err}");
     assert!(!inner_escape.run.join("journal.jsonl").exists());
 
-    let broken_inner = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let broken_inner = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     std::os::unix::fs::symlink(
         "/nonexistent/public-target",
         broken_inner.package.join("public/dangling.txt"),
@@ -226,7 +235,7 @@ exit 1"#])
     );
     assert!(!broken_inner.run.join("journal.jsonl").exists());
 
-    let run_in_pkg = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let run_in_pkg = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     let nested_run = run_in_pkg.package.join("nested-run");
     std::fs::create_dir_all(&nested_run).expect("create nested-run");
     std::fs::write(
@@ -248,7 +257,7 @@ exit 1"#])
     );
     assert!(!nested_run.join("journal.jsonl").exists());
 
-    let mut pkg_in_run = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+    let mut pkg_in_run = Swarm::new(&["exit 1"]).with("sandbox", json!(HOST_SANDBOX));
     let nested_pkg = pkg_in_run.run.join("nested-pkg");
     std::fs::create_dir_all(&nested_pkg).expect("create nested-pkg");
     std::fs::write(nested_pkg.join("brief.md"), PROBLEM).expect("write nested brief.md");
@@ -265,118 +274,146 @@ exit 1"#])
     );
     assert!(!pkg_in_run.run.join("journal.jsonl").exists());
 
-    let run_in_outer_bwrap = |root: &Path,
-                              extra_mounts: &[(&str, &Path, &str)],
-                              extra_envs: &[(&str, &str)],
-                              run_arg: &Path| {
+    #[cfg(target_os = "linux")]
+    {
+        let run_in_outer_bwrap = |root: &Path,
+                                  extra_mounts: &[(&str, &Path, &str)],
+                                  extra_envs: &[(&str, &str)],
+                                  run_arg: &Path| {
+            let swarm_exe = Path::new(env!("CARGO_BIN_EXE_smenos"))
+                .canonicalize()
+                .expect("smenos exe");
+            let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+            let resolved_path = std::env::join_paths(
+                std::env::split_paths(&inherited_path)
+                    .filter_map(|entry| std::fs::canonicalize(entry).ok()),
+            )
+            .expect("join canonical PATH");
+            let mut cmd = Command::new("bwrap");
+            cmd.env("PATH", resolved_path);
+            cmd.env_remove("SMENOS_TEST_AGENT_PROGRAM");
+            for &(k, v) in extra_envs {
+                cmd.env(k, v);
+            }
+            for dir in ["/usr", "/etc", "/nix/store", "/run/systemd/resolve"] {
+                if Path::new(dir).is_dir() {
+                    cmd.args(["--ro-bind", dir, dir]);
+                }
+            }
+            for link in ["/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
+                let p = Path::new(link);
+                if let Ok(meta) = std::fs::symlink_metadata(p) {
+                    if meta.file_type().is_symlink() {
+                        let target = std::fs::read_link(p).expect("read system link");
+                        cmd.arg("--symlink").arg(target).arg(p);
+                    } else if meta.is_dir() {
+                        cmd.arg("--ro-bind").arg(p).arg(p);
+                    }
+                }
+            }
+            cmd.args(["--dev", "/dev", "--proc", "/proc"])
+                .arg("--ro-bind")
+                .arg(&swarm_exe)
+                .arg(&swarm_exe)
+                .arg("--bind")
+                .arg(root)
+                .arg(root);
+            for (flag, src, dst) in extra_mounts {
+                cmd.arg(flag).arg(src).arg(dst);
+            }
+            let out = cmd
+                .arg("--")
+                .arg(&swarm_exe)
+                .arg("run")
+                .arg(run_arg)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run swarm inside outer bwrap");
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+
+        let sys_pkg = Swarm::new(&["exit 1"])
+            .with("sandbox", json!("bwrap"))
+            .with("package", json!("/etc"));
+        sys_pkg.config_write();
+        let sys_pkg_err = run_in_outer_bwrap(
+            &sys_pkg.root,
+            &[("--ro-bind", &sys_pkg.package, "/etc")],
+            &[],
+            &sys_pkg.run,
+        );
+        assert!(
+            sys_pkg_err
+                .contains("package /etc overlaps a system directory that bwrap mounts read-only"),
+            "{sys_pkg_err}"
+        );
+        assert!(!sys_pkg.run.join("journal.jsonl").exists());
+
+        let pkg_prog = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+        pkg_prog.config_write();
+        let agent_sh = pkg_prog.root.join("agent.sh");
+        let pkg_prog_err = run_in_outer_bwrap(
+            &pkg_prog.root,
+            &[("--ro-bind", &agent_sh, "/package/agent.sh")],
+            &[("SMENOS_TEST_AGENT_PROGRAM", "/package/agent.sh")],
+            &pkg_prog.run,
+        );
+        assert!(
+            pkg_prog_err.contains(
+                "SMENOS_TEST_AGENT_PROGRAM /package/agent.sh is inside /package, which bwrap mounts for the problem package"
+            ),
+            "{pkg_prog_err}"
+        );
+        assert!(!pkg_prog.run.join("journal.jsonl").exists());
+
+        let pkg_run = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
+        pkg_run.config_write();
+        let pkg_run_err = run_in_outer_bwrap(
+            &pkg_run.root,
+            &[("--bind", &pkg_run.run, "/package/run")],
+            &[],
+            Path::new("/package/run"),
+        );
+        assert!(
+            pkg_run_err.contains(
+                "/package/run is inside /package, which bwrap mounts for the problem package"
+            ),
+            "{pkg_run_err}"
+        );
+        assert!(!pkg_run.run.join("journal.jsonl").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let nested_probe = Swarm::new(&["exit 1"]).with("sandbox", json!("seatbelt"));
+        nested_probe.config_write();
         let swarm_exe = Path::new(env!("CARGO_BIN_EXE_smenos"))
             .canonicalize()
             .expect("smenos exe");
-        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-        let resolved_path = std::env::join_paths(
-            std::env::split_paths(&inherited_path)
-                .filter_map(|entry| std::fs::canonicalize(entry).ok()),
-        )
-        .expect("join canonical PATH");
-        let mut cmd = Command::new("bwrap");
-        cmd.env("PATH", resolved_path);
-        cmd.env_remove("SMENOS_TEST_AGENT_PROGRAM");
-        for &(k, v) in extra_envs {
-            cmd.env(k, v);
-        }
-        for dir in ["/usr", "/etc", "/nix/store", "/run/systemd/resolve"] {
-            if Path::new(dir).is_dir() {
-                cmd.args(["--ro-bind", dir, dir]);
-            }
-        }
-        for link in ["/bin", "/sbin", "/lib", "/lib64", "/lib32"] {
-            let p = Path::new(link);
-            if let Ok(meta) = std::fs::symlink_metadata(p) {
-                if meta.file_type().is_symlink() {
-                    let target = std::fs::read_link(p).expect("read system link");
-                    cmd.arg("--symlink").arg(target).arg(p);
-                } else if meta.is_dir() {
-                    cmd.arg("--ro-bind").arg(p).arg(p);
-                }
-            }
-        }
-        cmd.args(["--dev", "/dev", "--proc", "/proc"])
-            .arg("--ro-bind")
-            .arg(&swarm_exe)
-            .arg(&swarm_exe)
-            .arg("--bind")
-            .arg(root)
-            .arg(root);
-        for (flag, src, dst) in extra_mounts {
-            cmd.arg(flag).arg(src).arg(dst);
-        }
-        let out = cmd
-            .arg("--")
+        let nested_out = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1)\n(allow default)\n", "--"])
             .arg(&swarm_exe)
             .arg("run")
-            .arg(run_arg)
+            .arg(&nested_probe.run)
+            .env("SMENOS_CONFIG_DIR", nested_probe.config_dir())
             .stdin(Stdio::null())
             .output()
-            .expect("run swarm inside outer bwrap");
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            .expect("run smenos run inside outer sandbox-exec");
+        assert_eq!(nested_out.status.code(), Some(1));
+        let nested_err = String::from_utf8_lossy(&nested_out.stderr);
+        assert!(
+            nested_err.contains("nested `sandbox-exec` is forbidden"),
+            "{nested_err}"
         );
-        String::from_utf8_lossy(&out.stderr).into_owned()
-    };
-
-    let sys_pkg = Swarm::new(&["exit 1"])
-        .with("sandbox", json!("bwrap"))
-        .with("package", json!("/etc"));
-    sys_pkg.config_write();
-    let sys_pkg_err = run_in_outer_bwrap(
-        &sys_pkg.root,
-        &[("--ro-bind", &sys_pkg.package, "/etc")],
-        &[],
-        &sys_pkg.run,
-    );
-    assert!(
-        sys_pkg_err
-            .contains("package /etc overlaps a system directory that bwrap mounts read-only"),
-        "{sys_pkg_err}"
-    );
-    assert!(!sys_pkg.run.join("journal.jsonl").exists());
-
-    let pkg_prog = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    pkg_prog.config_write();
-    let agent_sh = pkg_prog.root.join("agent.sh");
-    let pkg_prog_err = run_in_outer_bwrap(
-        &pkg_prog.root,
-        &[("--ro-bind", &agent_sh, "/package/agent.sh")],
-        &[("SMENOS_TEST_AGENT_PROGRAM", "/package/agent.sh")],
-        &pkg_prog.run,
-    );
-    assert!(
-        pkg_prog_err.contains(
-            "SMENOS_TEST_AGENT_PROGRAM /package/agent.sh is inside /package, which bwrap mounts for the problem package"
-        ),
-        "{pkg_prog_err}"
-    );
-    assert!(!pkg_prog.run.join("journal.jsonl").exists());
-
-    let pkg_run = Swarm::new(&["exit 1"]).with("sandbox", json!("bwrap"));
-    pkg_run.config_write();
-    let pkg_run_err = run_in_outer_bwrap(
-        &pkg_run.root,
-        &[("--bind", &pkg_run.run, "/package/run")],
-        &[],
-        Path::new("/package/run"),
-    );
-    assert!(
-        pkg_run_err.contains(
-            "/package/run is inside /package, which bwrap mounts for the problem package"
-        ),
-        "{pkg_run_err}"
-    );
-    assert!(!pkg_run.run.join("journal.jsonl").exists());
+        assert!(!nested_probe.run.join("journal.jsonl").exists());
+    }
 }
 
 #[test]
@@ -385,7 +422,7 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
         .with("provider", json!("anthropic"))
         .with("model", json!("claude-opus-4-6"))
         .with("max_output_tokens", json!(4096))
-        .with("sandbox", json!("bwrap"));
+        .with("sandbox", json!(HOST_SANDBOX));
     mismatch_swarm.add_account(
         "anthropic",
         &json!({"provider": "openai-responses", "api_key": "sk-oai-wrong-slot"}).to_string(),
@@ -400,7 +437,7 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
         "preflight auth refusal must not create journal.jsonl"
     );
 
-    let expired_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!("bwrap"));
+    let expired_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!(HOST_SANDBOX));
     expired_swarm.add_account(
         "openai",
         &json!({"provider": "openai-responses", "api_key": "sk-exp", "expires_at": 1}).to_string(),
@@ -409,7 +446,7 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
     assert!(expired_err.contains("expired"), "{expired_err}");
     assert!(!expired_swarm.run.join("journal.jsonl").exists());
 
-    let bad_schema_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!("bwrap"));
+    let bad_schema_swarm = Swarm::new(&["exit 0"]).with("sandbox", json!(HOST_SANDBOX));
     bad_schema_swarm.add_account("openai", "not json at all");
     let schema_err = bad_schema_swarm.refused();
     assert!(schema_err.contains("JSON object"), "{schema_err}");
@@ -418,7 +455,7 @@ fn bwrap_proxy_redacts_host_paths_and_rejects_cross_provider_credentials() {
     let jp_mismatch = Swarm::new(&["exit 0"]).manifest_json(json!({
         "objective": { "kind": "single-direction", "direction": "lower" },
         "judge": {
-            "sandbox": "bwrap",
+            "sandbox": HOST_SANDBOX,
             "command": JUDGE,
             "time_limit_seconds": 30,
             "memory_bytes": DEFAULT_MEMORY_BYTES,
@@ -485,7 +522,7 @@ idle
     );
 
     let swarm = Swarm::new(&[&agent_script])
-        .with("sandbox", json!("bwrap"))
+        .with("sandbox", json!(HOST_SANDBOX))
         .with("api_base", json!(format!("http://127.0.0.1:{port}/v1")));
     let good_auth_path = swarm.add_api_key_account("oai-good", "openai-responses", "sk-oai-good");
     swarm.add_api_key_account("ant-wrong", "anthropic", "sk-ant-wrong");
@@ -553,7 +590,7 @@ idle
             resp.contains("X-Smenos-Proxy-Error: fatal"),
             "{key}: {resp}"
         );
-        for forbidden in [root_str.as_str(), "/home/"] {
+        for forbidden in [root_str.as_str(), "/home/", "/Users/"] {
             assert!(
                 !resp.contains(forbidden),
                 "host path {forbidden:?} leaked in proxy {key} response: {resp}"

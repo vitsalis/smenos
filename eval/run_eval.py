@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -12,7 +14,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
-from env import init_env, sync_back, validate_env
+from env import init_env, sync_back, temp_dir_ignoring_errors, validate_env
 from tier_agent import AGENT_CASES
 from tier_tool import TOOL_CASES
 
@@ -158,13 +160,9 @@ def cmd_run(args) -> int:
         else:
             smenos_bin = Path(args.smenos_bin) if args.smenos_bin else None
             tmp = stack.enter_context(
-                tempfile.TemporaryDirectory(
-                    dir="/var/tmp",
-                    prefix="smenos-eval-env-",
-                    ignore_cleanup_errors=True,
-                )
+                temp_dir_ignoring_errors("smenos-eval-env-")
             )
-            env_dir = init_env(Path(tmp), smenos_bin=smenos_bin)
+            env_dir = init_env(tmp, smenos_bin=smenos_bin)
 
         if keep_root is not None:
             keep_root.mkdir(parents=True, exist_ok=True)

@@ -26,13 +26,13 @@ The name comes from the Greek *σμῆνος* (a swarm of bees).
 2. [Artifact-mediated coordination and three objective batons][idea-2]
 3. [Clean-artifact `relay` legs and steering][idea-3]
 4. [The Judge as the verifiability and incentive boundary][idea-4]
-5. [Zero-secret Bubblewrap sandboxes and host auth proxy][idea-5]
+5. [Zero-secret OS sandboxes and host auth proxy][idea-5]
 
 [idea-1]: #1-minimal-bash-only-agents-and-file-based-durability
 [idea-2]: #2-artifact-mediated-coordination-and-three-objective-batons
 [idea-3]: #3-clean-artifact-relay-legs-and-steering
 [idea-4]: #4-the-judge-as-the-verifiability-and-incentive-boundary
-[idea-5]: #5-zero-secret-bubblewrap-sandboxes-and-host-auth-proxy
+[idea-5]: #5-zero-secret-os-sandboxes-and-host-auth-proxy
 
 ### 1. Minimal `bash`-only agents and file-based durability
 
@@ -122,21 +122,24 @@ Three Judge choices directly shape swarm behavior (see
 | Lemma and counterexample catalog | Deterministic check + model validity and novelty judge | Heavy cross-pollination: agents publish verified building blocks and refutations that peers recombine on subsequent turns. |
 | Multi-judge cross-family panel | Fast pre-check + multiple model judges + serial commit check | Open-ended proof or security auditing where code checks alone cannot establish validity, reducing single-model blind spots. |
 
-### 5. Zero-secret Bubblewrap sandboxes and host auth proxy
+### 5. Zero-secret OS sandboxes and host auth proxy
 
 <p align="center"><img src="assets/sandbox-proxy.svg" alt="Bubblewrap confinement and host credential proxy" width="100%"></p>
 
-By default, every agent and judge stage executes inside an isolated Bubblewrap
-sandbox with separate Linux user, process, mount, and network namespaces, a
-cleared environment, and per-sandbox memory caps. The package's judge directory
-and configuration are masked inside agent sandboxes after symlink and hardlink
-checks (see [docs/security.md](docs/security.md)).
+By default (`"sandbox": "os"`, or omitted), every agent and judge stage runs
+inside an isolated OS sandbox: Bubblewrap (`"bwrap"`) with Linux user, process,
+mount, and network namespaces plus cgroup v2 scopes on Linux, and zero-Mach
+Seatbelt (`"seatbelt"`) `sandbox-exec` allowlists with sampled physical
+footprint limits on macOS. The package's judge directory and configuration are
+masked inside agent sandboxes after symlink and hardlink checks (see
+[docs/security.md](docs/security.md)). Packages whose judges execute untrusted
+submitted binaries inside a nested child sandbox run on Linux (or inside a
+Linux Lima `vz` VM on macOS).
 
 API keys and OAuth tokens stay on the host in permission-locked account files
 and never enter any sandbox. Agents and model-backed judges talk through local
 Unix sockets where the host supervisor pins the upstream provider URL and
-attaches credentials. Remote cloud microVM sandboxes are planned if there is
-demand to scale swarms beyond a single Linux host.
+attaches credentials.
 
 ## Run configuration
 
@@ -246,9 +249,12 @@ Full reference: [Configuration & CLI](docs/configuration.md) ·
 
 ### Prerequisites
 
-smenos runs on Linux with standard shell tools, Bubblewrap, and user systemd
-scopes for enforcing per-agent and per-judge memory limits. On Ubuntu 24.04+,
-allow unprivileged user namespaces for Bubblewrap:
+smenos runs natively on **Linux** (Bubblewrap + user `systemd` cgroup scopes)
+and **macOS** (Apple Silicon / XNU Seatbelt `sandbox-exec` + `volfs`). On
+macOS, no extra sandbox setup is required for packages whose judges do not need
+nested sandboxing (for judges that execute untrusted submitted code in a child
+`bwrap`, use a Linux Lima VM such as `limactl clone base <name>`). On Ubuntu
+24.04+, allow unprivileged user namespaces for Bubblewrap:
 
 ```sh
 sudo apt-get update && sudo apt-get install --yes bubblewrap apparmor-profiles
